@@ -1,0 +1,37 @@
+# Build the skill dataset
+
+See [source pins and license notes](../../gateway/skill_dataset/SOURCES.md) before importing external data.
+
+Export the reviewed public synthetic examples with Python 3.11 or later.
+
+```sh
+python3 gateway/skill_dataset.py \
+  --input gateway/skill_dataset/reviewed.jsonl \
+  --output /tmp/skill-dataset
+```
+
+To include the Apache-2.0 SkillRet training records, download the pinned queries, catalog metadata, and relevance judgments, then pass the download directory to the exporter. The importer verifies the SHA-256 checksums and records the upstream revision in each row. SkillRet's labels represent retrieval relevance. The importer maps multiple relevant skills to `complementary` as a training convention. Those labels carry no human-reviewed judgment about joint execution. Keep the published SkillRet evaluation records separate. [SkillRet dataset and license](https://huggingface.co/datasets/ThakiCloud/SKILLRET)
+
+```sh
+python3 gateway/skill_sources.py /tmp/skillret-source
+python3 gateway/skill_dataset.py \
+  --input gateway/skill_dataset/reviewed.jsonl \
+  --skillret /tmp/skillret-source \
+  --output /tmp/skill-dataset
+```
+
+The exporter writes JSONL files for `train`, `validation`, and `held-out`, sorted by record ID, plus class counts per split in `coverage.json`. It rejects cross-split family overlaps and normalized task text similarity of at least 0.9. Normalization folds case and strips punctuation. Review related families and paraphrases manually to catch semantic overlap. The five reviewed records in each evaluation split illustrate the supported classes and are too few for performance estimates.
+
+Each record includes a source, split, task, stage, class, expected skills, rejection reasons, and skill families. With `expected_mode: all`, every listed skill is required. With `expected_mode: any`, any one listed skill is acceptable.
+
+| Class | Label criteria |
+| --- | --- |
+| `single` | Exactly one required skill |
+| `complementary` | Two or more required skills |
+| `alternative` | Two or more acceptable skills, any one of which suffices |
+| `incompatible` | A valid route and a reason to reject an incompatible skill |
+| `no-skill` | No expected skills |
+
+Use public information when authoring synthetic tasks. Assign families and splits before writing examples, and use the same `scenario_id` and split for every stage of a multi-stage task. Ask a reviewer to check expected skills, plausible rejected candidates, alternative routes, and changes between stages. Preserve provenance and license information for imported sources.
+
+Run `python3 -m unittest discover -s gateway -p test_skill_dataset.py` and inspect the coverage report after exporting.
