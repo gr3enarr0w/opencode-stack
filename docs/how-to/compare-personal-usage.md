@@ -33,3 +33,19 @@ runtime="$HOME/.config/rex/gateway/runtime"
 Use `--roster` to compare offline with a saved LiteLLM model list.
 For a subsequent publisher refresh, supply a reviewed evidence snapshot with
 `--evidence`. This report does not choose or change tier pairs.
+
+The report retains the route alias and records the benchmark match and its
+provenance. Coverage counts show exact matches before resolution and scored
+matches afterward; ambiguous matches remain unscored. Reviewed snapshots may
+provide `intelligence_aliases` mapping a route ID to an object with `target`
+(an intelligence key) and `source` (provider or publisher evidence). Do not
+use an alias to transfer a score between releases or effort variants without
+evidence that they are equivalent. Normalization only removes a known operator
+prefix and punctuation differences; it preserves all name components.
+
+For a rolling alias, include `observed_model` in its evidence entry with the
+concrete upstream model ID covered by the source. Add the independently
+observed upstream ID as `observed_model` in that route's saved roster row. The
+report attaches the score only when these IDs agree. An alias ending in
+`-latest` requires this evidence and observation automatically. A changed or
+unobserved rolling alias stays unscored.

@@ -1,0 +1,57 @@
+import unittest
+
+from model_identity import resolve
+from score_personal_usage import compare
+
+
+class ModelIdentityTests(unittest.TestCase):
+    def test_normalization_and_distinct_releases(self):
+        rows = {'gpt-6-luna': {'index': 1}, 'gpt-5.6-luna': {'index': 2},
+                'deepseek-v3-20250324': {'index': 3}}
+        self.assertEqual(resolve('GPT_6_LUNA', rows)['target'], 'gpt-6-luna')
+        for name in ('gpt-6.1-luna', 'deepseek-v3', 'deepseek-v3-20250325', 'gpt-6-luna-high'):
+            self.assertIsNone(resolve(name, rows)['target'])
+
+    def test_ambiguity_and_reviewed_alias(self):
+        rows = {'foo-bar': {'index': 1}, 'foo_bar': {'index': 2}}
+        self.assertEqual(resolve('FOO.BAR', rows)['status'], 'ambiguous')
+        alias = {'FOO.BAR': {'target': 'foo-bar', 'source': 'https://example.org/evidence'}}
+        self.assertEqual(resolve('FOO.BAR', rows, alias)['status'], 'evidence_alias')
+        with self.assertRaises(ValueError):
+            resolve('FOO.BAR', rows, {'FOO.BAR': {'target': 'foo-bar'}})
+
+    def test_coverage_and_unmatched(self):
+        report = compare(['foo', 'FOO', 'absent'], {'intelligence': {'foo': {'index': 5}}})
+        self.assertEqual(report['quality_coverage'], {'total': 3, 'before_resolution': 1,
+                         'after_resolution': 2, 'ambiguous': 0})
+
+    def test_rolling_alias_requires_current_release_confirmation(self):
+        alias = 'working-latest'
+        evidence = {
+            'intelligence': {'deepseek-v3-20250324': {'index': 5}, 'unscored': {'index': None}},
+            'intelligence_aliases': {
+                alias: {'target': 'deepseek-v3-20250324', 'source': 'https://example.org/releases',
+                        'observed_model': 'deepseek-v3-20250324'},
+            },
+        }
+        for observation in ('deepseek-v3-20250324', 'deepseek-v3-20250325', None):
+            report = compare([{'id': alias, 'observed_model': observation}, 'unscored'], evidence)
+            route = next(row for row in report['models'] if row['alias'] == alias)
+            if observation == 'deepseek-v3-20250324':
+                self.assertEqual(route['identity_match']['status'], 'evidence_alias')
+                self.assertEqual(route['quality']['index'], 5)
+            else:
+                self.assertEqual(route['identity_match']['status'], 'rolling_alias_unverified')
+                self.assertIsNone(route['quality'])
+            self.assertEqual(report['quality_coverage']['before_resolution'], 0)
+
+    def test_known_operator_prefix_preserves_release_and_size(self):
+        rows = {'deepseek-v3.2-671b': {'index': 5}}
+        self.assertEqual(resolve('OPENCODE-GO-DEEPSEEK_V3.2_671B', rows)['target'],
+                         'deepseek-v3.2-671b')
+        for name in ('deepseek-v3.1-671b', 'deepseek-v3.2-70b', 'deepseek-v3.2-671b-base'):
+            self.assertEqual(resolve(name, rows)['status'], 'unmatched')
+
+
+if __name__ == '__main__':
+    unittest.main()

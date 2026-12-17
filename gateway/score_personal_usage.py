@@ -9,6 +9,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
+from model_identity import resolve
 
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +42,7 @@ def nonnegative(value):
 
 def quality(alias, evidence):
     row = evidence.get("intelligence", {}).get(alias)
-    if row is None:
+    if row is None or row.get("index") is None:
         return None
     if nonnegative(row["index"]) > 100:
         raise ValueError("Invalid AA Intelligence Index")
@@ -94,11 +95,20 @@ def compare(roster, evidence, token_mix=None):
                                  any(type(n) is not int or n < 0 for n in token_mix.values())):
         raise ValueError("Provide both uncached input and output tokens as nonnegative integers")
     models = []
-    for alias in roster_ids(roster):
+    ids = roster_ids(roster)
+    rows = roster["data"] if isinstance(roster, dict) else roster
+    observations = {row["id"]: row.get("observed_model") for row in rows if isinstance(row, dict)}
+    intelligence = evidence.get("intelligence", {})
+    for alias in ids:
         go = alias.startswith("opencode-go-")
-        models.append({"alias": alias, "quality": quality(alias, evidence),
+        match = resolve(alias, intelligence, evidence.get("intelligence_aliases"),
+                        observed_model=observations.get(alias))
+        models.append({"alias": alias, "identity_match": match,
+                       "quality": quality(match['target'], evidence) if match['target'] else None,
                        "economics": usage_for(alias, evidence) if go else cost_for(alias, evidence, token_mix)})
-    models.sort(key=lambda m: (m["quality"] is None, -(m["quality"]["index"] if m["quality"] else 0), m["alias"]))
+    models.sort(key=lambda m: (m["quality"] is None,
+                               -nonnegative(m["quality"]["index"]) if m["quality"] else 0,
+                               m["alias"]))
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "evidence_as_of": evidence.get("as_of"),
@@ -106,6 +116,10 @@ def compare(roster, evidence, token_mix=None):
         "go_plus_plan_usd_per_month": 40,
         "go_usage_note": "Estimates assume exclusively using one model; subscriptions share the allowance. API requests are not whole tasks.",
         "cost_token_mix": token_mix,
+        "quality_coverage": {"total": len(models),
+                             "before_resolution": sum(quality(m['alias'], evidence) is not None for m in models),
+                             "after_resolution": sum(m['quality'] is not None for m in models),
+                             "ambiguous": sum(m['identity_match']['status'] == 'ambiguous' for m in models)},
         "models": models,
         "tier_assignments": None,
     }
