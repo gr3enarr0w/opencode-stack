@@ -28,7 +28,12 @@ def resolve(name, intelligence, aliases=None, *, observed_model=None):
     if normalized(name).endswith('-latest') or expected is not None:
         if expected is None or observed_model != expected:
             return {'status': 'rolling_alias_unverified', 'target': None, 'candidates': []}
-    elif name in intelligence:
+    elif observed_model is not None:
+        # A current observation can veto any apparent match, even an exact key.
+        target = name if name in intelligence or not entry else entry['target']
+        if not isinstance(observed_model, str) or normalized(observed_model) != normalized(target):
+            return {'status': 'observation_mismatch', 'target': None, 'candidates': [target]}
+    if expected is None and name in intelligence:
         return {'status': 'exact', 'target': name, 'candidates': [name]}
     if entry:
         return {'status': 'evidence_alias', 'target': entry['target'],

@@ -5,6 +5,18 @@ from score_personal_usage import compare
 
 
 class ModelIdentityTests(unittest.TestCase):
+    def test_observed_release_overrides_an_apparent_match(self):
+        evidence = {'intelligence': {'luna-6.1': {'index': 42}},
+                    'intelligence_aliases': {'luna': {'target': 'luna-6.1', 'source': 'publisher'}}}
+        for alias in ('luna-6.1', 'LUNA_6.1', 'luna'):
+            with self.subTest(alias=alias):
+                result = compare([{'id': alias, 'observed_model': 'luna-6.2'}], evidence)
+                self.assertIsNone(result['models'][0]['quality'])
+                self.assertEqual(result['models'][0]['identity_match']['status'], 'observation_mismatch')
+                self.assertEqual(result['quality_coverage']['after_resolution'], 0)
+        self.assertEqual(resolve('luna', evidence['intelligence'], evidence['intelligence_aliases'],
+                                 observed_model='LUNA_6.1')['target'], 'luna-6.1')
+
     def test_normalization_and_distinct_releases(self):
         rows = {'gpt-6-luna': {'index': 1}, 'gpt-5.6-luna': {'index': 2},
                 'deepseek-v3-20250324': {'index': 3}}
