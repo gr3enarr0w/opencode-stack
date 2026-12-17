@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +11,25 @@ from skill_dataset import CLASSES, SPLITS, export, read_jsonl, validate
 class DatasetTest(unittest.TestCase):
     def setUp(self):
         self.rows = read_jsonl(Path(__file__).parent / 'skill_dataset/reviewed.jsonl')
+
+    def test_export_command_and_failure_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'examples.jsonl'
+            command = [sys.executable, '-B', Path(__file__).with_name('skill_dataset.py'),
+                       '--input', source, '--output']
+            for name, rows in [('a', self.rows), ('b', reversed(self.rows))]:
+                source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                result = subprocess.run(command + [root / name], check=True, capture_output=True, timeout=10)
+                self.assertEqual(set(json.loads(result.stdout)), SPLITS)
+            for name in ['coverage.json', *(split + '.jsonl' for split in SPLITS)]:
+                self.assertEqual((root / 'a' / name).read_bytes(), (root / 'b' / name).read_bytes())
+            with source.open('a') as stream:
+                stream.write(json.dumps(dict(self.rows[0], id='leak', split='validation')) + '\n')
+            failure = subprocess.run(command + [root / 'bad'], capture_output=True, timeout=10)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn(b'Cross-split leakage', failure.stderr)
+            self.assertFalse((root / 'bad').exists())
 
     def test_skill_id_cannot_cross_splits_under_a_new_family(self):
         row = dict(self.rows[0], id='other', split='held-out', task='Read.',
