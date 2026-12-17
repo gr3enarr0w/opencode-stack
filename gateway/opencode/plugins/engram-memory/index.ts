@@ -1,11 +1,22 @@
 import { Plugin } from "@opencode/plugin"
+import { existsSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 const policy = fileURLToPath(new URL("./memory.py", import.meta.url))
-const python = "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"
+const gatewayPython = fileURLToPath(new URL("../../../runtime/litellm-venv/bin/python", import.meta.url))
+const python = process.env.OPENCODE_STACK_MEMORY_PYTHON ||
+  (existsSync(gatewayPython) ? gatewayPython : "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3")
 const categories = ["workflow", "testing", "communication", "review"]
 const string = { type: "string" }
+const reviewLabels: Record<string, string> = {
+  approve: "Approve as written",
+  reject: "Reject",
+  keep: "Keep current rules",
+  replace: "Replace the listed rules",
+  narrow: "Save the narrower rule and keep the existing rules",
+  defer: "Defer",
+}
 const output = (value: unknown) => ({ content: JSON.stringify(value) })
 
 function local(payload: object, signal: AbortSignal): Promise<any> {
@@ -30,17 +41,13 @@ function local(payload: object, signal: AbortSignal): Promise<any> {
 export default Plugin.define({
   id: "engram-memory",
   async setup(ctx) {
-    async function decide(sessionID, signal, title: string, description: string) {
+    async function decide(sessionID, signal, title: string, description: string, choices: string[], narrowLabel?: string) {
       const form = await ctx.session.form.create({
         sessionID, title,
         fields: [{
           key: "decision", type: "string", required: true, custom: false, title: "Decision",
           description,
-          options: [
-            { value: "approve", label: "Approve as written" },
-            { value: "reject", label: "Reject" },
-            { value: "defer", label: "Defer" },
-          ],
+          options: choices.map((value) => ({ value, label: value === "narrow" && narrowLabel ? narrowLabel : reviewLabels[value] })),
         }],
       })
       const ref = { sessionID, formID: form.id }
@@ -50,7 +57,7 @@ export default Plugin.define({
           const { state } = await ctx.session.form.get(ref)
           if (state.status === "answered") {
             const decision = state.answer.decision
-            if (decision === "approve" || decision === "reject" || decision === "defer") return { review: decision }
+            if (typeof decision === "string" && choices.includes(decision)) return { review: decision }
             return { action: "cancelled" }
           }
           if (state.status !== "pending") return { action: "cancelled" }
@@ -87,6 +94,7 @@ export default Plugin.define({
             text: { type: "string", description: "Concise note or proposed standing preference" },
             evidence: { type: "string", description: "Brief sanitized observations, test command/outcome, or why the preference is recurring" },
             source: { type: "string", description: "Project-relative source file for a fact, otherwise empty" },
+            scope: { type: "string", enum: ["project", "global"], description: "Preference scope; defaults to project" },
           },
           required: ["kind", "category", "topic", "text", "evidence", "source"],
           additionalProperties: false,
@@ -101,13 +109,20 @@ export default Plugin.define({
           }
           const { plan, verdict } = prepared
           let review: string | null = null
-          if (plan.action === "replace" || plan.action === "review") {
+          if (["replace", "review", "conflict"].includes(plan.action)) {
+            const conflict = plan.action === "conflict"
             const replacing = plan.action === "replace"
-            const description = replacing
-              ? "Current: " + plan.old_text + "\nProposed: " + candidate.text + "\nEvidence: " + candidate.evidence
-              : candidate.text + "\nEvidence: " + candidate.evidence
+            const related = (plan.related ?? []).map((r: { scope: string; text: string; relation: string }) => `${r.scope}: ${r.text} (${r.relation})`).join("\n")
+            const description = (replacing ? "Current (" + (plan.scope ?? "project") + "): " + plan.old_text + "\n" : "") +
+              (related ? "Related rules:\n" + related + "\n" : "") +
+              "Proposed (" + (plan.scope ?? "project") + "): " + candidate.text + "\nEvidence: " + candidate.evidence
+            const narrow = plan.narrow_scope ? "\nNarrowing saves the proposed exception at " + plan.narrow_scope + " scope." : ""
             const decision = await decide(sessionID, signal,
-              replacing ? "Replace a durable memory?" : "Save this standing preference?", description)
+              conflict ? "Resolve related standing preferences?" :
+                replacing ? "Replace a durable memory?" : "Save this standing preference?",
+              description + narrow, plan.options ?? ["approve", "reject", "defer"],
+              plan.scope === "global" && plan.narrow_scope === "project"
+                ? "Save for this project only and keep the global rules" : undefined)
             if (decision.review === undefined) return output({ action: decision.action })
             review = decision.review
           }

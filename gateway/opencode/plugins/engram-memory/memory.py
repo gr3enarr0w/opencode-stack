@@ -30,6 +30,54 @@ SECRET = re.compile(
 )
 HOME = Path.home()
 REVIEWS = frozenset({"approve", "reject", "defer"})
+GLOBAL = "opencode-global"
+
+
+def strands(state, questions):
+    body = {"model": "strands-decider:2b-nvfp4", "keep_alive": "5m",
+            "state": state, "questions": questions}
+    try:
+        req = Request("http://127.0.0.1:11434/v1/systemone", json.dumps(body).encode(),
+                      {"Content-Type": "application/json"})
+        with build_opener(ProxyHandler({})).open(req, timeout=18) as response:
+            answers = json.loads(response.read(65536))["answers"]
+        return {
+            key: answers[key]["choice"] for key, question in questions.items()
+            if key in answers and not answers[key].get("abstain")
+            and not answers[key].get("low_confidence")
+            and answers[key].get("choice") in question["criteria"]
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def relationship(candidate, prior):
+    """Compare rule meanings separately from their storage scopes."""
+    return strands("Existing: " + prior + "\nProposed: " + candidate, {
+        "relation": {"type": "choice", "instructions": "Compare the rules by meaning and applicability.",
+                     "criteria": {"duplicate": "Same rule expressed differently",
+                                  "contradiction": "Incompatible rules in the same situation",
+                                  "exception": "The proposed rule applies to a narrower subset of the existing rule’s situations",
+                                  "broader": "The existing rule applies to a narrower subset of the proposed rule’s situations",
+                                  "unrelated": "Independent rules"}},
+    }).get("relation", "uncertain")
+
+
+def semantic_matches(query, rules):
+    if not query.strip():
+        return set()
+    questions = {
+        str(index): {"type": "choice", "instructions": "Does the goal involve this rule? " + rule,
+                     "criteria": {"related": "The rule is relevant to the goal, including paraphrases",
+                                  "unrelated": "The rule deals with a different goal"}}
+        for index, rule in enumerate(rules) if not SECRET.search(rule)
+    }
+    if not questions:
+        return set()
+    answers = strands(query[:2200], questions)
+    return {int(index) for index, choice in answers.items() if choice == "related"} if answers else None
+
+
 FEEDBACK_SCHEMA = """
     CREATE TABLE IF NOT EXISTS preference_feedback (
       id INTEGER PRIMARY KEY, project TEXT, category TEXT, proposal TEXT,
@@ -45,25 +93,11 @@ def digest(value):
 
 def classify(candidate):
     accepted, instruction, positive, negative = QUESTIONS[candidate["kind"]]
-    body = {
-        "model": "strands-decider:2b-nvfp4",
-        "state": ("Evidence: " + candidate["evidence"] + "\nCandidate note: " + candidate["text"])[:3500],
-        "keep_alive": "5m",
-        "questions": {"memory": {
-            "type": "choice", "instructions": instruction,
-            "criteria": {accepted: positive, "skip": negative},
-        }},
-    }
-    request = Request("http://127.0.0.1:11434/v1/systemone", json.dumps(body).encode(),
-                      {"Content-Type": "application/json"})
-    try:
-        with build_opener(ProxyHandler({})).open(request, timeout=18) as response:
-            answer = json.loads(response.read(65536))["answers"]["memory"]
-        if not answer.get("abstain") and not answer.get("low_confidence") and answer["choice"] in {accepted, "skip"}:
-            return answer["choice"]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return "unavailable"
+    state = ("Evidence: " + candidate["evidence"] + "\nCandidate note: " + candidate["text"])[:3500]
+    return strands(state, {"memory": {
+        "type": "choice", "instructions": instruction,
+        "criteria": {accepted: positive, "skip": negative},
+    }}).get("memory", "unavailable")
 
 
 def source_hash(root, name):
@@ -102,6 +136,9 @@ class Memory:
               PRIMARY KEY (project, id)
             );
             CREATE INDEX IF NOT EXISTS notes_topic ON notes(project, topic);
+            CREATE TABLE IF NOT EXISTS retired_preferences (
+              project TEXT, id TEXT, PRIMARY KEY (project, id)
+            );
         """)
         self.migrate_feedback()
 
@@ -127,13 +164,22 @@ class Memory:
             if self.db.in_transaction:
                 self.db.rollback()
 
-    def latest(self, topic):
-        return self.db.execute(
-            "SELECT * FROM notes WHERE project=? AND topic=? ORDER BY rowid DESC LIMIT 1",
-            (self.project, topic),
-        ).fetchone()
+    def latest(self, topic, target=None):
+        return self.db.execute("""
+            SELECT n.* FROM notes n WHERE project=? AND topic=?
+            AND rowid = (SELECT max(rowid) FROM notes WHERE project=n.project AND topic=n.topic)
+            AND NOT EXISTS (SELECT 1 FROM retired_preferences WHERE project=n.project AND id=n.id)
+        """, (target or self.project, topic)).fetchone()
 
-    def prepare(self, candidate, verdict):
+    def preferences(self):
+        return self.db.execute("""
+            SELECT n.* FROM notes n WHERE project IN (?, ?) AND kind='preference'
+            AND rowid = (SELECT max(rowid) FROM notes WHERE project=n.project AND topic=n.topic)
+            AND NOT EXISTS (SELECT 1 FROM retired_preferences WHERE project=n.project AND id=n.id)
+            ORDER BY n.rowid DESC
+        """, (GLOBAL, self.project)).fetchall()
+
+    def prepare(self, candidate, verdict, reviewed=None):
         kind, topic, category = (candidate[k] for k in ("kind", "topic", "category"))
         if kind not in TYPES or category not in CATEGORIES or not re.fullmatch(r"[a-z0-9][a-z0-9/-]{0,79}", topic):
             raise ValueError("Use a stable topic, a supported kind, and a supported category.")
@@ -150,27 +196,67 @@ class Memory:
         fingerprint = source_hash(self.root, candidate["source"])
         if kind == "fact" and not fingerprint:
             raise ValueError("Durable facts require a readable project-relative source file.")
-        prior = self.latest(topic) if kind != "checkpoint" else None
+        scope = candidate.get("scope", "project")
+        if scope not in {"project", "global"} or (scope == "global" and kind != "preference"):
+            raise ValueError("Only preferences may use global scope.")
+        target = GLOBAL if scope == "global" else self.project
+        prior = self.latest(topic, target) if kind != "checkpoint" else None
         if prior and prior["kind"] != kind:
             raise ValueError("Use the prior entry's kind when changing a durable topic.")
         if prior and prior["text"] == candidate["text"] and prior["fingerprint"] == fingerprint:
             return {"action": "duplicate"}
         if prior and prior["category"] != category:
             raise ValueError("Keep the existing category when replacing a durable entry.")
-        action = "replace" if prior else ("review" if kind == "preference" else "save")
-        return {
-            "action": action, "old_id": prior["id"] if prior else None,
-            "old_text": prior["text"] if prior else None, "fingerprint": fingerprint,
+        plan = {
+            "action": "replace" if prior else ("review" if kind == "preference" else "save"),
+            "old_id": prior["id"] if prior else None,
+            "old_text": prior["text"] if prior else None,
+            "fingerprint": fingerprint,
         }
+        if kind != "preference":
+            return plan
+        rows = self.preferences()
+        snapshot = [[row["project"], row["id"]] for row in rows]
+        if reviewed is not None and snapshot != reviewed.get("snapshot"):
+            raise ValueError("The approved preferences changed during review. Propose the rule again.")
+        classified = {tuple(item[:2]): item[2] for item in reviewed["relations"]} if reviewed else {}
+        relations = []
+        related = []
+        for row in rows:
+            key = (row["project"], row["id"])
+            if SECRET.search(row["text"]):
+                return {"action": "skip", "reason": "A current rule needs credential review."}
+            relation = classified[key] if reviewed is not None else relationship(candidate["text"], row["text"])
+            relations.append([*key, relation])
+            if relation == "uncertain":
+                return {"action": "skip", "reason": "Uncertain relationship. Approved preferences preserved."}
+            row_scope = "global" if row["project"] == GLOBAL else "project"
+            if relation == "duplicate" and row_scope == scope:
+                return {"action": "duplicate"}
+            same_topic = prior is not None and key == (prior["project"], prior["id"])
+            if relation != "unrelated" or same_topic:
+                related.append({"id": row["id"], "text": row["text"], "scope": row_scope, "relation": relation})
+        if related:
+            options = ["keep", "defer"]
+            if all(row["scope"] == scope for row in related):
+                options.insert(1, "replace")
+            if all(row["scope"] == "global" for row in related) and not self.latest(topic):
+                options.insert(-1, "narrow")
+                plan["narrow_scope"] = "project"
+            elif not prior and all(row["relation"] == "exception" for row in related):
+                options.insert(-1, "narrow")
+                plan["narrow_scope"] = scope
+            plan.update(action="conflict", options=options)
+        return {**plan, "scope": scope, "related": related, "snapshot": snapshot, "relations": relations}
 
-    def engram(self, title, body, topic, kind):
+    def engram(self, title, body, topic, kind, project=None):
         env = {
             "PATH": "/usr/bin:/bin", "HOME": str(HOME), "ENGRAM_DATA_DIR": str(self.directory / "engram"),
             "ENGRAM_CLOUD_AUTOSYNC": "0", "ENGRAM_NO_UPDATE_CHECK": "1",
         }
         result = subprocess.run(
             [str(HOME / ".local/bin/engram"), "save", title, body,
-             "--project", self.project, "--type", kind, "--topic", topic],
+             "--project", project or self.project, "--type", kind, "--topic", topic],
             cwd=self.root, env=env, capture_output=True, timeout=18,
         )
         if result.returncode or b"Memory saved:" not in result.stdout:
@@ -178,46 +264,68 @@ class Memory:
 
     def commit(self, candidate, session, verdict, plan, review):
         kind, topic, category = (candidate[k] for k in ("kind", "topic", "category"))
+        if plan["action"] in {"skip", "duplicate"}:
+            return plan
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            current = self.prepare(candidate, verdict)
+            current = self.prepare(candidate, verdict, plan if kind == "preference" else None)
             if current != plan:
                 raise ValueError("The evidence or current memory changed during review. Recheck and propose it again.")
             action = current["action"]
             if action in {"skip", "duplicate"}:
                 return current
-            if action in {"replace", "review"} and review not in REVIEWS:
+            target = GLOBAL if candidate.get("scope") == "global" else self.project
+            retired = []
+            supersedes = current["old_id"]
+            if action == "conflict":
+                if review not in current["options"]:
+                    return {"action": "cancelled"}
+                if review == "replace":
+                    retired = [row["id"] for row in current["related"]]
+                if review == "narrow":
+                    target = GLOBAL if current["narrow_scope"] == "global" else self.project
+                    supersedes = None
+            elif action in {"replace", "review"} and review not in REVIEWS:
                 return {"action": "cancelled"}
-            if kind == "preference" and action in {"replace", "review"}:
+            if kind == "preference":
+                label = {"keep": "reject", "replace": "approve", "narrow": "approve"}.get(review, review)
+                review_type = "conflict_" + review if action == "conflict" else action
                 self.db.execute(
                     "INSERT INTO preference_feedback(project,category,proposal,context,review,review_type,model_choice) "
                     "VALUES (?,?,?,?,?,?,?)",
-                    (self.project, category, candidate["text"], candidate["evidence"], review, action, verdict),
+                    (self.project, category, candidate["text"], candidate["evidence"], label, review_type, verdict),
                 )
-            if action in {"replace", "review"} and review in {"reject", "defer"}:
+            if action in {"replace", "review", "conflict"} and review in {"reject", "defer", "keep"}:
                 self.db.commit()
-                return {"action": "declined" if review == "reject" else "deferred"}
+                return {"action": {"reject": "declined", "defer": "deferred", "keep": "kept"}[review]}
+            previous_in_slot = self.db.execute(
+                "SELECT id FROM notes WHERE project=? AND topic=? ORDER BY rowid DESC LIMIT 1",
+                (target, topic),
+            ).fetchone() if kind == "preference" else None
             identity = digest(json.dumps([
                 topic, kind, candidate["text"], candidate["evidence"], current["fingerprint"],
-                current["old_id"], session if kind == "checkpoint" else None,
+                previous_in_slot["id"] if previous_in_slot else supersedes,
+                session if kind == "checkpoint" else None,
             ], ensure_ascii=False))
             prior = self.db.execute(
-                "SELECT 1 FROM notes WHERE project=? AND id=?", (self.project, identity)
+                "SELECT 1 FROM notes WHERE project=? AND id=?", (target, identity)
             ).fetchone()
             if prior:
                 return {"action": "duplicate"}
             body = candidate["text"] + "\nEvidence: " + candidate["evidence"]
             if candidate["source"]:
                 body += "\nSource: " + candidate["source"]
-            if current["old_id"]:
-                body += "\nSupersedes: " + current["old_id"]
-            self.engram(topic, body, "opencode-memory/" + identity, kind)
+            if supersedes:
+                body += "\nSupersedes: " + supersedes
+            self.engram(topic, body, "opencode-memory/" + identity, kind, target)
             self.db.execute(
                 "INSERT INTO notes(project,id,topic,kind,category,session,text,evidence,source,fingerprint,replaced) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (self.project, identity, topic, kind, category, session, candidate["text"],
-                 candidate["evidence"], candidate["source"], current["fingerprint"], current["old_id"]),
+                (target, identity, topic, kind, category, session, candidate["text"],
+                 candidate["evidence"], candidate["source"], current["fingerprint"], supersedes),
             )
+            self.db.executemany("INSERT INTO retired_preferences(project,id) VALUES (?,?)",
+                                [(target, identifier) for identifier in retired])
             self.db.commit()
             return {"action": "saved", "id": identity}
         finally:
@@ -226,30 +334,36 @@ class Memory:
 
     def recall(self, query):
         words = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
-        rows = self.db.execute(
-            "SELECT * FROM notes WHERE project=? ORDER BY rowid DESC LIMIT 600", (self.project,)
-        ).fetchall()
+        preferences = self.preferences()
+        rows = preferences + self.db.execute("""
+            SELECT n.* FROM notes n WHERE project=? AND kind!='preference'
+            AND (kind='checkpoint' OR rowid = (
+                SELECT max(rowid) FROM notes WHERE project=n.project AND topic=n.topic
+            )) ORDER BY rowid DESC LIMIT 600
+        """, (self.project,)).fetchall()
+        matches = semantic_matches(query, [row["text"] for row in preferences]) if not SECRET.search(query) else None
+        semantic = matches or set()
         results = []
-        current = set()
-        for row in rows:
+        for position, row in enumerate(rows):
             topic, kind = row["topic"], row["kind"]
-            if kind != "checkpoint":
-                if topic in current:
-                    continue
-                current.add(topic)
+            if SECRET.search(row["text"] + "\n" + row["evidence"]):
+                continue
             index = set(re.findall(r"[a-z0-9]{3,}", (" ".join((topic, row["text"], row["evidence"]))).lower()))
             score = len(words & index)
-            if words and not score and kind != "preference":
+            fallback = kind == "preference" and matches is None
+            if words and not score and position not in semantic and not fallback:
                 continue
             result = {key: row[key] for key in ("topic", "kind", "text", "evidence", "source", "recorded")}
+            if kind == "preference":
+                result["scope"] = "global" if row["project"] == GLOBAL else "project"
             if kind == "fact":
                 result["status"] = ("source unchanged; confirm applicability" if row["fingerprint"]
                                     and source_hash(self.root, row["source"]) == row["fingerprint"]
                                     else "unverified; source changed or is missing")
             elif kind == "checkpoint":
                 result["status"] = "historical observation"
-            results.append((score, result))
-        return [row for _, row in sorted(results, key=lambda item: item[0], reverse=True)[:10]]
+            results.append((max(score, int(position in semantic)), result))
+        return [row for _, row in sorted(results, key=lambda item: (item[1].get("scope") == "project", item[0]), reverse=True)[:10]]
 
 
 def run(payload):

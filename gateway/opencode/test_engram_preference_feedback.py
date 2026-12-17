@@ -55,6 +55,27 @@ class PreferenceFeedbackTests(unittest.TestCase):
         row = memory.db.execute("SELECT review, review_type, model_choice FROM preference_feedback").fetchone()
         self.assertEqual(tuple(row), ("defer", "review", "preference"))
 
+    def test_global_and_project_preferences_are_scoped(self):
+        memory = self.open_memory()
+        other_root = self.home / "other"
+        other_root.mkdir()
+        other = policy.Memory(other_root, self.directory)
+        self.addCleanup(other.db.close)
+        global_candidate = {**self.candidate, "scope": "global", "topic": "testing/global"}
+        with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="unrelated"):
+            self.submit(memory, "approve", global_candidate)
+            self.submit(memory, "approve")
+        self.assertEqual([row["scope"] for row in memory.recall("fixture")], ["project", "global"])
+        self.assertEqual([row["scope"] for row in other.recall("fixture")], ["global"])
+
+    def test_uncertain_relationship_preserves_existing_memory(self):
+        memory = self.open_memory()
+        with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="uncertain"):
+            self.submit(memory, "approve")
+            candidate = {**self.candidate, "topic": "testing/another", "text": "Avoid shared fixtures."}
+            self.assertEqual(memory.prepare(candidate, "preference")["action"], "skip")
+        self.assertEqual(memory.recall("fixture")[0]["text"], self.candidate["text"])
+
     def test_dismissal_timeout_or_missing_selection_never_records_label(self):
         memory = self.open_memory()
         with patch.object(memory, "engram") as save:
@@ -65,14 +86,91 @@ class PreferenceFeedbackTests(unittest.TestCase):
 
     def test_deferring_replacement_preserves_current_preference_and_records_intent(self):
         memory = self.open_memory()
-        with patch.object(memory, "engram") as save:
+        with patch.object(memory, "engram") as save, patch.object(policy, "relationship", return_value="contradiction"):
             self.assertEqual(self.submit(memory, "approve")["action"], "saved")
             replacement = {**self.candidate, "text": "Use a shared fixture for repeatable tests."}
             self.assertEqual(self.submit(memory, "defer", replacement)["action"], "deferred")
         save.assert_called_once()
         self.assertEqual(memory.recall("fixture")[0]["text"], self.candidate["text"])
         labels = memory.db.execute("SELECT review, review_type FROM preference_feedback ORDER BY id")
-        self.assertEqual([tuple(row) for row in labels], [("approve", "review"), ("defer", "replace")])
+        self.assertEqual([tuple(row) for row in labels], [("approve", "review"), ("defer", "conflict_defer")])
+
+    def test_paraphrase_is_detected_during_review_and_recalled_semantically(self):
+        memory = self.open_memory()
+        with patch.object(memory, "engram") as save:
+            self.assertEqual(self.submit(memory, "approve")["action"], "saved")
+            paraphrase = {**self.candidate, "topic": "review/stability", "category": "review",
+                          "text": "Keep test inputs on the machine so runs are reproducible."}
+            with patch.object(policy, "relationship", return_value="duplicate") as compare:
+                self.assertEqual(memory.prepare(paraphrase, "preference"), {"action": "duplicate"})
+                compare.assert_called_once_with(paraphrase["text"], self.candidate["text"])
+        save.assert_called_once()
+        with patch.object(policy, "strands", return_value={"0": "related"}) as rank:
+            self.assertEqual(memory.recall("reproducibility")[0]["text"], self.candidate["text"])
+        self.assertEqual(rank.call_args.args[0], "reproducibility")
+
+    def test_opposite_preferences_can_be_kept_or_replaced_across_topics(self):
+        memory = self.open_memory()
+        replacement = {**self.candidate, "topic": "testing/shared", "text": "Use a shared fixture."}
+        with patch.object(memory, "engram") as save, patch.object(policy, "relationship", return_value="contradiction"):
+            self.submit(memory, "approve")
+            plan = memory.prepare(replacement, "preference")
+            self.assertEqual(plan["options"], ["keep", "replace", "defer"])
+            self.assertEqual(plan["related"][0]["text"], self.candidate["text"])
+            self.assertEqual(self.submit(memory, "keep", replacement), {"action": "kept"})
+            self.assertEqual(self.submit(memory, None, replacement), {"action": "cancelled"})
+            self.assertEqual(memory.recall("fixture")[0]["text"], self.candidate["text"])
+            self.assertEqual(self.submit(memory, "replace", replacement)["action"], "saved")
+        self.assertEqual(save.call_count, 2)
+        self.assertEqual([row["text"] for row in memory.recall("fixture")], [replacement["text"]])
+        self.assertEqual(memory.db.execute("SELECT count(*) FROM notes").fetchone()[0], 2)
+
+    def test_narrowing_keeps_the_global_default_and_applies_in_this_project(self):
+        memory = self.open_memory()
+        global_rule = {**self.candidate, "scope": "global"}
+        exception = {**global_rule, "topic": "testing/integration", "text": "Share integration fixtures."}
+        with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="exception"):
+            self.submit(memory, "approve", global_rule)
+            plan = memory.prepare(exception, "preference")
+            self.assertIn("narrow", plan["options"])
+            self.assertEqual(self.submit(memory, "narrow", exception)["action"], "saved")
+        self.assertEqual([row["scope"] for row in memory.recall("fixture")], ["project", "global"])
+        other_root = self.home / "other"
+        other_root.mkdir()
+        other = policy.Memory(other_root, self.directory)
+        self.addCleanup(other.db.close)
+        self.assertEqual([row["text"] for row in other.recall("fixture")], [global_rule["text"]])
+        instructions = SCRIPT.with_name("instructions.md").read_text()
+        self.assertIn("latest explicit user instruction takes precedence over project preferences, "
+                      "which take precedence over global preferences", instructions)
+
+    def test_narrower_rule_can_coexist_in_the_same_scope(self):
+        memory = self.open_memory()
+        exception = {**self.candidate, "topic": "testing/integration", "text": "Share integration fixtures."}
+        with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="exception"):
+            self.submit(memory, "approve")
+            self.assertEqual(self.submit(memory, "narrow", exception)["action"], "saved")
+        with patch.object(policy, "strands", return_value={"0": "related", "1": "related"}):
+            self.assertEqual({row["text"] for row in memory.recall("fixture")},
+                             {self.candidate["text"], exception["text"]})
+
+    def test_review_is_invalidated_when_another_session_saves_a_rule(self):
+        memory = self.open_memory()
+        plan = memory.prepare(self.candidate, "preference")
+        concurrent = self.open_memory()
+        with patch.object(concurrent, "engram"):
+            self.submit(concurrent, "approve", {**self.candidate, "topic": "testing/other"})
+        with patch.object(memory, "engram") as save:
+            with self.assertRaisesRegex(ValueError, "changed during review"):
+                memory.commit(self.candidate, "session", "preference", plan, "approve")
+        save.assert_not_called()
+
+    def test_secret_is_rejected_before_screening(self):
+        candidate = {**self.candidate, "evidence": "api_key: example-secret-value"}
+        with patch.object(policy, "Memory", return_value=self.open_memory()), patch.object(policy, "strands") as classify:
+            with self.assertRaisesRegex(ValueError, "Possible credential"):
+                policy.run({"root": str(self.root), "operation": "prepare", "candidate": candidate})
+        classify.assert_not_called()
 
     def test_combined_export_works_before_any_preferences_are_saved(self):
         decision_path = SCRIPT.with_name("decision_feedback.py")
