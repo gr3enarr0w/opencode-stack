@@ -44,10 +44,24 @@ The 436 possible matches represent 402 distinct pairs. In 34 pairs, each skill i
 
 ## Unclear and possible-duplicate follow-up
 
-The [proposed catalog](SKILL_PROPOSED_CATALOG.csv) contains 4,731 entries. This pass removed 70 redundant routes and moved six independently listed skills to their existing parent packages as linked resources. The [removal ledger](SKILL_CATALOG_REMOVALS.csv) names the retained workflow for each of the 76 affected entries. Source packages and the live catalog remain available.
+The [proposed catalog](SKILL_PROPOSED_CATALOG.csv) had 4,731 entries before applying tool preferences. This pass removed 70 redundant routes and moved six independently listed skills to their existing parent packages as linked resources. The [removal ledger](SKILL_CATALOG_REMOVALS.csv) names the retained workflow for each of the 76 affected entries. Source packages and the live catalog remain available.
 
 The [39 unclear entry decisions](SKILL_UNCLEAR_DECISIONS.csv) distinguish duplicate workflows from different programming languages, outputs, tooling and acceptance checks. The [402 possible-pair decisions](SKILL_DUPLICATE_DECISIONS.csv) include the explicit local Strands comparison, source evidence, and the resulting disposition. Sixty-four pairs converge on a common route, 306 remain distinct, and Strands abstained on the remaining 32. Sixty of the 75 affirmative Strands verdicts result in consolidation. The other 15 name distinct prerequisites, outputs or platforms. Affirmative verdicts establish equivalence without a second manual evidence threshold. One removed route can resolve more than one pair.
 
 - **Terraform.** ECC's consolidated generic workflow covers Terraform and OpenTofu, module structure, remote state, provider pins, and a gated plan/apply. Provider, migration, and reusable module specialists remain available. [Terraform module practices](https://developer.hashicorp.com/terraform/language/modules/develop)
 - **Review.** Keep the dedicated PR review that checks design, behavior, and tests. The overlapping aggregate variant can supply reporting examples. [Google engineering review practices](https://google.github.io/eng-practices/review/reviewer/looking-for.html)
 - **Reference resources.** The design parent already links the five UI styles. The Qdrant scaling package already links the tenant-isolation child. Both routes retain access to the original resource files. [Agent Skills package structure](https://agentskills.io/specification)
+
+## Tool scope
+
+The proposed catalog had **4,379 entries** after applying the preferences in [the tool scope](SKILL_CATALOG_TOOL_SCOPE.json). The [exclusion ledger](SKILL_CATALOG_TOOL_EXCLUSIONS.csv) records 201 entries tied by name to unused tools and 151 other Azure and Google Cloud entries. The three Azure App Configuration SDK skills remain in the proposal. The pinned inventory yielded no dedicated Google Firebase Remote Config counterpart. AWS, OpenShift, shared Kubernetes tooling, and Google Workspace are outside these exclusions.
+
+The domain review excludes another **238 distinct entries** from the seven named groups. Group counts overlap. The same exclusion ledger records the affected sources and groups. The proposed catalog now contains **4,141 entries**.
+
+The ledger marks the 102 SEO, outreach, and growth entries as deferred for another catalog. Their source identifiers remain available for reuse.
+
+The next scope review removed 157 distinct entries, including 25 geospatial, weather and scientific data skills deferred for reuse. Two of those geospatial entries also matched specialized file-format checks. It kept OpenClaw and the existing OpenCode route, Google Workspace, Ollama, Hugging Face, all 17 other hosting entries, and the 13 non-geospatial file-format checks in the review group. The local proposal now has **3,984 entries**.
+
+## Complete review group list
+
+The [group summary](SKILL_CATALOG_REVIEW_GROUPS.md) and [per-skill table](SKILL_CATALOG_REVIEW_GROUPS.csv) reconcile all 3,984 proposed entries across 103 primary groups. The per-skill table retains the original workflow labels and earlier review tags. Local Strands reviewed pinned source excerpts where the original labels and descriptions were insufficient.

@@ -3,6 +3,8 @@
 
 from collections import Counter, defaultdict
 import csv
+import json
+import re
 
 from review_skill_catalog import HERE
 from strands_skill_catalog_pass import EXCLUDED, file_rows
@@ -83,6 +85,38 @@ def use_strands_matches(pair_rows, removals, inventory, register):
                  "Strands explicitly judged the pair equivalent. Retain the alternate trigger and any distinct supporting files.")
         members[kept].update(members.pop(dropped))
     return exceptions, blocked
+
+
+def apply_tool_scope(proposed):
+    scope = json.loads((HERE / "SKILL_CATALOG_TOOL_SCOPE.json").read_text())
+    keep = set(scope["keep"])
+    unused = set(scope["unused_tool_names"])
+    excluded_providers = set(scope["excluded_cloud_providers"])
+    excluded_domains = scope.get("excluded_domains_by_catalog_key", {})
+    deferred_domains = set(scope.get("deferred_domain_groups", ()))
+    retained, excluded = [], []
+    for row in proposed:
+        skill = row["skill"]
+        words = set(re.findall(r"[a-z0-9]+", skill.lower()))
+        matched = words & unused
+        if "azure" in excluded_providers and "azure" in words:
+            matched.add("azure")
+        if "google-cloud" in excluded_providers and (
+            "gcp" in words or {"google", "cloud"} <= words
+        ):
+            matched.add("google-cloud")
+        domains = excluded_domains.get(row["catalog_key"], [])
+        if skill in keep or not (matched or domains):
+            retained.append(row)
+        else:
+            excluded.append(dict(
+                catalog_key=row["catalog_key"], skill=skill, excluded_tools="; ".join(sorted(matched)),
+                excluded_domains="; ".join(domains),
+                scope_status="Deferred for another catalog" if deferred_domains.intersection(domains) else "Excluded",
+                definition_url=row["definition_url"],
+            ))
+    assert keep <= {row["skill"] for row in retained}
+    return retained, excluded
 
 
 def main():
@@ -172,7 +206,10 @@ def main():
     write_rows("SKILL_UNCLEAR_DECISIONS.csv", unclear_rows)
     write_rows("SKILL_DUPLICATE_DECISIONS.csv", planned)
     write_rows("SKILL_CATALOG_REMOVALS.csv", removal_rows)
+    proposed, tool_exclusions = apply_tool_scope(proposed)
+    write_rows("SKILL_CATALOG_TOOL_EXCLUSIONS.csv", tool_exclusions)
     write_rows("SKILL_PROPOSED_CATALOG.csv", proposed)
+    print("Tool scope exclusions:", len(tool_exclusions))
 
     print("Unclear entry decisions", dict(Counter(row["decision"] for row in unclear_rows)))
     print("Possible-pair decisions", dict(Counter(row["decision"] for row in planned)))

@@ -1,0 +1,1216 @@
+{
+  "unused_tool_names": [
+    "blender",
+    "ldraw",
+    "godot",
+    "unity",
+    "unreal",
+    "roblox",
+    "hyperframes",
+    "n8n",
+    "shopify"
+  ],
+  "excluded_cloud_providers": [
+    "azure",
+    "google-cloud"
+  ],
+  "keep": [
+    "azure-appconfiguration-java",
+    "azure-appconfiguration-py",
+    "azure-appconfiguration-ts"
+  ],
+  "excluded_domains_by_catalog_key": {
+    "ComposioHQ/awesome-claude-skills:document-skills/docx/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "ComposioHQ/awesome-claude-skills:document-skills/pptx/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "ComposioHQ/awesome-claude-skills:image-enhancer/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "ComposioHQ/awesome-claude-skills:invoice-organizer/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "affaan-m/ECC:skills/carrier-relationship-management/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "affaan-m/ECC:skills/customs-trade-compliance/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "affaan-m/ECC:skills/defi-amm-security/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "affaan-m/ECC:skills/energy-procurement/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "affaan-m/ECC:skills/frontend-slides/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "affaan-m/ECC:skills/hermes-imports/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "affaan-m/ECC:skills/inventory-demand-planning/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "affaan-m/ECC:skills/llm-trading-agent-security/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "affaan-m/ECC:skills/logistics-exception-management/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "affaan-m/ECC:skills/marketing-campaign/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "affaan-m/ECC:skills/pytorch-patterns/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "affaan-m/ECC:skills/returns-reverse-logistics/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "affaan-m/ECC:skills/seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "affaan-m/ECC:skills/video-editing/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "affaan-m/ECC:skills/visa-doc-translate/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "anthropics/skills:skills/algorithmic-art/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "anthropics/skills:skills/canvas-design/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "anthropics/skills:skills/docx/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "anthropics/skills:skills/pptx/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "github/awesome-copilot:skills/ad-campaign-analyzer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "github/awesome-copilot:skills/convert-excel-to-md/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "github/awesome-copilot:skills/copilot-cli-quickstart/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-instructions-blueprint-generator/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-pr-autopilot/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-sdk/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-spaces/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-studio-agent-review/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/copilot-usage-metrics/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/game-engine/SKILL.md": [
+      "Game development"
+    ],
+    "github/awesome-copilot:skills/github-copilot-starter/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/make-blog-post/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "github/awesome-copilot:skills/mcp-copilot-studio-server-generator/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/md-to-docx/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "github/awesome-copilot:skills/minecraft-plugin-development/SKILL.md": [
+      "Game development"
+    ],
+    "github/awesome-copilot:skills/mkdocs-translations/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "github/awesome-copilot:skills/nano-banana-pro-openrouter/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "github/awesome-copilot:skills/npm-trusted-publishing/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "github/awesome-copilot:skills/react-container-presentation-component/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "github/awesome-copilot:skills/salesforce-apex-quality/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "github/awesome-copilot:skills/salesforce-component-standards/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "github/awesome-copilot:skills/salesforce-flow-design/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "github/awesome-copilot:skills/suggest-awesome-github-copilot-agents/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/suggest-awesome-github-copilot-instructions/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/suggest-awesome-github-copilot-skills/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "github/awesome-copilot:skills/workiq-copilot/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "mattpocock/skills:skills/misc/git-guardrails-claude-code/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/3d-science-shorts/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/accounting-audit-system-builder/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/accounting-software-selection/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ad-campaign-analyzer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ad-creative-video/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ad-creative/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/agent-storefront-lint/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-audiobook-narration/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-blog-intro-writer/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-headshot-studio/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-image-generation-studio/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-image-realism/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-keyword-explainer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-logo-maker/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-photo-restyler/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-podcast-voiceover/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-seo-report/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ai-storyboard-generator/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/aider-delegate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/algorithmic-art/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/animated-infographic/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/antigravity-agent-manager/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/antigravity-design-expert/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/antigravity-maintainer-batch-release/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/antigravity-skill-orchestrator/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/antigravity-workflows/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/apify-ecommerce/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ask-copilot/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/astro/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/b2b-hiring-intent-radar/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/backlink-idea-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/backlink-tracking-template-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/backtesting-frameworks/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/blitz-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/blog-refresher/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/blog-title-generator/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/blog-writing-guide/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/boring-marketing-keyword-research/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/boring-marketing-local-seo-plan/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/boring-marketing-programmatic-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/boring-marketing-seo-content/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/buywhere-product-catalog/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/card-game/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/carrier-relationship-management/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/chord-onchain-trading/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/claude-code-expert/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/claude-code-guide/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cline-delegate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cline-pilot/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/close-automation/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codebase-to-wordpress-converter/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-agents/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-delegate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-fable5/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-profiles/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-review/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/codex-subagent/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cold-email/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/comfyui-gateway/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "sickn33/agentic-awesome-skills:skills/competency-matrix/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/competitor-backlink-idea-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/competitor-keyword-overlap-checker/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/copilot-delegate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/copilot-sdk/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/create-game-assets/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/crypto-bd-agent/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cursor-delegate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/cursor-rig/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/customs-trade-compliance/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/defi-protocol-templates/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/defi-yield-strategy-allocator/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/design-how-make-logo/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/design-it/spatial-computing-ui/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/design-it/spatial-design/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/design-spatial/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/developer-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/devlog-poster/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ebitengine-game/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ecommerce-listing-image-set/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/email-crm-contact-scorer/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/emblemai-crypto-wallet/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/employee-suggestion-hub/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/energy-procurement/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/etsy-search-listings/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/etsy-shop-sales-history/SKILL.md": [
+      "Sales and CRM",
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/expense-accounting/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/feraterra-arena-trading/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ffmpeg-lufs-voiceover-mastering/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/filming-software/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/form-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/frontend-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/frontend-slides-frontend-slides/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/frontend-slides/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-ai/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-development/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-development/game-art/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-development/game-audio/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-development/game-design/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-docs/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-feel/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-jam/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/game-ui-ux/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/gamedev-performance-optimization/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/gamedev-router/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/gbp-local-seo-intent/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/generative-illustration/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geo-audit/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geo-citability/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geo-keyword-expansion-tool/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geo-prospect/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geo-technical/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-contents-table-link-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-extension-registration-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-feature-geometry-registration-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-geometry-envelope-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-header-conformance-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-related-tables-mapping-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-rtree-id-envelope-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-srs-catalog-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-tile-coordinate-range-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geopackage-tile-matrix-set-extent-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geoparquet-metadata-validation/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/geospatial-python/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/health-trend-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hermes-blind/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hermes-rubric-assessment-gate/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hls-subtitle-rendition-group-audit/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hubspot-automation/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hubspot-integration/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/hugo-to-markdown/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/instagram-automation/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/instagram/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/inventory-demand-planning/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/it-manager-hospital/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/itch-publish/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-clustering-tool/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-comparison-tool/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-density-checker/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-difficulty-estimator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-expansion-tool/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-extractor/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-gap-finder/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-intent-identifier/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-placement-highlighter/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-roi-calculator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-share-estimator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/keyword-suggestion-tool/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/lead-signals/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/leave-management/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/level-design/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/lightning-channel-factories/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/llm-fine-tuning/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "sickn33/agentic-awesome-skills:skills/local-keyword-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/local-legal-seo-audit/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/local-seo-audit-checklist/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/logistics-exception-management/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/logo-animation/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/logo-image-design/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/logo-to-stickers/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/long-tail-keyword-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge-content/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge-derivatives/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge-fundamentals/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge-quant/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge-research/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/longbridge/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/maintain-codex-wiki/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "sickn33/agentic-awesome-skills:skills/make-ugc/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/mental-health-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/meteora-dlmm-pool-screening/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/minecraft-bukkit-pro/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/model-serving-kubernetes/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "sickn33/agentic-awesome-skills:skills/multi-layer-seo-governance/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/netcdf-cf-time-audit/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/noaa-radar-satellite-fetching/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/nutrition-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/occupational-health-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/odoo-ecommerce-configurator/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/odoo-sales-crm-expert/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/odoo-woocommerce-bridge/SKILL.md": [
+      "E-commerce and storefronts"
+    ],
+    "sickn33/agentic-awesome-skills:skills/on-page-seo-audit-checker/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/onboarding-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/onnx-opset-compatibility-audit/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "sickn33/agentic-awesome-skills:skills/oral-health-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/outlook-automation/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/outlook-calendar-automation/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/page-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/paragraph-keyword-optimizer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/payment-accounting/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/payments-received/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/payroll-finance/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/paywall-upgrade-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/phaser-arcade-physics/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/phaser-core/SKILL.md": [
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/photo-slideshow/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/podcast-generation/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/podcast-splitscreen-916-reframe/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/popup-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/post-quantum-crypto-audit/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/post-quantum-crypto-research/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/poster-design-studio/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/ppl-personal-crm/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/pptx-deck-creation/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/presentation-deck/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/presentation-video/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/product-photo-studio/SKILL.md": [
+      "Standalone visual assets and illustration"
+    ],
+    "sickn33/agentic-awesome-skills:skills/programmatic-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/purchase-accounting/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/python-pptx-generator/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/radar-satellite-analysis/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/receipt-accounting/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/recruitment-pipeline/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-breakdown/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-dan-koe/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-graph/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-kurzgesagt/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-low-poly/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-map-route/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-minecraft/SKILL.md": [
+      "Audio, video, and social content production",
+      "Game development"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-minimalistic-graphics/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-stick-figure/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-zach-3d-films/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/reel-zach-d-films/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/rehabilitation-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/render-reel/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/returns-reverse-logistics/SKILL.md": [
+      "HR, payroll, and logistics"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sales-accounting/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sales-automator/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sales-enablement/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sales-profit-health-audit/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/salesforce-automation/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/salesforce-development/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-blog-writer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-content-cluster/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-content-quality-auditor/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-internal-linking/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-keyword-research/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-landing-page-writer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-meta-description-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-orchestrator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-aeo-schema-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-audit/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-authority-builder/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-autopilot/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-blog-images/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-cannibalization-detector/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-checklist-generator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-competitor-pages/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content-auditor/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content-checker/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content-planner/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content-refresher/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content-writer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-content/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-dataforseo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-directory-backlinks/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-drift/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-forensic-incident-response/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-fundamentals/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-geo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-health-score-calculator/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-hreflang/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-image-gen/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-images/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-keyword-strategist/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-meta-optimizer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-page/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-plan/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-programmatic/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-roast/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-schema/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-sitemap/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-snippet-hunter/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-structure-architect/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-technical/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo-title-optimization/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sexual-health-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/signup-flow-cro/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/sitemap-generator/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/skin-health-analyzer/SKILL.md": [
+      "Personal health and medical"
+    ],
+    "sickn33/agentic-awesome-skills:skills/social-post-writer-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/soroban-contract-audit/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/soroban-liquidity-pool/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/soroban-oracle-data-feed-audit/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/soroban-storage-ttl-lifecycle/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/soroban-token-minter/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/spreadsheet-manual-build/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "sickn33/agentic-awesome-skills:skills/stac-catalog-validation/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/stellar-anchor-integration/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/stellar-asset-clawback-compliance/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/stellar-escrow-timelock/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/stellar-multisig-threshold-coordinator/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/tiktok-automation/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/tiktok-slideshows/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/tiktok-video-lower-thirds/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/tools-page-seo-optimizer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/traderspy-market-briefing/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/traderspy-market-screener/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/traderspy-position-check/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/traderspy-smart-money/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/traderspy-trading-signals/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/trading-ledger/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/trading-overfitting-dsr-validator/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/trending-keyword-visualizer/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/unslop-seo/SKILL.md": [
+      "SEO, outreach, and growth"
+    ],
+    "sickn33/agentic-awesome-skills:skills/vendor-contractor-management/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/vendor-management/SKILL.md": [
+      "Accounting, procurement, and vendor records"
+    ],
+    "sickn33/agentic-awesome-skills:skills/vllm-server/SKILL.md": [
+      "Vendor-specific AI platforms and model operations"
+    ],
+    "sickn33/agentic-awesome-skills:skills/voiceover-narration-studio/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-data-lifecycle-management/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-data-reproducibility/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-model-data-fetching/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-model-run-discovery/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-observation-fetching/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/weather-pipeline-performance-diagnosis/SKILL.md": [
+      "Geospatial, weather, and science formats"
+    ],
+    "sickn33/agentic-awesome-skills:skills/web3-audit/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/web3-rate-limiting-circuit-breaker/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/web3-testing/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/web3-transaction-relayer-pool/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "sickn33/agentic-awesome-skills:skills/webflow-automation/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wechat-cover-maker/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wechat-official-account-strategist/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/whisperx-diarized-captions/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wordpress-centric-high-seo-optimized-blogwriting-skill/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wordpress-plugin-development/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wordpress-theme-development/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wordpress-woocommerce-development/SKILL.md": [
+      "E-commerce and storefronts",
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/wordpress/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/xml-sitemap-visualizer/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ],
+    "sickn33/agentic-awesome-skills:skills/zhongcao-cover-maker/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/zhongcao-note-copywriter/SKILL.md": [
+      "Audio, video, and social content production"
+    ],
+    "sickn33/agentic-awesome-skills:skills/zoho-crm-automation/SKILL.md": [
+      "Sales and CRM"
+    ],
+    "wshobson/agents:plugins/blockchain-web3/skills/defi-protocol-templates/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "wshobson/agents:plugins/blockchain-web3/skills/web3-testing/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "wshobson/agents:plugins/hermes-tweet/skills/hermes-tweet/SKILL.md": [
+      "Developer assistants and other agent runtimes"
+    ],
+    "wshobson/agents:plugins/pptx-deck-creation/skills/pptx-deck-context/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "wshobson/agents:plugins/pptx-deck-creation/skills/pptx-quality-gates/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "wshobson/agents:plugins/pptx-deck-creation/skills/pptx-reference-deck-analysis/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "wshobson/agents:plugins/pptx-deck-creation/skills/pptx-slide-specification/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "wshobson/agents:plugins/pptx-deck-creation/skills/pptx-visual-assets/SKILL.md": [
+      "Slide decks and office automation"
+    ],
+    "wshobson/agents:plugins/quantitative-trading/skills/backtesting-frameworks/SKILL.md": [
+      "Trading, investing, and crypto"
+    ],
+    "wshobson/agents:plugins/social-publishing/skills/social-publishing/SKILL.md": [
+      "CMS, site builders, and publishing"
+    ]
+  },
+  "deferred_domain_groups": [
+    "SEO, outreach, and growth",
+    "Geospatial, weather, and science formats"
+  ]
+}

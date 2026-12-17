@@ -17,7 +17,7 @@ The active setup queue is complete.
 
 ## Completed setup
 
-- [x] **Audit upstream skills and build the proposed catalog.** Reviewed all 4,807 candidates with local Strands. The proposed catalog contains 4,731 entries after the follow-up. See the [review and decisions](SKILL_DEDUPLICATION.md). Adoption into the live stack remains a separate step.
+- [x] **Audit upstream skills and build the proposed catalog.** Reviewed all 4,807 candidates with local Strands. The proposed catalog contains 3,984 entries after the follow-up and scope review. See the [review and decisions](SKILL_DEDUPLICATION.md). Adoption into the live stack remains a separate step.
 
 - [x] **Create the local OpenCode stack Git repository.** Tracked source, templates, vendored dependencies and skills, docs, and tests. Kept the running installation at its existing paths and kept credentials and runtime state local. Verified the checkout with the unit, regression, and local integration runner.
 - [x] **Verify a production Atlassian write.** Created one synthetic Confluence page in the authorized personal space through LiteLLM’s shared MCP. A read-back confirmed its title and test marker. The page remains in place.
