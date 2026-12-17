@@ -38,3 +38,13 @@ done
 The test uses a disposable home and project, a private OpenCode server and a simulated streaming provider. It checks the work alias, synthetic credential, response text and retained user prompt across turns. The run mode uses `--continue`. The two interactive modes type a follow-up in a pseudo-terminal. With the optional profile generator installed, add `--generated` to exercise the generated client instead of the template.
 
 These checks exercise terminal output. They do not inspect visual layout or run the user's plugins, hosted models, MCP connections or Engram approval forms.
+
+## Choose checks by impact
+
+Run `./test.sh --changed main` from a feature branch, substituting the actual target ref. This runs the default suite and compares tracked changes since the merge base plus untracked files against [the tooling paths](../../gateway/tooling_changes.py). Changes to OpenCode integrations trigger the live CLI checks. Standalone command tests run in the default suite. A documentation-only change outside the runtime skips OpenCode. If a change affects tools indirectly, use `./test.sh --cli` explicitly and extend the path list.
+
+`./test.sh --cli` runs the default suite plus terminal and plugin checks. Set `OPENCODE_TEST_BINARY` to an absolute path to select one executable throughout. Upgrade candidates run the terminal and plugin checks before activation. Installed fixtures must be updated alongside the updater. A candidate failure leaves the existing installation active.
+
+OpenCode runs real terminal sessions and its native server. The server fixtures exercise tool execution, bounded output, routing signals, helper isolation, budget recovery and native review forms. They submit form choices through the local API. The provider, classifier replies and Engram save command are simulated. The generated client and scoped conflict cases run when their implementations are present. Check the output for absent features.
+
+Use `./test.sh --integration` to require installed Engram and a local Strands listener for the basic preference workflow. It does not contact paid providers. Record any remaining real-service and visual checks in the PR.

@@ -1,0 +1,39 @@
+"""Select CLI regressions for changes to OpenCode and its integration boundaries."""
+from pathlib import Path
+import subprocess
+import sys
+
+GATEWAY_FILES = {
+    "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
+    "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
+    "provider_profiles.py", "routing_entrypoints.py", "update_opencode.py",
+    "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
+    "run-service.sh", "prepare-local.sh", "skill-router-local.py", "codex-mcp.toml",
+    "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
+}
+
+
+def affects_cli(path):
+    return (path.startswith("gateway/opencode/") or
+            path.startswith("gateway/SkillRouter/") or
+            (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
+
+
+def changed_paths(base):
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip("\0\n")
+    commit = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    common = git("merge-base", commit, "HEAD")
+    tracked = git("diff", "--name-only", "--no-renames", "-z", common, "--")
+    new = git("ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(set(tracked.split("\0") + new.split("\0")) - {""})
+
+
+if __name__ == "__main__":
+    paths = [p for p in changed_paths(sys.argv[1]) if affects_cli(p)]
+    if paths:
+        print("Running CLI regressions for", ", ".join(paths[:5]), flush=True)
+        subprocess.run([sys.executable, "-B", Path(__file__).parent / "opencode/cli_regressions.py"],
+                       check=True)
+    else:
+        print("No OpenCode integration paths changed. Skipping live CLI checks.")

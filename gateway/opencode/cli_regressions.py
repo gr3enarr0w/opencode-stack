@@ -1,0 +1,49 @@
+"""Exercise one OpenCode binary against isolated terminal and plugin fixtures."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+
+
+def default_binary():
+    if os.environ.get("OPENCODE_TEST_BINARY"):
+        return os.environ["OPENCODE_TEST_BINARY"]
+    for path in (Path.home() / ".local/bin/opencode",
+                 Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode"):
+        if path.is_file():
+            return str(path)
+    return shutil.which("opencode")
+
+
+def run(binary, *, live=False):
+    env = {**os.environ, "OPENCODE_TEST_BINARY": str(binary)}
+    # The child fixtures run OpenCode in a fresh home and pass only fixture settings.
+    env.pop("PYTHONOPTIMIZE", None)
+    for mode in ("run", "mini", "tui"):
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", mode], check=True, env=env, timeout=90)
+    if (HERE.parent / "provider_profiles.py").is_file():
+        print("Checking the generated work alias", flush=True)
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", "tui", "--generated"], check=True, env=env, timeout=90)
+    else:
+        print("Generator unavailable. Only the tracked template was checked.", flush=True)
+    for name in ("routing", "decision_review", "engram_form"):
+        args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
+        if name == "engram_form" and not live:
+            args.append("--fixture-services")
+        subprocess.run(args, check=True, env=env, timeout=240)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default=default_binary())
+    parser.add_argument("--live", action="store_true", help="Require actual local Engram and Strands")
+    args = parser.parse_args()
+    if not args.binary:
+        parser.error("Supply --binary /path/to/opencode")
+    run(Path(args.binary).absolute(), live=args.live)
