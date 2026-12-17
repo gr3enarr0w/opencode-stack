@@ -1,3 +1,8 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from model_identity import resolve
@@ -5,6 +10,27 @@ from score_personal_usage import compare
 
 
 class ModelIdentityTests(unittest.TestCase):
+    def test_offline_report_command(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            roster, evidence, output = root / 'roster', root / 'evidence', root / 'report'
+            roster.write_text(json.dumps({'data': ['model-1', 'renamed', 'OTHER_2',
+                                                   {'id': 'model-2', 'observed_model': 'model-3'}]}))
+            evidence.write_text(json.dumps({
+                'intelligence': {name: {'index': 42} for name in ('model-1', 'model-2', 'other-2', 'other.2')},
+                'intelligence_aliases': {'renamed': {'target': 'model-1', 'source': 'fixture publisher'}},
+            }))
+            command = [sys.executable, '-B', Path(__file__).with_name('score_personal_usage.py'),
+                       '--roster', roster, '--evidence', evidence, '--output', output]
+            subprocess.run(command, check=True, capture_output=True, timeout=10)
+            report = json.loads(output.read_text())
+            self.assertEqual(report['quality_coverage'], {'total': 4, 'before_resolution': 2,
+                                                         'after_resolution': 2, 'ambiguous': 1})
+            scored = {row['alias'] for row in report['models'] if row['quality']}
+            self.assertEqual(scored, {'model-1', 'renamed'})
+            self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=10).returncode, 0)
+            self.assertEqual(json.loads(output.read_text()), report)
+
     def test_observed_release_overrides_an_apparent_match(self):
         evidence = {'intelligence': {'luna-6.1': {'index': 42}},
                     'intelligence_aliases': {'luna': {'target': 'luna-6.1', 'source': 'publisher'}}}
