@@ -46,6 +46,18 @@ class PreferenceFeedbackTests(unittest.TestCase):
         plan = memory.prepare(candidate, "preference")
         return memory.commit(candidate, "ses_fixture", "preference", plan, review)
 
+    def test_approval_is_bound_to_the_exact_proposal(self):
+        memory = self.open_memory()
+        plan = memory.prepare(self.candidate, "preference")
+        for field, value in (("text", "Use a remote service."), ("evidence", "New evidence"),
+                             ("category", "workflow"), ("scope", "global"), ("topic", "testing/other")):
+            with self.subTest(field=field), patch.object(memory, "engram") as save:
+                with self.assertRaisesRegex(ValueError, "changed during review"):
+                    memory.commit({**self.candidate, field: value}, "ses", "preference", plan, "approve")
+                save.assert_not_called()
+        self.assertEqual(memory.db.execute("SELECT count(*) FROM preference_feedback").fetchone()[0], 0)
+        self.assertEqual(memory.preferences(), [])
+
     def test_explicit_deferral_records_label_without_saving(self):
         memory = self.open_memory()
         with patch.object(memory, "engram") as save:

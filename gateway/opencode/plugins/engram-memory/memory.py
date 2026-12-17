@@ -208,6 +208,7 @@ class Memory:
         if prior and prior["category"] != category:
             raise ValueError("Keep the existing category when replacing a durable entry.")
         plan = {
+            "candidate_digest": digest(json.dumps(candidate, sort_keys=True, ensure_ascii=False)),
             "action": "replace" if prior else ("review" if kind == "preference" else "save"),
             "old_id": prior["id"] if prior else None,
             "old_text": prior["text"] if prior else None,
