@@ -64,6 +64,10 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True):
             params['api_key'] = 'os.environ/' + key
         elif profile.get('paid', False):
             raise ValueError(f'paid route {alias} has no credential')
+        elif host in ('localhost', '127.0.0.1', '::1') and model.startswith('openai/'):
+            # The OpenAI adapter requires a key even on an unauthenticated local server.
+            # Supplying a non-secret value also prevents use of an ambient provider key.
+            params['api_key'] = 'local-no-auth'
         if route.get('effort'):
             if not isinstance(route['effort'], str) or PLACEHOLDER.search(route['effort']):
                 raise ValueError(f'invalid effort for {alias}')

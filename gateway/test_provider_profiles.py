@@ -21,6 +21,18 @@ class ProviderProfilesTest(unittest.TestCase):
         ]
         self.env = {'ALPHA': 'secret-a', 'BETA': 'secret-b'}
 
+    def test_keyless_openai_loopback_does_not_inherit_ambient_credentials(self):
+        for host in ('localhost', '127.0.0.1', '[::1]'):
+            profile = dict(self.profiles[0], endpoint=f'http://{host}:11434/v1', paid=False)
+            del profile['api_key_env']
+            route = dict(self.routes[0], alias='local', fallbacks=[])
+            config, _ = generate([profile], [route], {'text': ['local']},
+                                 {'OPENAI_API_KEY': 'ambient'}, allow_paid=False)
+            for model in config['model_list']:
+                self.assertEqual(model['litellm_params'].get('api_key'), 'local-no-auth')
+            native, _ = generate([profile], [dict(route, model='ollama/local')], environ={})
+            self.assertNotIn('api_key', native['model_list'][0]['litellm_params'])
+
     def test_accounts_helpers_and_fallbacks(self):
         gateway, client = generate(self.profiles, self.routes, {'text': ['work', 'backup'], 'image': ['backup', 'work']}, self.env)
         self.assertEqual([m['model_name'] for m in gateway['model_list']], ['work', 'backup', 'text-helper', 'image-helper'])
@@ -60,7 +72,7 @@ class ProviderProfilesTest(unittest.TestCase):
         profiles = [{'id': 'local', 'connected': True, 'operator': 'operator', 'account': 'account', 'endpoint': 'http://127.0.0.1:11434/v1'}]
         routes = [{'alias': 'local', 'profile': 'local', 'model': 'openai/local'}]
         gateway, _ = generate(profiles, routes, {'text': ['local']}, {}, allow_paid=False)
-        self.assertNotIn('api_key', gateway['model_list'][0]['litellm_params'])
+        self.assertEqual(gateway['model_list'][0]['litellm_params']['api_key'], 'local-no-auth')
         self.assertEqual(gateway['general_settings']['master_key'], 'os.environ/LITELLM_MASTER_KEY')
         with self.assertRaises(ValueError):
             generate(profiles, routes, {'image': ['local']}, {})
