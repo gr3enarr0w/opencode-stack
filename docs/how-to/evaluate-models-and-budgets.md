@@ -17,6 +17,18 @@ The default screen runs one existing case each for debugging, implementation, pl
 
 Go uses the existing native gateway's scoped key. For Claude, the benchmark uses Claude Code with the school OAuth login, a transient Claude-only LiteLLM key, and a session-local request for high effort. The CLI does not report effective effort, and the account may cap it. A model registered without an approved benchmark login is reported as untested; the benchmark does not call a paid API-key fallback. Results are comparable on the same prompts and scoring, but elapsed times include the client path and are not pure provider latency.
 
+## Score the full personal roster against posted benchmarks
+
+Run the existing public-mean calculation against every registered personal model:
+
+```sh
+runtime="$HOME/.config/rex/gateway/runtime"
+"$runtime/litellm-venv/bin/python" -B gateway/score_personal.py --live \
+  --local-dir "$runtime" --output "$runtime/personal-published-scores-$(date +%s).json"
+```
+
+Use `--roster` with a saved model list for an offline run. The report uses the [original panel](../../gateway/public-benchmarks-2026-12-14.json) plus [reviewed personal model evidence](../../gateway/personal-public-benchmarks.json). It keeps the published average, the number of observed benchmarks, and saved local calibration scores separate. Unmatched versions and missing scores stay visible; a different revision or effort does not fill the gap. Published model-page scores without a per-test effort label do not establish High or Max operation on the local route. A local retest never replaces the original result. The run makes no inference calls and does not edit routing or assign tiers.
+
 ## Discover and evaluate a model candidate
 
 From the installed gateway directory, run discovery on demand:

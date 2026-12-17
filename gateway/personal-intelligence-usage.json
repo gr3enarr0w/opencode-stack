@@ -1,0 +1,226 @@
+{
+  "as_of": "2026-12-17",
+  "intelligence_index_version": "5.0.2",
+  "go_plus_source": "https://opencode.ai/console/go",
+  "go_plus": {
+    "opencode-go-kimi-k3": {
+      "estimated_requests_per_5h": 392,
+      "listed_model": "Kimi K3"
+    },
+    "opencode-go-qwen3.8-max": {
+      "estimated_requests_per_5h": 647,
+      "listed_model": "Qwen3.8 Max"
+    },
+    "opencode-go-qwen4-max": {
+      "estimated_requests_per_5h": 1850,
+      "listed_model": "Qwen4 Max"
+    },
+    "opencode-go-kimi-k3.1-pro": {
+      "estimated_requests_per_5h": 1180,
+      "listed_model": "Kimi K3.1 Pro"
+    },
+    "opencode-go-minimax-m4": {
+      "estimated_requests_per_5h": 3160,
+      "listed_model": "MiniMax M4 New"
+    },
+    "opencode-go-glm-5.3": {
+      "estimated_requests_per_5h": 5280,
+      "listed_model": "GLM-5.3"
+    },
+    "opencode-go-hy4": {
+      "estimated_requests_per_5h": 10800,
+      "listed_model": "Hy4"
+    },
+    "opencode-go-minimax-m3": {
+      "estimated_requests_per_5h": 9620,
+      "listed_model": "MiniMax-M3"
+    },
+    "opencode-go-mimo-v2.6-pro": {
+      "estimated_requests_per_5h": 13000,
+      "listed_model": "MiMo-V2.6-Pro"
+    },
+    "opencode-go-minimax-m3.1-flash": {
+      "estimated_requests_per_5h": 15500,
+      "listed_model": "MiniMax M3.1 Flash"
+    },
+    "opencode-go-qwen3.7-plus": {
+      "estimated_requests_per_5h": 12900,
+      "listed_model": "Qwen3.7 Plus"
+    },
+    "opencode-go-qwen3.8-flash": {
+      "estimated_requests_per_5h": 16200,
+      "listed_model": "Qwen3.8 Flash"
+    },
+    "opencode-go-glm-5.3-flash": {
+      "estimated_requests_per_5h": 18900,
+      "listed_model": "GLM-5.3-Flash"
+    },
+    "opencode-go-longcat-2.5": {
+      "estimated_requests_per_5h": 45700,
+      "listed_model": "LongCat-2.5"
+    },
+    "opencode-go-mimo-v2.6-flash": {
+      "estimated_requests_per_5h": 60200,
+      "listed_model": "MiMo-V2.6-Flash"
+    },
+    "opencode-go-muse-spark-1.3-contributor": {
+      "estimated_requests_per_5h": 90600,
+      "listed_model": "Muse Spark 1.3 Contributor Limited regions"
+    }
+  },
+  "intelligence": {
+    "claude-haiku-5-5": {
+      "index": 37,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/claude-haiku-5-5"
+    },
+    "claude-sonnet-5-5": {
+      "index": 55,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/claude-sonnet-5-5"
+    },
+    "claude-opus-5-5": {
+      "index": 59,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/claude-opus-5-5"
+    },
+    "gpt-5.6-luna": {
+      "index": 24,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-5-6-luna"
+    },
+    "gpt-6-astra": {
+      "index": 57,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-astra"
+    },
+    "gpt-6-luna": {
+      "index": 28,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-luna"
+    },
+    "gpt-6-sol": {
+      "index": 44,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-sol"
+    },
+    "gpt-6.1-sol": {
+      "index": 55,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-1-sol"
+    },
+    "gpt-6.1-terra": {
+      "index": 51,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-1-terra"
+    },
+    "gpt-6.2-astra": {
+      "index": 62,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-2-astra"
+    },
+    "gpt-6.2-sol": {
+      "index": 57,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-2-sol"
+    },
+    "gpt-6.3-astra": {
+      "index": 64,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/gpt-6-3-astra"
+    },
+    "opencode-go-glm-5.3": {
+      "index": 32,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/glm-5-3"
+    },
+    "opencode-go-glm-5.3-flash": {
+      "index": 28,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/glm-5-3-flash"
+    },
+    "opencode-go-hy4": {
+      "index": 35,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/tencent-hy4"
+    },
+    "opencode-go-kimi-k3": {
+      "index": 17,
+      "variant": "Low only",
+      "source": "https://artificialanalysis.ai/models/kimi-k3"
+    },
+    "opencode-go-kimi-k3.1-pro": {
+      "index": 47,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/kimi-k3-1-pro"
+    },
+    "opencode-go-mimo-v2.6-flash": {
+      "index": 27,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/mimo-v2-6-flash"
+    },
+    "opencode-go-mimo-v2.6-pro": {
+      "index": 30,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/mimo-v2-6-pro"
+    },
+    "opencode-go-minimax-m3": {
+      "index": 19,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/minimax-m3"
+    },
+    "opencode-go-minimax-m3.1-flash": {
+      "index": 29,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/minimax-m3-1-flash"
+    },
+    "opencode-go-minimax-m4": {
+      "index": 47,
+      "variant": "Max",
+      "source": "https://artificialanalysis.ai/models/minimax-m4"
+    },
+    "opencode-go-qwen4-max": {
+      "index": 43,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/qwen4-max"
+    },
+    "opencode-go-step-5-preview": {
+      "index": 29,
+      "variant": "Publisher default",
+      "source": "https://artificialanalysis.ai/models/step-5-preview"
+    }
+  },
+  "chatgpt_subscription_aliases": [
+    "gpt-5.6-luna",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.3-astra"
+  ],
+  "other_costs": {
+    "claude-haiku-5-5": {
+      "input": 0.1,
+      "output": 0.5,
+      "above_input_tokens": 100000,
+      "above_rates": {
+        "input": 0.5,
+        "output": 2.5
+      },
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    "claude-sonnet-5-5": {
+      "input": 2,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    "claude-opus-5-5": {
+      "input": 4,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    }
+  }
+}
