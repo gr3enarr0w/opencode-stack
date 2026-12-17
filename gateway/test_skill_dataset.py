@@ -9,6 +9,12 @@ class DatasetTest(unittest.TestCase):
     def setUp(self):
         self.rows = read_jsonl(Path(__file__).parent / 'skill_dataset/reviewed.jsonl')
 
+    def test_skill_id_cannot_cross_splits_under_a_new_family(self):
+        row = dict(self.rows[0], id='other', split='held-out', task='Read.',
+                   skill_families=['different'])
+        with tempfile.TemporaryDirectory() as output, self.assertRaisesRegex(ValueError, 'overlapping_skills'):
+            export([self.rows[0], row], output)
+
     def test_export_is_deterministic_and_reports_coverage(self):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
             report = export(self.rows, first)
@@ -31,13 +37,13 @@ class DatasetTest(unittest.TestCase):
     def test_rejects_cross_split_near_duplicate_without_family_overlap(self):
         task = self.rows[0]['task']
         row = dict(self.rows[0], id='other', split='held-out', task=task.lower() + ' today',
-                   skill_families=['other'])
+                   skill_families=['other'], expected_skills=['other'])
         leak, = validate([self.rows[0], row])
         self.assertEqual(leak['overlapping_families'], [])
         self.assertGreaterEqual(leak['task_similarity'], 0.9)
 
     def test_rejects_cross_split_family_overlap_without_task_similarity(self):
-        row = dict(self.rows[0], id='other', split='held-out', task='Read.')
+        row = dict(self.rows[0], id='other', split='held-out', task='Read.', expected_skills=['other'])
         leak, = validate([self.rows[0], row])
         self.assertEqual(leak['overlapping_families'], self.rows[0]['skill_families'])
         self.assertLess(leak['task_similarity'], 0.9)

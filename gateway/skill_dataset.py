@@ -70,24 +70,26 @@ def validate(rows, threshold=0.9):
             if scenarios.setdefault(scenario, split) != split:
                 raise ValueError(f'Cross-split leakage: scenario {scenario}')
         task = normalized(row['task'])
-        groups[split].append((record_id, task, set(row['skill_families'])))
+        groups[split].append((record_id, task, set(row['skill_families']), set(row['expected_skills'])))
 
     leaks = []
     for left, right in (('train', 'validation'), ('train', 'held-out'), ('validation', 'held-out')):
-        for right_id, right_task, right_families in groups[right]:
+        for right_id, right_task, right_families, right_skills in groups[right]:
             matcher = SequenceMatcher(None, '', right_task)
-            for left_id, left_task, left_families in groups[left]:
+            for left_id, left_task, left_families, left_skills in groups[left]:
                 families = sorted(left_families & right_families)
+                skills = sorted(left_skills & right_skills)
+                overlap = bool(families or skills)
                 total = len(left_task) + len(right_task)
-                if not families and total and 2 * min(len(left_task), len(right_task)) < threshold * total:
+                if not overlap and total and 2 * min(len(left_task), len(right_task)) < threshold * total:
                     continue
                 matcher.set_seq1(left_task)
-                if not families and matcher.quick_ratio() < threshold:
+                if not overlap and matcher.quick_ratio() < threshold:
                     continue
                 similarity = matcher.ratio()
-                if families or similarity >= threshold:
+                if overlap or similarity >= threshold:
                     leaks.append({'ids': [left_id, right_id], 'overlapping_families': families,
-                                  'task_similarity': round(similarity, 4)})
+                                  'overlapping_skills': skills, 'task_similarity': round(similarity, 4)})
     return sorted(leaks, key=lambda leak: leak['ids'])
 
 
