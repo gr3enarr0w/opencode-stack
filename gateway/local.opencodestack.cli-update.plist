@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.opencodestack.cli-update</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__OPENCODE_STACK_GATEWAY__/runtime/litellm-venv/bin/python</string>
+        <string>-B</string>
+        <string>__OPENCODE_STACK_GATEWAY__/update_opencode.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+    <key>StartCalendarInterval</key>
+    <dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+    <key>StandardErrorPath</key><string>__OPENCODE_STACK_GATEWAY__/runtime/cli-update.err</string>
+    <key>StandardOutPath</key><string>__OPENCODE_STACK_GATEWAY__/runtime/cli-update.log</string>
+</dict>
+</plist>

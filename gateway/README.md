@@ -2,11 +2,11 @@
 
 This runbook records the installed macOS profile and its EnMaaS verification history. For a different provider, use the [provider-neutral new-device guide](../docs/how-to/set-up-a-new-mac.md) and [deployment reference](../docs/reference/deployment.md).
 
-OpenCode V2.5.0 is installed after the authorized clean reset. Ollama, PostgreSQL, and LiteLLM are running locally. OpenCode uses the native LiteLLM Auto Router. The previous loopback broker is available for rollback.
+The managed CLI follows the [latest stable OpenCode release](../docs/how-to/update-opencode.md). The earlier deployment used OpenCode V2.5.0 with Ollama, PostgreSQL and the native LiteLLM Auto Router. The previous loopback broker is available for rollback.
 
 | Component | Pin | Local address |
 | --- | --- | --- |
-| OpenCode | 2.5.0 | Native LiteLLM Auto Router |
+| OpenCode | npm latest | Native LiteLLM Auto Router |
 | Original DCP | 3.2.2 | OpenCode plugin |
 | Previous broker | This directory | 127.0.0.1:4411 |
 | LiteLLM Community | 1.113.4 | 127.0.0.1:4412 |

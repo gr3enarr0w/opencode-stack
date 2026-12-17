@@ -8,6 +8,7 @@ Test suites and the guarantees their fixtures check. See the [reference index](.
 | --- | --- |
 | `./test.sh` | Gateway Python fixtures, Engram feedback Python regressions, and OpenCode routing signal and budget recovery Node tests |
 | `./test.sh --integration` | Default suite plus installed OpenCode V2 loopback tests for routing, preference forms, and route, tool, and skill review forms |
+| `python3 -B gateway/opencode/test_cli_ux.py --mode tui` | Exercise the installed CLI in a pseudo-terminal with two prompts and a local provider. [Other modes and limitations](../how-to/update-opencode.md). |
 | `python3 -B gateway/opencode/test_routing_integration.py` | Isolated synthetic provider, typed failure replay and acknowledgment, free recovery at the budget cap, and read-only helper |
 | `python3 -B gateway/opencode/test_engram_form_integration.py` | Native preference approval, rejection, deferral, and dismissal against isolated Engram state with local Strands |
 | `python3 -B gateway/opencode/test_decision_review_integration.py` | Native forms over an observed read, isolated route telemetry, and a loaded skill |

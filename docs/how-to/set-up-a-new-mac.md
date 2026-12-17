@@ -4,7 +4,7 @@ Use this guide to reproduce the architecture with an upstream model provider you
 
 ## Gather the prerequisites
 
-- A Mac that can run the pinned OpenCode binaries and host the local 2B Strands model. The checked-in scripts assume Apple silicon paths for Homebrew PostgreSQL. Verify and adapt those paths on a different installation.
+- A Mac that can run the managed OpenCode binaries and host the local 2B Strands model. The checked-in scripts assume Apple silicon paths for Homebrew PostgreSQL. Verify and adapt those paths on a different installation.
 - Python 3.12 at `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3`, Node.js with TypeScript test support, npm, uv, Git, and Homebrew PostgreSQL matching [versions.json](../../gateway/versions.json).
 - An Ollama build that serves the [Strands Decider](../reference.md) protocol and the exact `strands-decider:2b-nvfp4` checkpoint. The presence of an Ollama binary or a similar model name is insufficient to verify that it can serve the decision calls.
 - A verified Engram binary installed at `~/.local/bin/engram` if you want memory forms and the Engram integration fixture. The repository does not install or pin Engram.
@@ -30,7 +30,7 @@ Review the source's [provider and connector configuration](../../gateway/litellm
 
 ## Stage the local runtime
 
-From the installed gateway directory, run the tracked [preparation script](../../gateway/prepare-local.sh) after you have the prerequisite tools. It probes a loopback bind, installs the pinned OpenCode npm package and Python services into the private runtime, downloads the Laya weights, checks the PostgreSQL version, and initializes an empty cluster if needed.
+From the installed gateway directory, run the tracked [preparation script](../../gateway/prepare-local.sh) after you have the prerequisite tools. It probes a loopback bind, tests and installs the latest stable OpenCode CLI and Python services into the private runtime, downloads the Laya weights, checks the PostgreSQL version, and initializes an empty cluster if needed.
 
 ```sh
 cd "$HOME/.config/rex/gateway"
@@ -38,7 +38,7 @@ sh prepare-local.sh
 "$PWD/runtime/opencode/node_modules/.bin/opencode" --version
 ```
 
-The script downloads dependencies and writes runtime state. Laya and the previous broker are optional fallback components. Preparing Laya does not select it as the active classifier. The script does not install Homebrew, Ollama, or Engram, set the user CLI path, provision database application credentials, create LiteLLM virtual keys, or load LaunchAgents. Make the pinned OpenCode executable available at `~/.local/bin/opencode` if you plan to run the integration fixtures. Preserve an existing binary before changing that path.
+The script downloads dependencies and writes runtime state. Laya and the previous broker are optional fallback components. Preparing Laya does not select it as the active classifier. The script does not install Homebrew, Ollama, or Engram, set the user CLI path, provision database application credentials, create LiteLLM virtual keys, or load LaunchAgents. Make the managed OpenCode executable available at `~/.local/bin/opencode` if you plan to run the integration fixtures. Preserve an existing binary before changing that path. [Link the managed CLI and enable daily checks](update-opencode.md).
 
 Start Ollama with its installed local startup mechanism. Fetch the exact configured checkpoint using an Ollama build that supports it, then verify it is listed locally.
 
@@ -215,7 +215,7 @@ The checked-in OpenCode template covers the gateway and local plugins. Wire opti
 ## Verify the device before relying on it
 
 1. From the checkout run `./test.sh`. Confirm the Python and plugin unit tests pass without a hosted request.
-2. With the pinned OpenCode binary, Engram, and local Strands listener available, run `./test.sh --integration`. Confirm the isolated task signals and Engram forms work. The gateway's installation path may require `OPENCODE_STACK_TEST_PYTHON` to point to the installed LiteLLM virtual environment.
+2. With the managed OpenCode binary, Engram, and local Strands listener available, run `./test.sh --integration`. Confirm the isolated task signals and Engram forms work. The gateway's installation path may require `OPENCODE_STACK_TEST_PYTHON` to point to the installed LiteLLM virtual environment.
 3. Check that LiteLLM binds to loopback, the scoped key discovers `work`, and the current OpenCode session resolves that alias. Validate enabled connector access with an [authorized MCP read](verify-mcp.md).
 4. After authorization, run a small provider smoke request on each newly approved real route. Record the effective deployment, response, and accrued charge when available. Use the local fixtures for budget exhaustion and outage scenarios.
 5. After restarting the user services, verify they still start from the new paths and reload the expected model configuration. Keep the new device's secrets, database, logs, and feedback exports outside Git.

@@ -17,7 +17,7 @@ The profile supplies hosts, ports, actual model and service identifiers, and a d
 
 | Component | Version or identifier | Endpoint or execution context |
 | --- | --- | --- |
-| OpenCode CLI | `@opencode/cli@2.5.0` | Local CLI. Default model is `local-gateway/work`. |
+| OpenCode CLI | `@opencode/cli@latest` | Local CLI. Default model is `local-gateway/work`. |
 | LiteLLM Community | `litellm[proxy]==1.113.4` | `http://127.0.0.1:4412`, with `/v1` for inference and `/mcp` for tool discovery and calls |
 | Ollama and Strands | `strands-decider:2b-nvfp4` | Ollama at `http://127.0.0.1:11434`. The System One endpoint is `/v1/systemone`. LiteLLM calls the `strands-decider-local` deployment. |
 | PostgreSQL | Homebrew PostgreSQL 18.3 baseline | `127.0.0.1:4414` with a dedicated cluster for LiteLLM |
@@ -67,7 +67,7 @@ The repository contains deployment metadata and credential references. Credentia
 | --- | --- | --- |
 | Checkout and a new or existing OpenCode config | All profiles | The checkout is the source. Deploy or merge config explicitly, preserving other installed providers and policy rules. Resolve both plugin paths and instruction paths in the active config. |
 | Python 3.12 at `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3`, Node.js/npm, and `uv` | Runtime preparation | These are the executable paths and package tools used by `prepare-local.sh`. Node.js also runs the TypeScript tests. |
-| OpenCode `@opencode/cli@2.5.0` and LiteLLM Community `1.113.4` | Inference runtime | Install the exact project pins. Native OpenCode integration tests expect `~/.local/bin/opencode`. |
+| OpenCode `@opencode/cli@latest` and LiteLLM Community `1.113.4` | Inference runtime | Use the [tested CLI update workflow](../how-to/update-opencode.md) and the pinned LiteLLM package. Native OpenCode integration tests expect `~/.local/bin/opencode`. |
 | Homebrew PostgreSQL 18.3 | Inference runtime | The launcher targets `/opt/homebrew/opt/postgresql@18/bin`. Prepare a local cluster, role, and LiteLLM database with a machine-local `DATABASE_URL`. |
 | Ollama with `strands-decider:2b-nvfp4` | Four-tier routing, skill selection, Engram classification | Provide loopback System One at `127.0.0.1:11434/v1/systemone`. The current release expects this model tag and endpoint. |
 | LiteLLM administrative credential, provider credential, and scoped inference key | Authenticated inference | Provision the selected provider’s credential for the new installation. Set the production key’s model scope and budget window to match the chosen profile. For the Mac example, the provider credential is `ENMAAS_KEY`. Set up a separate testing key for separately authorized paid smokes. |
