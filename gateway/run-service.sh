@@ -21,11 +21,23 @@ case "$1" in
         exec "$root/runtime/laya-venv/bin/laya-serve"
         ;;
     litellm)
-        /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B \
-            "$root/policy.py" "$root/litellm.json"
+        python="$runtime/litellm-venv/bin/python"
+        config="$root/litellm.json"
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
-        if [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
+        if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
+            : "${OPENCODE_STACK_PROFILE:?Profile path must not be empty}"
+            # Regenerate on every launch. Never reuse a stale roster after preflight fails.
+            stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
+            "$python" -B "$root/provider_profiles.py" --no-paid "$OPENCODE_STACK_PROFILE" "$stage"
+            config="$runtime/profile-litellm.json"
+            mv "$stage/opencode.json" "$runtime/profile-opencode.json"
+            mv "$stage/litellm.json" "$config"
+            rmdir "$stage"
+        else
+            "$python" -B "$root/policy.py" "$config"
+        fi
+        if [ "${OPENCODE_STACK_PROFILE+x}" != x ] && [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
             : "${ENMAAS_KEYCHAIN_ACCOUNT:?EnMaaS Keychain account is unavailable}"
             : "${ENMAAS_KEYCHAIN_PATH:?EnMaaS Keychain path is unavailable}"
             ENMAAS_KEY=$(/usr/bin/security find-generic-password \
@@ -38,7 +50,7 @@ case "$1" in
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
         export LITELLM_LOCAL_MODEL_COST_MAP=True
         export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
-        exec "$runtime/litellm-venv/bin/litellm" --config "$root/litellm.json" \
+        exec "$runtime/litellm-venv/bin/litellm" --config "$config" \
             --host 127.0.0.1 --port 4412
         ;;
     broker)
