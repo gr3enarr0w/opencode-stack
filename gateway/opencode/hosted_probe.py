@@ -55,9 +55,12 @@ class OneShotGateway(BaseHTTPRequestHandler):
         connect = HTTPSConnection if url.scheme == 'https' else HTTPConnection
         upstream = connect(url.hostname, url.port, timeout=60)
         try:
-            upstream.request('POST', url.path.rstrip('/') + '/chat/completions', body,
-                             {'Authorization': 'Bearer ' + gate.key, 'Content-Type': 'application/json',
-                              'Accept': 'text/event-stream'})
+            headers = {'Authorization': 'Bearer ' + gate.key, 'Content-Type': 'application/json',
+                       'Accept': 'text/event-stream'}
+            # OpenCode Go requires the actual session ID for request routing.
+            if session := self.headers.get('x-opencode-session'):
+                headers['x-opencode-session'] = session
+            upstream.request('POST', url.path.rstrip('/') + '/chat/completions', body, headers)
             response = upstream.getresponse()
             if response.status != 200:
                 print(f'Gateway rejected probe (HTTP {response.status})')
