@@ -1,13 +1,16 @@
 """Live OpenCode CLI smoke test with a disposable terminal and loopback provider."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import shutil
 import struct
@@ -23,31 +26,117 @@ MANAGED = Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
 
 
+# Tokens are per process so a different concurrent session cannot satisfy this one.
+ALPHA, BETA = ("alpha-" + secrets.token_hex(4), "beta-" + secrets.token_hex(4))
+FIRST, SECOND = ("ORCHID" + secrets.token_hex(4), "COBALT" + secrets.token_hex(4))
+KEY = "ux-fixture-" + secrets.token_hex(8)
+
+
+def user_text(content):
+    if isinstance(content, list):
+        return "".join(part["text"] for part in content if part.get("type") == "text").strip()
+    return content.strip() if isinstance(content, str) else ""
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        users = [json.dumps(m["content"]) for m in data["messages"] if m["role"] == "user"]
+        users = [user_text(m["content"]) for m in data["messages"] if m["role"] == "user"]
         prompt = users[-1] if users else ""
+        authorized = self.headers.get("Authorization") == "Bearer " + KEY
         answer = "Fixture title"
-        for marker, reply in (("alpha-check", "ORCHID731"), ("beta-check", "COBALT852")):
-            if marker in prompt:
-                answer = reply
-                self.server.calls.append((data["model"], reply, "alpha-check" in " ".join(users),
-                                          self.headers.get("Authorization") == "Bearer ux-fixture"))
+        first, second, alpha, beta = FIRST, SECOND, ALPHA, BETA
+        streamed = False
+        directory = getattr(self.server, "directory", None)
+        if directory:
+            # Only the fixture knows the upstream credential. A direct connection
+            # or a wrong model must never produce a passing response.
+            if not authorized or data.get("model") != "fixture" or self.path != "/v1/chat/completions":
+                return self.send_error(403)
+            match = re.fullmatch(r"(?:alpha|beta)-[a-f0-9]{8}", prompt)
+            if match:
+                descriptor = directory / prompt
+                if not descriptor.is_file():
+                    return self.send_error(400)
+                first, second, alpha, beta, streamed = json.loads(descriptor.read_text())
+            else:
+                alpha = beta = None
+            with (directory / "requests").open("a") as record:
+                record.write((prompt if match else "background") + "\n")
+        for marker, reply in ((alpha, first), (beta, second)):
+            # Title generation embeds the first prompt in a longer instruction.
+            # Never let the title display (or count as) the assistant reply.
+            if marker == prompt:
+                history = [(m["role"], user_text(m.get("content"))) for m in data["messages"]
+                           if m["role"] in ("user", "assistant")]
+                valid = marker == alpha or history[-3:] == [("user", alpha), ("assistant", first), ("user", beta)]
+                self.server.calls.append((data["model"], reply, valid, authorized))
+                if not valid and directory:
+                    return self.send_error(400)
+                if valid:
+                    answer = reply
+        if getattr(self.server, "probe", False):
+            self.server.posts.append(self.path)
+        match = re.search(r"probe_[a-f0-9]{12}", prompt)
+        if match:
+            self.server.calls.append((self.path, data["model"], authorized))
+            answer = match.group()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for delta, finish in (({"role": "assistant", "content": answer}, None), ({}, "stop")):
-            chunk = {"id": "chatcmpl-ux", "object": "chat.completion.chunk", "model": data["model"],
+        # Keep the immediate startup scenario and exercise separate role,
+        # content and completion frames in the streaming scenario.
+        completion_id = "chatcmpl-" + secrets.token_hex(10)
+        visible = answer in (first, second)
+        streamed = visible and streamed
+        deltas = (({"role": "assistant", "content": answer}, None), ({}, "stop"))
+        if streamed:
+            deltas = (({"role": "assistant"}, None), ({"content": answer[:3]}, None),
+                      ({"content": answer[3:]}, None), ({}, "stop"))
+        for delta, finish in deltas:
+            chunk = {"id": completion_id, "object": "chat.completion.chunk", "model": data["model"],
                      "created": 1, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            # Separate the visible text from the stop event so mini can paint
+            # a frame even when the entire response fits in a single token.
+            if visible and finish is None:
+                self.wfile.flush()
+                time.sleep(0.25)
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def terminal(command, root, env):
+def mini_diagnostics(root, marker):
+    """Summarize the synthetic session without exposing raw traces or accepting a hidden reply."""
+    received = False
+    commits = {}
+    for path in (root / "data/opencode/log/direct").glob("*.jsonl"):
+        for line in path.read_bytes().splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue  # A write can still be in progress.
+            data = event.get("data")
+            if not isinstance(data, dict):
+                continue
+            if event.get("type") == "recv.event" and data.get("type") == "session.text.ended":
+                received |= data.get("data", {}).get("text") == marker
+            if event.get("type") == "ui.commit" and data.get("kind") == "assistant":
+                key = (data.get("messageID"), data.get("partID"))
+                commits[key] = commits.get(key, "") + data.get("text", "")
+    return f"mini text received={received}, assistant UI commit={marker in commits.values()}"
+
+
+def mini_turn_complete(visible, marker, model=b"Work"):
+    # A streamed marker can be visible before the UI has finished the turn.
+    # Only the summary after this marker counts, never the Work model picker.
+    _, found, tail = visible.partition(marker)
+    return bool(found and re.search(re.escape(model) + rb"\s+\xc2\xb7\s+[0-9]", tail))
+
+
+def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
@@ -56,9 +145,12 @@ def terminal(command, root, env):
     finally:
         os.close(slave)
 
-    def expect(marker):
-        raw = bytearray()
-        deadline = time.monotonic() + 20
+    raw = bytearray()
+    cursor_scan = 0
+
+    def expect(marker, *, ready=False):
+        nonlocal cursor_scan
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.2)[0]:
                 if child.poll() is not None:
@@ -67,19 +159,45 @@ def terminal(command, root, env):
             chunk = os.read(master, 65536)
             if not chunk:
                 break
-            if b"\x1b[6n" in chunk:
-                os.write(master, b"\x1b[1;1R")
             raw.extend(chunk)
-            if marker in ANSI.sub(b"", raw):
+            while True:
+                request = raw.find(b"\x1b[6n", cursor_scan)
+                if request < 0:
+                    cursor_scan = max(cursor_scan, len(raw) - 3)
+                    break
+                os.write(master, b"\x1b[1;1R")
+                cursor_scan = request + 4
+            visible = ANSI.sub(b"", raw)
+            if "mini" in command and not ready:
+                if mini_turn_complete(visible, marker, display_model.encode()):
+                    return
+            elif marker in visible:
                 return
-        raise AssertionError(f"Missing {marker!r} in terminal: {ANSI.sub(b'', raw)[-650:]!r}")
+        if turns is not None:
+            raise AssertionError("Live mini did not display the expected " + ("model" if ready else "reply and summary"))
+        trace = mini_diagnostics(root, marker.decode()) if "mini" in command else ""
+        observed = calls
+        if isinstance(calls, Path):
+            observed = [line for line in calls.read_text().splitlines() if line in (ALPHA, BETA)]
+        decoded = ANSI.sub(b"", raw).decode(errors="replace")
+        missing = "turn summary after" if marker.decode() in decoded else "visible reply"
+        raise AssertionError(f"Missing {missing} {marker!r}; exit={child.poll()}; calls={observed}; {trace} "
+                             f"terminal start: {decoded[:4000]!r}; terminal end: {decoded[-8000:]!r}")
 
-    try:
-        expect(b"ORCHID731")
-        os.write(master, b"beta-check")
+    def submit(text):
+        os.write(master, text.encode())
         time.sleep(0.15)
         os.write(master, b"\r")
-        expect(b"COBALT852")
+
+    try:
+        if "--prompt" not in command:
+            # The TUI discovers ambient providers before the configured model
+            # is ready. Wait for the configured display name before typing.
+            expect(display_model.encode(), ready=True)
+        for index, (prompt, marker) in enumerate(turns or [(ALPHA, FIRST), (BETA, SECOND)]):
+            if index or "--prompt" not in command:
+                submit(prompt)
+            expect(marker.encode() if isinstance(marker, str) else marker)
     finally:
         os.close(master)
         if child.poll() is None:
@@ -91,63 +209,115 @@ def terminal(command, root, env):
                 child.wait()
 
 
-def run(binary, mode, generated=False):
-    with tempfile.TemporaryDirectory(prefix="opencode-ux-") as tmp, ThreadingHTTPServer(
+@contextmanager
+def gateway_session():
+    if __package__:
+        from .fixture_proxy import proxy
+    else:
+        from fixture_proxy import proxy
+    with tempfile.TemporaryDirectory(prefix="opencode-gateway-") as tmp, ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server:
         root = Path(tmp)
+        server.directory = root
+        server.calls = []
+        (root / "requests").touch()
+        upstream = f"http://127.0.0.1:{server.server_port}/v1"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with proxy(root, upstream, KEY) as (endpoint, token):
+                (root / "identity").write_bytes(hashlib.sha256((endpoint + token).encode()).digest())
+                yield {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": token,
+                       "OPENCODE_FIXTURE_DIR": str(root)}
+        finally:
+            server.shutdown()
+
+
+def run(binary, mode, generated=False):
+    if "OPENCODE_FIXTURE_GATEWAY" not in os.environ:
+        with gateway_session() as gateway:
+            return run_client(binary, mode, generated, gateway)
+    return run_client(binary, mode, generated, os.environ)
+
+
+def run_client(binary, mode, generated, gateway):
+    endpoint = gateway["OPENCODE_FIXTURE_GATEWAY"]
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+/v1", endpoint):
+        raise ValueError("Expected a temporary loopback gateway")
+    directory = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    identity = hashlib.sha256((endpoint + gateway["OPENCODE_FIXTURE_KEY"]).encode()).digest()
+    if (directory / "identity").read_bytes() != identity:
+        raise ValueError("Mismatched temporary gateway")
+    requests = directory / "requests"
+    if mode == "probe":
+        before = len(requests.read_text().splitlines())
+        subprocess.run([sys.executable, "-B", HERE / "hosted_probe.py", "--binary", binary,
+                        "--endpoint", endpoint, "--model", "work", "--key-env", "FIXTURE_KEY"],
+                       env={"PATH": os.environ["PATH"], "FIXTURE_KEY": gateway["OPENCODE_FIXTURE_KEY"]},
+                       check=True, timeout=60)
+        if len(requests.read_text().splitlines()) != before + 1:
+            raise AssertionError("Expected one upstream request through LiteLLM")
+        print("Probe transport verified with one LiteLLM request")
+        return
+    with tempfile.TemporaryDirectory(prefix="opencode-ux-") as tmp:
+        root = Path(tmp)
         env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "TERM": "xterm-256color",
-               "LANG": "en_US.UTF-8", "OPENCODE_GATEWAY_KEY": "ux-fixture"}
+               "LANG": "en_US.UTF-8", "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"]}
         for name in ("config", "data", "cache", "state"):
             env[f"XDG_{name.upper()}_HOME"] = str(root / name)
         for name in ("home", "config/opencode", "project", "data", "cache", "state"):
             (root / name).mkdir(parents=True)
         if generated:
-            profile = root / "input.json"
-            profile.write_text(json.dumps({
-                "profiles": [{"id": "loop", "operator": "fixture", "account": "test",
-                              "connected": True, "endpoint": "http://127.0.0.1:11434/v1"}],
-                "routes": [{"profile": "loop", "alias": "demo", "model": "openai/fixture"}],
-            }))
-            subprocess.run([sys.executable, "-B", str(HERE.parent / "provider_profiles.py"),
-                            str(profile), str(root / "generated"), "--no-paid"], env=env, check=True)
-            config = json.loads((root / "generated/opencode.json").read_text())
+            config = json.loads((directory / "opencode.json").read_text())
         else:
             config = json.loads((HERE / "opencode.json").read_text())
         provider = config["providers"]["local-gateway"]
         if config["model"] != "local-gateway/work" or "work" not in provider["models"]:
             raise AssertionError("Expected the work alias")
         # Isolate the adapter from real connectors, instructions, plugins and credentials.
-        provider["settings"] = {"baseURL": f"http://127.0.0.1:{server.server_port}/v1",
+        provider["settings"] = {"baseURL": endpoint,
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}"}
-        config = {"model": config["model"], "providers": {"local-gateway": provider},
+        config = {"model": config["model"], "enabled_providers": ["local-gateway"],
+                  "providers": {"local-gateway": provider},
                   "policies": config.get("policies", [])}
         (root / "config/opencode/opencode.json").write_text(json.dumps(config))
-        server.calls = []
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            cmd = [str(binary)]
-            opts = dict(cwd=root / "project", env=env, capture_output=True, timeout=25)
-            print(subprocess.run(cmd + ["--version"], **opts).stdout.decode().strip(), mode, flush=True)
-            if mode == "run":
-                for args, marker in [(["alpha-check"], b"ORCHID731"), (["--continue", "beta-check"], b"COBALT852")]:
-                    result = subprocess.run(cmd + ["run", "--standalone"] + args, **opts)
-                    if result.returncode or marker not in result.stdout + result.stderr:
-                        raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
-            else:
-                terminal(cmd + (["mini"] if mode == "mini" else []) +
-                         ["--standalone", "--prompt", "alpha-check"], root, env)
-            for token in ("ORCHID731", "COBALT852"):
-                if ("work", token, True, True) not in server.calls:
-                    raise AssertionError(f"Wrong route, history or fixture key: {server.calls}")
-            print("PASS: work alias, fixture key, two visible replies and retained user context")
-        finally:
-            server.shutdown()
+        # Keep built-in free models and external catalog refreshes out of the
+        # synthetic provider roster, including during concurrent cold starts.
+        env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
+        env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+        env["OPENCODE_CONFIG"] = str(root / "config/opencode/opencode.json")
+        if mode in ("mini", "mini-stream"):
+            env["OPENCODE_DIRECT_TRACE"] = "1"
+        if mode == "mini-stream":
+            # OpenCode buffers assistant text until step completion with
+            # tools hidden. Also exercise live deltas in the streamed case.
+            env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps({"mini": {"tools": "show"}})
+        for prompt in (ALPHA, BETA):
+            (directory / prompt).write_text(json.dumps([FIRST, SECOND, ALPHA, BETA, mode == "mini-stream"]))
+        cmd = [str(binary)]
+        opts = dict(cwd=root / "project", env=env, capture_output=True, timeout=25)
+        print(subprocess.run(cmd + ["--version"], **opts).stdout.decode().strip(), mode, flush=True)
+        if mode == "run":
+            for args, marker in [([ALPHA], FIRST.encode()), (["--continue", BETA], SECOND.encode())]:
+                result = subprocess.run(cmd + ["run", "--standalone"] + args, **opts)
+                if result.returncode or marker not in result.stdout + result.stderr:
+                    raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
+        else:
+            flags = ["--standalone"]
+            if mode in ("mini", "mini-stream"):
+                flags.insert(0, "mini")
+            if mode != "interactive":
+                flags.extend(["--prompt", ALPHA])
+            terminal(cmd + flags, root, env, requests, display_model=provider["models"]["work"]["name"])
+        observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
+        if observed != [ALPHA, BETA]:
+            raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
+        print("PASS: LiteLLM work alias, upstream credential, two visible replies and retained context")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=str(MANAGED) if MANAGED.exists() else shutil.which("opencode"))
-    parser.add_argument("--mode", choices=("mini", "run", "tui"), default="mini")
+    parser.add_argument("--mode", choices=("mini", "mini-stream", "run", "tui", "interactive", "probe"), default="mini")
     parser.add_argument("--generated", action="store_true", help="Also test the provider profile generator from PR #21")
     args = parser.parse_args()
     if not args.binary:

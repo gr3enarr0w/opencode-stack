@@ -4,7 +4,7 @@ from tooling_changes import affects_cli
 
 class ToolingChangeTests(unittest.TestCase):
     def test_tool_and_runtime_changes_select_cli_regressions(self):
-        for path in ["gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
+        for path in ["test.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
                      "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py"]:
@@ -19,7 +19,18 @@ class ToolingChangeTests(unittest.TestCase):
 
 
 class CandidateChecks(unittest.TestCase):
+    def test_missing_profile_generator_stops_before_launch(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from opencode import cli_regressions
+
+        with patch.object(Path, "is_file", return_value=False), patch("subprocess.run") as launch:
+            with self.assertRaisesRegex(FileNotFoundError, "provider_profiles.py"):
+                cli_regressions.run(Path("/fixture/opencode"))
+            launch.assert_not_called()
+
     def test_review_failure_stops_the_candidate_and_uses_one_binary(self):
+        from contextlib import nullcontext
         from pathlib import Path
         import subprocess
         from unittest.mock import patch
@@ -32,12 +43,17 @@ class CandidateChecks(unittest.TestCase):
             commands.append(command)
             self.assertTrue(kwargs["check"])
             self.assertEqual(kwargs["env"]["OPENCODE_TEST_BINARY"], str(candidate))
+            if command[2].name in ("test_cli_ux.py", "test_parallel_cli.py"):
+                self.assertEqual(kwargs["env"]["OPENCODE_FIXTURE_GATEWAY"], "fixture-url")
+            else:
+                self.assertNotEqual(kwargs["env"].get("OPENCODE_FIXTURE_GATEWAY"), "fixture-url")
             if "--binary" in command:
                 self.assertEqual(command[command.index("--binary") + 1], candidate)
             if command[2].name == "test_decision_review_integration.py":
                 raise subprocess.CalledProcessError(1, command)
 
-        with patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
+        with patch.object(cli_regressions, "gateway_session", return_value=nullcontext({"OPENCODE_FIXTURE_GATEWAY": "fixture-url"})), \
+             patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

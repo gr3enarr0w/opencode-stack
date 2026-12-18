@@ -21,6 +21,10 @@ spec.loader.exec_module(policy)
 
 class PreferenceFeedbackTests(unittest.TestCase):
     def setUp(self):
+        # Unit tests model offline recall unless they supply explicit semantic answers.
+        classifier = patch.object(policy, "strands", return_value={})
+        classifier.start()
+        self.addCleanup(classifier.stop)
         temp = tempfile.TemporaryDirectory(prefix="engram-feedback-test-")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
@@ -136,6 +140,14 @@ class PreferenceFeedbackTests(unittest.TestCase):
         self.assertEqual(save.call_count, 2)
         self.assertEqual([row["text"] for row in memory.recall("fixture")], [replacement["text"]])
         self.assertEqual(memory.db.execute("SELECT count(*) FROM notes").fetchone()[0], 2)
+
+    def test_recall_falls_back_when_the_classifier_is_unavailable(self):
+        memory = self.open_memory()
+        with patch.object(memory, "engram"):
+            self.submit(memory, "approve")
+        self.assertEqual([row["text"] for row in memory.recall("unmatched")], [self.candidate["text"]])
+        with patch.object(policy, "strands", return_value={"0": "unrelated"}):
+            self.assertEqual(memory.recall("unmatched"), [])
 
     def test_narrowing_keeps_the_global_default_and_applies_in_this_project(self):
         memory = self.open_memory()

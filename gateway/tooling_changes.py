@@ -14,7 +14,7 @@ GATEWAY_FILES = {
 
 
 def affects_cli(path):
-    return (path.startswith("gateway/opencode/") or
+    return (path == "test.sh" or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 

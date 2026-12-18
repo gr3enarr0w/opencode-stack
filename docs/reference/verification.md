@@ -7,13 +7,29 @@ Test suites and the guarantees their fixtures check. See the [reference index](.
 | Command | Coverage |
 | --- | --- |
 | `./test.sh` | Gateway Python fixtures, Engram feedback Python regressions, and OpenCode routing signal and budget recovery Node tests |
-| `./test.sh --integration` | Default suite plus installed OpenCode V2 loopback tests for routing, preference forms, and route, tool, and skill review forms |
+| `./test.sh --cli` | Default suite, immediate and streamed mini replies, four TUI and two mini sessions sharing a temporary LiteLLM proxy, including a generated profile, hosted probe transport over loopback, routing recovery and review forms with fixture services |
+| `./test.sh --integration` | CLI checks with actual local Strands classification and isolated Engram readback in place of simulated preference forms |
+| `./test.sh --live-mini` | Explicitly billable mini turn through a running local LiteLLM gateway and a selected hosted alias |
+| `./test.sh --comprehensive` | Both fixture and real preference checks, followed by an explicitly authorized hosted probe |
 | `python3 -B gateway/opencode/test_cli_ux.py --mode tui` | Exercise the installed CLI in a pseudo-terminal with two prompts and a local provider. [Other modes and limitations](../how-to/update-opencode.md). |
 | `python3 -B gateway/opencode/test_routing_integration.py` | Isolated synthetic provider, typed failure replay and acknowledgment, free recovery at the budget cap, and read-only helper |
 | `python3 -B gateway/opencode/test_engram_form_integration.py` | Native preference approval, rejection, deferral, and dismissal against isolated Engram state with local Strands |
 | `python3 -B gateway/opencode/test_decision_review_integration.py` | Native forms over an observed read, isolated route telemetry, and a loaded skill |
 
 The default suite covers text and attachment routing, classifier and provider outages, budget denial and concurrency, catalog pagination and fallback, task signals, and preference and decision export. It runs without a company API key. Local integration uses the installed OpenCode binary, with local Engram and Strands for the preference fixture. Paid provider smoke testing is a separate activity. [Test runner](../../test.sh) · [Verification checklist](../../gateway/CHECKLIST.md)
+
+## Comprehensive verification for tooling changes
+
+Run the relevant local checks for each change. For release readiness after changes to provider, terminal or memory integrations, record the full run against the exact revision. A serial retry cannot clear a failed concurrent check. Serial TUI checks submit with `--prompt`. Concurrent TUI sessions wait for the configured model display name to appear before typing. The temporary LiteLLM proxy checks authentication and routes the generated work alias to a synthetic upstream. The upstream distinguishes title generation from chat and requires the preceding user and assistant messages on follow-up. It separates visible text from the stop event by 250 ms to exercise rendering. This does not establish that an immediate stop or simultaneous `--prompt` launches work on every OpenCode version. The CLI suite requires the provider profile generator and fails before launching OpenCode if it is missing. Report missing dependencies and failed stages explicitly. Routine tests and the automatic updater never run the billable probe.
+
+1. Start the local System One endpoint with `strands-decider:2b-nvfp4`. Supply `ENGRAM_TEST_BINARY` if Engram is outside PATH and `~/.local/bin`. The live test observes the plugin’s actual classifier requests and reports unavailable services, missing models, unusable decisions and UI timeouts separately. The suite uses a disposable home, approves a synthetic rule, reads it through Engram, keeps it after Strands detects a contradiction and checks that the proposed replacement was not stored.
+2. Select a scoped inference key and a single inexpensive hosted alias with no local fallback. Supply the key privately as `OPENCODE_TEST_KEY`. Set `OPENCODE_TEST_GATEWAY` to the gateway base URL including `/v1` and `OPENCODE_TEST_MODEL` to the alias. Use HTTPS for remote gateways.
+3. With explicit authorization, run `./test.sh --comprehensive`. Optionally select the executable with an absolute `OPENCODE_TEST_BINARY`. The final stage sends one short synthetic prompt through a standalone OpenCode session. It denies tools, requests an exact random reply and checks the completed response. A temporary loopback server counts all POSTs from the probe, forwards at most one authenticated synthetic request and fails the check on extra calls, including title generation. The scoped key stays in the server process. Gateway retries and billing beyond that boundary depend on the selected route. Check upstream attribution separately for aliases with fallback.
+4. Record the executable version, selected service versions, hosted alias and exit status. Keep credentials out of reports. A passing hosted probe covers the selected route only. Recovery and permission denial use controlled fixtures.
+
+### Hosted mini
+
+For a separate manual check, set the same scoped gateway, alias and key as above and set `OPENCODE_TEST_BINARY` to the absolute executable path. Run `./test.sh --live-mini` only with spending approval. Use a local HTTP gateway on 127.0.0.1 or ::1. The check confirms the scoped model list and launches OpenCode in a disposable home with tools denied. A local guard blocks title generation and forwards one exact synthetic chat to LiteLLM with up to 256 output tokens. The terminal must show the joined random strings and a turn summary for that alias. Gateway retries and charges remain under the operator's control. Automatic suites never run this check.
 
 ## Tests by area
 
