@@ -7,7 +7,7 @@ Test suites and the guarantees their fixtures check. See the [reference index](.
 | Command | Coverage |
 | --- | --- |
 | `./test.sh` | Gateway Python fixtures, Engram feedback Python regressions, and OpenCode routing signal and budget recovery Node tests |
-| `./test.sh --cli` | Default suite, serial and three concurrent terminal sessions, hosted probe transport over loopback, routing recovery and review forms with fixture services |
+| `./test.sh --cli` | Default suite, immediate and streamed mini replies, four concurrent terminal sessions including a generated profile, hosted probe transport over loopback, routing recovery and review forms with fixture services |
 | `./test.sh --integration` | CLI checks with actual local Strands classification and isolated Engram readback in place of simulated preference forms |
 | `./test.sh --comprehensive` | Both fixture and real preference checks, followed by an explicitly authorized hosted probe |
 | `python3 -B gateway/opencode/test_cli_ux.py --mode tui` | Exercise the installed CLI in a pseudo-terminal with two prompts and a local provider. [Other modes and limitations](../how-to/update-opencode.md). |

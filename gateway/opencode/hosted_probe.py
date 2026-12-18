@@ -122,6 +122,8 @@ def invoke(args, gate):
             (root / part).mkdir(parents=True)
         (root / 'config/opencode/opencode.json').write_text(json.dumps(config))
         env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(root / 'home'), 'PROBE_GATEWAY_KEY': gate.token}
+        env['OPENCODE_DISABLE_FREE_MODELS'] = '1'
+        env['OPENCODE_DISABLE_MODELS_FETCH'] = '1'
         env['OPENCODE_CONFIG'] = str(root / 'config/opencode/opencode.json')
         env.update({f'XDG_{name.upper()}_HOME': str(root / name) for name in ('config', 'data', 'cache', 'state')})
         try:

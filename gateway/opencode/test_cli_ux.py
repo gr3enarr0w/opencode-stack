@@ -177,6 +177,10 @@ def run(binary, mode, generated=False):
         config = {"model": config["model"], "providers": {"local-gateway": provider},
                   "policies": config.get("policies", [])}
         (root / "config/opencode/opencode.json").write_text(json.dumps(config))
+        # Keep built-in free models and external catalog refreshes out of the
+        # synthetic provider roster, including during concurrent cold starts.
+        env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
+        env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_CONFIG"] = str(root / "config/opencode/opencode.json")
         server.calls = []
         server.streamed = mode == "mini-stream"

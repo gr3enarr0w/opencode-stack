@@ -1,4 +1,4 @@
-"""Run three isolated TUI sessions concurrently against loopback fixtures."""
+"""Run four isolated TUI sessions concurrently against loopback fixtures."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,9 +18,11 @@ def main():
         parser.error("Pass --binary /path/to/opencode")
     command = [sys.executable, "-B", str(HERE / "test_cli_ux.py"),
                "--binary", str(Path(args.binary).absolute()), "--mode", "tui"]
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(subprocess.run, command, capture_output=True, text=True, timeout=120)
-                   for _ in range(3)]
+    # Include a generated profile alongside the three tracked-template sessions.
+    commands = [command] * 3 + [command + ["--generated"]]
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        futures = [pool.submit(subprocess.run, args, capture_output=True, text=True, timeout=120)
+                   for args in commands]
         results = [future.result() for future in futures]
     for index, result in enumerate(results, 1):
         print(f"Session {index}: exit {result.returncode}\n{result.stdout}{result.stderr}")
