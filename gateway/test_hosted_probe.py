@@ -39,10 +39,13 @@ class HostedProbeTest(unittest.TestCase):
             response.status = 200
             response.read1.side_effect = [b"reply", b""]
             first = self.request(gate, gate.marker, gate.token)
-            first.headers.update({"x-opencode-session": "ses_fixture", "Cookie": "private"})
+            first.headers.update({"x-opencode-session": "ses_fixture", "x-session-id": "session",
+                                  "x-session-affinity": "affinity", "Cookie": "private"})
             hosted_probe.OneShotGateway.do_POST(first)
             headers = connect.return_value.request.call_args.args[3]
             self.assertEqual(headers["x-opencode-session"], "ses_fixture")
+            self.assertEqual(headers["x-session-id"], "session")
+            self.assertEqual(headers["x-session-affinity"], "affinity")
             self.assertEqual(headers["Authorization"], "Bearer scoped")
             self.assertNotIn("Cookie", headers)
             self.assertTrue(gate.completed)

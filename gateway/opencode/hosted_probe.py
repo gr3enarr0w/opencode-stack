@@ -57,9 +57,11 @@ class OneShotGateway(BaseHTTPRequestHandler):
         try:
             headers = {'Authorization': 'Bearer ' + gate.key, 'Content-Type': 'application/json',
                        'Accept': 'text/event-stream'}
-            # OpenCode Go requires the actual session ID for request routing.
-            if session := self.headers.get('x-opencode-session'):
-                headers['x-opencode-session'] = session
+            # LiteLLM derives upstream affinity from x-session-id. Preserve
+            # the adapter's session headers without copying arbitrary credentials.
+            for name in ('x-session-id', 'x-session-affinity', 'x-opencode-session', 'x-opencode-session-id'):
+                if value := self.headers.get(name):
+                    headers[name] = value
             upstream.request('POST', url.path.rstrip('/') + '/chat/completions', body, headers)
             response = upstream.getresponse()
             if response.status != 200:
