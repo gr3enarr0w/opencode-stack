@@ -60,6 +60,8 @@ class OneShotGateway(BaseHTTPRequestHandler):
                 gate.posts += 1
                 if gate.posts != 1:
                     return self.send_error(403)
+                if payload.get('n', 1) != 1 or ('max_tokens' in payload and 'max_completion_tokens' in payload):
+                    return self.send_error(400)
                 limit = 'max_tokens' if 'max_tokens' in payload else 'max_completion_tokens'
                 payload[limit] = min(int(payload.get(limit, 256)), 256)
                 body = json.dumps(payload).encode()
