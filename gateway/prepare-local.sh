@@ -15,9 +15,7 @@ pin() {
         "$root/versions.json" "$1"
 }
 
-npm install --prefix "$runtime/opencode" --cache "$runtime/npm-cache" \
-    --fetch-retries=0 --no-audit --no-fund "$(pin opencode_npm)"
-"$runtime/opencode/node_modules/.bin/opencode" --version
+"$python" -B "$root/update_opencode.py"
 
 install_python_service() {
     venv="$runtime/$1-venv"

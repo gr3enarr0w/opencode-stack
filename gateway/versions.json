@@ -1,5 +1,5 @@
 {
-  "opencode_npm": "@opencode/cli@2.5.0",
+  "opencode_npm": "@opencode/cli@latest",
   "dcp_npm": "@tarquinen/opencode-dcp@3.2.2",
   "litellm_requirement": "litellm[proxy]==1.113.4",
   "laya_requirement": "laya[serve]==0.6.0",
