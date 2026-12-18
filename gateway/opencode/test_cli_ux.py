@@ -54,14 +54,23 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for delta, finish in (({"role": "assistant", "content": answer}, None), ({}, "stop")):
+        # Keep the immediate startup scenario and exercise separate role,
+        # content and completion frames in the streaming scenario.
+        streamed = answer == FIRST and getattr(self.server, "streamed", False)
+        deltas = (({"role": "assistant", "content": answer}, None), ({}, "stop"))
+        if streamed:
+            deltas = (({"role": "assistant"}, None), ({"content": answer}, None), ({}, "stop"))
+        for delta, finish in deltas:
             chunk = {"id": "chatcmpl-ux", "object": "chat.completion.chunk", "model": data["model"],
                      "created": 1, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            if streamed and finish is None:
+                self.wfile.flush()
+                time.sleep(0.15)
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def terminal(command, root, env):
+def terminal(command, root, env, calls):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
@@ -95,7 +104,7 @@ def terminal(command, root, env):
             if marker in ANSI.sub(b"", raw):
                 return
         decoded = ANSI.sub(b"", raw).decode(errors="replace")
-        raise AssertionError(f"Missing {marker!r}; exit={child.poll()}; "
+        raise AssertionError(f"Missing {marker!r}; exit={child.poll()}; calls={calls}; "
                              f"terminal start: {decoded[:4000]!r}; terminal end: {decoded[-8000:]!r}")
 
     try:
@@ -170,6 +179,7 @@ def run(binary, mode, generated=False):
         (root / "config/opencode/opencode.json").write_text(json.dumps(config))
         env["OPENCODE_CONFIG"] = str(root / "config/opencode/opencode.json")
         server.calls = []
+        server.streamed = mode == "mini-stream"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             cmd = [str(binary)]
@@ -181,8 +191,8 @@ def run(binary, mode, generated=False):
                     if result.returncode or marker not in result.stdout + result.stderr:
                         raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
             else:
-                terminal(cmd + (["mini"] if mode == "mini" else []) +
-                         ["--standalone", "--prompt", ALPHA], root, env)
+                terminal(cmd + (["mini"] if mode in ("mini", "mini-stream") else []) +
+                         ["--standalone", "--prompt", ALPHA], root, env, server.calls)
             for token in (FIRST, SECOND):
                 if ("work", token, True, True) not in server.calls:
                     raise AssertionError(f"Wrong route, history or fixture key: {server.calls}")
@@ -194,7 +204,7 @@ def run(binary, mode, generated=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=str(MANAGED) if MANAGED.exists() else shutil.which("opencode"))
-    parser.add_argument("--mode", choices=("mini", "run", "tui", "probe"), default="mini")
+    parser.add_argument("--mode", choices=("mini", "mini-stream", "run", "tui", "probe"), default="mini")
     parser.add_argument("--generated", action="store_true", help="Also test the provider profile generator from PR #21")
     args = parser.parse_args()
     if not args.binary:

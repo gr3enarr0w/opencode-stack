@@ -26,7 +26,7 @@ def run(binary, *, live=False):
     env = {**os.environ, "OPENCODE_TEST_BINARY": str(binary)}
     # The child fixtures run OpenCode in a fresh home and pass only fixture settings.
     env.pop("PYTHONOPTIMIZE", None)
-    for mode in ("run", "mini", "tui", "probe"):
+    for mode in ("run", "mini", "mini-stream", "tui", "probe"):
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                         "--mode", mode], check=True, env=env, timeout=120)
     print("Checking the generated work alias", flush=True)
