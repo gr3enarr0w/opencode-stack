@@ -2,10 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--integration" ]; }; then
-    printf 'Usage: %s [--integration]\n' "$0" >&2
-    exit 2
-fi
+case "$#:${1:-}" in
+    0:|1:--cli|1:--integration|2:--changed) ;;
+    *) printf 'Usage: %s [--cli | --integration | --changed BASE_REF]\n' "$0" >&2; exit 2 ;;
+esac
 
 if [ -n "${OPENCODE_STACK_TEST_PYTHON:-}" ]; then
     test_python=$OPENCODE_STACK_TEST_PYTHON
@@ -27,8 +27,8 @@ fi
 "$test_python" -B -m unittest discover -s gateway -p 'test_*.py'
 "$test_python" -B -m unittest discover -s gateway/opencode -p 'test_*feedback.py'
 node --test gateway/opencode/task-signals.test.ts gateway/opencode/free-budget-fallback.test.ts
-if [ "$#" -eq 1 ]; then
-    "$test_python" -B gateway/opencode/test_routing_integration.py
-    "$test_python" -B gateway/opencode/test_engram_form_integration.py
-    "$test_python" -B gateway/opencode/test_decision_review_integration.py
-fi
+case "${1:-}" in
+    --changed) "$test_python" -B gateway/tooling_changes.py "$2" ;;
+    --cli) "$test_python" -B gateway/opencode/cli_regressions.py ;;
+    --integration) "$test_python" -B gateway/opencode/cli_regressions.py --live ;;
+esac

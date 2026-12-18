@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -19,7 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 SOURCE = Path(__file__).resolve().parent
 ENGRAM = Path.home() / ".local/bin/engram"
-OPENCODE = Path.home() / ".local/bin/opencode"
+OPENCODE = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
 CANDIDATE = {
     "kind": "preference",
     "category": "testing",
@@ -36,6 +37,14 @@ class FixtureModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/systemone":
+            answers = {key: {"choice": self.server.relation if key == "relation" else "preference"}
+                       for key in request["questions"]}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"answers": answers}).encode())
+            return
         tools = {tool.get("function", {}).get("name") for tool in request.get("tools", [])}
         saw_result = any(message.get("role") == "tool" for message in request.get("messages", []))
         delta = {"role": "assistant", "content": "Fixture completed."}
@@ -44,7 +53,7 @@ class FixtureModel(BaseHTTPRequestHandler):
             delta = {
                 "role": "assistant",
                 "tool_calls": [{"index": 0, "id": "call_memory", "type": "function", "function": {
-                    "name": "local_memory_consider", "arguments": json.dumps(CANDIDATE),
+                    "name": "local_memory_consider", "arguments": json.dumps(self.server.candidate),
                 }}],
             }
             finish = "tool_calls"
@@ -91,13 +100,24 @@ def object_with(value, predicate):
     return None
 
 
-def integration():
+def integration(simulated=False):
     with tempfile.TemporaryDirectory(prefix="engram-form-fixture-") as tmp:
         root = Path(tmp)
         for name in ("home/.local/bin", "config/opencode", "project", "data", "cache", "state"):
             (root / name).mkdir(parents=True)
-        (root / "home/.local/bin/engram").symlink_to(ENGRAM)
-        plugin = SOURCE / "plugins/engram-memory"
+        engram = root / "home/.local/bin/engram"
+        if simulated:
+            engram.write_text('#!/bin/sh\nset -eu\ntest "$1" = save\necho saved >> "$HOME/calls"\necho "Memory saved: fixture"\n')
+            engram.chmod(0o700)
+        else:
+            if not ENGRAM.is_file():
+                raise FileNotFoundError(f"Live integration requires {ENGRAM}")
+            engram.symlink_to(ENGRAM)
+        plugin = root / "engram-memory"
+        shutil.copytree(SOURCE / "plugins/engram-memory", plugin)
+        entry = plugin / "index.ts"
+        entry.write_text(entry.read_text().replace(
+            '"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"', json.dumps(sys.executable)))
         password = secrets.token_urlsafe(24)
         env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "OPENCODE_PASSWORD": password}
         env.update({f"XDG_{name.upper()}_HOME": str(root / name) for name in ("config", "data", "cache", "state")})
@@ -116,6 +136,15 @@ def integration():
                 return json.loads(raw) if raw else None
 
         with ThreadingHTTPServer(("127.0.0.1", 0), FixtureModel) as provider, (root / "server.log").open("w+") as log:
+            provider.candidate = CANDIDATE
+            provider.relation = "contradiction"
+            if simulated:
+                policy = plugin / "memory.py"
+                original = policy.read_text()
+                endpoint = "http://127.0.0.1:11434/v1/systemone"
+                if endpoint not in original:
+                    raise AssertionError("Cannot isolate the classifier endpoint")
+                policy.write_text(original.replace(endpoint, f"http://127.0.0.1:{provider.server_port}/v1/systemone"))
             config = json.loads((SOURCE / "opencode.json").read_text())
             config["plugins"] = [{"package": str(plugin)}]
             config["instructions"] = []
@@ -130,16 +159,15 @@ def integration():
                 cwd=root / "project", env=env, stdout=log, stderr=subprocess.STDOUT,
             )
             try:
-                for reply, expected in (("defer", "deferred"), (None, "cancelled"),
-                                        ("reject", "declined"), ("approve", "saved")):
+                def exercise(reply, expected, title="Save this standing preference?"):
                     session = poll(lambda: api("/api/session", {"title": "Synthetic memory fixture"}))
                     session = object_with(session, lambda row: str(row.get("id", "")).startswith("ses_"))
                     assert session
                     ref = "/api/session/" + session["id"]
-                    api(ref + "/prompt", {"text": "Always use the local testing fixture for repeatable checks."})
+                    api(ref + "/prompt", {"text": provider.candidate["text"]})
                     def pending():
                         return object_with(api(ref + "/form"),
-                                           lambda row: row.get("title") == "Save this standing preference?")
+                                           lambda row: row.get("title") == title)
 
                     form = poll(pending)
                     form_path = ref + "/form/" + form["id"]
@@ -149,6 +177,9 @@ def integration():
                         api(form_path + "/reply", {"answer": {"decision": reply}})
                     poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == expected))
                     assert not pending()
+                for reply, expected in (("defer", "deferred"), (None, "cancelled"),
+                                        ("reject", "declined"), ("approve", "saved")):
+                    exercise(reply, expected)
                 state = root / "home/.engram/opencode-policy/policy.sqlite3"
                 with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
                     assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 1
@@ -160,7 +191,36 @@ def integration():
                 rows = [json.loads(line) for line in destination.read_text().splitlines()]
                 assert [(row["review"], row["schema_version"]) for row in rows] == [
                     ("defer", 2), ("reject", 1), ("approve", 1)]
-                print("OpenCode generated, answered, and dismissed real review forms. Engram wrote one memory and three explicit labels.")
+                print("OpenCode preference forms passed with", "fixture services" if simulated else "live Engram and Strands")
+                if simulated:
+                    calls = root / "home/calls"
+                    assert calls.read_text().splitlines() == ["saved"]
+                    if "retired_preferences" in original:
+                        provider.candidate = {**CANDIDATE, "topic": "testing/remote",
+                                              "text": "Always use the remote fixture for repeatable checks."}
+                        for reply, expected in (("keep", "kept"), ("defer", "deferred"),
+                                                (None, "cancelled"), ("replace", "saved")):
+                            exercise(reply, expected, "Resolve related standing preferences?")
+                        assert calls.read_text().splitlines() == ["saved", "saved"]
+                        with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                            assert db.execute("SELECT count(*) FROM retired_preferences").fetchone()[0] == 1
+                            labels = db.execute("SELECT review_type FROM preference_feedback ORDER BY id").fetchall()
+                            assert labels[3:] == [("conflict_keep",), ("conflict_defer",), ("conflict_replace",)]
+                        provider.relation = "unrelated"
+                        provider.candidate = {**CANDIDATE, "scope": "global", "topic": "testing/logs",
+                                              "text": "Always use concise logs for passing tests."}
+                        exercise("approve", "saved")
+                        provider.relation = "exception"
+                        provider.candidate = {**CANDIDATE, "topic": "testing/verbose",
+                                              "text": "For this project only, always use verbose logs."}
+                        exercise("narrow", "saved", "Resolve related standing preferences?")
+                        with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                            scopes = dict(db.execute("SELECT topic, project FROM notes"))
+                            assert scopes["testing/logs"] == "opencode-global"
+                            assert scopes["testing/verbose"] != "opencode-global"
+                        print("Conflict forms kept, deferred, dismissed, replaced and narrowed rules.")
+                    else:
+                        print("Scoped conflict support absent in this checkout. Tested basic forms only.")
             finally:
                 process.terminate()
                 try:
@@ -172,4 +232,4 @@ def integration():
 
 
 if __name__ == "__main__":
-    integration()
+    integration(simulated="--fixture-services" in sys.argv)

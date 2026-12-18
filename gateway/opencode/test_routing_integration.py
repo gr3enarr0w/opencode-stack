@@ -6,7 +6,7 @@ from urllib.error import URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 source = Path(__file__).resolve().parent
-opencode = Path.home() / ".local/bin/opencode"
+opencode = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
 requests = []
 preview_sizes = []
 cap_prompt = "Fixture native key budget cap."

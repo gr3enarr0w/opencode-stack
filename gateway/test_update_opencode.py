@@ -26,7 +26,7 @@ class UpdateTests(unittest.TestCase):
         self.enterContext(patch.object(updater.platform, "machine", return_value="arm64"))
         self.version = self.enterContext(patch.object(updater.subprocess, "check_output"))
         self.version.side_effect = ["2.6.1", "opencode v2.5.0", "opencode v2.6.1"]
-        self.modes = []
+        self.checks = []
 
     def stage(self, command, **kwargs):
         if command[0] == "npm":
@@ -40,7 +40,9 @@ class UpdateTests(unittest.TestCase):
             link.parent.mkdir(parents=True)
             link.symlink_to("../@opencode/cli/bin/opencode.exe")
         else:
-            self.modes.append(command[-1])
+            self.assertEqual(command[-2], "--binary")
+            self.assertEqual(command[-1].read_text(), "new")
+            self.checks.append(command[2].name)
 
     def test_current_version_skips_installation(self):
         self.version.side_effect = ["2.6.1", "opencode v2.6.1"]
@@ -48,10 +50,10 @@ class UpdateTests(unittest.TestCase):
             updater.update()
             run.assert_not_called()
 
-    def test_failed_smoke_test_keeps_old_binary(self):
+    def test_failed_cli_regression_keeps_old_binary(self):
         def fail(command, **kwargs):
             self.stage(command)
-            if self.modes:
+            if self.checks:
                 raise subprocess.CalledProcessError(1, command)
         with patch.object(subprocess, "run", side_effect=fail), self.assertRaises(subprocess.CalledProcessError):
             updater.update()
@@ -76,7 +78,7 @@ class UpdateTests(unittest.TestCase):
     def test_install_archives_old_runtime_after_all_checks(self):
         with patch.object(subprocess, "run", side_effect=self.stage):
             updater.update()
-        self.assertEqual(self.modes, ["run", "mini", "tui"])
+        self.assertEqual(self.checks, ["cli_regressions.py"])
         self.assertEqual(self.active.read_text(), "new")
         with tarfile.open(self.runtime / "opencode-rollback.tar") as archive:
             self.assertEqual(archive.extractfile("opencode/" + str(updater.CLI)).read(), b"old")

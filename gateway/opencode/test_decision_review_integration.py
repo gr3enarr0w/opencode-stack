@@ -10,6 +10,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 import time
@@ -18,7 +19,7 @@ from urllib.request import Request, urlopen
 
 
 SOURCE = Path(__file__).resolve().parent
-BINARY = Path.home() / ".local/bin/opencode"
+BINARY = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
 
 
 def find(value, prefix):
@@ -100,6 +101,9 @@ def main():
         (root / "gateway/opencode/upstream-skills").mkdir()
         shutil.copy2(SOURCE / "upstream-skills/catalog.json", root / "gateway/opencode/upstream-skills/catalog.json")
         shutil.copy2(SOURCE.parent / "litellm.json", root / "gateway/litellm.json")
+        entry = plugins / "engram-decision-review/index.ts"
+        entry.write_text(entry.read_text().replace(
+            '"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"', json.dumps(sys.executable)))
         signals = plugins / "local-routing/task-signals.ts"
         signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", f"http://127.0.0.1:{provider.server_port}"))
         config = json.loads((SOURCE / "opencode.json").read_text())
@@ -182,7 +186,8 @@ def main():
                 log.seek(0)
                 print(log.read()[-3500:])
                 print(Model.debug[-8:])
-                print(api(ref + "/form"))
+                if "ref" in locals():
+                    print(api(ref + "/form"))
                 raise
             finally:
                 process.terminate()

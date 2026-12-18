@@ -82,9 +82,8 @@ def update():
         os.link(native, entry)
         if not installed(candidate / CLI):
             raise ValueError("Downloaded CLI version differs from registry")
-        for mode in ("run", "mini", "tui"):
-            subprocess.run([sys.executable, "-B", ROOT / "opencode/test_cli_ux.py",
-                            "--binary", candidate / CLI, "--mode", mode], check=True, timeout=90)
+        subprocess.run([sys.executable, "-B", ROOT / "opencode/cli_regressions.py",
+                        "--binary", candidate / CLI], check=True, timeout=1100)
         promote(candidate, RUNTIME)
         print(f"Activated OpenCode {version}")
 
