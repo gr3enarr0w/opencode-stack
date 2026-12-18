@@ -27,15 +27,15 @@ To roll back, unload the job with `launchctl bootout "gui/$(id -u)/local.opencod
 
 ## Live terminal checks
 
-Run from the checkout with Python 3.12 and local loopback access.
+Run from the checkout with Python 3.12, the pinned LiteLLM proxy installed alongside Python or in the managed gateway environment, and local loopback access.
 
 ```sh
-for mode in run mini tui; do
+for mode in run mini mini-stream tui; do
   python3 -B gateway/opencode/test_cli_ux.py --binary "$(command -v opencode)" --mode "$mode" || exit 1
 done
 ```
 
-The test uses a disposable home and project, a private OpenCode server and a simulated streaming provider. It checks the work alias, synthetic credential, response text and retained user prompt across turns. The run mode uses `--continue`. The two interactive modes type a follow-up in a pseudo-terminal. With the optional profile generator installed, add `--generated` to exercise the generated client instead of the template.
+The test uses a disposable home and project, a real temporary LiteLLM proxy and a simulated streaming provider. It checks the work alias, synthetic credential, response text and retained prompt and assistant reply across turns. The run mode uses `--continue`. The two interactive modes type a follow-up in a pseudo-terminal. Add `--generated` to exercise the generated client instead of the template.
 
 These checks exercise terminal output. They do not inspect visual layout or run the user's plugins, hosted models, MCP connections or Engram approval forms.
 

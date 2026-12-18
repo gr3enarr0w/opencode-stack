@@ -1,0 +1,96 @@
+"""Guard the boundary between OpenCode's background requests and visible chat."""
+import io
+import json
+from types import SimpleNamespace
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from opencode import test_cli_ux as ux
+
+
+class MiniTerminalTests(unittest.TestCase):
+    def post(self, messages):
+        data = json.dumps({"model": "work", "messages": messages}).encode()
+        server = SimpleNamespace(calls=[])
+        handler = SimpleNamespace(server=server, rfile=io.BytesIO(data), wfile=io.BytesIO(),
+                                  headers={"Content-Length": str(len(data)), "Authorization": "Bearer " + ux.KEY},
+                                  send_response=Mock(), send_header=Mock(), end_headers=Mock())
+        with patch.object(ux.time, "sleep"):
+            ux.Provider.do_POST(handler)
+        return server.calls, handler.wfile.getvalue()
+
+    def test_title_cannot_supply_the_first_answer(self):
+        title = f"Here is the first message of the conversation:\n\n<message>\n{ux.ALPHA}\n</message>"
+        calls, response = self.post([{"role": "user", "content": title}])
+        self.assertEqual(calls, [])
+        self.assertNotIn(ux.FIRST.encode(), response)
+
+    def test_followup_requires_actual_history(self):
+        beta = {"role": "user", "content": ux.BETA}
+        calls, _ = self.post([{"role": "user", "content": "quoted " + ux.ALPHA}, beta])
+        self.assertEqual(calls, [("work", ux.SECOND, False, True)])
+        alpha = {"role": "user", "content": [{"type": "text", "text": ux.ALPHA}]}
+        calls, response = self.post([alpha, beta])
+        self.assertEqual(calls, [("work", ux.SECOND, False, True)])
+        self.assertNotIn(ux.SECOND.encode(), response)
+        calls, _ = self.post([alpha, {"role": "assistant", "content": ux.FIRST}, beta])
+        self.assertEqual(calls, [("work", ux.SECOND, True, True)])
+
+    def test_mini_waits_for_visible_reply_and_its_own_turn_summary(self):
+        marker = ux.FIRST.encode()
+        footer = "Build · Work · Local Gateway".encode()
+        summary = "Build · Work · 198ms".encode()
+        self.assertFalse(ux.mini_turn_complete(summary, marker))
+        self.assertFalse(ux.mini_turn_complete(summary + marker + footer, marker))
+        self.assertTrue(ux.mini_turn_complete(footer + marker + summary, marker))
+        self.assertTrue(ux.mini_turn_complete(marker + summary.lower(), marker, b"work"))
+        self.assertFalse(ux.mini_turn_complete(marker + summary, marker, b"another-route"))
+
+    def test_gateway_requires_loopback_and_a_real_route(self):
+        from opencode.fixture_proxy import proxy
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "loopback"):
+            with proxy(Path(tmp), "https://example.invalid/v1", "fake"):
+                self.fail("External route was accepted")
+
+    def test_live_mini_rejects_unlisted_alias_before_launch(self):
+        from opencode import live_mini
+        env = {"OPENCODE_TEST_GATEWAY": "http://127.0.0.1:4412/v1", "OPENCODE_TEST_KEY": "synthetic",
+               "OPENCODE_TEST_BINARY": "/fixture/opencode", "OPENCODE_TEST_MODEL": "work"}
+        with patch.dict(live_mini.os.environ, env), patch.object(live_mini, "HTTPConnection") as connection, \
+                patch.object(live_mini, "terminal") as terminal:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read = io.BytesIO(b'{"data":[{"id":"different"}]}').read
+            with self.assertRaisesRegex(SystemExit, "unavailable"):
+                live_mini.main()
+            terminal.assert_not_called()
+
+    def test_missing_terminal_reply_reports_request_and_render_status(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                patch.object(ux.select, "select", return_value=([], [], [])):
+            root = Path(tmp)
+            calls = root / "requests"
+            calls.write_text("background\n" + ux.ALPHA + "\n")
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(AssertionError, "Missing visible reply") as error:
+                ux.terminal(["cli", "mini", "--prompt", ux.ALPHA], root, {}, calls)
+            self.assertIn(ux.ALPHA, str(error.exception))
+            self.assertIn("assistant UI commit=False", str(error.exception))
+
+    def test_trace_distinguishes_receipt_from_assistant_rendering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "data/opencode/log/direct/events.jsonl"
+            path.parent.mkdir(parents=True)
+            received = {"type": "recv.event", "data": {"type": "session.text.ended", "data": {"text": ux.FIRST}}}
+            title = {"type": "ui.commit", "data": {"kind": "user", "text": ux.FIRST}}
+            path.write_text(json.dumps(received) + "\n" + json.dumps(title) + "\n")
+            self.assertEqual(ux.mini_diagnostics(root, ux.FIRST), "mini text received=True, assistant UI commit=False")
+            with path.open("a") as trace:
+                for fragment in (ux.FIRST[:3], ux.FIRST[3:]):
+                    trace.write(json.dumps({"type": "ui.commit", "data": {
+                        "kind": "assistant", "messageID": "m", "partID": "p", "text": fragment}}) + "\n")
+            self.assertEqual(ux.mini_diagnostics(root, ux.FIRST), "mini text received=True, assistant UI commit=True")
+            self.assertEqual(ux.mini_diagnostics(root, ux.SECOND), "mini text received=False, assistant UI commit=False")
