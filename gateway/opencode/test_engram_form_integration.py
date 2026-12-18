@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 SOURCE = Path(__file__).resolve().parent
-ENGRAM = Path.home() / ".local/bin/engram"
+ENGRAM = Path(os.environ.get("ENGRAM_TEST_BINARY") or shutil.which("engram") or Path.home() / ".local/bin/engram")
 OPENCODE = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
 CANDIDATE = {
     "kind": "preference",
@@ -112,7 +112,7 @@ def integration(simulated=False):
         else:
             if not ENGRAM.is_file():
                 raise FileNotFoundError(f"Live integration requires {ENGRAM}")
-            engram.symlink_to(ENGRAM)
+            engram.symlink_to(ENGRAM.resolve())
         plugin = root / "engram-memory"
         shutil.copytree(SOURCE / "plugins/engram-memory", plugin)
         entry = plugin / "index.ts"
@@ -170,6 +170,8 @@ def integration(simulated=False):
                                            lambda row: row.get("title") == title)
 
                     form = poll(pending)
+                    if reply == "keep" and "(contradiction)" not in json.dumps(form):
+                        raise AssertionError("Expected a contradiction in the conflict form")
                     form_path = ref + "/form/" + form["id"]
                     if reply is None:
                         api(form_path, method="DELETE")
@@ -191,8 +193,30 @@ def integration(simulated=False):
                 rows = [json.loads(line) for line in destination.read_text().splitlines()]
                 assert [(row["review"], row["schema_version"]) for row in rows] == [
                     ("defer", 2), ("reject", 1), ("approve", 1)]
-                print("OpenCode preference forms passed with", "fixture services" if simulated else "live Engram and Strands")
-                if simulated:
+                if not simulated:
+                    # Read via Engram itself, independently of the policy SQLite assertions.
+                    private = {**env, "ENGRAM_DATA_DIR": str(state.parent / "engram"),
+                               "ENGRAM_CLOUD_AUTOSYNC": "0", "ENGRAM_NO_UPDATE_CHECK": "1"}
+                    with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                        project = db.execute("SELECT project FROM notes").fetchone()[0]
+
+                    def readback():
+                        return subprocess.run([engram, "search", "repeatable", "--project", project],
+                                              env=private, cwd=root / "project", check=True,
+                                              capture_output=True, text=True, timeout=15).stdout
+
+                    saved = readback()
+                    if CANDIDATE["text"] not in saved:
+                        raise AssertionError("Engram did not return the approved preference")
+                    provider.candidate = {**CANDIDATE, "topic": "testing/remote",
+                                          "text": "Never use the local testing fixture for repeatable checks."}
+                    exercise("keep", "kept", "Resolve related standing preferences?")
+                    after = readback()
+                    if CANDIDATE["text"] not in after or provider.candidate["text"] in after:
+                        raise AssertionError("Keeping the existing preference changed Engram storage")
+                    print("Live Strands conflict review and isolated Engram readback passed")
+                else:
+                    print("OpenCode preference forms passed with fixture services")
                     calls = root / "home/calls"
                     assert calls.read_text().splitlines() == ["saved"]
                     if "retired_preferences" in original:
@@ -232,4 +256,6 @@ def integration(simulated=False):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Integration checks require Python assertions")
     integration(simulated="--fixture-services" in sys.argv)

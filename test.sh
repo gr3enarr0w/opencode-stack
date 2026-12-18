@@ -4,8 +4,20 @@ cd "$(dirname "$0")"
 
 case "$#:${1:-}" in
     0:|1:--cli|1:--integration|2:--changed) ;;
-    *) printf 'Usage: %s [--cli | --integration | --changed BASE_REF]\n' "$0" >&2; exit 2 ;;
+    1:--comprehensive)
+        : "${OPENCODE_TEST_GATEWAY:?Set the scoped gateway base URL}"
+        : "${OPENCODE_TEST_MODEL:?Select a hosted route}"
+        : "${OPENCODE_TEST_KEY:?Supply the scoped gateway key}"
+        ;;
+    *) printf 'Usage: %s [--cli | --integration | --comprehensive | --changed BASE_REF]\n' "$0" >&2; exit 2 ;;
 esac
+
+# Keep the hosted credential out of the offline suites and fixture processes.
+if [ "${1:-}" = --comprehensive ]; then
+    unset hosted_key
+    hosted_key=$OPENCODE_TEST_KEY
+    unset OPENCODE_TEST_KEY
+fi
 
 if [ -n "${OPENCODE_STACK_TEST_PYTHON:-}" ]; then
     test_python=$OPENCODE_STACK_TEST_PYTHON
@@ -30,5 +42,17 @@ node --test gateway/opencode/task-signals.test.ts gateway/opencode/free-budget-f
 case "${1:-}" in
     --changed) "$test_python" -B gateway/tooling_changes.py "$2" ;;
     --cli) "$test_python" -B gateway/opencode/cli_regressions.py ;;
+    --comprehensive)
+        OPENCODE_TEST_BINARY=$("$test_python" -B -c '
+from pathlib import Path
+from gateway.opencode.cli_regressions import default_binary
+print(Path(default_binary() or "opencode").absolute())')
+        export OPENCODE_TEST_BINARY
+        "$test_python" -B gateway/opencode/cli_regressions.py
+        "$test_python" -B gateway/opencode/test_engram_form_integration.py
+        OPENCODE_TEST_KEY="$hosted_key" "$test_python" -B gateway/opencode/hosted_probe.py \
+            --endpoint "$OPENCODE_TEST_GATEWAY" --model "$OPENCODE_TEST_MODEL" \
+            --key-env OPENCODE_TEST_KEY --binary "$OPENCODE_TEST_BINARY"
+        ;;
     --integration) "$test_python" -B gateway/opencode/cli_regressions.py --live ;;
 esac
