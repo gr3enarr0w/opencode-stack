@@ -17,7 +17,7 @@ def main():
     if not args.binary:
         parser.error("Pass --binary /path/to/opencode")
     command = [sys.executable, "-B", str(HERE / "test_cli_ux.py"),
-               "--binary", str(Path(args.binary).absolute()), "--mode", "tui"]
+               "--binary", str(Path(args.binary).absolute()), "--mode", "interactive"]
     # Include a generated profile alongside the three tracked-template sessions.
     commands = [command] * 3 + [command + ["--generated"]]
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:

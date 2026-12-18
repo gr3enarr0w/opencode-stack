@@ -56,17 +56,22 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         # Keep the immediate startup scenario and exercise separate role,
         # content and completion frames in the streaming scenario.
-        streamed = answer == FIRST and getattr(self.server, "streamed", False)
+        completion_id = "chatcmpl-" + secrets.token_hex(10)
+        visible = answer in (FIRST, SECOND)
+        streamed = visible and getattr(self.server, "streamed", False)
         deltas = (({"role": "assistant", "content": answer}, None), ({}, "stop"))
         if streamed:
-            deltas = (({"role": "assistant"}, None), ({"content": answer}, None), ({}, "stop"))
+            deltas = (({"role": "assistant"}, None), ({"content": answer[:3]}, None),
+                      ({"content": answer[3:]}, None), ({}, "stop"))
         for delta, finish in deltas:
-            chunk = {"id": "chatcmpl-ux", "object": "chat.completion.chunk", "model": data["model"],
+            chunk = {"id": completion_id, "object": "chat.completion.chunk", "model": data["model"],
                      "created": 1, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
-            if streamed and finish is None:
+            # Separate the visible text from the stop event so mini can paint
+            # a frame even when the entire response fits in a single token.
+            if visible and finish is None:
                 self.wfile.flush()
-                time.sleep(0.15)
+                time.sleep(0.25)
         self.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -107,11 +112,19 @@ def terminal(command, root, env, calls):
         raise AssertionError(f"Missing {marker!r}; exit={child.poll()}; calls={calls}; "
                              f"terminal start: {decoded[:4000]!r}; terminal end: {decoded[-8000:]!r}")
 
-    try:
-        expect(FIRST.encode())
-        os.write(master, BETA.encode())
+    def submit(text):
+        os.write(master, text.encode())
         time.sleep(0.15)
         os.write(master, b"\r")
+
+    try:
+        if "--prompt" not in command:
+            # The TUI discovers ambient providers before the configured model
+            # is ready. Exercise interactive submission only after it selects Work.
+            expect(b"Work")
+            submit(ALPHA)
+        expect(FIRST.encode())
+        submit(BETA)
         expect(SECOND.encode())
     finally:
         os.close(master)
@@ -174,7 +187,8 @@ def run(binary, mode, generated=False):
         # Isolate the adapter from real connectors, instructions, plugins and credentials.
         provider["settings"] = {"baseURL": f"http://127.0.0.1:{server.server_port}/v1",
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}"}
-        config = {"model": config["model"], "providers": {"local-gateway": provider},
+        config = {"model": config["model"], "enabled_providers": ["local-gateway"],
+                  "providers": {"local-gateway": provider},
                   "policies": config.get("policies", [])}
         (root / "config/opencode/opencode.json").write_text(json.dumps(config))
         # Keep built-in free models and external catalog refreshes out of the
@@ -195,8 +209,12 @@ def run(binary, mode, generated=False):
                     if result.returncode or marker not in result.stdout + result.stderr:
                         raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
             else:
-                terminal(cmd + (["mini"] if mode in ("mini", "mini-stream") else []) +
-                         ["--standalone", "--prompt", ALPHA], root, env, server.calls)
+                flags = ["--standalone"]
+                if mode in ("mini", "mini-stream"):
+                    flags.insert(0, "mini")
+                if mode != "interactive":
+                    flags.extend(["--prompt", ALPHA])
+                terminal(cmd + flags, root, env, server.calls)
             for token in (FIRST, SECOND):
                 if ("work", token, True, True) not in server.calls:
                     raise AssertionError(f"Wrong route, history or fixture key: {server.calls}")
@@ -208,7 +226,7 @@ def run(binary, mode, generated=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=str(MANAGED) if MANAGED.exists() else shutil.which("opencode"))
-    parser.add_argument("--mode", choices=("mini", "mini-stream", "run", "tui", "probe"), default="mini")
+    parser.add_argument("--mode", choices=("mini", "mini-stream", "run", "tui", "interactive", "probe"), default="mini")
     parser.add_argument("--generated", action="store_true", help="Also test the provider profile generator from PR #21")
     args = parser.parse_args()
     if not args.binary:
