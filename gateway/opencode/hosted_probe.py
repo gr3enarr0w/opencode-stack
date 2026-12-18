@@ -36,8 +36,10 @@ class OneShotGateway(BaseHTTPRequestHandler):
 
     def do_POST(self):
         gate = self.server
-        gate.posts += 1
-        if gate.posts != 1 or self.path != '/v1/chat/completions':
+        mini = getattr(gate, 'mini_prompt', None)
+        if not mini:
+            gate.posts += 1
+        if self.path != '/v1/chat/completions' or (not mini and gate.posts != 1):
             return self.send_error(403)
         if self.headers.get('Authorization') != 'Bearer ' + gate.token:
             return self.send_error(403)
@@ -49,6 +51,20 @@ class OneShotGateway(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if payload.get('model') != gate.model or gate.marker not in body.decode():
                 return self.send_error(403)
+            if mini:
+                # A title request can quote the prompt. Only forward the
+                # single exact user turn, and reject all background calls.
+                users = [m.get('content') for m in payload.get('messages', []) if m.get('role') == 'user']
+                if users != [mini]:
+                    return self.send_error(403)
+                gate.posts += 1
+                if gate.posts != 1:
+                    return self.send_error(403)
+                if payload.get('n', 1) != 1 or ('max_tokens' in payload and 'max_completion_tokens' in payload):
+                    return self.send_error(400)
+                limit = 'max_tokens' if 'max_tokens' in payload else 'max_completion_tokens'
+                payload[limit] = min(int(payload.get(limit, 256)), 256)
+                body = json.dumps(payload).encode()
         except (ValueError, TypeError, AttributeError):
             return self.send_error(400)
         url = gate.url

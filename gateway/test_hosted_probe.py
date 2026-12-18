@@ -24,12 +24,40 @@ class HostedProbeTest(unittest.TestCase):
         self.assertEqual(len(server.calls), 1)
 
     @staticmethod
-    def request(server, prompt, key):
-        body = json.dumps({"model": "fixture", "messages": [{"role": "user", "content": prompt}]}).encode()
+    def request(server, prompt, key, **options):
+        body = json.dumps({**options, "model": "fixture", "messages": [{"role": "user", "content": prompt}]}).encode()
         return SimpleNamespace(server=server, path="/v1/chat/completions",
                                headers={"Content-Length": str(len(body)), "Authorization": "Bearer " + key},
                                rfile=io.BytesIO(body), wfile=io.BytesIO(), send_response=Mock(),
                                send_header=Mock(), end_headers=Mock(), send_error=Mock())
+
+    def test_mini_rejects_multiple_completions_and_ambiguous_limits(self):
+        for options in ({"n": 3}, {"max_tokens": 10, "max_completion_tokens": 5000}):
+            gate = SimpleNamespace(posts=0, token="local", key="scoped", model="fixture", marker="hello",
+                                   mini_prompt="hello", url=urlsplit("https://example.invalid/v1"))
+            with self.subTest(options=options), patch.object(hosted_probe, "HTTPSConnection") as connect:
+                request = self.request(gate, "hello", gate.token, **options)
+                hosted_probe.OneShotGateway.do_POST(request)
+                connect.assert_not_called()
+                request.send_error.assert_called_once_with(400)
+
+    def test_mini_rejects_background_title_and_bounds_chat(self):
+        gate = SimpleNamespace(posts=0, token="local", key="scoped", model="fixture", marker="hello",
+                               mini_prompt="hello", url=urlsplit("https://example.invalid/v1"))
+        with patch.object(hosted_probe, "HTTPSConnection") as connect:
+            title = self.request(gate, "title for hello", gate.token)
+            hosted_probe.OneShotGateway.do_POST(title)
+            title.send_error.assert_called_once_with(403)
+            connect.assert_not_called()
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.read1.return_value = b""
+            hosted_probe.OneShotGateway.do_POST(self.request(gate, "hello", gate.token))
+            self.assertEqual(json.loads(connect.return_value.request.call_args.args[2])["max_completion_tokens"], 256)
+            retry = self.request(gate, "hello", gate.token)
+            hosted_probe.OneShotGateway.do_POST(retry)
+            retry.send_error.assert_called_once_with(403)
+            connect.return_value.request.assert_called_once()
 
     def test_only_one_request_can_reach_the_gateway(self):
         gate = SimpleNamespace(posts=0, token="local", key="scoped", model="fixture",

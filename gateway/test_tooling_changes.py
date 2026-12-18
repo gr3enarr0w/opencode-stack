@@ -30,6 +30,7 @@ class CandidateChecks(unittest.TestCase):
             launch.assert_not_called()
 
     def test_review_failure_stops_the_candidate_and_uses_one_binary(self):
+        from contextlib import nullcontext
         from pathlib import Path
         import subprocess
         from unittest.mock import patch
@@ -42,12 +43,17 @@ class CandidateChecks(unittest.TestCase):
             commands.append(command)
             self.assertTrue(kwargs["check"])
             self.assertEqual(kwargs["env"]["OPENCODE_TEST_BINARY"], str(candidate))
+            if command[2].name in ("test_cli_ux.py", "test_parallel_cli.py"):
+                self.assertEqual(kwargs["env"]["OPENCODE_FIXTURE_GATEWAY"], "fixture-url")
+            else:
+                self.assertNotEqual(kwargs["env"].get("OPENCODE_FIXTURE_GATEWAY"), "fixture-url")
             if "--binary" in command:
                 self.assertEqual(command[command.index("--binary") + 1], candidate)
             if command[2].name == "test_decision_review_integration.py":
                 raise subprocess.CalledProcessError(1, command)
 
-        with patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
+        with patch.object(cli_regressions, "gateway_session", return_value=nullcontext({"OPENCODE_FIXTURE_GATEWAY": "fixture-url"})), \
+             patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

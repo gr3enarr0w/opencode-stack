@@ -4,12 +4,15 @@ cd "$(dirname "$0")"
 
 case "$#:${1:-}" in
     0:|1:--cli|1:--integration|2:--changed) ;;
+    1:--live-mini)
+        exec "${OPENCODE_STACK_TEST_PYTHON:-python3}" -B gateway/opencode/live_mini.py
+        ;;
     1:--comprehensive)
         : "${OPENCODE_TEST_GATEWAY:?Set the scoped gateway base URL}"
         : "${OPENCODE_TEST_MODEL:?Select a hosted route}"
         : "${OPENCODE_TEST_KEY:?Supply the scoped gateway key}"
         ;;
-    *) printf 'Usage: %s [--cli | --integration | --comprehensive | --changed BASE_REF]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [--cli | --integration | --live-mini | --comprehensive | --changed BASE_REF]\n' "$0" >&2; exit 2 ;;
 esac
 
 # Keep the hosted credential out of the offline suites and fixture processes.

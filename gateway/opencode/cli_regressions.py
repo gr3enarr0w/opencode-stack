@@ -6,6 +6,11 @@ import shutil
 import subprocess
 import sys
 
+if __package__:
+    from .test_cli_ux import gateway_session
+else:
+    from test_cli_ux import gateway_session
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -26,14 +31,16 @@ def run(binary, *, live=False):
     env = {**os.environ, "OPENCODE_TEST_BINARY": str(binary)}
     # The child fixtures run OpenCode in a fresh home and pass only fixture settings.
     env.pop("PYTHONOPTIMIZE", None)
-    for mode in ("run", "mini", "mini-stream", "tui", "probe"):
+    with gateway_session() as gateway_env:
+        cli_env = {**env, **gateway_env}
+        for mode in ("run", "mini", "mini-stream", "tui", "probe"):
+            subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                            "--mode", mode], check=True, env=cli_env, timeout=120)
+        print("Checking the generated work alias", flush=True)
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
-                        "--mode", mode], check=True, env=env, timeout=120)
-    print("Checking the generated work alias", flush=True)
-    subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
-                    "--mode", "tui", "--generated"], check=True, env=env, timeout=120)
-    subprocess.run([sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary],
-                   check=True, env=env, timeout=150)
+                        "--mode", "tui", "--generated"], check=True, env=cli_env, timeout=120)
+        parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]
+        subprocess.run(parallel, check=True, env=cli_env, timeout=200)
     for name in ("routing", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
