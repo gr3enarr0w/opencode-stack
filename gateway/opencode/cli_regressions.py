@@ -20,18 +20,18 @@ def default_binary():
 
 
 def run(binary, *, live=False):
+    generator = HERE.parent / "provider_profiles.py"
+    if not generator.is_file():
+        raise FileNotFoundError(f"Required provider profile generator missing: {generator}")
     env = {**os.environ, "OPENCODE_TEST_BINARY": str(binary)}
     # The child fixtures run OpenCode in a fresh home and pass only fixture settings.
     env.pop("PYTHONOPTIMIZE", None)
     for mode in ("run", "mini", "tui", "probe"):
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                         "--mode", mode], check=True, env=env, timeout=120)
-    if (HERE.parent / "provider_profiles.py").is_file():
-        print("Checking the generated work alias", flush=True)
-        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
-                        "--mode", "tui", "--generated"], check=True, env=env, timeout=120)
-    else:
-        print("Generator unavailable. Only the tracked template was checked.", flush=True)
+    print("Checking the generated work alias", flush=True)
+    subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                    "--mode", "tui", "--generated"], check=True, env=env, timeout=120)
     subprocess.run([sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary],
                    check=True, env=env, timeout=150)
     for name in ("routing", "decision_review", "engram_form"):

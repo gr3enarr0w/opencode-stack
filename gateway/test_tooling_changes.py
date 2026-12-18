@@ -19,6 +19,16 @@ class ToolingChangeTests(unittest.TestCase):
 
 
 class CandidateChecks(unittest.TestCase):
+    def test_missing_profile_generator_stops_before_launch(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from opencode import cli_regressions
+
+        with patch.object(Path, "is_file", return_value=False), patch("subprocess.run") as launch:
+            with self.assertRaisesRegex(FileNotFoundError, "provider_profiles.py"):
+                cli_regressions.run(Path("/fixture/opencode"))
+            launch.assert_not_called()
+
     def test_review_failure_stops_the_candidate_and_uses_one_binary(self):
         from pathlib import Path
         import subprocess

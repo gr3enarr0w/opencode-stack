@@ -14,7 +14,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
@@ -31,6 +31,31 @@ CANDIDATE = {
 }
 
 
+SYSTEM_ONE = "http://127.0.0.1:11434/v1/systemone"
+
+
+def live_answers(payload):
+    """Observe the actual plugin request, without issuing an extra classification."""
+    request = Request(SYSTEM_ONE, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    try:
+        with build_opener(ProxyHandler({})).open(request, timeout=17) as response:
+            answers = json.loads(response.read(65536))["answers"]
+        for key in payload["questions"]:
+            answer = answers[key]
+            expected = {"memory": "preference", "relation": "contradiction"}.get(key)
+            if answer.get("abstain") or answer.get("low_confidence") or answer.get("choice") != expected:
+                raise AssertionError(f"Strands classifier did not confidently select {expected} for {key}")
+        return answers
+    except HTTPError as error:
+        if error.code == 404:
+            raise RuntimeError(f"Strands endpoint or model {payload['model']} missing (HTTP 404)") from error
+        raise RuntimeError(f"Strands service returned HTTP {error.code}") from error
+    except OSError as error:
+        raise RuntimeError(f"Strands service unavailable at {SYSTEM_ONE}") from error
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise AssertionError("Strands classifier returned an invalid response") from error
+
+
 class FixtureModel(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -38,8 +63,17 @@ class FixtureModel(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/v1/systemone":
-            answers = {key: {"choice": self.server.relation if key == "relation" else "preference"}
-                       for key in request["questions"]}
+            if self.server.simulated:
+                answers = {key: {"choice": self.server.relation if key == "relation" else "preference"}
+                           for key in request["questions"]}
+            else:
+                try:
+                    answers = live_answers(request)
+                    self.server.observed.update(request["questions"].keys())
+                except (AssertionError, RuntimeError) as error:
+                    self.server.classifier_error = error
+                    self.send_error(503)
+                    return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -68,7 +102,7 @@ class FixtureModel(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def poll(callback, seconds=20):
+def poll(callback, seconds=20, stage="OpenCode session startup"):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -78,7 +112,7 @@ def poll(callback, seconds=20):
         except URLError:
             pass
         time.sleep(0.2)
-    raise AssertionError("The isolated OpenCode form fixture did not reach its expected state.")
+    raise AssertionError(f"Timed out waiting for {stage}")
 
 
 def object_with(value, predicate):
@@ -138,13 +172,14 @@ def integration(simulated=False):
         with ThreadingHTTPServer(("127.0.0.1", 0), FixtureModel) as provider, (root / "server.log").open("w+") as log:
             provider.candidate = CANDIDATE
             provider.relation = "contradiction"
-            if simulated:
-                policy = plugin / "memory.py"
-                original = policy.read_text()
-                endpoint = "http://127.0.0.1:11434/v1/systemone"
-                if endpoint not in original:
-                    raise AssertionError("Cannot isolate the classifier endpoint")
-                policy.write_text(original.replace(endpoint, f"http://127.0.0.1:{provider.server_port}/v1/systemone"))
+            provider.simulated = simulated
+            provider.observed = set()
+            provider.classifier_error = None
+            policy = plugin / "memory.py"
+            original = policy.read_text()
+            if SYSTEM_ONE not in original:
+                raise AssertionError("Cannot isolate the classifier endpoint")
+            policy.write_text(original.replace(SYSTEM_ONE, f"http://127.0.0.1:{provider.server_port}/v1/systemone"))
             config = json.loads((SOURCE / "opencode.json").read_text())
             config["plugins"] = [{"package": str(plugin)}]
             config["instructions"] = []
@@ -160,16 +195,23 @@ def integration(simulated=False):
             )
             try:
                 def exercise(reply, expected, title="Save this standing preference?"):
+                    provider.observed.clear()
                     session = poll(lambda: api("/api/session", {"title": "Synthetic memory fixture"}))
                     session = object_with(session, lambda row: str(row.get("id", "")).startswith("ses_"))
                     assert session
                     ref = "/api/session/" + session["id"]
                     api(ref + "/prompt", {"text": provider.candidate["text"]})
                     def pending():
+                        if provider.classifier_error:
+                            raise provider.classifier_error
                         return object_with(api(ref + "/form"),
                                            lambda row: row.get("title") == title)
 
-                    form = poll(pending)
+                    form = poll(pending, seconds=45, stage=f"OpenCode form {title!r}")
+                    if not simulated:
+                        required = {"memory", "relation"} if reply == "keep" else {"memory"}
+                        if not required <= provider.observed:
+                            raise AssertionError(f"Missing live Strands calls: {required - provider.observed}")
                     if reply == "keep" and "(contradiction)" not in json.dumps(form):
                         raise AssertionError("Expected a contradiction in the conflict form")
                     form_path = ref + "/form/" + form["id"]
@@ -177,7 +219,8 @@ def integration(simulated=False):
                         api(form_path, method="DELETE")
                     else:
                         api(form_path + "/reply", {"answer": {"decision": reply}})
-                    poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == expected))
+                    poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == expected),
+                         stage=f"OpenCode decision {expected!r}")
                     assert not pending()
                 for reply, expected in (("defer", "deferred"), (None, "cancelled"),
                                         ("reject", "declined"), ("approve", "saved")):

@@ -35,6 +35,8 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if getattr(self.server, "probe", False):
+            self.server.posts.append(self.path)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         users = [json.dumps(m["content"]) for m in data["messages"] if m["role"] == "user"]
         prompt = users[-1] if users else ""
@@ -116,6 +118,7 @@ def terminal(command, root, env):
 def probe_loopback(binary):
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         server.probe = True
+        server.posts = []
         server.calls = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -123,6 +126,8 @@ def probe_loopback(binary):
                             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                             "--model", "fixture", "--key-env", "FIXTURE_KEY"],
                            env={"PATH": os.environ["PATH"], "FIXTURE_KEY": KEY}, check=True, timeout=60)
+            if server.posts != ["/v1/chat/completions"]:
+                raise AssertionError(f"Expected exactly one probe POST, received {len(server.posts)}")
             if server.calls != [("/v1/chat/completions", "fixture", True)]:
                 raise AssertionError(f"Unexpected probe requests: {server.calls}")
             print("Probe transport verified with one loopback request")
