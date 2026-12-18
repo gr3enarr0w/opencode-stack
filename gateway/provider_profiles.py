@@ -1,0 +1,195 @@
+"""Preflight and generate isolated LiteLLM and OpenCode provider configurations."""
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+from urllib.parse import urlparse
+
+IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
+PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
+
+
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True):
+    """Generate configs only after validating every enabled route and helper."""
+    environ = os.environ if environ is None else environ
+    helpers = helpers or {}
+    connected = {}
+    seen = set()
+    for profile in profiles:
+        pid = profile['id']
+        if not IDENTIFIER.fullmatch(pid) or pid in seen:
+            raise ValueError(f'invalid or duplicate profile: {pid}')
+        seen.add(pid)
+        if profile.get('connected') is True:
+            if 'paid' in profile and type(profile['paid']) is not bool:
+                raise ValueError(f'profile {pid} requires a boolean paid status')
+            if any(not isinstance(profile.get(field), str) or not profile[field].strip()
+                   or PLACEHOLDER.search(profile[field]) for field in ('operator', 'account')):
+                raise ValueError(f'profile {pid} requires operator and account')
+            connected[pid] = profile
+    models, client_models, active = [], {}, {}
+    for route in routes:
+        if type(route.get('enabled', True)) is not bool:
+            raise ValueError('enabled must be a boolean')
+        if not route.get('enabled', True):
+            continue
+        alias = route['alias']
+        if not IDENTIFIER.fullmatch(alias) or alias in active or alias in ('text-helper', 'image-helper'):
+            raise ValueError(f'invalid or duplicate alias: {alias}')
+        profile = connected.get(route['profile'])
+        if not profile:
+            raise ValueError(f'route {alias} references an unconnected profile')
+        endpoint = profile['endpoint']
+        url = urlparse(endpoint)
+        host = (url.hostname or '').rstrip('.')
+        if (url.scheme not in ('http', 'https') or not host or '@' in url.netloc
+                or url.query or url.fragment or host.endswith(('.invalid', '.example', '.test'))
+                or any(host == base or host.endswith('.' + base)
+                       for base in ('example.com', 'example.org', 'example.net'))
+                or any(ch.isspace() for ch in endpoint) or '\\' in endpoint
+                or PLACEHOLDER.search(endpoint)):
+            raise ValueError(f'invalid endpoint for {alias}')
+        if not allow_paid and (profile.get('paid') is True or
+                               (host not in ('localhost', '127.0.0.1', '::1') and profile.get('paid') is not False)):
+            raise ValueError(f'route {alias} requires a local endpoint or an explicitly unpaid profile')
+        model = route['model']
+        if not isinstance(model, str) or not model.strip() or PLACEHOLDER.search(model):
+            raise ValueError(f'invalid model for {alias}')
+        params = {'model': model, 'api_base': endpoint}
+        key = profile.get('api_key_env')
+        if key:
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key) or not environ.get(key, '').strip() or PLACEHOLDER.search(environ[key]):
+                raise ValueError(f'missing or placeholder credential for {alias}')
+            params['api_key'] = 'os.environ/' + key
+        elif profile.get('paid', False):
+            raise ValueError(f'paid route {alias} has no credential')
+        elif host in ('localhost', '127.0.0.1', '::1') and model.startswith('openai/'):
+            # The OpenAI adapter requires a key even on an unauthenticated local server.
+            # Supplying a non-secret value also prevents use of an ambient provider key.
+            params['api_key'] = 'local-no-auth'
+        if route.get('effort'):
+            if not isinstance(route['effort'], str) or PLACEHOLDER.search(route['effort']):
+                raise ValueError(f'invalid effort for {alias}')
+            params['reasoning_effort'] = route['effort']
+        capabilities = route.get('capabilities', {})
+        if not isinstance(capabilities, dict) or any(
+                type(capabilities.get(flag, False)) is not bool for flag in ('image', 'tools')):
+            raise ValueError(f'invalid capabilities for {alias}')
+        entry = {'model_name': alias, 'litellm_params': params, 'model_info': {'mode': 'chat', 'supports_vision': capabilities.get('image') is True}}
+        models.append(entry)
+        active[alias] = (route, entry)
+        client_models[alias] = {'name': route.get('name', alias), 'capabilities': {'tools': capabilities.get('tools') is True, 'input': ['text'] + (['image'] if capabilities.get('image') is True else []), 'output': ['text']}}
+    if not models:
+        raise ValueError('no enabled routes')
+    fallbacks = []
+    for alias, (route, _) in active.items():
+        targets = route.get('fallbacks', [])
+        if not isinstance(targets, list) or len(set(targets)) != len(targets):
+            raise ValueError(f'invalid fallbacks for {alias}')
+        for target in targets:
+            if target not in active or target == alias:
+                raise ValueError(f'unavailable fallback {target} for {alias}')
+            if route.get('capabilities', {}).get('image') and not active[target][0].get('capabilities', {}).get('image'):
+                raise ValueError(f'fallback {target} lacks image capability')
+            if route.get('capabilities', {}).get('tools') and not active[target][0].get('capabilities', {}).get('tools'):
+                raise ValueError(f'fallback {target} lacks tools capability')
+        if targets:
+            fallbacks.append({alias: targets})
+    visiting, visited = set(), set()
+    def visit(alias):
+        if alias in visiting:
+            raise ValueError(f'fallback cycle at {alias}')
+        if alias in visited:
+            return
+        visiting.add(alias)
+        for target in active[alias][0].get('fallbacks', []):
+            visit(target)
+        visiting.remove(alias)
+        visited.add(alias)
+    for alias in active:
+        visit(alias)
+    agents = {}
+    if set(helpers) - {'text', 'image'}:
+        raise ValueError('unknown helper type')
+    for kind, targets in helpers.items():
+        if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+            raise ValueError(f'{kind} helper requires distinct route aliases')
+        for target in targets:
+            if target not in active or (kind == 'image' and not active[target][0].get('capabilities', {}).get('image')):
+                raise ValueError(f'unavailable {kind} helper route: {target}')
+        primary_caps = active[targets[0]][0].get('capabilities', {})
+        if primary_caps.get('tools') and any(not active[t][0].get('capabilities', {}).get('tools') for t in targets[1:]):
+            raise ValueError(f'{kind} helper fallback lacks tools capability')
+        alias = kind + '-helper'
+        primary = active[targets[0]][1]
+        models.append({**primary, 'model_name': alias})
+        client_models[alias] = {**client_models[targets[0]], 'name': kind.title() + ' helper'}
+        agents[alias] = {'mode': 'subagent', 'model': 'local-gateway/' + alias}
+        if len(targets) > 1:
+            fallbacks.append({alias: targets[1:]})
+    # Keep the client entry point stable as operators are added or removed.
+    if 'work' not in active:
+        first = models[0]['model_name']
+        models.append({**models[0], 'model_name': 'work'})
+        client_models['work'] = {**client_models[first], 'name': 'Work'}
+        targets = active[first][0].get('fallbacks', [])
+        if targets:
+            fallbacks.append({'work': targets})
+    opencode = {
+        '$schema': 'https://opencode.ai/config.json',
+        'model': 'local-gateway/work',
+        'providers': {'local-gateway': {
+            'name': 'Local Gateway',
+            'env': ['OPENCODE_GATEWAY_KEY'],
+            'package': '@opencode/ai/providers/openai-compatible',
+            'settings': {'baseURL': 'http://127.0.0.1:4412/v1', 'apiKey': '{env:OPENCODE_GATEWAY_KEY}'},
+            'models': client_models,
+        }},
+        'policies': [
+            {'action': 'provider.use', 'resource': '*', 'effect': 'deny'},
+            {'action': 'provider.use', 'resource': 'local-gateway', 'effect': 'allow'},
+        ],
+    }
+    if agents:
+        opencode['agents'] = agents
+    return {
+        'model_list': models,
+        'router_settings': {'fallbacks': fallbacks},
+        'general_settings': {
+            'master_key': 'os.environ/LITELLM_MASTER_KEY',
+            'database_url': 'os.environ/DATABASE_URL',
+            'store_model_in_db': False,
+            'store_prompts_in_spend_logs': False,
+        },
+    }, opencode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path)
+    parser.add_argument('output_directory', type=Path)
+    parser.add_argument('--no-paid', action='store_true', help='Reject enabled paid routes')
+    args = parser.parse_args()
+    data = json.loads(args.input.read_text())
+    litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
+                                 allow_paid=not args.no_paid)
+    outputs = [('litellm.json', litellm), ('opencode.json', opencode)]
+    serialized = [(name, json.dumps(config, indent=2, allow_nan=False) + '\n')
+                  for name, config in outputs]
+    args.output_directory.mkdir(parents=True, exist_ok=True)
+    created = []
+    try:
+        for name, content in serialized:
+            path = args.output_directory / name
+            with path.open('x', encoding='utf-8') as output:
+                created.append(path)
+                output.write(content)
+    except OSError:
+        for path in created:
+            path.unlink()
+        raise
+
+
+if __name__ == '__main__':
+    main()
