@@ -23,6 +23,7 @@ case "$1" in
     litellm)
         python="$runtime/litellm-venv/bin/python"
         config="$root/litellm.json"
+        export LITELLM_LOCAL_MODEL_COST_MAP=True
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
@@ -32,9 +33,20 @@ case "$1" in
             "$python" -B "$root/provider_profiles.py" --no-paid "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
-            mv "$stage/litellm.json" "$config"
+            if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
+                : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
+                "$python" -B "$root/allowance_profile.py" "$stage/litellm.json" "$stage/allowance-litellm.json"
+                mv "$stage/allowance-litellm.json" "$config"
+                rm "$stage/litellm.json"
+            else
+                mv "$stage/litellm.json" "$config"
+            fi
             rmdir "$stage"
         else
+            if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
+                printf '%s\n' 'Allowance policy requires OPENCODE_STACK_PROFILE.' >&2
+                exit 1
+            fi
             "$python" -B "$root/policy.py" "$config"
         fi
         if [ "${OPENCODE_STACK_PROFILE+x}" != x ] && [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
