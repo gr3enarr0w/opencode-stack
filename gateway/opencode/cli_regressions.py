@@ -46,6 +46,8 @@ def run(binary, *, live=False):
         if name == "engram_form" and not live:
             args.append("--fixture-services")
         subprocess.run(args, check=True, env=env, timeout=240)
+    subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
+                   check=True, env=env, timeout=240)
 
 
 if __name__ == "__main__":
