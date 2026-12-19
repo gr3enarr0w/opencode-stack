@@ -86,3 +86,27 @@ python gateway/migrate_auto.py active.yaml policy.json opencode.json --apply
 Pass additional client files after the first. The first command validates without writing. The second creates exclusive sibling `.bak` files, rewrites YAML and JSON, and changes the selected model only for clients using `local-gateway/work`. Formatting and comments can change. Preserve older backups separately before repeating a migration.
 
 Restart the service. Confirm the scoped key lists both aliases, then check `opencode models` and any private launcher. Verify fresh sessions default to `auto`. With explicit spending approval, use `./test.sh --live-mini` with a scoped local gateway and compare the actual upstream recorded by LiteLLM with the selected tier. A successful response can come from a fallback. Review authentication failures separately. Keep `work` available for existing clients and sessions until they have migrated. To roll back, restore every sibling backup to its original path, restart LiteLLM and repeat the catalog checks.
+
+## Connect tools through LiteLLM
+
+The generated profile always configures the MCP gateway. With an empty `connectors` list OpenCode has no remote tool connection. Add a top-level list to the same private input profile to enable selected tools independently of the model roster.
+
+```json
+{
+  "connectors": [
+    {"name": "docs", "url": "http://127.0.0.1:4418/mcp", "tools": ["search", "read"]}
+  ]
+}
+```
+
+Use an approved endpoint and its exact unprefixed tool names. Configure upstream grants separately in LiteLLM. Keep tokens, authorization headers and query credentials out of the profile. The generated client connects only to the aggregate local LiteLLM endpoint. Search is allowed and tool execution asks for approval. The scoped key limits which underlying tools can run even after approval.
+
+Start LiteLLM with the generated profile and its database. From a private management shell with the local `LITELLM_MASTER_KEY` already set, run the following once. Choose a new destination outside the checkout in a private directory.
+
+```sh
+python gateway/mcp_profile.py profiles.json "$HOME/.config/rex/gateway-private/mcp-key"
+```
+
+The command contacts loopback port 4412 and creates an exclusive mode 0600 file. In the normal OpenCode launcher, load that file as `OPENCODE_MCP_KEY` alongside the separate inference key. Never give the client the management credential. Revoke the old LiteLLM key before removing a grant or changing scopes, provision a replacement if needed, and restart the client. Removing a file alone leaves a key valid.
+
+The CLI suite creates disposable PostgreSQL and LiteLLM services, a synthetic chat backend and a controlled HTTP MCP server. Install the pinned proxy dependencies with Prisma and its cached engine. Set `OPENCODE_TEST_PG_BIN` to the directory containing `initdb` and `pg_ctl` if they are outside PATH. The checks exercise empty discovery, one permitted read, native denial, gateway denial, inference isolation, expiry and revocation without external tools or real grants.
