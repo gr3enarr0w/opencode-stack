@@ -13,6 +13,7 @@ from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 from litellm import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
@@ -26,11 +27,18 @@ def _deny():
                               message='Account allowance admission denied')
 
 
+def _internal(row):
+    params = row.get('litellm_params') or {}
+    model = str(params.get('model', ''))
+    return (model == 'auto_router/complexity_router' or
+            (model.startswith('strands_decider/') and
+             urlparse(params.get('api_base', '')).hostname in {'localhost', '127.0.0.1', '::1'}))
+
+
 class AllowanceAdmission(CustomLogger):
     def __init__(self, ledger, policies, deployment_lookup):
         super().__init__()
         self.ledger, self.policies, self.lookup = ledger, dict(policies), deployment_lookup
-        self.aliases = {p['alias'] for p in self.policies.values()}
         for ident, policy in self.policies.items():
             if (not isinstance(ident, str) or policy['terms'] not in {'free', 'included', 'unlimited', 'metered'}
                     or not all(type(policy[k]) is int and policy[k] > 0 for k in ('units', 'max_bytes', 'max_tokens', 'max_age_seconds'))
@@ -46,7 +54,7 @@ class AllowanceAdmission(CustomLogger):
         ident = (kwargs.get('model_info') or {}).get('id')
         deployment = self.lookup(ident) if isinstance(ident, str) else None
         alias = deployment.get('model_name') if isinstance(deployment, Mapping) else None
-        if ident not in self.policies and alias not in self.aliases:
+        if isinstance(deployment, Mapping) and _internal(deployment):
             return None
         p = self.policies.get(ident)
         if p is None or alias != p['alias'] or getattr(call_type, 'value', None) != 'acompletion':
@@ -107,6 +115,9 @@ def load_policy(path):
 def profile_config(config, policies):
     """Fail startup if policy IDs or aliases do not describe the exact roster."""
     rows = config['model_list']
+    for row in rows:
+        # Fixed profiles produce shallow copies for work and auto.
+        row['model_info'] = dict(row.get('model_info') or {})
     for ident, policy in policies.items():
         matches = [row for row in rows if row.get('model_info', {}).get('id') == ident]
         if not matches:
@@ -121,8 +132,8 @@ def profile_config(config, policies):
             raise ValueError('allowance guard requires an explicit OpenAI-compatible endpoint')
         params['max_retries'] = 0
     for row in rows:
-        if row.get('model_name') in {p['alias'] for p in policies.values()} and row.get('model_info', {}).get('id') not in policies:
-            raise ValueError('every deployment of a guarded alias needs a policy')
+        if not _internal(row) and row['model_info'].get('id') not in policies:
+            raise ValueError('every concrete deployment needs a policy')
     settings = config.setdefault('litellm_settings', {})
     settings['num_retries'] = 0
     callbacks = settings.setdefault('callbacks', [])

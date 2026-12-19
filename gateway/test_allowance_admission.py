@@ -26,6 +26,9 @@ class AllowanceProfileTests(unittest.TestCase):
         self.assertIn('allowance_admission.admission', result['litellm_settings']['callbacks'])
         with self.assertRaises(ValueError):
             profile_config({'model_list': []}, policy)
+        rows = result['model_list']
+        with self.assertRaisesRegex(ValueError, 'every concrete'):
+            profile_config({'model_list': rows + [dict(rows[0], model_name='auto', model_info={})]}, policy)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'policy.json'
             path.write_text(json.dumps({'ledger': str(Path(directory) / 'ledger'), 'deployments': {}}))

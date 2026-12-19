@@ -6,6 +6,10 @@ The profile launcher can add the native LiteLLM deployment callback by setting
 `--no-paid` preflight remains in force, so this switch does not enable paid
 profiles. A missing, empty, or mismatched policy stops profile startup.
 
+Every concrete alias requires a separate policy ID, including fixed `auto` and
+`work` copies. Use the same account for all copies. Only the complexity router
+and local Strands classifier are exempt.
+
 Example policy shape (all values are illustrative, not verified prices):
 
 ```json
