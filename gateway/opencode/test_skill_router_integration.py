@@ -91,6 +91,11 @@ def main():
                 poll(lambda: any(r[0] == 'model' and 'abstain fixture' in r[1] for r in requests[before:]))
                 after = [r for r in requests if r[0] == 'model' and 'abstain fixture' in r[1]]
                 assert after and 'Local skill selector recommendations:' not in after[-1][2], after[-1][2][-1000:]
+                for prompt in ('database corruption Authorization: Bearer fixture-token', 'database corruption Authorization: Basic Zml4dHVyZQ==', 'database corruption @alpha'):
+                    before = len(requests)
+                    api(ref+'/prompt', {'text': prompt})
+                    poll(lambda: any(r[0] == 'model' and prompt in r[1] for r in requests[before:]))
+                    assert not any(r[0] == 'classifier' for r in requests[before:]), prompt
                 print('Native OpenCode loaded two recommended workflows, denied a third, reassessed on a new stage, and abstained.')
             except BaseException:
                 log.seek(0); print(log.read()[-6000:]); print([(x[0],x[1],str(x[2])[-300:]) for x in requests]); raise

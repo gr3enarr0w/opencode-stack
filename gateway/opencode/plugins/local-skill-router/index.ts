@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url"
 import { buildIndex, candidates, select } from "./selector.mjs"
 
 const root = fileURLToPath(new URL("../../upstream-skills/", import.meta.url))
-const credentials = /-----BEGIN [^-]+PRIVATE KEY-----|(?:bearer|api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*\S{8,}|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,}/i
+const credentials = /\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic)\s+\S+|-----BEGIN [^-]+PRIVATE KEY-----|(?:bearer|api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*\S{8,}|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,}/i
 interface MessageText { role?: string; content?: string | Array<{ type?: string; text?: string }> }
 
 export default Plugin.define({
