@@ -1,0 +1,74 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from audit_task_evidence import report
+
+
+class AuditTest(unittest.TestCase):
+    def test_cli_reconciles_ledger_and_preserves_unknowns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = [{'id': 'm'}, {'id': 'absent'}, {'id': 'x_y'}]
+            evidence = {'as_of': '2026-01-01', 'intelligence_index_version': '5',
+                        'intelligence': {'m': {'index': 25, 'variant': 'High', 'sample_count': 12},
+                                         'x-y': {'index': 20}, 'x.y': {'index': 21}}}
+            rows = [
+                {'task': 'a', 'task_hash': 'owner', 'kind': 'primary', 'status': 'attempt_failed',
+                 'prompt_tokens': 10, 'output_tokens': 2, 'cache_read_input_tokens': 3, 'recorded_cost_usd': 0.1},
+                {'task': 'a', 'task_hash': 'owner', 'kind': 'helper', 'status': 'succeeded',
+                 'prompt_tokens': 20, 'output_tokens': 4, 'cache_write_input_tokens': 5, 'recorded_cost_usd': 0.2},
+                {'task': 'a', 'task_hash': 'owner', 'kind': 'primary', 'status': 'succeeded',
+                 'outcome_signal': 'verified_success', 'prompt_tokens': 30, 'output_tokens': 6,
+                 'recorded_cost_usd': 0.3, 'backend': 'm', 'response_time_seconds': 1.5, 'at': '2026-01-01T00:00:00Z'},
+                {'task': 'b', 'task_hash': 'owner', 'kind': 'primary', 'status': 'succeeded',
+                 'prompt_tokens': 40, 'recorded_cost_usd': 0.4},
+                {'task': 'c', 'task_hash': 'owner', 'kind': 'primary', 'status': 'attempt_failed',
+                 'outcome_signal': 'repeated_tool_failure'}]
+            (root / 'roster').write_text(json.dumps(roster))
+            (root / 'evidence').write_text(json.dumps(evidence))
+            (root / 'attempts').write_text(''.join(json.dumps(x) + '\n' for x in rows))
+            command = [sys.executable, '-B', str(Path(__file__).with_name('audit_task_evidence.py')),
+                       '--roster', str(root / 'roster'), '--evidence', str(root / 'evidence'),
+                       '--attempts', str(root / 'attempts'), '--output', str(root / 'out')]
+            done = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            data = json.loads((root / 'out').read_text())
+            totals = data['overall_totals']
+            self.assertEqual(totals['prompt_tokens'], {'known_sum': 100, 'missing_count': 1})
+            self.assertEqual(totals['output_tokens']['known_sum'], 12)
+            self.assertEqual(totals['cache_read_input_tokens']['known_sum'], 3)
+            self.assertEqual(totals['cache_write_input_tokens']['known_sum'], 5)
+            self.assertEqual(totals['recorded_cost_usd']['known_sum'], 1.0)
+            self.assertEqual([t['outcome'] for t in data['tasks']], ['verified_success_signal', 'unknown', 'failure_signal'])
+            self.assertEqual(data['response_times'], [])
+            self.assertEqual(data['ungrouped_timing_count'], 1)
+            self.assertIsNone(data['recorded_usd_per_verified_task'])
+            models = {m['alias']: m for m in data['benchmark']['models']}
+            self.assertEqual(models['m']['benchmark_evidence']['index_version'], '5')
+            self.assertEqual(models['m']['benchmark_evidence']['sample_count'], 12)
+            self.assertEqual(models['x_y']['identity_match']['status'], 'ambiguous')
+            self.assertEqual(models['absent']['identity_match']['status'], 'unmatched')
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_actual_outcomes_and_variant_mismatch(self):
+        evidence = {'intelligence': {'m': {'index': 25, 'variant': 'high'}}}
+        roster = [{'id': 'm', 'variant': 'low'}]
+        rows = [dict(task=t, task_hash='owner', recorded_cost_usd=0.25, response_time_seconds=2,
+                     endpoint=t, backend='m', status='succeeded') for t in ('a', 'b')]
+        outcomes = [dict(task='a', execution='succeeded', observed_check='passed'),
+                    dict(task='b', execution='succeeded', observed_check='failed')]
+        data = report(roster, evidence, rows, outcomes=outcomes)
+        self.assertEqual(data['recorded_usd_per_verified_task'], 0.5)
+        self.assertEqual(data['verified_tasks'], 1)
+        self.assertEqual(data['benchmark']['variant_coverage'][0]['status'], 'mismatch')
+        self.assertEqual(len(data['response_times']), 2)
+        self.assertIsNone(report(roster, evidence, rows, outcomes=outcomes[:1])['recorded_usd_per_verified_task'])
+        with self.assertRaises(ValueError):
+            report(roster, evidence, rows + [dict(rows[0], task_hash='another')], outcomes=outcomes)
+
+    def test_missing_identity_rejected(self):
+        with self.assertRaises(ValueError):
+            report(['m'], {'intelligence': {}}, [{'task': 'a'}])
