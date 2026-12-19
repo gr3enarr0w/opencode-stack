@@ -23,7 +23,7 @@ print("Routing strategy:", entry["litellm_params"]["model"])
 PY_PROFILE
 ```
 
-Expect `local-gateway/work`, `work`, and `auto_router/complexity_router`. OpenCode names the local group. The gateway profile connects that group to the classifier and completion deployments.
+Expect `local-gateway/auto`, `auto`, and `auto_router/complexity_router`. OpenCode names the local group. The gateway profile connects that group to the classifier and completion deployments.
 
 ## Sketch the deployment you would verify
 

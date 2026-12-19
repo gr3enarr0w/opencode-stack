@@ -333,7 +333,7 @@ class SimpleLunaGuard(CustomLogger):
         metadata = data.get(field)
         if isinstance(metadata, dict):
             metadata.pop(_WORK_NONCE, None)
-        if data.get("model") != "work" or getattr(user_api_key_dict, "key_alias", None) != "opencode-native-auto":
+        if data.get("model") not in {"work", "auto"} or getattr(user_api_key_dict, "key_alias", None) != "opencode-native-auto":
             return None
         if not isinstance(metadata, dict):
             metadata = data[field] = {}

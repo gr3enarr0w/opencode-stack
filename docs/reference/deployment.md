@@ -17,7 +17,7 @@ The profile supplies hosts, ports, actual model and service identifiers, and a d
 
 | Component | Version or identifier | Endpoint or execution context |
 | --- | --- | --- |
-| OpenCode CLI | `@opencode/cli@latest` | Local CLI. Default model is `local-gateway/work`. |
+| OpenCode CLI | `@opencode/cli@latest` | Local CLI. Default model is `local-gateway/auto`. |
 | LiteLLM Community | `litellm[proxy]==1.113.4` | `http://127.0.0.1:4412`, with `/v1` for inference and `/mcp` for tool discovery and calls |
 | Ollama and Strands | `strands-decider:2b-nvfp4` | Ollama at `http://127.0.0.1:11434`. The System One endpoint is `/v1/systemone`. LiteLLM calls the `strands-decider-local` deployment. |
 | PostgreSQL | Homebrew PostgreSQL 18.3 baseline | `127.0.0.1:4414` with a dedicated cluster for LiteLLM |

@@ -71,6 +71,23 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.enabled.clear()
         self.assertEqual(await self.choose([GLM_MAX, NEON, OPUS]), [GLM_MAX])
 
+    async def test_auto_matches_work_configuration_and_guard_scope(self):
+        config = json.loads(Path(__file__).with_name("litellm.json").read_text())
+        rows = {row["model_name"]: row for row in config["model_list"]}
+        work, auto = rows["work"], rows["auto"]
+        self.assertEqual({k: v for k, v in work.items() if k != "model_name"},
+                         {k: v for k, v in auto.items() if k != "model_name"})
+        fallbacks = {k: v for row in config["router_settings"]["fallbacks"] for k, v in row.items()}
+        self.assertEqual(fallbacks["work"], fallbacks["auto"])
+        guard = SimpleLunaGuard()
+        for model in ("work", "auto"):
+            for key, allowed in (("opencode-native-auto", True), ("other", False)):
+                data = {"model": model, "metadata": {"rex_simple_request_nonce": "forged"}}
+                await guard.async_pre_call_hook(SimpleNamespace(key_alias=key), None, data, "completion")
+                nonce = data["metadata"].get("rex_simple_request_nonce")
+                self.assertEqual(nonce in guard.requests, allowed)
+                self.assertNotEqual(nonce, "forged")
+
     async def test_config_loader_shares_guard_and_outcome_acknowledgments(self):
         from litellm.proxy.types_utils.utils import get_instance_fn
 

@@ -13,7 +13,7 @@ The managed CLI follows the [latest stable OpenCode release](../docs/how-to/upda
 | Ollama Strands Decider | `strands-decider:2b-nvfp4` | 127.0.0.1:11434 |
 | PostgreSQL | Installed Homebrew 18.3 | 127.0.0.1:4414 |
 
-OpenCode defaults to `local-gateway/work` on port 4412. The existing production key has a $250 LiteLLM calendar-month window. The separate `opencode-model-testing` key has a $40 monthly window. Both reset at midnight UTC on the first of the month. Strands 2B runs locally through Ollama and classifies each request.
+OpenCode defaults to `local-gateway/auto` on port 4412. The existing production key has a $250 LiteLLM calendar-month window. The separate `opencode-model-testing` key has a $40 monthly window. Both reset at midnight UTC on the first of the month. Strands 2B runs locally through Ollama and classifies each request.
 
 `litellm-enmaas.json` records the earlier EnMaaS validation profile. The running gateway uses `litellm.json`, with the three approved free models and five paid presets enabled through `work`. Luna is scoped to the Simple outage path. The shared registry retains other validated model entries in a paused state. The input and output rates are the supplied EnMaaS company rates. Separately billed cache rates and invoice reconciliation remain open.
 

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -10,7 +11,48 @@ IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True):
+def configure_auto(config, tiers, classifier, default):
+    """Install equivalent dynamic auto and work routes using existing deployments."""
+    models = config['model_list']
+    names = {row['model_name'] for row in models}
+    if len(names) != len(models):
+        raise ValueError('ambiguous deployment names for dynamic routing')
+    if names & {'auto', 'work'}:
+        raise ValueError('auto or work route collision')
+    if not isinstance(tiers, dict) or set(tiers) != {'SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING'}:
+        raise ValueError('all routing tiers are required')
+    for targets in tiers.values():
+        if not isinstance(targets, list) or not targets or any(t not in names for t in targets):
+            raise ValueError('routing tier references missing routes')
+    if classifier not in names or default not in names:
+        raise ValueError('classifier and default must be existing routes')
+    classifier_entry = next(row for row in models if row['model_name'] == classifier)
+    host = urlparse(classifier_entry.get('litellm_params', {}).get('api_base', '')).hostname
+    if host not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('classifier must use a local endpoint')
+    if not classifier_entry.get('litellm_params', {}).get('model', '').startswith('strands_decider/'):
+        raise ValueError('classifier must use a Strands deployment')
+    if len({target for targets in tiers.values() for target in targets}) < 2:
+        raise ValueError('dynamic routing requires distinct tier targets')
+    if classifier == default or any(classifier in targets for targets in tiers.values()):
+        raise ValueError('classifier cannot be a chat target')
+    selected = {t for values in tiers.values() for t in values} | {default, classifier}
+    if any(row.get('model_info', {}).get('blocked') for row in models if row['model_name'] in selected):
+        raise ValueError('blocked deployment in routing policy')
+    classifier_entry['model_info'] = {'mode': 'decisions', 'input_cost_per_token': 0, 'output_cost_per_token': 0}
+    params = {'model': 'auto_router/complexity_router',
+              'complexity_router_default_model': default,
+              'complexity_router_config': {'classifier_type': 'oss_classifier',
+                  'opensource_classifier_config': {'deployment_name': classifier, 'timeout_ms': 10000},
+                  'classifier_fallback': 'default_model', 'tiers': tiers,
+                  'classification_mode': 'every_request', 'session_affinity': False,
+                  'deployment_affinity': True, 'stall_escalation_enabled': False,
+                  'max_tokens_from_tier_model': 'clamp'}}
+    for alias in ('auto', 'work'):
+        models.append({'model_name': alias, 'litellm_params': params.copy()})
+
+
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None):
     """Generate configs only after validating every enabled route and helper."""
     environ = os.environ if environ is None else environ
     helpers = helpers or {}
@@ -129,16 +171,39 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True):
         if len(targets) > 1:
             fallbacks.append({alias: targets[1:]})
     # Keep the client entry point stable as operators are added or removed.
-    if 'work' not in active:
+    if routing is None and 'work' not in active:
         first = models[0]['model_name']
         models.append({**models[0], 'model_name': 'work'})
         client_models['work'] = {**client_models[first], 'name': 'Work'}
         targets = active[first][0].get('fallbacks', [])
         if targets:
             fallbacks.append({'work': targets})
+    if routing is not None:
+        classifier = routing['classifier']
+        if any(classifier in targets for targets in helpers.values()) or any(
+                classifier == alias or classifier in route.get('fallbacks', [])
+                for alias, (route, _) in active.items() if route.get('fallbacks')):
+            raise ValueError('classifier cannot be a helper or fallback')
+        configure_auto({'model_list': models, 'router_settings': {'fallbacks': fallbacks}}, **routing)
+        client_models.pop(routing['classifier'])
+        targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
+        caps = [active[target][0].get('capabilities', {}) for target in targets]
+        client_models['work'] = {'name': 'Work', 'capabilities': {
+            'tools': all(c.get('tools', False) for c in caps),
+            'input': ['text'] + (['image'] if all(c.get('image', False) for c in caps) else []),
+            'output': ['text']}}
+    else:
+        if 'auto' in active:
+            raise ValueError('auto route collision')
+        work = next(m for m in models if m['model_name'] == 'work')
+        models.append({**work, 'model_name': 'auto'})
+        work_fallback = next((f['work'] for f in fallbacks if 'work' in f), [])
+        if work_fallback:
+            fallbacks.append({'auto': list(work_fallback)})
+    client_models['auto'] = {**client_models['work'], 'name': 'Auto'}
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
-        'model': 'local-gateway/work',
+        'model': 'local-gateway/auto',
         'providers': {'local-gateway': {
             'name': 'Local Gateway',
             'env': ['OPENCODE_GATEWAY_KEY'],
@@ -173,7 +238,9 @@ def main():
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
-                                 allow_paid=not args.no_paid)
+                                 allow_paid=not args.no_paid, routing=data.get('routing'))
+    if data.get('routing') is None:
+        print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]
     serialized = [(name, json.dumps(config, indent=2, allow_nan=False) + '\n')
                   for name, config in outputs]

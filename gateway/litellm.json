@@ -425,6 +425,53 @@
         "max_output_tokens": 8192,
         "supports_vision": true
       }
+    },
+    {
+      "model_name": "auto",
+      "litellm_params": {
+        "model": "auto_router/complexity_router",
+        "complexity_router_default_model": "enmaas-glm-5-3-max",
+        "complexity_router_config": {
+          "classifier_type": "oss_classifier",
+          "opensource_classifier_config": {
+            "deployment_name": "strands-decider-local",
+            "timeout_ms": 10000
+          },
+          "classifier_fallback": "default_model",
+          "tiers": {
+            "SIMPLE": [
+              "work-simple-muse"
+            ],
+            "MEDIUM": [
+              "rits/thinkingmachines/Inkling-2-Small",
+              "claude-haiku-5-5"
+            ],
+            "COMPLEX": [
+              "work-complex-glm-max",
+              "gpt-6.2-sol"
+            ],
+            "REASONING": [
+              "enmaas-glm-5-3-max",
+              "gemini-4-neon",
+              "claude-opus-5-5"
+            ]
+          },
+          "classification_mode": "every_request",
+          "session_affinity": false,
+          "deployment_affinity": true,
+          "stall_escalation_enabled": false,
+          "max_tokens_from_tier_model": "clamp",
+          "plugins": [
+            "routing_entrypoints.work_routing"
+          ]
+        }
+      },
+      "model_info": {
+        "mode": "chat",
+        "max_input_tokens": 57344,
+        "max_output_tokens": 8192,
+        "supports_vision": true
+      }
     }
   ],
   "litellm_settings": {
@@ -592,6 +639,13 @@
         "work-complex-glm-max": [
           "rits/thinkingmachines/Inkling-2-Small",
           "enmaas-muse-spark-open-xhigh"
+        ]
+      },
+      {
+        "auto": [
+          "enmaas-muse-spark-open-xhigh",
+          "rits/thinkingmachines/Inkling-2-Small",
+          "enmaas-glm-5-3-max"
         ]
       }
     ]

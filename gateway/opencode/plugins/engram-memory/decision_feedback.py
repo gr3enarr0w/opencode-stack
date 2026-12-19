@@ -38,7 +38,7 @@ def project_id(root):
 
 def route_observation(task, usage=USAGE):
     routes = {row["model_name"] for row in json.loads(REGISTRY.read_text())["model_list"]
-              if not row["model_info"].get("blocked")} - {"work", "strands-decider-local"}
+              if not row["model_info"].get("blocked")} - {"auto", "work", "strands-decider-local"}
     try:
         with usage.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)

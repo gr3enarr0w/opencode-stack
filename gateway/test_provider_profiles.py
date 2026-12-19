@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from provider_profiles import generate
+from provider_profiles import generate, configure_auto
 
 
 class ProviderProfilesTest(unittest.TestCase):
@@ -35,7 +35,7 @@ class ProviderProfilesTest(unittest.TestCase):
 
     def test_accounts_helpers_and_fallbacks(self):
         gateway, client = generate(self.profiles, self.routes, {'text': ['work', 'backup'], 'image': ['backup', 'work']}, self.env)
-        self.assertEqual([m['model_name'] for m in gateway['model_list']], ['work', 'backup', 'text-helper', 'image-helper'])
+        self.assertEqual([m['model_name'] for m in gateway['model_list']], ['work', 'backup', 'text-helper', 'image-helper', 'auto'])
         self.assertEqual(gateway['model_list'][0]['litellm_params']['reasoning_effort'], 'high')
         self.assertEqual(gateway['model_list'][1]['litellm_params']['api_key'], 'os.environ/BETA')
         self.assertEqual(gateway['model_list'][1]['litellm_params']['api_base'], 'https://api.beta.com/v1')
@@ -48,14 +48,14 @@ class ProviderProfilesTest(unittest.TestCase):
         routes = [dict(self.routes[0], profile='gamma', model='anthropic/primary'),
                   dict(self.routes[1], profile='delta', model='gemini/secondary')]
         alternate, alternate_client = generate(profiles, routes, environ=self.env)
-        self.assertEqual(alternate_client['model'], 'local-gateway/work')
-        self.assertEqual([row['litellm_params']['model'] for row in alternate['model_list']],
+        self.assertEqual(alternate_client['model'], 'local-gateway/auto')
+        self.assertEqual([row['litellm_params']['model'] for row in alternate['model_list'][:2]],
                          ['anthropic/primary', 'gemini/secondary'])
         profiles[1]['connected'] = False
         routes[1]['enabled'] = False
         routes[0]['fallbacks'] = []
         gateway, client = generate(profiles, routes, {'text': ['work']}, self.env)
-        self.assertEqual([x['model_name'] for x in gateway['model_list']], ['work', 'text-helper'])
+        self.assertEqual([x['model_name'] for x in gateway['model_list']], ['work', 'text-helper', 'auto'])
         self.assertNotIn('backup', client['providers']['local-gateway']['models'])
         with self.assertRaises(ValueError):
             generate(profiles, routes, {'text': ['backup']}, self.env)
@@ -63,7 +63,7 @@ class ProviderProfilesTest(unittest.TestCase):
     def test_stable_work_entry_point(self):
         for routes in (list(reversed(self.routes)), [dict(self.routes[0], alias='fast'), self.routes[1]]):
             gateway, client = generate(self.profiles, routes, environ=self.env)
-            self.assertEqual(client['model'], 'local-gateway/work')
+            self.assertEqual(client['model'], 'local-gateway/auto')
             work, = [m for m in gateway['model_list'] if m['model_name'] == 'work']
             self.assertEqual(work['litellm_params']['api_key'], 'os.environ/ALPHA')
             self.assertIn({'work': ['backup']}, gateway['router_settings']['fallbacks'])
@@ -105,6 +105,45 @@ class ProviderProfilesTest(unittest.TestCase):
             self.assertIn('FileExistsError', result.stderr)
             self.assertEqual(client.read_text(), 'existing client config')
             self.assertFalse((output_directory / 'litellm.json').exists())
+
+    def test_dynamic_auto_and_validation(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'local',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        routes = [{'alias': 'backend', 'profile': 'local', 'model': 'openai/backend'},
+                  {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+                  {'alias': 'second', 'profile': 'local', 'model': 'openai/second'}]
+        tiers = {tier: ['backend', 'second'] for tier in ('SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING')}
+        routing = {'tiers': tiers, 'classifier': 'classifier', 'default': 'backend'}
+        gateway, client = generate([local], routes, environ={}, routing=routing)
+        self.assertEqual(client['model'], 'local-gateway/auto')
+        for alias in ('auto', 'work'):
+            model = next(m for m in gateway['model_list'] if m['model_name'] == alias)
+            self.assertEqual(model['litellm_params']['model'], 'auto_router/complexity_router')
+            self.assertNotIn({alias: ['backend']}, gateway['router_settings']['fallbacks'])
+        for invalid in (dict(routing, classifier='missing'), dict(routing, default='missing'),
+                        dict(routing, tiers={'SIMPLE': ['backend']})):
+            with self.assertRaises(ValueError):
+                generate([local], routes, environ={}, routing=invalid)
+        with self.assertRaises(ValueError):
+            configure_auto({'model_list': [{'model_name': 'work'}]}, tiers, 'classifier', 'backend')
+
+    def test_cli_dynamic_routing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / 'input.json'
+            profile.write_text(json.dumps({'profiles': [{'id': 'local', 'connected': True,
+                'operator': 'local', 'account': 'local', 'endpoint': 'http://127.0.0.1:11434/v1'}],
+                'routes': [{'alias': 'backend', 'profile': 'local', 'model': 'openai/backend'},
+                           {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+                  {'alias': 'second', 'profile': 'local', 'model': 'openai/second'}],
+                'routing': {'tiers': {tier: ['backend', 'second'] for tier in ('SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING')},
+                            'classifier': 'classifier', 'default': 'backend'}}))
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name('provider_profiles.py')),
+                                     str(profile), str(root / 'out'), '--no-paid'], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads((root / 'out' / 'litellm.json').read_text())
+            self.assertTrue(any(m['model_name'] == 'auto' and m['litellm_params']['model'] ==
+                                'auto_router/complexity_router' for m in config['model_list']))
 
     def test_preflight_rejects_invalid_configuration(self):
         cases = []

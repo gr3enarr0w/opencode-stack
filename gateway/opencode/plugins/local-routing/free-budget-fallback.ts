@@ -60,7 +60,7 @@ export function keepFreeAtBudgetCap(send: typeof fetch = fetch) {
       try {
         if (!await nativeBudgetRejection(response) || original.signal.aborted) return undefined
         const payload = await original.json()
-        if (payload?.model !== "work") return undefined
+        if (!["work", "auto"].includes(payload?.model)) return undefined
         payload.model = FREE_REPO_MODEL
         const headers = new Headers(original.headers)
         headers.delete("content-length")

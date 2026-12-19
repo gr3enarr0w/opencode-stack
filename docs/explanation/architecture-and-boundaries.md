@@ -1,10 +1,10 @@
 # Architecture and trust boundaries
 
-The stack uses one OpenCode model name, `local-gateway/work`, for several execution paths. OpenCode manages the coding session. Strands gives the text request a complexity tier. LiteLLM chooses an eligible deployment, applies budget checks, and records the attempt. Engram preserves selected project knowledge and explicit feedback. This lets the deployment change without changing how you start a session.
+The stack uses one OpenCode model name, `local-gateway/auto`, for several execution paths. OpenCode manages the coding session. Strands gives the text request a complexity tier. LiteLLM chooses an eligible deployment, applies budget checks, and records the attempt. Engram preserves selected project knowledge and explicit feedback. This lets the deployment change without changing how you start a session.
 
 ```mermaid
 flowchart LR
-    OpenCode -->|work| LiteLLM
+    OpenCode -->|auto| LiteLLM
     LiteLLM -->|classification| Strands
     LiteLLM -->|eligible inference| Upstream[Configured inference provider]
     OpenCode -->|scoped tools| MCP[LiteLLM MCP]

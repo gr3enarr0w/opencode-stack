@@ -44,4 +44,4 @@ wc -l < "$lesson_dir/feedback.jsonl"
 
 Expect `0`. The exporter works on a fresh profile even before it has any reviews. The file stays in the temporary directory. The integration tests from step 2 verify the populated case in their own temporary profiles.
 
-The checkout is your source baseline. Your running gateway still lives in `~/.config/rex/gateway`, and OpenCode reads its active user configuration from `~/.config/opencode`. For regular tasks, use the existing `local-gateway/work` model. See the [how-to guide](../how-to.md) when you want to attach an image, review a decision, or apply a configuration change.
+The checkout is your source baseline. Your running gateway still lives in `~/.config/rex/gateway`, and OpenCode reads its active user configuration from `~/.config/opencode`. For regular tasks, use the existing `local-gateway/auto` model. See the [how-to guide](../how-to.md) when you want to attach an image, review a decision, or apply a configuration change.

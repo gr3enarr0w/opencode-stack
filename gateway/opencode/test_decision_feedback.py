@@ -34,6 +34,7 @@ class DecisionFeedbackTests(unittest.TestCase):
         rows = [
             {"task": self.task, "kind": "primary", "status": "succeeded", "deployment": "gemini-4-neon",
              "classified_tier": "REASONING", "reasoning_effort": "xhigh", "prompt": "not exported"},
+            {"task": self.task, "kind": "primary", "status": "succeeded", "deployment": "auto"},
             {"task": self.task, "kind": "helper", "status": "succeeded", "deployment": "enmaas-muse-spark-open-xhigh"},
             {"task": self.task, "kind": "primary", "status": "error", "deployment": "claude-haiku-5-5"},
         ]

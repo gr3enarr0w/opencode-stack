@@ -65,3 +65,17 @@ test("skips unauthenticated, remote, and concrete-model requests", async () => {
   }
   assert.equal(count, 0)
 })
+
+test("auto retries a confirmed budget denial with the same scoped key", async () => {
+  let count = 0
+  const hooks = keepFreeAtBudgetCap(async (_url, init) => {
+    count++
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-only")
+    assert.equal(JSON.parse(String(init?.body)).model, FREE_REPO_MODEL)
+    return Response.json({ done: true })
+  })
+  const original = request(endpoint, "auto")
+  hooks.remember(original)
+  assert.deepEqual(await (await hooks.retry(original, error(422)))?.json(), { done: true })
+  assert.equal(count, 1)
+})

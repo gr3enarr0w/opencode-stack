@@ -1,10 +1,10 @@
 # Run a task, attach a file, and preserve context
 
-Use the installed OpenCode client on a repository you can access. Keep `local-gateway/work` unless the workflow explicitly requires another approved route.
+Use the installed OpenCode client on a repository you can access. Keep `local-gateway/auto` unless the workflow explicitly requires another approved route.
 
 ## Run an ordinary task and examine the selected route
 
-Open OpenCode inside the target repository with `local-gateway/work`. Include the file or behavior at issue and an observable acceptance check. For example, ask it to inspect a failing test, make a scoped repair, rerun that same check, and report what passed. A repeated failed check after an observed repair or repeated tool failures can qualify for escalation. The router still enforces model availability, eligibility, and budget. Repeating a request solely to force an upgrade provides no evidence that the original task needed it.
+Open OpenCode inside the target repository with `local-gateway/auto`. Include the file or behavior at issue and an observable acceptance check. For example, ask it to inspect a failing test, make a scoped repair, rerun that same check, and report what passed. A repeated failed check after an observed repair or repeated tool failures can qualify for escalation. The router still enforces model availability, eligibility, and budget. Repeating a request solely to force an upgrade provides no evidence that the original task needed it.
 
 For an authorized task, use these installed private files when diagnosing routing:
 
@@ -28,7 +28,7 @@ When continuing work, ask the agent to read the note and verify the next action 
 Run OpenCode from your project directory and attach the image with the CLI:
 
 ```sh
-opencode run --model local-gateway/work --file screenshot.png -- "Describe the UI state shown in this screenshot."
+opencode run --model local-gateway/auto --file screenshot.png -- "Describe the UI state shown in this screenshot."
 ```
 
 The image path can be relative to the project directory. The gateway routes image requests to Muse Spark Open and permits Inkling 2 Small as the verified image fallback. The text-only routing rules still apply to regular text requests. See [OpenCode attachments](https://opencode.ai/docs/attachments/).
