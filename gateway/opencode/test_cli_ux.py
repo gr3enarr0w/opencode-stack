@@ -44,6 +44,20 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if getattr(self, "path", "") == "/v1/systemone":
+            state = json.dumps(data["state"])
+            if "probe_" in state:
+                # Require native fallback to the configured default during classifier outage.
+                (self.server.directory / "classifier-outage").touch()
+                return self.send_error(503)
+            tier = "COMPLEX" if "beta-" in state else "SIMPLE"
+            answer = {"type": "choice", "choice": tier, "confidence": 1.0,
+                      "probabilities": {t: float(t == tier) for t in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"answers": {"tier": answer}}).encode())
+            return
         users = [user_text(m["content"]) for m in data["messages"] if m["role"] == "user"]
         prompt = users[-1] if users else ""
         authorized = self.headers.get("Authorization") == "Bearer " + KEY
@@ -54,10 +68,13 @@ class Provider(BaseHTTPRequestHandler):
         if directory:
             # Only the fixture knows the upstream credential. A direct connection
             # or a wrong model must never produce a passing response.
-            if not authorized or data.get("model") != "fixture" or self.path != "/v1/chat/completions":
+            if not authorized or data.get("model") not in ("fixture-light", "fixture-deep") or self.path != "/v1/chat/completions":
                 return self.send_error(403)
             match = re.fullmatch(r"(?:alpha|beta)-[a-f0-9]{8}", prompt)
             if match:
+                expected = "fixture-light" if prompt.startswith("alpha-") else "fixture-deep"
+                if data["model"] != expected:
+                    return self.send_error(400, "Unexpected complexity tier")
                 descriptor = directory / prompt
                 if not descriptor.is_file():
                     return self.send_error(400)
@@ -82,6 +99,8 @@ class Provider(BaseHTTPRequestHandler):
             self.server.posts.append(self.path)
         match = re.search(r"probe_[a-f0-9]{12}", prompt)
         if match:
+            if directory and data["model"] != "fixture-light":
+                return self.send_error(400, "Expected classifier fallback")
             self.server.calls.append((self.path, data["model"], authorized))
             answer = match.group()
         self.send_response(200)
@@ -256,7 +275,9 @@ def run_client(binary, mode, generated, gateway):
                        check=True, timeout=60)
         if len(requests.read_text().splitlines()) != before + 1:
             raise AssertionError("Expected one upstream request through LiteLLM")
-        print("Probe transport verified with one LiteLLM request")
+        if not (directory / "classifier-outage").exists():
+            raise AssertionError("Probe did not exercise a classifier outage")
+        print("Verified one LiteLLM request and recovery from classifier outage")
         return
     with tempfile.TemporaryDirectory(prefix="opencode-ux-") as tmp:
         root = Path(tmp)
@@ -271,8 +292,12 @@ def run_client(binary, mode, generated, gateway):
         else:
             config = json.loads((HERE / "opencode.json").read_text())
         provider = config["providers"]["local-gateway"]
-        if config["model"] != "local-gateway/work" or "work" not in provider["models"]:
-            raise AssertionError("Expected the work alias")
+        alias = config["model"].removeprefix("local-gateway/")
+        if config["model"] != "local-gateway/auto" or not {"auto", "work"} <= provider["models"].keys():
+            raise AssertionError("Expected auto default with legacy work support")
+        if generated and mode == "tui":
+            alias = "work"
+            config["model"] = "local-gateway/work"
         # Isolate the adapter from real connectors, instructions, plugins and credentials.
         provider["settings"] = {"baseURL": endpoint,
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}"}
@@ -307,11 +332,11 @@ def run_client(binary, mode, generated, gateway):
                 flags.insert(0, "mini")
             if mode != "interactive":
                 flags.extend(["--prompt", ALPHA])
-            terminal(cmd + flags, root, env, requests, display_model=provider["models"]["work"]["name"])
+            terminal(cmd + flags, root, env, requests, display_model=provider["models"][alias]["name"])
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
         if observed != [ALPHA, BETA]:
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
-        print("PASS: LiteLLM work alias, upstream credential, two visible replies and retained context")
+        print("PASS: LiteLLM light and deep tiers, upstream credential, two visible replies and retained context")
 
 
 if __name__ == "__main__":

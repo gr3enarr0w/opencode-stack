@@ -7,7 +7,7 @@ class ToolingChangeTests(unittest.TestCase):
         for path in ["test.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
-                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py"]:
+                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/migrate_auto.py"]:
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 

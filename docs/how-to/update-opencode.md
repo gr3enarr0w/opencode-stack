@@ -35,7 +35,7 @@ for mode in run mini mini-stream tui; do
 done
 ```
 
-The test uses a disposable home and project, a real temporary LiteLLM proxy and a simulated streaming provider. It checks the work alias, synthetic credential, response text and retained prompt and assistant reply across turns. The run mode uses `--continue`. The two interactive modes type a follow-up in a pseudo-terminal. Add `--generated` to exercise the generated client instead of the template.
+The test uses a disposable home and project, a real temporary LiteLLM proxy and a simulated streaming provider. It checks the auto alias and legacy work route in the generated TUI scenario, synthetic credential, response text and retained prompt and assistant reply across turns. The run mode uses `--continue`. The two interactive modes type a follow-up in a pseudo-terminal. Add `--generated` to exercise the generated client instead of the template.
 
 These checks exercise terminal output. They do not inspect visual layout or run the user's plugins, hosted models, MCP connections or Engram approval forms.
 

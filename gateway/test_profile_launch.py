@@ -35,6 +35,7 @@ class ProfileLaunchTests(unittest.TestCase):
 
             result = launch()
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Fixed profile", result.stderr)
             gateway = json.loads(result.stdout)
             self.assertEqual(gateway["model_list"][0]["litellm_params"]["model"], "openai/deepseek-test")
             client = json.loads((root / "runtime/profile-opencode.json").read_text())

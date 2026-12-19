@@ -35,15 +35,15 @@ class Model(BaseHTTPRequestHandler):
         cap_test = any(m.get("role") == "user" and cap_prompt in json.dumps(m.get("content")) for m in data.get("messages", []))
         row = {"cap_test": cap_test, "fallback": self.headers.get("x-local-fallback"), "model":model, "kind":kind, "task":self.headers.get("x-local-task"),"outcome":self.headers.get("x-local-outcome"),"outcome_id":self.headers.get("x-local-outcome-id"),"tools":sorted(k for k in tool_names if k)}
         requests.append(row)
-        if cap_test and model == "work":
+        if cap_test and model == "auto":
             self.send_response(422)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"error": {"type": "budget_exceeded", "code": "422", "param": None,
                 "message": "Budget has been exceeded! Current cost: 250.0, Max budget: 250.0"}}).encode())
             return
-        i = sum(r["model"] == "work" and r["kind"] == "primary" for r in requests)-1
-        if model == "work" and kind == "primary" and i < len(steps) and steps[i][0] in tool_names:
+        i = sum(r["model"] == "auto" and r["kind"] == "primary" for r in requests)-1
+        if model == "auto" and kind == "primary" and i < len(steps) and steps[i][0] in tool_names:
             name, args = steps[i]
             delta,finish = {"role":"assistant","tool_calls":[tool_call(name,args,i)]},"tool_calls"
         else:
@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix="opencode-routing-fixture-") as tmp, Thr
             api(cap_ref + "/prompt", {"text": cap_prompt})
             assert poll(lambda: "Fixture complete." in json.dumps(api(cap_ref+"/message")), 15), requests
             cap_calls = [r for r in requests if r["cap_test"]]
-            assert [(r["model"], r["fallback"]) for r in cap_calls] == [("work", None), (helper_alias, "budget")], cap_calls
+            assert [(r["model"], r["fallback"]) for r in cap_calls] == [("auto", None), (helper_alias, "budget")], cap_calls
             assert len({r["task"] for r in cap_calls}) == 1, cap_calls
             print("The same scoped credential completed streaming on the pinned free route after one native budget denial.")
             print("OpenCode V2 sent live-origin typed metadata for a failing check after repair, called the pinned read-only helper, bounded shell output, and saved metadata-only task outcomes.")

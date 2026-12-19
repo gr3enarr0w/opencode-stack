@@ -25,15 +25,27 @@ def proxy(root: Path, upstream_url: str, upstream_key: str):
         raise ValueError("Expected only the isolated loopback fixture upstream")
     root.mkdir(parents=True, exist_ok=True)
     (root / "home").mkdir(exist_ok=True)
+    classifier_url = upstream_url.removesuffix("/v1")
     config, client_config = generate(
         [{"id": "fixture", "operator": "fixture", "account": "fixture", "connected": True,
-          "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"}],
-        [{"profile": "fixture", "alias": "work", "model": "openai/fixture"}],
+          "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"},
+         {"id": "local", "operator": "local", "account": "local", "connected": True,
+          "endpoint": classifier_url}],
+        [{"profile": "fixture", "alias": "light", "model": "openai/fixture-light"},
+         {"profile": "fixture", "alias": "deep", "model": "openai/fixture-deep"},
+         {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"}],
         environ={"FIXTURE_UPSTREAM_KEY": upstream_key}, allow_paid=False,
+        routing={"classifier": "decider", "default": "light",
+                 "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]}},
     )
     config["general_settings"].pop("database_url", None)
-    if any(route["litellm_params"]["api_base"] != upstream_url for route in config["model_list"]):
-        raise ValueError("Generated profile contains a non-fixture upstream")
+    for route in config["model_list"]:
+        params = route["litellm_params"]
+        if route["model_name"] in ("auto", "work"):
+            if params["model"] != "auto_router/complexity_router":
+                raise ValueError("Static alias cannot verify complexity routing")
+        elif params["api_base"] not in (classifier_url, upstream_url):
+            raise ValueError("Generated profile contains a non-fixture upstream")
     (root / "opencode.json").write_text(json.dumps(client_config))
     path = root / "proxy.json"
     path.write_text(json.dumps(config))
@@ -58,7 +70,7 @@ def proxy(root: Path, upstream_url: str, upstream_key: str):
                 try:
                     with client.open(Request(endpoint + "/models", headers={"Authorization": "Bearer " + token}),
                                      timeout=2) as response:
-                        if "work" in {row["id"] for row in json.load(response)["data"]}:
+                        if {"auto", "work"} <= {row["id"] for row in json.load(response)["data"]}:
                             break
                 except (URLError, TimeoutError):
                     pass
@@ -72,7 +84,7 @@ def proxy(root: Path, upstream_url: str, upstream_key: str):
                     raise
             else:
                 raise AssertionError("LiteLLM accepted an invalid fixture key")
-            print("LiteLLM proxy ready: generated work alias, invalid key rejected", flush=True)
+            print("LiteLLM proxy ready: native auto and work routes, invalid key rejected", flush=True)
             yield endpoint, token
         finally:
             if process.poll() is None:

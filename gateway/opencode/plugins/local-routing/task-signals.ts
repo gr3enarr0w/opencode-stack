@@ -136,7 +136,7 @@ export function createTaskSignals() {
       if (url.origin !== LOCAL_LITELLM_ORIGIN || !url.pathname.startsWith("/v1/") || !sessionID.test(input.sessionID)) return
       const helper = input.model === FREE_REPO_MODEL
       const task = helper ? parents.get(input.sessionID) ?? tasks.get(input.sessionID) : tasks.get(input.sessionID)
-      if (!task || (!helper && input.model !== "work")) return
+      if (!task || (!helper && !["work", "auto"].includes(input.model))) return
       const result: RequestMetadata = {
         session: input.sessionID,
         task: task.id,

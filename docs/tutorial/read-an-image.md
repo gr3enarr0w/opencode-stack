@@ -1,4 +1,4 @@
-# Use an image with the work alias
+# Use an image with the auto alias
 
 Use a small synthetic PNG to learn how an OpenCode image attachment travels through the existing `work` alias. This lesson makes a real request to your configured upstream. On this Mac, that upstream is EnMaaS. On another profile, enable image input for `work` after verifying an image-capable deployment, any fallback, and their prices. Use only the synthetic image for the lesson.
 
@@ -28,7 +28,7 @@ PY_IMAGE
 ## Ask OpenCode about it
 
 ```sh
-opencode run --model local-gateway/work --file blue.png -- "Name the solid color in the attachment. Use one word."
+opencode run --model local-gateway/auto --file blue.png -- "Name the solid color in the attachment. Use one word."
 ```
 
 Expect **blue**. You selected the same `work` alias used for text tasks. LiteLLM detects the image in the conversation and selects the profile’s image-capable route. The EnMaaS example on this Mac uses Muse Spark Open and can fall back to Inkling 2 Small. A regular text-only request continues through Strands complexity routing.

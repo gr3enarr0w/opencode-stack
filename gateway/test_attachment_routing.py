@@ -30,7 +30,7 @@ class AttachmentRoutingTests(unittest.IsolatedAsyncioTestCase):
         }))
 
     async def test_work_and_free_replay_use_only_verified_vision_routes(self):
-        for alias in ("work", MUSE):
+        for alias in ("work", "auto", MUSE):
             request = self.image_request(alias)
             routed = await self.route(["work", MUSE, INKLING], request)
             self.assertEqual(routed["model"], MUSE)
@@ -40,8 +40,9 @@ class AttachmentRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(routed["messages"], request["messages"])
 
     async def test_gateway_does_not_grant_unscoped_image_deployments(self):
-        with self.assertRaises(HTTPException) as error:
-            await self.route(["work"], self.image_request("work"))
-        self.assertEqual(error.exception.status_code, 403)
+        for alias in ("work", "auto"):
+            with self.assertRaises(HTTPException) as error:
+                await self.route([alias], self.image_request(alias))
+            self.assertEqual(error.exception.status_code, 403)
         routed = await self.route(["work", MUSE], self.image_request("work"))
         self.assertEqual(routed["fallbacks"], [])

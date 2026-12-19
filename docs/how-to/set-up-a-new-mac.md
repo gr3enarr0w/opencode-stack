@@ -149,7 +149,7 @@ Set up the device-local secret references before enabling LiteLLM. The launcher 
 | Database credentials | Supply `DATABASE_URL` for the dedicated local PostgreSQL database through approved device-local secret injection. |
 | Gateway administration and encryption | Supply `LITELLM_MASTER_KEY`. Preserve the existing `LITELLM_SALT_KEY` when importing an encrypted database or OAuth state. The launcher uses the master key as a fallback salt on a clean setup. |
 | Upstream inference credential | Create a scoped token for your authorized upstream and reference it from the corresponding LiteLLM adapter. The existing EnMaaS example reads `ENMAAS_KEY` directly or through `ENMAAS_KEYCHAIN_SERVICE`, `ENMAAS_KEYCHAIN_ACCOUNT`, and `ENMAAS_KEYCHAIN_PATH`. An alternative deployment should use its own protected variable and secret injection. |
-| OpenCode model key | Create a scoped LiteLLM virtual key for `work` and any required recovery routes. Supply it to the OpenCode process as `OPENCODE_GATEWAY_KEY`. Use a separate scoped key for testing. |
+| OpenCode model key | Create a scoped LiteLLM virtual key for `auto`, the compatibility alias `work` and any required recovery routes. Supply it to the OpenCode process as `OPENCODE_GATEWAY_KEY`. Use a separate scoped key for testing. |
 | Optional catalog or MCP keys | Choose approved grants after the gateway is running. Keep the aggregate MCP key independent from inference keys. |
 
 ### Supply credentials to launchd
@@ -203,7 +203,7 @@ For this Mac's EnMaaS integration, use the approved EnMaaS base URL, company rat
 
 ## Connect OpenCode and optional tools
 
-Merge the [tracked OpenCode template](../../gateway/opencode/opencode.json) into the new device's user config under `~/.config/opencode`. Back up existing settings first. Repoint local plugin packages and instruction files to the installed files if the relative paths no longer resolve from the active config. Merge provider and tool policies with the host configuration and verify the resulting permission rules. Load the pinned DCP plugin and select `local-gateway/work` from a fresh OpenCode process.
+Merge the [tracked OpenCode template](../../gateway/opencode/opencode.json) into the new device's user config under `~/.config/opencode`. Back up existing settings first. Repoint local plugin packages and instruction files to the installed files if the relative paths no longer resolve from the active config. Merge provider and tool policies with the host configuration and verify the resulting permission rules. Load the pinned DCP plugin and select `local-gateway/auto` from a fresh OpenCode process.
 
 The checked-in OpenCode template covers the gateway and local plugins. Wire optional connector and skill integrations separately if you need to match this Mac:
 
@@ -216,7 +216,7 @@ The checked-in OpenCode template covers the gateway and local plugins. Wire opti
 
 1. From the checkout run `./test.sh`. Confirm the Python and plugin unit tests pass without a hosted request.
 2. With the managed OpenCode binary, Engram, and local Strands listener available, run `./test.sh --integration`. Confirm the isolated task signals and Engram forms work. The gateway's installation path may require `OPENCODE_STACK_TEST_PYTHON` to point to the installed LiteLLM virtual environment.
-3. Check that LiteLLM binds to loopback, the scoped key discovers `work`, and the current OpenCode session resolves that alias. Validate enabled connector access with an [authorized MCP read](verify-mcp.md).
+3. Check that LiteLLM binds to loopback, the scoped key discovers `auto` and `work`, and the current OpenCode session resolves that alias. Validate enabled connector access with an [authorized MCP read](verify-mcp.md).
 4. After authorization, run a small provider smoke request on each newly approved real route. Record the effective deployment, response, and accrued charge when available. Use the local fixtures for budget exhaustion and outage scenarios.
 5. After restarting the user services, verify they still start from the new paths and reload the expected model configuration. Keep the new device's secrets, database, logs, and feedback exports outside Git.
 

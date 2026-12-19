@@ -18,7 +18,7 @@ Technical facts for the OpenCode, LiteLLM, Strands, and Engram stack. The interf
 | --- | --- |
 | Tracked source | `~/Development/opencode-stack` |
 | Live gateway | `~/.config/rex/gateway` |
-| OpenCode default | `local-gateway/work` |
+| OpenCode default | `local-gateway/auto` |
 | Local endpoints | LiteLLM `127.0.0.1:4412`, PostgreSQL `127.0.0.1:4414`, Grounded Docs `127.0.0.1:4418`, Ollama `127.0.0.1:11434` |
 | Budget reset | Midnight UTC on the first of the month |
 | Scheduled catalog jobs | Discovery at 10:00 and scoring at 10:15 local time |

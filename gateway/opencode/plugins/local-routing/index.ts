@@ -153,7 +153,7 @@ export default Plugin.define({
     }, { providerID: "local-gateway" })
     if (routingSignals) {
       await ctx.session.hook("http.request", (event) => {
-        if (!event.response && event.model.id === "work") budgetFallback.remember(event.request)
+        if (!event.response && ["work", "auto"].includes(event.model.id)) budgetFallback.remember(event.request)
       }, { providerID: "local-gateway" })
       await ctx.session.hook("http.response", async (event) => {
         signals.acknowledge(event.request, event.response)

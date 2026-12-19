@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "local-gateway/work",
+  "model": "local-gateway/auto",
   "providers": {
     "local-gateway": {
       "name": "Local Gateway",
@@ -42,6 +42,24 @@
             "tools": true,
             "input": [
               "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "auto": {
+          "name": "Auto",
+          "limit": {
+            "context": 65536,
+            "input": 57344,
+            "output": 8192
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
             ],
             "output": [
               "text"

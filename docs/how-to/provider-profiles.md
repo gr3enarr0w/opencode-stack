@@ -18,7 +18,7 @@ For example:
 }
 ```
 
-Each connected profile explicitly identifies its operator, account and endpoint. Routes independently specify the LiteLLM model identifier, stable client alias, effort and capabilities, so two accounts can expose the same upstream model with different settings. OpenCode always uses `local-gateway/work`. Define a `work` route explicitly or the generator copies the first enabled route and its fallbacks to that alias. Set `enabled` to false to remove a route; disconnected profiles cannot be used by enabled routes. Paid profiles require a populated credential environment variable.
+Each connected profile explicitly identifies its operator, account and endpoint. Routes independently specify the LiteLLM model identifier, stable client alias, effort and capabilities, so two accounts can expose the same upstream model with different settings. OpenCode defaults to `local-gateway/auto`. Without a routing policy the generator creates a fixed profile. Both names point to the explicit `work` backend or the first enabled deployment and inherit its fallbacks. Set `enabled` to false to remove a route; disconnected profiles cannot be used by enabled routes. Paid profiles require a populated credential environment variable.
 
 Optional `helpers.text` and `helpers.image` arrays list enabled route aliases in preference order. The generator creates corresponding OpenCode subagents and stable LiteLLM aliases, with the remaining entries as fallbacks. Image helpers require image-capable routes. Routes can also specify `fallbacks` as an ordered list of enabled aliases; image-capable routes require image-capable fallbacks, and tool-capable routes require tool-capable fallbacks. Cycles are rejected. Remove references when disabling routes. No fallback to an unlisted paid route is added.
 
@@ -28,6 +28,61 @@ Generation validates all enabled routes and references before writing either out
 
 Set `OPENCODE_STACK_PROFILE` in the gateway service environment to the absolute path of the private input JSON. The LiteLLM launcher regenerates both configurations on startup, using the gateway virtual environment and `--no-paid`. Use only verified included or local routes here. The example above deliberately includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
 
-The service reads `runtime/profile-litellm.json`. Merge the generated `runtime/profile-opencode.json` into the active client after backing it up. Preserve the installed plugins and instructions. The profile uses explicit routes and helpers. The legacy complexity, billing and attachment callbacks are specific to the earlier deployment and do not run on this path. [Automatic tier selection](https://github.com/gr3enarr0w/opencode-stack/issues/7) is separate work.
+The service reads `runtime/profile-litellm.json`. Merge the generated `runtime/profile-opencode.json` into the active client after backing it up. Preserve the installed plugins and instructions. A dynamic profile uses the native LiteLLM complexity router. The employer-specific plugins for escalation, accounting and attachments remain confined to the tracked example.
 
 To roll back, unset the variable, restore the previous client configuration and restart the service. A failed profile preflight stops startup.
+
+## Route through existing tiers
+
+Use a top-level `routing` object when generating a new profile. Define concrete chat routes for each target and a separate classifier route using a loopback profile with endpoint `http://127.0.0.1:11434` and model `strands_decider/strands-decider:2b-nvfp4`. Use the alias of that route in `classifier`. Reserve `auto` and `work` for the generator.
+
+```json
+{
+  "routing": {
+    "classifier": "local-decider",
+    "default": "simple",
+    "tiers": {
+      "SIMPLE": ["simple"],
+      "MEDIUM": ["medium"],
+      "COMPLEX": ["complex"],
+      "REASONING": ["reasoning"]
+    }
+  }
+}
+```
+
+Use your actual deployment names. Each request gets a new classification. The default handles classifier outages. Put provider recovery routes in the existing deployment fallback lists. Check each provider's authorization, cost, tool support and API compatibility independently.
+
+## Migrate an installed profile
+
+Inspect the actual service launch arguments to find the active YAML and the JSON files read by each client. On macOS, check the LaunchAgent and its startup script. A checkout can differ from the active profile. Use the gateway Python environment with PyYAML installed.
+
+Prepare a private JSON file using the existing deployment names. Include every reachable fallback in `allowed`. This list expresses the operator's approved routing policy and does not grant access on a LiteLLM key. Specify `replace_static` only if existing static aliases exactly match the named deployment.
+
+```json
+{
+  "allowed": ["simple", "medium", "complex", "reasoning", "backup"],
+  "tiers": {
+    "SIMPLE": ["simple"], "MEDIUM": ["medium"],
+    "COMPLEX": ["complex"], "REASONING": ["reasoning"]
+  },
+  "classifier_row": {
+    "model_name": "local-decider",
+    "litellm_params": {
+      "model": "strands_decider/strands-decider:2b-nvfp4",
+      "api_base": "http://127.0.0.1:11434"
+    }
+  },
+  "default": "simple",
+  "replace_static": "backup"
+}
+```
+
+```sh
+python gateway/migrate_auto.py active.yaml policy.json opencode.json
+python gateway/migrate_auto.py active.yaml policy.json opencode.json --apply
+```
+
+Pass additional client files after the first. The first command validates without writing. The second creates exclusive sibling `.bak` files, rewrites YAML and JSON, and changes the selected model only for clients using `local-gateway/work`. Formatting and comments can change. Preserve older backups separately before repeating a migration.
+
+Restart the service. Confirm the scoped key lists both aliases, then check `opencode models` and any private launcher. Verify fresh sessions default to `auto`. With explicit spending approval, use `./test.sh --live-mini` with a scoped local gateway and compare the actual upstream recorded by LiteLLM with the selected tier. A successful response can come from a fallback. Review authentication failures separately. Keep `work` available for existing clients and sessions until they have migrated. To roll back, restore every sibling backup to its original path, restart LiteLLM and repeat the catalog checks.

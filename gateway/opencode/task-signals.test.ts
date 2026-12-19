@@ -113,3 +113,11 @@ test("task IDs follow the active prompt and only bounded metadata is retained", 
   assert.deepEqual(Object.keys(item ?? {}).sort(), ["elapsed_ms", "execution", "observed_check", "task"])
   assert.equal(item?.observed_check, "not_observed")
 })
+
+test("auto receives the same primary task signal as work", () => {
+  const signals = createTaskSignals()
+  signals.activate(session, prompt())
+  readFailure(signals, "auto-1")
+  readFailure(signals, "auto-2")
+  assert.equal(signals.request({ ...turn, model: "auto" })?.outcome, "repeated_tool_failure")
+})
