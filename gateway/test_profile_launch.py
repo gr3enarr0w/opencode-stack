@@ -13,7 +13,7 @@ class ProfileLaunchTests(unittest.TestCase):
     def test_opt_in_profile_skips_legacy_config_and_never_reuses_stale_routes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("provider_profiles.py", "run-service.sh"):
+            for name in ("provider_profiles.py", "mcp_profile.py", "run-service.sh"):
                 shutil.copy(Path(__file__).with_name(name), root)
             binary = root / "runtime/litellm-venv/bin"
             binary.mkdir(parents=True)

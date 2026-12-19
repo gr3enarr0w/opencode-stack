@@ -5,8 +5,9 @@ import sys
 
 GATEWAY_FILES = {
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
-    "attachment_routing.py", "work_routing.py", "paid_admission.py", "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "policy.py",
-    "provider_profiles.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
+    "account_allowance.py", "allowance_admission.py", "allowance_profile.py",
+    "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
+    "provider_profiles.py", "mcp_profile.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
     "run-service.sh", "prepare-local.sh", "skill-router-local.py", "codex-mcp.toml",
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
