@@ -36,7 +36,9 @@ def run(binary, *, live=False):
         for mode in ("run", "mini", "mini-stream", "tui", "probe"):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env=cli_env, timeout=120)
-        print("Checking the generated work alias", flush=True)
+        print("Checking fresh and migrated OpenCode profiles", flush=True)
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", "run", "--generated"], check=True, env=cli_env, timeout=120)
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                         "--mode", "tui", "--generated"], check=True, env=cli_env, timeout=120)
         parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]

@@ -288,7 +288,20 @@ def run_client(binary, mode, generated, gateway):
         for name in ("home", "config/opencode", "project", "data", "cache", "state"):
             (root / name).mkdir(parents=True)
         if generated:
-            config = json.loads((directory / "opencode.json").read_text())
+            home = root / "home"
+            target = home / ".config/opencode/opencode.json"
+            original = b'{"enabled_providers":["local-gateway"]}\n' if mode == "tui" else None
+            if original:
+                target.parent.mkdir(parents=True)
+                target.write_bytes(original)
+            def migrate(action):
+                subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py", action,
+                                "--home", home, "--profile", directory / "opencode.json"], check=True)
+            migrate("apply")
+            migrate("apply")
+            config = json.loads(target.read_text())
+            if original:
+                assert config["enabled_providers"] == ["local-gateway"]
         else:
             config = json.loads((HERE / "opencode.json").read_text())
         provider = config["providers"]["local-gateway"]
@@ -304,6 +317,9 @@ def run_client(binary, mode, generated, gateway):
         config = {"model": config["model"], "enabled_providers": ["local-gateway"],
                   "providers": {"local-gateway": provider},
                   "policies": config.get("policies", [])}
+        if generated:
+            # Keep the migrated settings, overriding only the disposable endpoint and test alias.
+            config = {**json.loads(target.read_text()), **config}
         (root / "config/opencode/opencode.json").write_text(json.dumps(config))
         # Keep built-in free models and external catalog refreshes out of the
         # synthetic provider roster, including during concurrent cold starts.
@@ -336,6 +352,9 @@ def run_client(binary, mode, generated, gateway):
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
         if observed != [ALPHA, BETA]:
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
+        if generated:
+            migrate("rollback")
+            assert (target.read_bytes() if target.exists() else None) == original
         print("PASS: LiteLLM light and deep tiers, upstream credential, two visible replies and retained context")
 
 
