@@ -19,3 +19,5 @@ Choose the procedure that matches the task on the installed Mac. Make source cha
 - [Evaluate model candidates and check paid admission](how-to/evaluate-models-and-budgets.md) for discovery, catalog refresh, pricing, testing, and promotion.
 
 [Documentation index](../README.md)
+
+[Inspect an existing installation](how-to/installation-lifecycle.md) before planning cleanup or recovery.
