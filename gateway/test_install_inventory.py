@@ -10,6 +10,19 @@ MIGRATE = SCRIPT.with_name("migrate_profile.py")
 
 
 class InventoryTest(unittest.TestCase):
+    def test_rejects_linked_home_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "real/home").mkdir(parents=True)
+            (root / "linked").symlink_to(root / "real", target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--home", root / "linked/home"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+
     def test_real_migration_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -60,6 +73,9 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory()["profile_status"], "interrupted")
             target.write_text('{"changed":true}')
             self.assertEqual(inventory()["profile_status"], "drift")
+            with target.open("wb") as larger:
+                larger.truncate(10_000_001)
+            self.assertEqual(inventory()["profile_status"], "unverified")
             target.write_bytes(after)
             migrate("rollback")
             self.assertEqual(inventory()["profile_status"], "untracked")

@@ -34,9 +34,29 @@ PATHS = (
 )
 
 
+def open_home(home):
+    if not home.is_absolute() or ".." in home.parts:
+        raise ValueError("expected an absolute home without parent traversal")
+    # macOS supplies temporary homes beneath the system aliases /var and /tmp.
+    parts = home.parts[1:]
+    if len(parts) > 1 and parts[0] in ("var", "tmp") and Path("/" + parts[0]).is_symlink():
+        parts = ("private", *parts)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def inspect(home, rel, read=False):
     """Walk using directory descriptors and refuse symlinks at every component."""
-    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = open_home(home)
     try:
         parts = rel.split("/")
         for index, part in enumerate(parts):
@@ -101,7 +121,12 @@ def inventory(home):
                 raise ValueError()
             before = base64.b64decode(record["before"], validate=True) if record["existed"] else None
             after = base64.b64decode(record["after"], validate=True)
-            status = "managed" if current == after else "interrupted" if current == before else "drift"
+            if current is not None and len(current) > 10_000_000:
+                status = "unverified"
+            else:
+                status = (
+                    "managed" if current == after else "interrupted" if current == before else "drift"
+                )
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             status = "invalid_backup"
     elif kinds[backup] != "absent":
@@ -113,7 +138,7 @@ def inventory(home):
         "interrupted": "Review the retained backup and migration state before recovery.",
         "drift": "Review local changes and backup; do not automatically roll back.",
         "invalid_backup": "Inspect the backup manually; ownership cannot be verified.",
-        "unverified": "Inspect inaccessible or linked paths manually; ownership cannot be verified.",
+        "unverified": "Inspect oversized, inaccessible or linked paths manually; ownership cannot be verified.",
     }
     binaries = [p for p in BINARIES if kinds[p] in ("file", "symlink")]
     duplicates = []
@@ -145,9 +170,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path.home())
     args = parser.parse_args()
-    if not args.home.is_absolute() or args.home.is_symlink() or not args.home.is_dir():
-        parser.error("--home must be an absolute, non-symlink directory")
-    print(json.dumps(inventory(args.home), indent=2, sort_keys=True))
+    try:
+        report = inventory(args.home)
+    except (OSError, ValueError):
+        parser.error("--home must be an absolute, accessible directory without symlink traversal")
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
