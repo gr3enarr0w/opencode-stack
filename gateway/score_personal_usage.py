@@ -102,7 +102,8 @@ def compare(roster, evidence, token_mix=None):
     for alias in ids:
         go = alias.startswith("opencode-go-")
         match = resolve(alias, intelligence, evidence.get("intelligence_aliases"),
-                        observed_model=observations.get(alias))
+                        observed_model=observations.get(alias),
+                        operator_prefixes=evidence.get("operator_prefixes"))
         models.append({"alias": alias, "identity_match": match,
                        "quality": quality(match['target'], evidence) if match['target'] else None,
                        "economics": usage_for(alias, evidence) if go else cost_for(alias, evidence, token_mix)})
