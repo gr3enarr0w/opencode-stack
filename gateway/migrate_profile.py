@@ -34,6 +34,18 @@ def validate_access(config):
     for alias in ("auto", "work"):
         if not isinstance(models, dict) or not isinstance(models.get(alias), dict):
             raise ValueError(f"Resolve missing or invalid local-gateway/{alias} model before migration")
+        model = models[alias]
+        name = model.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid local-gateway/{alias} model name")
+        capabilities = model.get("capabilities", {})
+        if not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools", False), bool):
+            raise ValueError(f"Invalid local-gateway/{alias} capabilities")
+        for direction in ("input", "output"):
+            if direction in capabilities:
+                modes = capabilities[direction]
+                if not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes):
+                    raise ValueError(f"Invalid local-gateway/{alias} {direction} capabilities")
 
 
 def atomic(path, data):

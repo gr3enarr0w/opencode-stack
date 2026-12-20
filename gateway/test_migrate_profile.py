@@ -60,6 +60,11 @@ class ProfileMigrationTest(unittest.TestCase):
             {"disabled_providers": None},
             {"providers": {"local-gateway": {"models": {"auto": None}}}},
             {"providers": {"local-gateway": {"models": {"work": False}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"name": None}}}}},
+            {"providers": {"local-gateway": {"models": {"work": {"name": False}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"capabilities": None}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"capabilities": {"tools": "no"}}}}}},
+            {"providers": {"local-gateway": {"models": {"work": {"capabilities": {"input": [None]}}}}}},
         ):
             original = json.dumps(existing)
             self.target.write_text(original)
