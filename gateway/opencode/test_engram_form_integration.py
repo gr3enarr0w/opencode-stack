@@ -14,6 +14,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import importlib.util
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -32,6 +33,53 @@ CANDIDATE = {
 
 
 SYSTEM_ONE = "http://127.0.0.1:11434/v1/systemone"
+
+
+def observation_regressions():
+    spec = importlib.util.spec_from_file_location("memory_fixture", SOURCE / "plugins/engram-memory/memory.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    def classify_observation(state, questions):
+        assert state == "Proposed rule: " + CANDIDATE["text"]
+        assert set(questions["memory"]["criteria"]) == {"skip", "preference"}
+        return {"memory": "preference"}
+    module.strands = classify_observation
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "project").mkdir()
+        (root / "other").mkdir()
+        state = root / "state"
+        memory = module.Memory(root / "project", state)
+        memory.engram = lambda *args: None
+        assert memory.observe(CANDIDATE, "one")["plan"]["action"] == "skip"
+        assert memory.observe(CANDIDATE, "one")["plan"]["action"] == "skip"
+        other = module.Memory(root / "other", state)
+        assert other.observe(CANDIDATE, "two")["plan"]["action"] == "skip"
+        memory.db.close()
+        memory = module.Memory(root / "project", state)
+        memory.engram = lambda *args: None
+        assert memory.observe(dict(CANDIDATE, topic="testing/other"), "two")["plan"]["action"] == "skip"
+        result = memory.observe(CANDIDATE, "two")
+        assert result["plan"]["action"] == "review"
+        assert memory.commit(result["candidate"], "two", result["verdict"], result["plan"], None)["action"] == "cancelled"
+        assert not memory.preferences()
+        for session in ("one", "two", "three"):
+            assert memory.observe(CANDIDATE, session)["plan"]["action"] == "skip"
+        result = memory.observe(CANDIDATE, "four")
+        assert memory.commit(result["candidate"], "four", result["verdict"], result["plan"], "approve")["action"] == "saved"
+        rows = memory.db.execute("SELECT * FROM preference_observations").fetchall()
+        assert all(CANDIDATE["text"] not in str(tuple(row)) and "one" not in str(tuple(row)) for row in rows)
+        module.strands = lambda *_: {}
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "first")["plan"]["action"] == "skip"
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "second")["plan"]["action"] == "skip"
+        assert len(memory.preferences()) == 1
+        for header in ("Authorization: Bearer abcdefghijklmnop", "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l"):
+            assert module.SECRET.search(header)
+            try:
+                memory.observe({**CANDIDATE, "evidence": header}, "three")
+                raise AssertionError("credential accepted")
+            except ValueError:
+                pass
 
 
 def live_answers(payload):
@@ -207,6 +255,11 @@ def integration(simulated=False):
                         return object_with(api(ref + "/form"),
                                            lambda row: row.get("title") == title)
 
+                    if expected == "skip":
+                        poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == "skip"),
+                             stage="single observation without approval")
+                        assert not pending() and not provider.observed
+                        return
                     form = poll(pending, seconds=45, stage=f"OpenCode form {title!r}")
                     if not simulated:
                         required = {"memory", "relation"} if reply == "keep" else {"memory"}
@@ -222,6 +275,10 @@ def integration(simulated=False):
                     poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == expected),
                          stage=f"OpenCode decision {expected!r}")
                     assert not pending()
+                provider.candidate = dict(CANDIDATE, observation=True, evidence="One observed correction.")
+                exercise(None, "skip")
+                exercise(None, "cancelled")
+                provider.candidate = CANDIDATE
                 for reply, expected in (("defer", "deferred"), (None, "cancelled"),
                                         ("reject", "declined"), ("approve", "saved")):
                     exercise(reply, expected)
@@ -301,4 +358,5 @@ def integration(simulated=False):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Integration checks require Python assertions")
+    observation_regressions()
     integration(simulated="--fixture-services" in sys.argv)
