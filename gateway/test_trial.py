@@ -86,3 +86,17 @@ class TrialTest(unittest.TestCase):
         result = self.call()
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("trial-key", result.stdout + result.stderr)
+
+    def test_linked_client_storage_refused_before_launch(self):
+        self.assertEqual(self.call().returncode, 0)
+        original = self.home / "existing"
+        original.mkdir()
+        for folder in ("data", "state", "cache"):
+            with self.subTest(folder=folder):
+                linked = self.path / folder / "opencode"
+                linked.symlink_to(original, target_is_directory=True)
+                result = self.call("--continue")
+                linked.unlink()
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("ARGS:", result.stdout)
+        self.assertEqual(list(original.iterdir()), [])

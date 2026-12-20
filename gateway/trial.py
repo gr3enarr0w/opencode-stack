@@ -69,6 +69,11 @@ def prepare_trial(home, url):
             item = path / entry
             if item.is_symlink() or not item.is_dir():
                 raise ValueError("invalid or linked trial directory")
+        # OpenCode creates these beneath the XDG roots on first launch.
+        for folder in ("data", "state", "cache"):
+            storage = path / folder / "opencode"
+            if storage.is_symlink() or (storage.exists() and not storage.is_dir()):
+                raise ValueError("invalid or linked OpenCode storage")
         for entry in ("trial.json", CONFIG):
             item = path / entry
             if item.is_symlink() or not item.is_file():
