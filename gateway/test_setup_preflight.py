@@ -13,7 +13,7 @@ class PreflightTests(unittest.TestCase):
     def test_fresh_and_existing_without_reading_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            with patch("setup_preflight.os.access", return_value=True):
+            with patch("setup_preflight.executable", return_value=True):
                 lines, status = preflight.inspect(
                     home, {}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
                 )
@@ -47,7 +47,7 @@ class PreflightTests(unittest.TestCase):
             home = Path(directory)
             (home / ".config").mkdir()
             (home / ".config/opencode").symlink_to(home / "missing")
-            with patch("setup_preflight.os.access", return_value=True):
+            with patch("setup_preflight.executable", return_value=True):
                 lines, _ = preflight.inspect(
                     home,
                     {"OPENCODE_CONFIG_CONTENT": "private-content"},
@@ -56,6 +56,19 @@ class PreflightTests(unittest.TestCase):
                 )
             self.assertIn("existing artifacts", "\n".join(lines))
             self.assertNotIn("private-content", "\n".join(lines))
+
+    def test_searchable_directory_is_not_an_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("setup_preflight.os.access", return_value=True),
+                patch.object(Path, "is_file", return_value=False),
+            ):
+                lines, status = preflight.inspect(
+                    Path(tmp), {}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Python 3.12", str(lines))
+            self.assertIn("PostgreSQL", str(lines))
 
     def test_cli_exit_and_redaction(self):
         env = dict(os.environ, OPENCODE_CONFIG_CONTENT="private-content")

@@ -19,6 +19,10 @@ PORTS = (
 TOOLS = ("git", "brew", "node", "npm", "uv", "ollama")
 
 
+def executable(path):
+    return Path(path).is_file() and os.access(path, os.X_OK)
+
+
 def inspect(home, environ, system=platform.system, which=shutil.which, socket_factory=socket.socket):
     findings = []
     blocked = False
@@ -35,7 +39,7 @@ def inspect(home, environ, system=platform.system, which=shutil.which, socket_fa
     for name in TOOLS:
         if not which(name):
             report("ERROR", f"Missing {name}; install it before setup.")
-    if not os.access("/Library/Frameworks/Python.framework/Versions/3.12/bin/python3", os.X_OK):
+    if not executable("/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"):
         report(
             "ERROR",
             "Python 3.12 framework executable is missing; install it or adapt the documented runtime paths.",
@@ -43,7 +47,7 @@ def inspect(home, environ, system=platform.system, which=shutil.which, socket_fa
     major = json.loads((Path(__file__).parent / "versions.json").read_text())["postgres_local"].split(
         "."
     )[0]
-    if not os.access(f"/opt/homebrew/opt/postgresql@{major}/bin/psql", os.X_OK):
+    if not executable(f"/opt/homebrew/opt/postgresql@{major}/bin/psql"):
         report(
             "ERROR",
             f"Homebrew PostgreSQL {major} executable is missing or not executable; install it or adapt the documented paths.",
