@@ -22,10 +22,11 @@ class ProfileMigrationTest(unittest.TestCase):
                     "model": "local-gateway/auto",
                     "providers": {
                         "local-gateway": {
+                            "models": {"auto": {"name": "Auto"}, "work": {"name": "Work"}},
                             "settings": {
                                 "baseURL": "http://127.0.0.1:4412/v1",
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}",
-                            }
+                            },
                         }
                     },
                 }
@@ -48,6 +49,41 @@ class ProfileMigrationTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected, result.stderr)
         return result
+
+    def test_inaccessible_gateway_never_changes_profile(self):
+        self.target.parent.mkdir(parents=True)
+        for existing in (
+            {"enabled_providers": ["other"]},
+            {"enabled_providers": []},
+            {"enabled_providers": "local-gateway"},
+            {"disabled_providers": ["local-gateway"]},
+            {"disabled_providers": None},
+            {"providers": {"local-gateway": {"models": {"auto": None}}}},
+            {"providers": {"local-gateway": {"models": {"work": False}}}},
+        ):
+            original = json.dumps(existing)
+            self.target.write_text(original)
+            for action in ("preview", "apply"):
+                with self.subTest(action=action, existing=existing):
+                    self.run_tool(action, 1)
+                    self.assertEqual(self.target.read_text(), original)
+                    self.assertFalse(self.state.exists())
+
+    def test_preserves_compatible_provider_lists_and_model_customizations(self):
+        self.target.parent.mkdir(parents=True)
+        original = {
+            "enabled_providers": ["other", "local-gateway"],
+            "disabled_providers": ["third"],
+            "providers": {"local-gateway": {"models": {"auto": {"name": "Personal"}}}},
+        }
+        self.target.write_text(json.dumps(original))
+        self.run_tool("apply")
+        result = json.loads(self.target.read_text())
+        self.assertEqual(result["enabled_providers"], original["enabled_providers"])
+        self.assertEqual(result["disabled_providers"], original["disabled_providers"])
+        self.assertEqual(result["providers"]["local-gateway"]["models"]["auto"]["name"], "Personal")
+        self.run_tool("rollback")
+        self.assertEqual(json.loads(self.target.read_text()), original)
 
     def test_fresh_preview_apply_rollback(self):
         preview = self.run_tool("preview").stdout

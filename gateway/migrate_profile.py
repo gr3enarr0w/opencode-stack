@@ -20,6 +20,22 @@ def merge(existing, defaults):
     return result
 
 
+def validate_access(config):
+    """Respect existing provider restrictions without widening them silently."""
+    for field in ("enabled_providers", "disabled_providers"):
+        if field not in config:
+            continue
+        names = config[field]
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError(f"Expected a list of provider names in {field}")
+        if ("local-gateway" in names) != (field == "enabled_providers"):
+            raise ValueError(f"Resolve {field} before migration: local-gateway is excluded")
+    models = config["providers"]["local-gateway"].get("models")
+    for alias in ("auto", "work"):
+        if not isinstance(models, dict) or not isinstance(models.get(alias), dict):
+            raise ValueError(f"Resolve missing or invalid local-gateway/{alias} model before migration")
+
+
 def atomic(path, data):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".profile-")
     try:
@@ -92,6 +108,7 @@ def migrate(args, directory):
             and record.get("profile") == profile_id
             and current == base64.b64decode(record["after"])
         ):
+            validate_access(json.loads(current))
             print("Migration already applied")
             return
         raise ValueError("Migration backup exists; roll it back before another apply")
@@ -125,8 +142,7 @@ def migrate(args, directory):
     provider = result.get("providers", {}).get("local-gateway", {})
     if not isinstance(provider, dict) or provider.get("settings") != settings:
         raise ValueError("Resolve gateway settings before migration")
-    if not isinstance(provider.get("models", {}), dict):
-        raise ValueError("Resolve model settings before migration")
+    validate_access(result)
     if provider.get("package") != defaults["providers"]["local-gateway"].get("package"):
         raise ValueError("Resolve gateway adapter before migration")
     after = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode()

@@ -293,7 +293,19 @@ def run_client(binary, mode, generated, gateway):
             original = b'{"enabled_providers":["local-gateway"]}\n' if mode == "tui" else None
             if original:
                 target.parent.mkdir(parents=True)
+                for denied, reason in (
+                    (b'{"enabled_providers":["other"]}', b"enabled_providers"),
+                    (b'{"providers":{"local-gateway":{"models":{"auto":null}}}}', b"local-gateway/auto"),
+                ):
+                    target.write_bytes(denied)
+                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                             "apply", "--home", home, "--profile", directory / "opencode.json"],
+                                            capture_output=True, timeout=15)
+                    assert result.returncode != 0 and reason in result.stderr, result.stderr
+                    assert target.read_bytes() == denied
+                    assert not (target.parent / ".opencode-stack-migration.json").exists()
                 target.write_bytes(original)
+
             def migrate(action):
                 subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py", action,
                                 "--home", home, "--profile", directory / "opencode.json"], check=True)
@@ -314,7 +326,7 @@ def run_client(binary, mode, generated, gateway):
         # Isolate the adapter from real connectors, instructions, plugins and credentials.
         provider["settings"] = {"baseURL": endpoint,
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}"}
-        config = {"model": config["model"], "enabled_providers": ["local-gateway"],
+        config = {"model": config["model"], "enabled_providers": config.get("enabled_providers", ["local-gateway"]),
                   "providers": {"local-gateway": provider},
                   "policies": config.get("policies", [])}
         if generated:
