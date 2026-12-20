@@ -25,7 +25,7 @@ QUESTIONS = {
                    "Evidence applies only to the current task, run, deadline, or session, or offers no durable signal"),
 }
 SECRET = re.compile(
-    r"(?i)-----BEGIN [^-]+PRIVATE KEY-----|(?:bearer|api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*\S{8,}"
+    r"(?i)\bauthorization\s*[:=]\s*(?:bearer|basic)\s+\S+|-----BEGIN [^-]+PRIVATE KEY-----|(?:bearer|api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*\S{8,}"
     r"|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,}"
 )
 HOME = Path.home()
@@ -139,6 +139,10 @@ class Memory:
             CREATE TABLE IF NOT EXISTS retired_preferences (
               project TEXT, id TEXT, PRIMARY KEY (project, id)
             );
+            CREATE TABLE IF NOT EXISTS preference_observations (
+              proposal_hash TEXT, session_hash TEXT,
+              PRIMARY KEY (proposal_hash, session_hash)
+            );
         """)
         self.migrate_feedback()
 
@@ -170,6 +174,35 @@ class Memory:
             AND rowid = (SELECT max(rowid) FROM notes WHERE project=n.project AND topic=n.topic)
             AND NOT EXISTS (SELECT 1 FROM retired_preferences WHERE project=n.project AND id=n.id)
         """, (target or self.project, topic)).fetchone()
+
+    def observe(self, candidate, session):
+        if candidate.get("kind") != "preference" or candidate.get("scope", "project") != "project":
+            raise ValueError("Observations require a project preference.")
+        if not isinstance(session, str) or not session.strip() or len(session) > 500:
+            raise ValueError("An independent session is required.")
+        self.prepare(candidate, "unavailable")
+        normalized = " ".join(candidate["text"].split()).casefold()
+        proposal = digest(json.dumps([self.project, candidate["category"], candidate["topic"], normalized], ensure_ascii=False))
+        session_hash = digest(json.dumps([self.project, session], ensure_ascii=False))
+        # Count each distinct session once. Claim each pair before classification
+        # so a concurrent retry or a dismissal cannot prompt again for the same pair.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            inserted = self.db.execute("INSERT OR IGNORE INTO preference_observations VALUES (?, ?)",
+                                       (proposal, session_hash)).rowcount
+            count = self.db.execute("SELECT count(*) FROM preference_observations WHERE proposal_hash=?",
+                                    (proposal,)).fetchone()[0]
+            self.db.commit()
+        finally:
+            if self.db.in_transaction:
+                self.db.rollback()
+        if not inserted or count % 2:
+            return {"plan": {"action": "skip", "reason": "Awaiting an independent observation."}}
+        proposed = {**candidate, "source": "", "evidence":
+                    "The assistant proposed this project preference in two independent sessions. "
+                    "Confirm whether this should be a standing rule for future work."}
+        verdict = classify(proposed)
+        return {"candidate": proposed, "verdict": verdict, "plan": self.prepare(proposed, verdict)}
 
     def preferences(self):
         return self.db.execute("""
@@ -373,6 +406,8 @@ def run(payload):
     operation = payload["operation"]
     if operation == "recall":
         return memory.recall(payload["query"])
+    if operation == "observation":
+        return memory.observe(candidate, payload["session"])
     if operation == "prepare":
         memory.prepare(candidate, "unavailable")
         verdict = classify(candidate)

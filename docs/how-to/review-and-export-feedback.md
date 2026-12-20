@@ -2,6 +2,12 @@
 
 Use this procedure to prepare explicit local feedback for later Strands training. It applies to preferences and reviewed route, tool, and skill choices.
 
+## Repeated project corrections
+
+A direct standing rule can go straight to review. For a possible recurring project correction, the assistant can submit a preference with `observation: true`. The local policy counts distinct OpenCode sessions with the same project, category, topic and wording after case and whitespace normalization. It stores hashes of the observation and session in the local policy database. This table retains no raw messages. Hashes are persistent and can reveal repeated activity.
+
+Every second matching session can trigger classification and the existing approval form. A suggestion reflects assistant observations, so confirm that it represents your intent before accepting it. One session cannot advance the count twice. Rejecting, closing or deferring a form leaves approved preferences unchanged. A new pair is required for another automatic proposal. Changing projects or topics starts a separate count. Paraphrases are compared against approved preferences at review time but do not accumulate together.
+
 ## Review a decision and export feedback
 
 1. In the same OpenCode session, ask to review the last model route, tool choice, or loaded skill. For example, ask **Review the model route from my previous task**.
