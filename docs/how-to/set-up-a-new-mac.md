@@ -2,6 +2,8 @@
 
 Use this guide to reproduce the architecture with an upstream model provider you are authorized to use. The repository contains pinned dependencies, templates, and local tests. It does not ship credentials, the PostgreSQL database, hosted-provider access, the Ollama model cache, or connector OAuth grants. The documented local tests passed on the existing Mac. Fresh-device provisioning remains a manual workflow and has not been tested end to end.
 
+Run the [installer preflight](installer-preflight.md) to inspect prerequisites and existing installations before setup.
+
 ## Gather the prerequisites
 
 - A Mac that can run the managed OpenCode binaries and host the local 2B Strands model. The checked-in scripts assume Apple silicon paths for Homebrew PostgreSQL. Verify and adapt those paths on a different installation.
