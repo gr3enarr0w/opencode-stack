@@ -111,4 +111,4 @@ The command contacts loopback port 4412 and creates an exclusive mode 0600 file.
 
 The CLI suite creates disposable PostgreSQL and LiteLLM services, a synthetic chat backend and a controlled HTTP MCP server. Install the pinned proxy dependencies with Prisma and its cached engine. Set `OPENCODE_TEST_PG_BIN` to the directory containing `initdb` and `pg_ctl` if they are outside PATH. The checks exercise empty discovery, one permitted read, native denial, gateway denial, inference isolation, expiry and revocation without external tools or real grants.
 
-For separate local client settings and history, see [named client profiles](named-profiles.md).
+To evaluate the client before migrating an existing installation, see [Try the stack alongside OpenCode](trial.md).

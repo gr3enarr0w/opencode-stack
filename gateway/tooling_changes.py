@@ -6,7 +6,7 @@ import sys
 GATEWAY_FILES = {
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
-    "migrate_profile.py", "named_profiles.py",
+    "migrate_profile.py", "trial.py",
     "provider_profiles.py", "mcp_profile.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
     "run-service.sh", "prepare-local.sh", "skill-router-local.py", "codex-mcp.toml",
