@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import socket
+import subprocess
 
 PORTS = (
     (4412, "LiteLLM"),
@@ -39,11 +40,22 @@ def inspect(home, environ, system=platform.system, which=shutil.which, socket_fa
     for name in TOOLS:
         if not which(name):
             report("ERROR", f"Missing {name}; install it before setup.")
-    if not executable("/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"):
-        report(
-            "ERROR",
-            "Python 3.12 framework executable is missing; install it or adapt the documented runtime paths.",
+    try:
+        result = subprocess.run(
+            ["/bin/sh", Path(__file__).with_name("resolve-python.sh")],
+            env=environ,
+            timeout=15,
+            capture_output=True,
+            check=False,
         )
+        if result.returncode:
+            report(
+                "ERROR", "Python 3.12 unavailable. Check OPENCODE_STACK_PYTHON or install CPython 3.12."
+            )
+        else:
+            report("INFO", "Python 3.12 runtime verified.")
+    except (OSError, subprocess.TimeoutExpired):
+        report("ERROR", "Unable to verify Python 3.12 runtime.")
     major = json.loads((Path(__file__).parent / "versions.json").read_text())["postgres_local"].split(
         "."
     )[0]

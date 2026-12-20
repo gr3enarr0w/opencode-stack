@@ -5,7 +5,7 @@ set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
-python=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3
+python=$(/bin/sh "$root/resolve-python.sh")
 pg=/opt/homebrew/opt/postgresql@18/bin
 
 "$python" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close()'
