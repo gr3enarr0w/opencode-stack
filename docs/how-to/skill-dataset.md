@@ -35,3 +35,13 @@ Each record includes a source, split, task, stage, class, expected skills, rejec
 Use public information when authoring synthetic tasks. Assign families and splits before writing examples, and use the same `scenario_id` and split for every stage of a multi-stage task. Ask a reviewer to check expected skills, plausible rejected candidates, alternative routes, and changes between stages. Preserve provenance and license information for imported sources.
 
 Run `python3 -m unittest discover -s gateway -p test_skill_dataset.py` and inspect the coverage report after exporting.
+
+Score predictions offline with one JSON object per line containing `id` and `predicted_skills` (a list of skill IDs). Supply both other exported splits for contamination checks:
+
+```sh
+python3 gateway/score_skill_dataset.py --evaluation /tmp/skill-dataset/validation.jsonl \
+  --train /tmp/skill-dataset/train.jsonl --other-evaluation /tmp/skill-dataset/held-out.jsonl \
+  --predictions /tmp/predictions.jsonl
+```
+
+The report includes class coverage, micro precision and recall, exact-set accuracy, abstentions, explicit rejected skill predictions, and changes between ordered stages. For alternatives, one accepted skill satisfies recall; additional acceptable alternatives do not count as false positives. Precision and recall are null when their denominator is zero. Add `rejected_skills` as explicit skill IDs to reviewed records when identifying hard negatives; free-text rejection reasons are not skill IDs. Stage ordering is lexical. Both other split files are required for contamination checks.
