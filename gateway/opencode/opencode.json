@@ -84,6 +84,9 @@
     },
     {
       "package": "./plugins/engram-decision-review"
+    },
+    {
+      "package": "./plugins/local-skill-router"
     }
   ],
   "permissions": [

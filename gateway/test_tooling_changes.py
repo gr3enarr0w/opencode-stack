@@ -7,7 +7,7 @@ class ToolingChangeTests(unittest.TestCase):
         for path in ["test.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
-                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/migrate_auto.py"]:
+                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/mcp_profile.py", "gateway/migrate_auto.py"]:
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
@@ -56,4 +56,5 @@ class CandidateChecks(unittest.TestCase):
              patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
+        self.assertIn("test_mcp_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

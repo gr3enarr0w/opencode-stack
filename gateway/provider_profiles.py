@@ -1,5 +1,9 @@
 """Preflight and generate isolated LiteLLM and OpenCode provider configurations."""
 import argparse
+if __package__:
+    from .mcp_profile import configure as configure_mcp
+else:
+    from mcp_profile import configure as configure_mcp
 import json
 import os
 import re
@@ -52,7 +56,7 @@ def configure_auto(config, tiers, classifier, default):
         models.append({'model_name': alias, 'litellm_params': params.copy()})
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None):
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None):
     """Generate configs only after validating every enabled route and helper."""
     environ = os.environ if environ is None else environ
     helpers = helpers or {}
@@ -218,7 +222,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     }
     if agents:
         opencode['agents'] = agents
-    return {
+    gateway = {
         'model_list': models,
         'router_settings': {'fallbacks': fallbacks},
         'general_settings': {
@@ -227,7 +231,9 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             'store_model_in_db': False,
             'store_prompts_in_spend_logs': False,
         },
-    }, opencode
+    }
+    configure_mcp(gateway, opencode, [] if connectors is None else connectors)
+    return gateway, opencode
 
 
 def main():
@@ -238,7 +244,7 @@ def main():
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
-                                 allow_paid=not args.no_paid, routing=data.get('routing'))
+                                 allow_paid=not args.no_paid, routing=data.get('routing'), connectors=data.get('connectors'))
     if data.get('routing') is None:
         print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]

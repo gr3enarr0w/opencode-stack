@@ -43,11 +43,13 @@ def run(binary, *, live=False):
                         "--mode", "tui", "--generated"], check=True, env=cli_env, timeout=120)
         parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]
         subprocess.run(parallel, check=True, env=cli_env, timeout=200)
-    for name in ("routing", "decision_review", "engram_form"):
+    for name in ("routing", "mcp", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
         subprocess.run(args, check=True, env=env, timeout=240)
+    subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
+                   check=True, env=env, timeout=240)
 
 
 if __name__ == "__main__":
