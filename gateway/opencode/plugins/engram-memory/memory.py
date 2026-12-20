@@ -201,7 +201,14 @@ class Memory:
         proposed = {**candidate, "source": "", "evidence":
                     "The assistant proposed this project preference in two independent sessions. "
                     "Confirm whether this should be a standing rule for future work."}
-        verdict = classify(proposed)
+        # The repetition count is evidence for opening a review, not evidence
+        # that the user already approved a permanent rule. Judge the rule itself.
+        verdict = strands("Proposed rule: " + proposed["text"], {"memory": {
+            "type": "choice",
+            "instructions": "Does the text explicitly prescribe a standing rule for future tasks?",
+            "criteria": {"skip": "A temporary instruction for this run only or a historical fact",
+                         "preference": "An ongoing preference such as always or by default"},
+        }}).get("memory", "unavailable")
         return {"candidate": proposed, "verdict": verdict, "plan": self.prepare(proposed, verdict)}
 
     def preferences(self):

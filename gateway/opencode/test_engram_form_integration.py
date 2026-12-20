@@ -39,7 +39,11 @@ def observation_regressions():
     spec = importlib.util.spec_from_file_location("memory_fixture", SOURCE / "plugins/engram-memory/memory.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.classify = lambda candidate: "preference"
+    def classify_observation(state, questions):
+        assert state == "Proposed rule: " + CANDIDATE["text"]
+        assert set(questions["memory"]["criteria"]) == {"skip", "preference"}
+        return {"memory": "preference"}
+    module.strands = classify_observation
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "project").mkdir()
@@ -65,6 +69,10 @@ def observation_regressions():
         assert memory.commit(result["candidate"], "four", result["verdict"], result["plan"], "approve")["action"] == "saved"
         rows = memory.db.execute("SELECT * FROM preference_observations").fetchall()
         assert all(CANDIDATE["text"] not in str(tuple(row)) and "one" not in str(tuple(row)) for row in rows)
+        module.strands = lambda *_: {}
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "first")["plan"]["action"] == "skip"
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "second")["plan"]["action"] == "skip"
+        assert len(memory.preferences()) == 1
         for header in ("Authorization: Bearer abcdefghijklmnop", "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l"):
             assert module.SECRET.search(header)
             try:
