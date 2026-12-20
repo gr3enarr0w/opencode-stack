@@ -4,7 +4,7 @@ from tooling_changes import affects_cli
 
 class ToolingChangeTests(unittest.TestCase):
     def test_tool_and_runtime_changes_select_cli_regressions(self):
-        for path in ["test.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
+        for path in ["test.sh", "gateway/trial.py", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
                      "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/mcp_profile.py", "gateway/migrate_auto.py"]:
@@ -56,5 +56,6 @@ class CandidateChecks(unittest.TestCase):
              patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
+        self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
         self.assertIn("test_mcp_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

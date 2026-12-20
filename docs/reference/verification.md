@@ -12,6 +12,7 @@ Test suites and the guarantees their fixtures check. See the [reference index](.
 | `./test.sh --live-mini` | Explicitly billable mini turn through a running local LiteLLM gateway and a selected hosted alias |
 | `./test.sh --comprehensive` | Both fixture and real preference checks, followed by an explicitly authorized hosted probe |
 | `python3 -B gateway/opencode/test_cli_ux.py --mode tui` | Exercise the installed CLI in a pseudo-terminal with two prompts and a local provider. [Other modes and limitations](../how-to/update-opencode.md). |
+| [Trial client](../../gateway/opencode/test_trial_integration.py) in `./test.sh --cli` | Run the original client, try the stack through a second disposable LiteLLM endpoint, then resume the original conversation. Check credential refusal and unchanged existing settings. |
 | `python3 -B gateway/opencode/test_routing_integration.py` | Isolated synthetic provider, typed failure replay and acknowledgment, free recovery at the budget cap, and read-only helper |
 | `python3 -B gateway/opencode/test_engram_form_integration.py` | Native preference approval, rejection, deferral, and dismissal against isolated Engram state with local Strands |
 | `python3 -B gateway/opencode/test_decision_review_integration.py` | Native forms over an observed read, isolated route telemetry, and a loaded skill |

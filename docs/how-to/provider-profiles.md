@@ -110,3 +110,5 @@ python gateway/mcp_profile.py profiles.json "$HOME/.config/rex/gateway-private/m
 The command contacts loopback port 4412 and creates an exclusive mode 0600 file. In the normal OpenCode launcher, load that file as `OPENCODE_MCP_KEY` alongside the separate inference key. Never give the client the management credential. Revoke the old LiteLLM key before removing a grant or changing scopes, provision a replacement if needed, and restart the client. Removing a file alone leaves a key valid.
 
 The CLI suite creates disposable PostgreSQL and LiteLLM services, a synthetic chat backend and a controlled HTTP MCP server. Install the pinned proxy dependencies with Prisma and its cached engine. Set `OPENCODE_TEST_PG_BIN` to the directory containing `initdb` and `pg_ctl` if they are outside PATH. The checks exercise empty discovery, one permitted read, native denial, gateway denial, inference isolation, expiry and revocation without external tools or real grants.
+
+To evaluate the client before migrating an existing installation, see [Try the stack alongside OpenCode](trial.md).
