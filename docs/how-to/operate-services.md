@@ -27,8 +27,10 @@ The integration option requires the installed OpenCode CLI, Engram, and the loca
 
 Check dependencies independently before restarting the gateway. PostgreSQL is the dedicated local cluster on port 4414. Ollama hosts the pinned Strands classifier on port 11434.
 
+Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
+
 ```sh
-/opt/homebrew/opt/postgresql@18/bin/pg_isready -h 127.0.0.1 -p 4414
+"$PG_BIN"/pg_isready -h 127.0.0.1 -p 4414
 curl --fail --silent --show-error http://127.0.0.1:11434/api/tags |
   grep -Fq 'strands-decider:2b-nvfp4'
 ```

@@ -15,7 +15,10 @@ case "$1" in
             printf '%s\n' 'The dedicated PostgreSQL cluster needs initialization.' >&2
             exit 1
         fi
-        exec /opt/homebrew/opt/postgresql@18/bin/postgres -D "$runtime/postgres" \
+        python=$(/bin/sh "$root/resolve-python.sh")
+        version=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["postgres_local"])' "$root/versions.json")
+        pg=$(/bin/sh "$root/resolve-postgres.sh" "$version") || { printf '%s\n' 'Pinned PostgreSQL executables unavailable.' >&2; exit 1; }
+        exec "$pg/postgres" -D "$runtime/postgres" \
             -p 4414 -h 127.0.0.1 -k "$runtime"
         ;;
     laya)

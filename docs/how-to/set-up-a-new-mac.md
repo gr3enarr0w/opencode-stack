@@ -107,19 +107,21 @@ plutil -lint "$live_gateway/runtime/local.opencodestack.postgres.plist"
 
 If the path contains special XML or substitution characters, use an XML-aware plist tool to set its absolute `ProgramArguments` paths. After validation, install the rendered plist for the logged-in user and bootstrap it only if the label is not already loaded.
 
+Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
+
 ```sh
 install -d -m 700 "$HOME/Library/LaunchAgents"
 install -m 600 "$live_gateway/runtime/local.opencodestack.postgres.plist" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
 launchctl bootstrap "gui/$(id -u)" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
-/opt/homebrew/opt/postgresql@18/bin/pg_isready -h 127.0.0.1 -p 4414
+"$PG_BIN"/pg_isready -h 127.0.0.1 -p 4414
 ```
 
 The [service launcher](../../gateway/run-service.sh) creates a PostgreSQL socket in the runtime directory. The initialized cluster uses peer authentication on the local socket and SCRAM-SHA-256 over TCP. On a **new, empty cluster**, connect over the socket as the macOS account that ran `initdb`:
 
 ```sh
-/opt/homebrew/opt/postgresql@18/bin/psql -X -v ON_ERROR_STOP=1 \
+"$PG_BIN"/psql -X -v ON_ERROR_STOP=1 \
   -h "$live_gateway/runtime" -p 4414 -d postgres
 ```
 
@@ -135,7 +137,7 @@ CREATE DATABASE opencode_stack OWNER opencode_stack;
 Verify the role over TCP. This command prompts for the password and passes no credentials in its arguments:
 
 ```sh
-/opt/homebrew/opt/postgresql@18/bin/psql -X -W \
+"$PG_BIN"/psql -X -W \
   -h 127.0.0.1 -p 4414 -U opencode_stack -d opencode_stack \
   -c 'SELECT current_database(), current_user;'
 ```
