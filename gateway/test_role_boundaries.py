@@ -18,7 +18,11 @@ class RoleBoundaries(unittest.TestCase):
                 ("subagent", "stack-tester", "allow"),
             ]),
             "stack-developer": ("subagent", [("edit", "src/main.py", "allow")]),
-            "stack-reviewer": ("subagent", [("shell", review, "allow")]),
+            "stack-reviewer": ("subagent", [
+                ("shell", "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
+                 "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+                 "/usr/bin/git diff --no-ext-diff --no-textconv HEAD -- src/main.py", "allow"),
+            ]),
             "stack-tester": ("subagent", [
                 ("edit", "tests/case.json", "allow"),
                 ("shell", check, "allow"),
