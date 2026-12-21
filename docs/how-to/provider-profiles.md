@@ -55,13 +55,16 @@ count attempts. A one-request loopback relay checks the requested alias and
 converts upstream errors to a terminal rejection. This check uses no hosted
 credentials.
 
-## Opt in on the installed gateway
+## Choose a mode for the installed gateway
 
-Set `OPENCODE_STACK_PROFILE` in the gateway service environment to the absolute path of the private input JSON. The LiteLLM launcher regenerates both configurations on startup, using the gateway virtual environment and `--no-paid`. Use only verified included or local routes here. The example above deliberately includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
+Before restarting an existing LiteLLM service with the updated launcher, choose a mode in its service environment. With neither selector set, the launcher refuses to start; it does not load the tracked provider configuration or reuse generated files from an earlier launch. Set only one selector. Empty values are not treated as unset.
 
-The service reads `runtime/profile-litellm.json`. Merge the generated `runtime/profile-opencode.json` into the active client after backing it up. Preserve the installed plugins and instructions. A dynamic profile uses the native LiteLLM complexity router. The employer-specific plugins for escalation, accounting and attachments remain confined to the tracked example.
+- **Generated profile (recommended):** Unset `OPENCODE_STACK_LEGACY` and set `OPENCODE_STACK_PROFILE` to the absolute path of your private input JSON. The LiteLLM launcher regenerates both configurations at startup using the gateway virtual environment with no-paid preflight and recovery enabled. Use only verified included or local routes. The example above includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
+- **Tracked configuration (compatibility):** Unset `OPENCODE_STACK_PROFILE` and set `OPENCODE_STACK_LEGACY=1` only if you intend to keep using the tracked `gateway/litellm.json`. The existing policy check and credential requirements still apply. No other value enables legacy mode.
 
-To roll back, unset the variable, restore the previous client configuration and restart the service. A failed profile preflight stops startup.
+In generated mode, the service reads `runtime/profile-litellm.json`. After backing up the active client configuration, merge in `runtime/profile-opencode.json`. Preserve the installed plugins and instructions. A dynamic profile uses the native LiteLLM complexity router. The employer-specific plugins for escalation, accounting and attachments remain confined to the tracked example.
+
+A failed profile preflight stops startup without falling back to the tracked configuration. To roll back to the tracked configuration, unset `OPENCODE_STACK_PROFILE`, explicitly set `OPENCODE_STACK_LEGACY=1`, restore the matching client configuration and restart the service.
 
 ## Route through existing tiers
 

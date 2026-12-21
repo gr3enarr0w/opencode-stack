@@ -4,9 +4,35 @@ set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
-if [ "$1" = broker ]; then
-    python=$(/bin/sh "$root/resolve-python.sh")
-fi
+case "$1" in
+    broker)
+        python=$(/bin/sh "$root/resolve-python.sh")
+        ;;
+    litellm)
+        case "${OPENCODE_STACK_PROFILE+x}:${OPENCODE_STACK_LEGACY+x}" in
+            x:x)
+                printf '%s\n' 'Set only one of OPENCODE_STACK_PROFILE and OPENCODE_STACK_LEGACY.' >&2
+                exit 1
+                ;;
+            x:)
+                : "${OPENCODE_STACK_PROFILE:?Set OPENCODE_STACK_PROFILE to the path of a private provider profile JSON file}"
+                case "$OPENCODE_STACK_PROFILE" in
+                    -*) OPENCODE_STACK_PROFILE="./$OPENCODE_STACK_PROFILE" ;;
+                esac
+                ;;
+            :x)
+                if [ "$OPENCODE_STACK_LEGACY" != 1 ]; then
+                    printf '%s\n' 'OPENCODE_STACK_LEGACY must be 1 when set. Unset it to use OPENCODE_STACK_PROFILE.' >&2
+                    exit 1
+                fi
+                ;;
+            :)
+                printf '%s\n' 'Set OPENCODE_STACK_PROFILE to the path of a private provider profile JSON file (see docs/how-to/provider-profiles.md), or explicitly set OPENCODE_STACK_LEGACY=1 to use the tracked configuration.' >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
 mkdir -p "$runtime"
 
 case "$1" in
@@ -32,7 +58,6 @@ case "$1" in
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
-            : "${OPENCODE_STACK_PROFILE:?Profile path must not be empty}"
             # Regenerate on every launch. Never reuse a stale roster after preflight fails.
             stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
             "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
@@ -43,15 +68,15 @@ case "$1" in
             rmdir "$stage"
         else
             "$python" -B "$root/policy.py" "$config"
-        fi
-        if [ "${OPENCODE_STACK_PROFILE+x}" != x ] && [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
-            : "${ENMAAS_KEYCHAIN_ACCOUNT:?EnMaaS Keychain account is unavailable}"
-            : "${ENMAAS_KEYCHAIN_PATH:?EnMaaS Keychain path is unavailable}"
-            ENMAAS_KEY=$(/usr/bin/security find-generic-password \
-                -s "$ENMAAS_KEYCHAIN_SERVICE" -a "$ENMAAS_KEYCHAIN_ACCOUNT" \
-                -w "$ENMAAS_KEYCHAIN_PATH")
-            : "${ENMAAS_KEY:?EnMaaS Keychain item was empty}"
-            export ENMAAS_KEY
+            if [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
+                : "${ENMAAS_KEYCHAIN_ACCOUNT:?EnMaaS Keychain account is unavailable}"
+                : "${ENMAAS_KEYCHAIN_PATH:?EnMaaS Keychain path is unavailable}"
+                ENMAAS_KEY=$(/usr/bin/security find-generic-password \
+                    -s "$ENMAAS_KEYCHAIN_SERVICE" -a "$ENMAAS_KEYCHAIN_ACCOUNT" \
+                    -w "$ENMAAS_KEYCHAIN_PATH")
+                : "${ENMAAS_KEY:?EnMaaS Keychain item was empty}"
+                export ENMAAS_KEY
+            fi
         fi
         # MCP pagination needs an explicit salt. Keep the existing database encryption key.
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
