@@ -386,6 +386,14 @@ def run_client(binary, mode, generated, gateway):
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
         env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_CONFIG"] = str(root / "config/opencode/opencode.json")
+        if generated:
+            probe = subprocess.run([sys.executable, "-B", HERE.parent / "check_install.py",
+                                    "--client", env["OPENCODE_CONFIG"], "--port", endpoint.split(":")[-1].split("/")[0]],
+                                   capture_output=True, env=env, timeout=15)
+            if mode == "tui":
+                assert probe.returncode == 1 and b"Expected local-gateway/auto" in probe.stderr, probe.stderr
+            else:
+                assert probe.returncode == 0 and b"auto and work" in probe.stdout, probe.stderr
         if mode in ("mini", "mini-stream"):
             env["OPENCODE_DIRECT_TRACE"] = "1"
         if mode == "mini-stream":
