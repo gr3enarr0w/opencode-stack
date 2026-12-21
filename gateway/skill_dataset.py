@@ -90,7 +90,9 @@ def validate(rows, threshold=0.9):
                 matcher.set_seq1(left_task)
                 if not overlap and matcher.quick_ratio() < threshold:
                     continue
-                similarity = matcher.ratio()
+                # SequenceMatcher can choose different blocks in reverse. Split
+                # assignment must not determine whether a pair passes the cutoff.
+                similarity = max(matcher.ratio(), SequenceMatcher(None, right_task, left_task).ratio())
                 if overlap or similarity >= threshold:
                     leaks.append({'ids': [left_id, right_id], 'overlapping_families': families,
                                   'overlapping_skills': skills, 'task_similarity': round(similarity, 4)})

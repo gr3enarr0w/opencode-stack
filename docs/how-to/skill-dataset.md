@@ -20,7 +20,7 @@ python3 gateway/skill_dataset.py \
   --output /tmp/skill-dataset
 ```
 
-The exporter writes JSONL files for `train`, `validation`, and `held-out`, sorted by record ID, plus class counts per split in `coverage.json`. It rejects cross-split family overlaps and normalized task text similarity of at least 0.9. Normalization folds case and strips punctuation. Review related families and paraphrases manually to catch semantic overlap. The five reviewed records in each evaluation split illustrate the supported classes and are too few for performance estimates.
+The exporter writes JSONL files for `train`, `validation`, and `held-out`, sorted by record ID, plus class counts per split in `coverage.json`. It rejects cross-split family overlaps and normalized task text similarity of at least 0.9. Normalization folds case and strips punctuation. The exporter and scorer use the higher of the two Python `SequenceMatcher` ratios because reversing the task order can change the score. Moving a task between splits cannot change the result for the same cross-split pair. Review related families and paraphrases manually to catch semantic overlap. The five reviewed records in each evaluation split illustrate the supported classes and are too few for performance estimates.
 
 Each record includes a source, split, task, stage, class, expected skills, rejection reasons, and skill families. With `expected_mode: all`, every listed skill is required. With `expected_mode: any`, any one listed skill is acceptable.
 
