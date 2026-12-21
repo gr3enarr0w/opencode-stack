@@ -5,6 +5,30 @@ Use a fresh, trusted Git checkout with the OpenCode V2 client configured for
 checkout root. Existing sessions may retain their selected agent. A trial
 launcher that disables project config will not load these project roles.
 
+## Work in a user-directed OpenCode session
+
+For ordinary project work, open OpenCode in the intended checkout and select
+`local-gateway/auto` through LiteLLM. Tell OpenCode what outcome you want,
+which source and test paths it may change, and which checks it may run. Keep
+other files out of scope. Review proposed changes and give corrections in the
+same session. If the task needs more files or checks, approve the new scope
+first; for the scoped roles below, replace the settings and start a new session.
+
+OpenCode through LiteLLM Auto makes the source and test changes. External
+tools may coordinate, review, verify, or publish only when you direct them.
+They do not make or finish the source or test edits in place of OpenCode.
+Review and verification do not authorize publishing.
+
+Before accepting the result, ask the session to return what changed, the
+checks it ran and their outcomes, and anything it could not verify. Compare
+that report with the checkout: inspect the Git status and diff, including
+staged changes, and read any new untracked files. Confirm that the changes
+match the report and stay within the approved scope. Only report a hosted
+OpenCode task as complete when the hosted session returns results and the
+actual files match them. A successful CLI exit, a model selection, or a
+scripted regression is not evidence of hosted completion. If the results or
+matching files are missing, report the work as unverified.
+
 ## Ask before edits in OpenCode Mini
 
 Set `project` to the absolute path of a trusted disposable checkout.
