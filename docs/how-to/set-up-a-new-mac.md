@@ -40,6 +40,8 @@ sh prepare-local.sh
 "$PWD/runtime/opencode/node_modules/.bin/opencode" --version
 ```
 
+Before updating the runtime, the script checks the LaunchAgent templates and any existing `runtime/launchagents-stage` directory. After successful preparation it stages the jobs there for review. Repeat runs reuse identical files only if the stage directory and files belong to the current user and have no group or world write bits. A partial or modified stage stops preparation before the CLI update. Inspect the differences, move the existing stage to a private backup location and rerun preparation if you want the current templates. A failed dependency install may leave a partial runtime. The script never changes active jobs.
+
 The script downloads dependencies and writes runtime state. Laya and the previous broker are optional fallback components. Preparing Laya does not select it as the active classifier. The script does not install Homebrew, Ollama, or Engram, set the user CLI path, provision database application credentials, create LiteLLM virtual keys, or load LaunchAgents. Make the managed OpenCode executable available at `~/.local/bin/opencode` if you plan to run the integration fixtures. Preserve an existing binary before changing that path. [Link the managed CLI and enable daily checks](update-opencode.md).
 
 Start Ollama with its installed local startup mechanism. Fetch the exact configured checkpoint using an Ollama build that supports it, then verify it is listed locally.
@@ -95,12 +97,12 @@ Expect a completion returned by the selected local Ollama model. A pass confirms
 
 ## Render and start the dedicated PostgreSQL job
 
-The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Stage all templates in a new directory using the stable absolute gateway path. The command validates plist structure and labels, renders XML safely, and refuses an existing destination; it does not install or start jobs. Review the output and configure service credentials before installing any job.
+The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Preparation stages all templates using the stable absolute gateway path. To stage separately or verify an existing stage, use the following command. It refuses changed files and never starts jobs. Review the output and configure service credentials before installing any job.
 
 ```sh
 live_gateway="$HOME/.config/rex/gateway"
 stage_dir="$live_gateway/runtime/launchagents-stage"
-python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destination "$stage_dir"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destination "$stage_dir" --reuse-matching
 plutil -lint "$stage_dir/local.opencodestack.postgres.plist"
 ```
 

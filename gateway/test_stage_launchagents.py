@@ -1,3 +1,5 @@
+import os
+import stat
 import plistlib
 from pathlib import Path
 import subprocess
@@ -84,3 +86,59 @@ class StageTests(unittest.TestCase):
                                      '--destination', link / 'new'], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(live.iterdir()), [])
+
+    def test_check_and_reuse_reject_extra_missing_or_linked_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = SCRIPT.parent.resolve()
+            target = Path(tmp) / 'stage'
+            stage_launchagents.stage(gateway, target, check=True)
+            self.assertFalse(target.exists())
+            stage_launchagents.stage(gateway, target, reuse_matching=True)
+            output = next(target.iterdir())
+            moved = Path(tmp) / 'saved'
+            extra = target / 'unmanaged'
+            extra.write_text('keep')
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, reuse_matching=True)
+            self.assertEqual(extra.read_text(), 'keep')
+            extra.unlink()
+            output.rename(moved)
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, check=True)
+            output.symlink_to(moved)
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, reuse_matching=True)
+            self.assertTrue(output.is_symlink())
+
+    def test_check_and_reuse_reject_untrusted_ownership_or_write_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = SCRIPT.parent.resolve()
+            target = Path(tmp) / 'stage'
+            stage_launchagents.stage(gateway, target)
+            output = next(target.iterdir())
+            content = output.read_bytes()
+            original_fstat = os.fstat
+            for path in (target, output):
+                original = path.stat()
+                for bit in (stat.S_IWGRP, stat.S_IWOTH):
+                    path.chmod(stat.S_IMODE(original.st_mode) | bit)
+                    for mode in ('check', 'reuse_matching'):
+                        with self.subTest(path=path.name, bit=bit, mode=mode):
+                            with self.assertRaisesRegex(ValueError, 'unsafe'):
+                                stage_launchagents.stage(gateway, target, **{mode: True})
+                            self.assertTrue(path.stat().st_mode & bit)
+                    path.chmod(stat.S_IMODE(original.st_mode))
+
+                def foreign_owner(fd):
+                    info = original_fstat(fd)
+                    if os.path.samestat(info, original):
+                        fields = list(info)
+                        fields[stat.ST_UID] = os.geteuid() + 1
+                        return os.stat_result(fields)
+                    return info
+
+                with patch.object(stage_launchagents.os, 'fstat', side_effect=foreign_owner):
+                    with self.assertRaisesRegex(ValueError, 'unsafe'):
+                        stage_launchagents.stage(gateway, target, reuse_matching=True)
+            self.assertEqual(output.read_bytes(), content)
+            stage_launchagents.stage(gateway, target, reuse_matching=True)

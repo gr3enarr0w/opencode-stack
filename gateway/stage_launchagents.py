@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import plistlib
+import stat
 import sys
 from xml.parsers.expat import ExpatError
 
@@ -12,7 +13,35 @@ from install_inventory import open_home
 MARKER = '__OPENCODE_STACK_GATEWAY__'
 
 
-def stage(gateway, destination):
+def verify_access(fd, name):
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError(f'unsafe ownership or write permissions on {name}')
+    return info
+
+
+def verify_existing(destination, rendered):
+    directory = open_home(destination)
+    try:
+        verify_access(directory, destination)
+        if set(os.listdir(directory)) != set(rendered):
+            raise ValueError('existing stage has missing or extra files')
+        for name, expected in rendered.items():
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f'expected regular staged file {name}')
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as source:
+                opened = verify_access(fd, name)
+                if not os.path.samestat(info, opened):
+                    raise ValueError(f'staged file changed during verification at {name}')
+                if source.read(len(expected) + 1) != expected:
+                    raise ValueError(f'existing stage differs at {name}')
+    finally:
+        os.close(directory)
+
+
+def stage(gateway, destination, *, reuse_matching=False, check=False):
     if not gateway.is_absolute() or '..' in gateway.parts or not gateway.is_dir():
         raise ValueError('gateway must be an existing absolute directory without parent traversal')
     if not destination.is_absolute() or '..' in destination.parts:
@@ -53,6 +82,15 @@ def stage(gateway, destination):
     stage_fd = None
     created = []
     try:
+        if check or reuse_matching:
+            try:
+                os.stat(destination.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if check:
+                    return len(rendered)
+            else:
+                verify_existing(destination, rendered)
+                return len(rendered)
         os.mkdir(destination.name, mode=0o700, dir_fd=parent_fd)
         stage_fd = os.open(destination.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         try:
@@ -97,13 +135,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--gateway', required=True, type=Path)
     parser.add_argument('--destination', required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Validate templates and any existing stage without writing')
+    mode.add_argument('--reuse-matching', action='store_true', help='Accept an unchanged stage without rewriting it')
     args = parser.parse_args()
     try:
-        count = stage(args.gateway, args.destination)
+        count = stage(args.gateway, args.destination, reuse_matching=args.reuse_matching, check=args.check)
     except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
         print(f'Cannot stage LaunchAgents: {exc}', file=sys.stderr)
         return 1
-    print(f'Staged {count} LaunchAgents in {args.destination}; none installed or started.')
+    if args.check:
+        print(f'Validated {count} templates for {args.destination}.')
+    else:
+        print(f'{count} LaunchAgents ready in {args.destination}. None installed or started.')
     return 0
 
 if __name__ == '__main__':
