@@ -19,6 +19,12 @@ Node, OpenCode, Engram, and the local System One endpoint with
 `OPENCODE_STACK_TEST_PYTHON`, `OPENCODE_TEST_BINARY`, and `ENGRAM_TEST_BINARY`
 overrides apply; use absolute paths for explicit binaries.
 
+The immediate-start TUI uses `--standalone --prompt <first prompt>`; the
+interactive TUI uses `--standalone` and waits for the configured model to
+appear before submitting the first prompt. Both use the configured profile
+model rather than `--model`, which OpenCode 2.6.6 rejects in the TUI. Both
+require two visible replies and retained conversation context.
+
 ## Authorize the hosted stage separately
 
 Only with spending approval, export `OPENCODE_TEST_GATEWAY` (base URL including

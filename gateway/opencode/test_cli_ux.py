@@ -296,13 +296,11 @@ def run(binary, mode, generated=False):
     return run_client(binary, mode, generated, os.environ)
 
 
-def terminal_flags(mode, model):
+def terminal_flags(mode):
     flags = ["--standalone"]
     if mode in ("mini", "mini-stream"):
         flags.insert(0, "mini")
-    if mode == "tui":
-        # Startup prompts can run before the TUI selects the configured default.
-        flags.extend(["--model", model])
+    # The 2.6.6 TUI rejects --model; use the configured default.
     if mode != "interactive":
         flags.extend(["--prompt", ALPHA])
     return flags
@@ -423,7 +421,7 @@ def run_client(binary, mode, generated, gateway):
                 if result.returncode or marker not in result.stdout + result.stderr:
                     raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
         else:
-            terminal(cmd + terminal_flags(mode, config["model"]), root, env, requests,
+            terminal(cmd + terminal_flags(mode), root, env, requests,
                      display_model=provider["models"][alias]["name"])
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
         if observed != [ALPHA, BETA]:
