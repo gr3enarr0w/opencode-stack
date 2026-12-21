@@ -106,6 +106,16 @@ python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destin
 plutil -lint "$stage_dir/local.opencodestack.postgres.plist"
 ```
 
+To record ownership for a fresh stage, use a separate destination after preparation:
+
+```sh
+recorded_stage="$live_gateway/runtime/launchagents-stage-recorded"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" \
+  --destination "$recorded_stage" --record-ownership
+```
+
+Neither the destination nor its `.ownership.json` sibling may already exist. The parent directory must belong to your user and must not be group- or world-writable. `--record-ownership` cannot be combined with `--check` or `--reuse-matching`. The private manifest at `${recorded_stage}.ownership.json` maps staged plist filenames to SHA-256 hashes of their rendered contents. It records only the staged files; it does not install or start any jobs.
+
 After validation, install the PostgreSQL plist for the logged-in user and bootstrap it only if the label is not already loaded.
 
 Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
