@@ -27,18 +27,33 @@ Generation validates all enabled routes and references before writing either out
 ## Disconnect a backup account
 
 Set the account's `connected` flag to `false`, disable its routes and remove
-their references from fallbacks, helpers and routing tiers. Regenerate both
-files, restart LiteLLM and reload the OpenCode client. Removing a credential
-alone leaves stale routes in the previous configuration.
+references to them from fallbacks, helpers and routing tiers. In a dynamic
+profile, replace any removed tier target or routing default with an enabled
+route. A stale tier reference makes preflight reject the profile without
+writing either generated file.
+
+Regenerate both files, restart LiteLLM with the new configuration, and reload
+OpenCode with the regenerated client configuration. This is not a hot reload:
+removing a credential or editing the input profile alone leaves the running
+gateway's route configuration unchanged. With `OPENCODE_STACK_PROFILE` set,
+the LiteLLM launcher regenerates the files at startup; a failed preflight
+stops startup.
+
+OpenCode still defaults to `local-gateway/auto`, and existing callers can keep
+using `local-gateway/work`. In a fixed profile the aliases share a backend and
+its fallbacks; in a dynamic profile both classify each request using the same
+tiers. Neither alias can use the removed backup after the restart.
 
 The CLI suite runs the [provider loss scenario](../../gateway/opencode/test_recovery_integration.py)
-with real OpenCode and LiteLLM and two disposable HTTP providers. Both the
-default Auto alias and explicit legacy `work` must receive the backup reply
-after a primary outage. After regeneration without the backup credential,
-each must report an error and the disconnected provider must receive zero
-requests. The fixture disables retries and cooldowns to count attempts.
-A one-request loopback relay checks the requested alias and converts upstream
-errors to a terminal rejection. This check uses no hosted credentials.
+with real OpenCode and LiteLLM and two disposable HTTP providers. Both aliases
+fall back to the backup when the primary is down. After regeneration and
+restart without the backup credential, both error on the unavailable primary
+instead of reaching the backup. The dynamic case also checks that a complex
+request moves from the backup to the remaining target and that the disconnected
+provider receives no requests. The fixture disables retries and cooldowns to
+count attempts. A one-request loopback relay checks the requested alias and
+converts upstream errors to a terminal rejection. This check uses no hosted
+credentials.
 
 ## Opt in on the installed gateway
 
