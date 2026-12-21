@@ -157,6 +157,24 @@ class MiniDiagnosticsTest(unittest.TestCase):
             self.assertFalse(driver.compare("fixture", 1))
         self.assertEqual(run.call_count, 4)
 
+    def test_overlap_classifies_mini_failures_from_pty_counts(self):
+        from opencode.diagnose_mini import suite_evidence
+
+        frame = dict(started_ms=1, elapsed_ms=45_002, reads=3, eof=0, raw_bytes=120,
+                     stripped_bytes=100, raw_hits=0, stripped_hits=0, prior_summaries=1,
+                     later_summaries=0, rows=36, columns=120, turn=2)
+        cases = [({}, "timeout-before-visible-reply", "deadline"),
+                 ({"stripped_hits": 1}, "incomplete-turn-summary", "deadline"),
+                 ({"eof": 1}, "missing-visible-reply", "eof"),
+                 ({"elapsed_ms": 20}, "missing-visible-reply", "early-stop"),
+                 ({"turn": 0}, "startup-incomplete", "deadline"),
+                 ({"reads": "invalid"}, "no-capture", None)]
+        for updates, failure, stop in cases:
+            with self.subTest(updates=updates):
+                output = b"Session 5: exit 1\nMINI_FRAME " + json.dumps(dict(frame, **updates)).encode()
+                row = suite_evidence(output)["sessions"][0]
+                self.assertEqual((row["failure"], row["pty_stop"]), (failure, stop))
+
     def test_overlap_suites_keeps_both_failures_without_retrying(self):
         from contextlib import redirect_stdout
         from opencode import diagnose_mini as driver
@@ -166,9 +184,11 @@ class MiniDiagnosticsTest(unittest.TestCase):
         frame = dict(started_ms=1, elapsed_ms=20, reads=3, eof=1, raw_bytes=120,
                      stripped_bytes=100, raw_hits=0, stripped_hits=1, prior_summaries=0,
                      later_summaries=0, rows=36, columns=120, turn=2, raw=private.decode())
+        passed = b"PASS: LiteLLM light and deep tiers\n"
         pending = [
-            b"Session 5: exit 1\nopencode v2.6.6 mini\nMINI_FRAME " + json.dumps(frame).encode()
-            + b"\nMissing turn summary\n" + private,
+            b"".join(b"Session %d: exit 0\n" % index + passed for index in range(1, 5))
+            + b"Session 5: exit 1\nopencode v2.6.6 mini\nMINI_FRAME " + json.dumps(frame).encode()
+            + b"\nMissing turn summary\n" + private + b"\nSession 6: exit 0\n" + passed,
             b"Session 6: exit 1\nopencode v2.6.6 mini-stream\nMissing visible reply\n"
             b"mini text received=True, assistant UI commit=False\n" + private,
         ]
@@ -220,17 +240,37 @@ class MiniDiagnosticsTest(unittest.TestCase):
             roots.append(root)
         self.assertNotEqual(*roots)
 
-        rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual({row["suite"] for row in rows}, {1, 2})
-        outcomes = {row["exit"]: row for row in rows}
+        first, second, summary = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual({first["suite"], second["suite"]}, {1, 2})
+        outcomes = {row["exit"]: row for row in (first, second)}
         self.assertEqual(set(outcomes), {7, "timeout"})
-        failed, timed_out = outcomes[7]["sessions"][0], outcomes["timeout"]["sessions"][0]
+        failed, timed_out = outcomes[7]["sessions"][4], outcomes["timeout"]["sessions"][0]
         self.assertEqual((failed["session"], failed["exit"], failed["frame"]["turn"]), (5, 1, 2))
         self.assertTrue(failed["missing_summary"])
+        self.assertEqual((failed["failure"], failed["pty_stop"]), ("incomplete-turn-summary", "eof"))
         self.assertEqual(timed_out["session"], 6)
         self.assertTrue(timed_out["missing_reply"] and timed_out["received"])
+        self.assertEqual(timed_out["failure"], "no-capture")
+        self.assertIsNone(timed_out["frame"])
+        self.assertTrue(summary["summary"])
+        self.assertGreaterEqual(summary["elapsed_s"], max(first["elapsed_s"], second["elapsed_s"]))
+        self.assertEqual(summary["suites"], dict(expected=2, reported=2, unreported=0, failed=2, failure_rate=1.0))
+        self.assertEqual(summary["sessions"], dict(expected=12, reported=7, unreported=5, failed=2, failure_rate=0.286))
+        self.assertEqual({mode: counts["failure_rate"] for mode, counts in summary["by_mode"].items()},
+                         {"interactive": 0.0, "mini": 1.0, "mini-stream": 0.5})
+        self.assertEqual(summary["mini_failures"], {"incomplete-turn-summary": 1, "no-capture": 1})
         for value in private.decode().split():
             self.assertNotIn(value, output.getvalue())
+
+    def test_overlap_summary_leaves_unreported_sessions_unknown(self):
+        from opencode.diagnose_mini import suite_evidence, suite_summary
+
+        row = dict(suite_evidence(b"subprocess.TimeoutExpired: private command"), exit=1)
+        self.assertTrue(row["worker_timeout"])
+        summary = suite_summary([row], 180.0)
+        self.assertEqual(summary["elapsed_s"], 180.0)
+        self.assertEqual(summary["sessions"], dict(expected=6, reported=0, unreported=6, failed=0, failure_rate=None))
+        self.assertEqual(summary["mini_failures"], {})
 
     def test_diagnostics_default_still_compares_mini_sessions(self):
         from opencode import diagnose_mini as driver
