@@ -124,8 +124,10 @@ runtime/litellm-venv/bin/python -B recover_account.py "$ROUTE_ALIAS"
 This explicitly requests one synthetic OpenCode turn through local LiteLLM
 Auto. It may consume subscription quota. The gateway must admit the matching
 challenge once, then the client must receive the exact token and expected
-deployment ID within two minutes. Another failure invalidates that attempt.
-A fallback, another tier, missing metadata or an active LiteLLM cooldown
+deployment ID within two minutes. A second in-flight probe for the same account
+is refused, even through another alias. A failed attempt releases the probe slot;
+an abandoned attempt releases it on expiry after two minutes. Another failure
+invalidates the attempt. A fallback, another tier, missing metadata or an active LiteLLM cooldown
 leaves the account blocked. Wait for cooldown expiry before trying again.
 A route Auto never selects cannot be verified by this check.
 

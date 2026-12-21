@@ -53,13 +53,73 @@ class RecoveryState(unittest.TestCase):
         self.assertFalse(self.state.finish(self.a, 'challenge', self.b))
         self.assertFalse(other.allowed(self.sibling, []))
         self.assertFalse(self.state.finish(self.a, 'challenge', self.a))
+        self.assertTrue(other.begin(self.sibling, 'alternate'))
+
+    def test_concurrent_aliases_reserve_only_one_probe(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from account_recovery import Accounts
+
+        contenders = [(Accounts(self.root), self.a, 'challenge'),
+                      (Accounts(self.root), self.sibling, 'alternate')]
+        ready = Barrier(len(contenders), timeout=5)
+
+        def begin(contender):
+            state, target, marker = contender
+            ready.wait()
+            return bool(state.begin(target, marker))
+
+        with ThreadPoolExecutor(max_workers=len(contenders)) as pool:
+            accepted = list(pool.map(begin, contenders))
+        self.assertEqual(sum(accepted), 1, accepted)
+        winner = accepted.index(True)
+        _, target, marker = contenders[winner]
+        _, other_target, other_marker = contenders[1 - winner]
+        observer = Accounts(self.root)
+        self.assertEqual(observer.query('SELECT target, marker FROM unavailable'), (target, marker))
+        other_prompt = [{'role': 'user', 'content':
+                         f'Reply with exactly this token and nothing else: {other_marker}'}]
+        self.assertFalse(observer.allowed(other_target, other_prompt))
+        prompt = [{'role': 'user', 'content':
+                   f'Reply with exactly this token and nothing else: {marker}'}]
+        self.assertTrue(observer.allowed(target, prompt))
+        self.assertTrue(self.state.finish(target, marker, target))
+        self.assertTrue(observer.allowed(other_target, []))
+
+    def test_expired_probe_can_be_replaced_without_old_finish_invalidating_it(self):
+        from unittest.mock import patch
+        from account_recovery import Accounts, TTL
+
+        other = Accounts(self.root)
+        started = TTL + 1
+        with patch('account_recovery.time_ns', return_value=started) as clock:
+            self.assertTrue(self.state.begin(self.a, 'challenge'))
+            self.assertTrue(other.allowed(self.a, self.prompt))
+            clock.return_value = started + TTL - 1
+            self.assertFalse(other.begin(self.sibling, 'alternate'))
+            clock.return_value = started + TTL
+            self.assertFalse(other.begin(self.sibling, 'alternate'))
+            self.assertEqual(other.query('SELECT target, marker FROM unavailable'), (self.a, 'challenge'))
+            clock.return_value = started + TTL + 1
+            self.assertTrue(other.begin(self.sibling, 'alternate'))
+            self.assertFalse(self.state.finish(self.a, 'challenge', self.a))
+            self.assertEqual(other.query('SELECT target, marker FROM unavailable'), (self.sibling, 'alternate'))
+            self.assertFalse(other.allowed(self.a, []))
+            prompt = [{'role': 'user', 'content': 'Reply with exactly this token and nothing else: alternate'}]
+            self.assertTrue(self.state.allowed(self.sibling, prompt))
+            self.assertTrue(other.finish(self.sibling, 'alternate', self.sibling))
+            self.assertTrue(self.state.allowed(self.a, []))
 
     def test_new_failure_invalidates_inflight_probe(self):
+        from account_recovery import Accounts
+
+        other = Accounts(self.root)
         self.state.begin(self.a, 'challenge')
-        self.assertTrue(self.state.allowed(self.a, self.prompt))
-        self.state.fail(self.sibling)
+        self.assertTrue(other.allowed(self.a, self.prompt))
+        other.fail(self.sibling)
         self.assertFalse(self.state.finish(self.a, 'challenge', self.a))
-        self.assertFalse(self.state.allowed(self.a, []))
+        self.assertFalse(other.allowed(self.a, []))
+        self.assertTrue(other.begin(self.sibling, 'alternate'))
 
     def test_requires_gateway_claim_and_fresh_attempt(self):
         from unittest.mock import patch
