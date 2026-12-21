@@ -9,7 +9,7 @@ Local OpenCode V2 and LiteLLM routing with Strands, Engram feedback, catalog ref
 - [Reference](docs/reference.md) — look up versions, paths, ports, routing rules, budgets, and feedback formats.
 - [Explanation](docs/explanation.md) — understand how OpenCode, LiteLLM, Strands, and Engram fit together.
 
-The [gateway runbook](gateway/README.md) retains deployment notes and verification history. The [checklist](gateway/CHECKLIST.md) tracks active and deferred work.
+The [setup checklist](gateway/CHECKLIST.md) tracks remaining work separately from the historical EnMaaS examples in the [gateway runbook](gateway/README.md). See the [verification matrix](docs/reference/verification.md) for fixture coverage and separate live checks.
 
 ## Run tests
 
@@ -29,11 +29,11 @@ See [versions.json](gateway/versions.json) for the pin when updating the stack. 
 
 ## Provider profiles
 
-The guides describe OpenCode, LiteLLM, classification, and feedback independently of the upstream provider. This Mac uses EnMaaS. Its routes, credential names, rates, and fallback rules are a worked example. Follow [Set up a new Mac](docs/how-to/set-up-a-new-mac.md) to choose and verify a provider profile. Before moving the example to another upstream, adapt the scoped keys, paid admission, attachment routing, and tier mappings to that deployment and rerun the local tests.
+The guides describe OpenCode, LiteLLM, classification, and feedback independently of the upstream provider. The EnMaaS deployment is a historical example, not a default profile. Its routes, credential names, rates, and fallback rules are provider-specific. Follow [Set up a new Mac](docs/how-to/set-up-a-new-mac.md) to choose and verify a provider profile. Before moving the example to another upstream, adapt the scoped keys, paid admission, attachment routing, and tier mappings to that deployment and rerun the local tests.
 
 ## Deployment files
 
-This checkout is the local Git source baseline. The running installation still uses `~/.config/rex/gateway`, the active OpenCode configuration in `~/.config/opencode`, and existing user LaunchAgents. Changes here do not deploy automatically. The tracked LaunchAgent plists are templates with `__OPENCODE_STACK_GATEWAY__` in place of the installation path. The tracked OpenCode config reads its key through an environment reference.
+This checkout is the local Git source baseline. The running installation still uses `~/.config/rex/gateway`, the active OpenCode configuration in `~/.config/opencode`, and existing user LaunchAgents in `~/Library/LaunchAgents`. Changes here do not deploy automatically. The tracked LaunchAgent plists are templates with `__OPENCODE_STACK_GATEWAY__` in place of the installation path. The tracked OpenCode config reads its key through an environment reference.
 
 Keep Keychain items, local credentials, databases, logs, model weights, private exports, and runtime state outside Git. The repo contains company deployment metadata and should be reviewed before adding any remote.
 
