@@ -23,6 +23,15 @@ CONFIG = "config/opencode/opencode.json"
 LOCK = ".trial.lock"
 TRIAL_PARENT = (".local", "share", "opencode-stack")
 STORAGE = ("data", "cache", "state")
+TRIAL_ENTRIES = {"trial.json", "config", *STORAGE}
+NPM_CACHE = "npm"
+DISCARD_LAYOUT = {
+    (): TRIAL_ENTRIES,
+    ("config",): {"opencode"},
+    ("cache",): {"opencode", NPM_CACHE},
+    ("data",): {"opencode", "opentui"},
+    ("state",): {"opencode"},
+}
 QUARANTINE = "trial.discarded"
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -139,9 +148,10 @@ def validate_trial(root, url):
         config = directory(directory(root, "config"), "opencode")
         for folder in STORAGE:
             storage = directory(root, folder)
-            # OpenCode creates this beneath each XDG root on first launch.
-            if entry_info(storage, "opencode") is not None:
-                directory(storage, "opencode")
+            # Client storage directories may not exist until after launch.
+            for name in sorted(DISCARD_LAYOUT[(folder,)]):
+                if entry_info(storage, name) is not None:
+                    directory(storage, name)
         raw = read_trial_file(config, "opencode.json")
         manifest = json.loads(read_trial_file(root, "trial.json"))
         if (
@@ -196,13 +206,16 @@ def discard_snapshot(parent, url):
     def walk(fd, path):
         snapshot[path] = fingerprint(os.fstat(fd))
         names = set(os.listdir(fd))
-        if (not path and names != {"trial.json", "config", *STORAGE}) or (
-            len(path) == 1 and path[0] in ("config", *STORAGE) and names - {"opencode"}
-        ):
-            raise ValueError("unknown trial contents")
+        allowed = DISCARD_LAYOUT.get(path)
+        if allowed is not None:
+            category = "/".join(path) or "trial root"
+            if names - allowed or (not path and TRIAL_ENTRIES - names):
+                raise ValueError(f"unknown trial contents (under {category})")
         for name in names:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             child_path = (*path, name)
+            if allowed is not None and child_path != ("trial.json",) and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"unknown trial contents (under {category})")
             snapshot[child_path] = fingerprint(info)
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
@@ -311,12 +324,15 @@ def main(argv=None):
                 raise ValueError("expected a nonempty prompt without a leading dash")
             extra = ["run", *extra, args.prompt]
         path = prepare_trial(home, url)
+        npm_cache = str(path / "cache" / NPM_CACHE)
         env = {
             "HOME": str(path),
             "XDG_CONFIG_HOME": str(path / "config"),
             "XDG_DATA_HOME": str(path / "data"),
             "XDG_CACHE_HOME": str(path / "cache"),
             "XDG_STATE_HOME": str(path / "state"),
+            "npm_config_cache": npm_cache,
+            "NPM_CONFIG_CACHE": npm_cache,
             "PATH": os.environ.get("PATH", os.defpath),
             "OPENCODE_GATEWAY_KEY": key,
             "OPENCODE_CONFIG": str(path / CONFIG),

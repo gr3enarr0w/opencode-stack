@@ -79,17 +79,23 @@ def exercise(home, binary, original, trial):
     assert replies[0][0] in run(["opencode", "run", "--standalone", prompts[0][0]], env)
 
     def snapshot():
+        roots = [home / name for name in ("data", "config", "state", "cache", ".npm")]
         return {
             str(p.relative_to(home)): p.read_bytes()
-            for root in (home / "data", home / "config", home / "state", home / "cache", project)
+            for root in (*roots, project)
             if root.exists()
             for p in root.rglob("*")
             if p.is_file()
         } | {"existing.json": config_path.read_bytes()}
 
+    ordinary_npm = home / ".npm"
+    ordinary_npm.mkdir(exist_ok=True)
+    (ordinary_npm / "distinctive-state").write_text("existing npm cache")
     before = snapshot()
     trial_env = {
         **env,
+        "npm_config_cache": str(ordinary_npm),
+        "NPM_CONFIG_CACHE": str(ordinary_npm),
         "OPENCODE_TRIAL_GATEWAY_URL": trial["OPENCODE_FIXTURE_GATEWAY"],
         "OPENCODE_TRIAL_GATEWAY_KEY": trial["OPENCODE_FIXTURE_KEY"],
     }
@@ -105,11 +111,23 @@ def exercise(home, binary, original, trial):
     assert snapshot() == before
 
     path = home / ".local/share/opencode-stack/trial"
+    assert not os.path.lexists(path / ".npm"), "Trial used npm's HOME-relative default cache"
     quarantine = path.with_name("trial.discarded")
     discard = prefix + ["--discard"]
     discard_env = {"HOME": str(home), "OPENCODE_TRIAL_GATEWAY_URL": trial["OPENCODE_FIXTURE_GATEWAY"]}
+
     assert "Discard cancelled" in run(discard, discard_env)
     assert path.is_dir() and not quarantine.exists()
+
+    for parent, category in ((path, "trial root"), (path / "data", "data")):
+        unrelated = parent / "unrelated-user-file"
+        unrelated.write_text("unrelated user data")
+        try:
+            rejection = run(discard, discard_env, success=False, answer="discard\n")
+            assert rejection == f"trial: unknown trial contents (under {category})\n"
+            assert unrelated.read_text() == "unrelated user data" and not quarantine.exists()
+        finally:
+            unrelated.unlink()
 
     quarantine.symlink_to(home / "missing-quarantine-target", target_is_directory=True)
     assert "quarantine already exists" in run(discard, discard_env, success=False, answer="discard\n")
@@ -127,6 +145,7 @@ def exercise(home, binary, original, trial):
     assert not path.exists()
     assert (quarantine / "trial/config/opencode/opencode.json").read_bytes() == original_config
     assert (quarantine / "trial/data/opencode").is_dir()
+    assert (quarantine / "trial/data/opentui").is_dir()
     assert "no trial to discard" in run(discard, discard_env, success=False, answer="discard\n")
     assert not path.exists()
     assert snapshot() == before, "Discard modified existing configuration or session state"
