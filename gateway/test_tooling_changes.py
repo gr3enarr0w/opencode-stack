@@ -12,7 +12,8 @@ class ToolingChangeTests(unittest.TestCase):
                 self.assertTrue(affects_cli(path))
 
     def test_allowance_changes_select_cli_regressions(self):
-        for path in ("gateway/account_allowance.py", "gateway/allowance_admission.py", "gateway/allowance_profile.py"):
+        for path in ("gateway/account_allowance.py", "gateway/allowance_admission.py", "gateway/allowance_profile.py",
+                     "gateway/paid_fallback.py", "gateway/opencode/test_paid_fallback_integration.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
@@ -71,7 +72,8 @@ class CandidateChecks(unittest.TestCase):
         self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
         scenarios = [args[2].name for args in commands]
         self.assertIn("test_mcp_integration.py", scenarios)
-        self.assertEqual(scenarios[scenarios.index("test_mcp_integration.py") + 1],
-                         "test_allowance_integration.py")
+        start = scenarios.index("test_mcp_integration.py")
+        self.assertEqual(scenarios[start + 1:start + 3],
+                         ["test_allowance_integration.py", "test_paid_fallback_integration.py"])
         self.assertIn("test_recovery_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

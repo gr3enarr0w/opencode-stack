@@ -32,21 +32,35 @@ case "$1" in
         export LITELLM_LOCAL_MODEL_COST_MAP=True
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
+        if [ "${OPENCODE_PAID_FALLBACK+x}" = x ]; then
+            if [ "$OPENCODE_PAID_FALLBACK" != 1 ]; then
+                printf '%s\n' 'OPENCODE_PAID_FALLBACK must be unset or set to 1.' >&2
+                exit 1
+            fi
+            : "${OPENCODE_STACK_PROFILE:?Paid fallback requires OPENCODE_STACK_PROFILE}"
+            : "${OPENCODE_ALLOWANCE_POLICY:?Paid fallback requires OPENCODE_ALLOWANCE_POLICY}"
+        fi
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
             : "${OPENCODE_STACK_PROFILE:?Profile path must not be empty}"
             # Regenerate on every launch. Never reuse a stale roster after preflight fails.
             stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
-            "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
-            config="$runtime/profile-litellm.json"
-            export STACK_RECOVERY_DIR="$runtime"
-            if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
-                : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
-                "$python" -B "$root/allowance_profile.py" "$stage/litellm.json" "$stage/allowance-litellm.json"
-                mv "$stage/allowance-litellm.json" "$config"
-                rm "$stage/litellm.json"
+            if [ "${OPENCODE_PAID_FALLBACK:-}" = 1 ]; then
+                "$python" -B "$root/paid_fallback.py" "$OPENCODE_STACK_PROFILE" "$stage"
             else
-                mv "$stage/litellm.json" "$config"
+                "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
+                export STACK_RECOVERY_DIR="$runtime"
+                if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
+                    : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
+                    "$python" -B "$root/allowance_profile.py" "$stage/litellm.json" "$stage/allowance-litellm.json"
+                    mv "$stage/allowance-litellm.json" "$stage/litellm.json"
+                fi
             fi
+            if [ ! -s "$stage/litellm.json" ] || [ ! -s "$stage/opencode.json" ]; then
+                printf '%s\n' 'Profile generation did not produce both configurations.' >&2
+                exit 1
+            fi
+            config="$runtime/profile-litellm.json"
+            mv "$stage/litellm.json" "$config"
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
             rmdir "$stage"
         else
