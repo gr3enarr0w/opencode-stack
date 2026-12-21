@@ -4,6 +4,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import stage_launchagents
 
 SCRIPT = Path(__file__).with_name('stage_launchagents.py')
 
@@ -41,6 +44,34 @@ class StageTests(unittest.TestCase):
             result = subprocess.run([sys.executable, SCRIPT, '--gateway', gateway, '--destination', other], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(other.exists())
+
+    def test_linked_ancestors_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / 'real'
+            (real / 'parent').mkdir(parents=True)
+            link = root / 'link'
+            link.symlink_to(real, target_is_directory=True)
+            for gateway, target in ((SCRIPT.parent.resolve(), link / 'parent/stage'),
+                                    (link / 'parent', root / 'stage')):
+                result = subprocess.run([sys.executable, SCRIPT, '--gateway', gateway,
+                                         '--destination', target], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((real / 'parent/stage').exists())
+            self.assertFalse((root / 'stage').exists())
+
+    def test_write_failure_cleans_only_created_stage_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'stage'
+            sentinel = root / 'unrelated'
+            sentinel.write_text('keep')
+            with patch.object(stage_launchagents.os, 'fdopen', side_effect=OSError('fixture failure')):
+                with self.assertRaises(OSError):
+                    stage_launchagents.stage(SCRIPT.parent.resolve(), target)
+            self.assertFalse(target.exists())
+            self.assertEqual(sentinel.read_text(), 'keep')
+            self.assertGreater(stage_launchagents.stage(SCRIPT.parent.resolve(), target), 0)
 
     def test_linked_staging_parent_is_refused_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
