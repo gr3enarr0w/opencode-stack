@@ -59,6 +59,41 @@ class UpdateTests(unittest.TestCase):
             updater.update()
         self.assertEqual(self.active.read_text(), "old")
 
+    def test_review_plugin_failure_reaches_updater_before_promotion(self):
+        from contextlib import nullcontext
+        from opencode import cli_regressions
+
+        seen = []
+        archive = self.runtime / "opencode-rollback.tar"
+        archive.write_bytes(b"last working archive")
+
+        def stage_or_check(command, **kwargs):
+            self.assertTrue(kwargs["check"])
+            if command[0] == "npm":
+                self.stage(command)
+            elif command[2].name == "cli_regressions.py":
+                self.stage(command)
+                cli_regressions.run(command[-1])
+            else:
+                candidate = Path(kwargs["env"]["OPENCODE_TEST_BINARY"])
+                self.assertEqual(candidate.read_text(), "new")
+                self.assertNotEqual(candidate, self.active)
+                seen.append(command[2].name)
+                if seen[-1] == "test_decision_review_integration.py":
+                    raise subprocess.CalledProcessError(7, command)
+
+        with patch.object(cli_regressions, "gateway_session", return_value=nullcontext({})), \
+             patch.object(subprocess, "run", side_effect=stage_or_check), \
+             patch.object(updater, "promote") as promote, \
+             self.assertRaises(subprocess.CalledProcessError) as error:
+            updater.update()
+        self.assertEqual(error.exception.returncode, 7)
+        self.assertEqual(seen[-1], "test_decision_review_integration.py")
+        self.assertEqual(self.active.read_text(), "old")
+        self.assertEqual(archive.read_bytes(), b"last working archive")
+        self.assertFalse(list(self.runtime.glob(".cli-stage-*")))
+        promote.assert_not_called()
+
     def test_failed_activation_restores_old_binary(self):
         archive = self.runtime / "opencode-rollback.tar"
         archive.write_bytes(b"last working archive")
