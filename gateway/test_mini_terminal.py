@@ -102,3 +102,24 @@ class MiniTerminalTests(unittest.TestCase):
                         "kind": "assistant", "messageID": "m", "partID": "p", "text": fragment}}) + "\n")
             self.assertEqual(ux.mini_diagnostics(root, ux.FIRST), "mini text received=True, assistant UI commit=True")
             self.assertEqual(ux.mini_diagnostics(root, ux.SECOND), "mini text received=False, assistant UI commit=False")
+
+
+class MiniDiagnosticsTest(unittest.TestCase):
+    def test_internal_commit_is_not_visible_and_diagnostic_is_redacted(self):
+        from opencode.diagnose_mini import evidence
+        data = evidence(b"opencode v2.6.6 mini\nMissing visible reply: fake-secret "
+                        b"mini text received=True, assistant UI commit=True")
+        self.assertTrue(data["received"] and data["committed"] and data["missing_reply"])
+        self.assertFalse(data["visible_turns_verified"])
+        self.assertNotIn("fake-secret", json.dumps(data))
+
+    def test_later_success_does_not_clear_a_failed_session(self):
+        from contextlib import nullcontext
+        from opencode import diagnose_mini as driver
+        good = SimpleNamespace(stdout=b"PASS: LiteLLM light and deep tiers", returncode=0)
+        failed = SimpleNamespace(stdout=b"Missing turn summary", returncode=1)
+        with patch.object(driver, "gateway_session", side_effect=lambda: nullcontext({})), \
+             patch.object(driver.subprocess, "run", side_effect=[failed, good, good, good]) as run, \
+             patch("builtins.print"):
+            self.assertFalse(driver.compare("fixture", 1))
+        self.assertEqual(run.call_count, 4)
