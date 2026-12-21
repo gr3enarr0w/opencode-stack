@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 from threading import Barrier
 from time import monotonic
 
@@ -87,9 +89,79 @@ def compare(binary, rounds):
     return all(r["exit"] == 0 and r["visible_turns_verified"] for r in rows)
 
 
-if __name__ == "__main__":
+def suite_evidence(output):
+    # The parallel runner labels each session. Keep the aggregate evidence too,
+    # since a partial run can end before the first session label is printed.
+    sections = re.split(rb"(?m)^Session ([1-6]): exit (-?[0-9]{1,3})\r?$", output)
+    return dict(evidence(output), worker_timeout=b"subprocess.TimeoutExpired:" in output,
+                sessions=[dict(evidence(body), session=int(number), exit=int(code))
+                          for number, code, body in zip(sections[1::3], sections[2::3], sections[3::3])])
+
+
+def suite_environment(root):
+    # With no inherited fixture settings, each suite provisions its own
+    # loopback gateway. Its CLI sessions already use disposable projects.
+    env = {"PATH": os.environ.get("PATH", os.defpath), "TMPDIR": str(root)}
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        directory = root / key.lower()
+        directory.mkdir()
+        env[key] = str(directory)
+    return env
+
+
+def measure_suite(binary, root, env, barrier):
+    command = [sys.executable, "-B", "-u", Path(__file__).resolve().with_name("test_parallel_cli.py"),
+               "--binary", binary]
+    barrier.wait()
+    start = monotonic()
+    try:
+        child = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        output, status = b"", "launch-error"
+    else:
+        with child:
+            try:
+                output, _ = child.communicate(timeout=240)
+                status = child.returncode
+            except subprocess.TimeoutExpired as error:
+                # Kill the runner and its process group; don't drain inherited pipes.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, status = error.output or b"", "timeout"
+    return dict(suite_evidence(output), exit=status, elapsed_s=round(monotonic() - start, 3),
+                group="overlap-suites")
+
+
+def overlap_suites(binary):
+    barrier = Barrier(2)
+    with ExitStack() as stack:
+        roots = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="opencode-suite-")))
+                 for _ in range(2)]
+        environments = [suite_environment(root) for root in roots]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(measure_suite, binary, root, env, barrier)
+                       for root, env in zip(roots, environments)]
+            rows = [future.result() for future in futures]
+    for index, row in enumerate(rows, 1):
+        print(json.dumps(dict(row, suite=index)), flush=True)
+    return all(row["exit"] == 0 for row in rows)
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--rounds", type=int, default=2, choices=range(1, 11))
+    parser.add_argument("--rounds", type=int, default=2, choices=range(1, 11),
+                        help="Rounds of the ordinary Mini comparison")
+    parser.add_argument("--overlap-suites", action="store_true",
+                        help="Run two isolated parallel CLI regression suites once instead")
     args = parser.parse_args()
-    raise SystemExit(0 if compare(args.binary.absolute(), args.rounds) else 1)
+    binary = args.binary.absolute()
+    ok = overlap_suites(binary) if args.overlap_suites else compare(binary, args.rounds)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

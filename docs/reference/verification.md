@@ -74,6 +74,19 @@ failure traces only. The command keeps all failures and exits nonzero if any
 session fails. A passing run cannot rule out an intermittent bug across whole
 suites. No hosted credentials are needed.
 
+To overlap two six-terminal checks once instead of running the Mini comparison
+rounds, use the optional diagnostic:
+
+```sh
+python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode" --overlap-suites
+```
+
+This starts two copies of `test_parallel_cli.py` together. Each runs four TUI
+and two Mini sessions with its own local gateway and disposable home. The
+command prints one JSON row per check and exits nonzero if either fails.
+A pass covers only those checks, not a complete `./test.sh --cli` run
+alongside a live `./test.sh --integration` run.
+
 ## Check which deployment answered
 
 A successful Auto response can come from a fallback. The native recovery scenario
