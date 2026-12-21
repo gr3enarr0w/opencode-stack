@@ -24,6 +24,22 @@ Optional `helpers.text` and `helpers.image` arrays list enabled route aliases in
 
 Generation validates all enabled routes and references before writing either output. Use `--no-paid` to require `paid: false` on enabled remote profiles and reject profiles marked paid. A loopback profile can omit the field. Preflight relies on the configured account and capability information and runs without contacting providers.
 
+## Disconnect a backup account
+
+Set the account's `connected` flag to `false`, disable its routes and remove
+their references from fallbacks, helpers and routing tiers. Regenerate both
+files, restart LiteLLM and reload the OpenCode client. Removing a credential
+alone leaves stale routes in the previous configuration.
+
+The CLI suite runs the [provider loss scenario](../../gateway/opencode/test_recovery_integration.py)
+with real OpenCode and LiteLLM and two disposable HTTP providers. Both the
+default Auto alias and explicit legacy `work` must receive the backup reply
+after a primary outage. After regeneration without the backup credential,
+each must report an error and the disconnected provider must receive zero
+requests. The fixture disables retries and cooldowns to count attempts.
+A one-request loopback relay checks the requested alias and converts upstream
+errors to a terminal rejection. This check uses no hosted credentials.
+
 ## Opt in on the installed gateway
 
 Set `OPENCODE_STACK_PROFILE` in the gateway service environment to the absolute path of the private input JSON. The LiteLLM launcher regenerates both configurations on startup, using the gateway virtual environment and `--no-paid`. Use only verified included or local routes here. The example above deliberately includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).

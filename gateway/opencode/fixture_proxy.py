@@ -56,6 +56,13 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
     (root / "opencode.json").write_text(json.dumps(client_config))
     path = root / ("profile-litellm.json" if recovery_key else "proxy.json")
     path.write_text(json.dumps(config))
+    with serve_proxy(root, path, upstream_key, recovery_key) as gateway:
+        yield gateway
+
+
+@contextmanager
+def serve_proxy(root, path, upstream_key, recovery_key=None):
+    """Serve a generated loopback fixture, isolated from ambient credentials."""
     token = "sk-" + secrets.token_hex(24)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
