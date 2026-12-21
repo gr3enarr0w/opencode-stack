@@ -1,5 +1,6 @@
 """Compare isolated and overlapping Mini sessions without retrying failures."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -19,6 +20,9 @@ else:
     from test_cli_ux import gateway_session
 
 MODES = ("mini", "mini-stream")
+# Match the session order in test_parallel_cli.py and the PTY wait in test_cli_ux.py.
+SUITE_MODES = ("interactive",) * 4 + MODES
+PTY_WAIT_MS = 45_000
 
 
 def frame_counts(output):
@@ -89,13 +93,57 @@ def compare(binary, rounds):
     return all(r["exit"] == 0 and r["visible_turns_verified"] for r in rows)
 
 
+def mini_failure(frame):
+    if frame is None:
+        return dict(failure="no-capture", pty_stop=None)
+    if frame["eof"]:
+        stop = "eof"
+    elif frame["elapsed_ms"] >= PTY_WAIT_MS:
+        stop = "deadline"
+    else:
+        stop = "early-stop"
+    if frame["turn"] == 0:
+        failure = "startup-incomplete"
+    elif frame["stripped_hits"]:
+        failure = "incomplete-turn-summary"
+    elif stop == "deadline":
+        failure = "timeout-before-visible-reply"
+    else:
+        failure = "missing-visible-reply"
+    return dict(failure=failure, pty_stop=stop)
+
+
 def suite_evidence(output):
-    # The parallel runner labels each session. Keep the aggregate evidence too,
-    # since a partial run can end before the first session label is printed.
+    # The runner reports sessions only after collecting all worker results.
+    # A runner timeout or crash may leave some or all sessions unreported.
     sections = re.split(rb"(?m)^Session ([1-6]): exit (-?[0-9]{1,3})\r?$", output)
+    sessions = []
+    for number, code, body in zip(sections[1::3], sections[2::3], sections[3::3]):
+        session, status = int(number), int(code)
+        mode = SUITE_MODES[session - 1]
+        row = dict(evidence(body), session=session, exit=status, mode=mode)
+        if status != 0 and mode in MODES:
+            row.update(mini_failure(row["frame"]))
+        sessions.append(row)
     return dict(evidence(output), worker_timeout=b"subprocess.TimeoutExpired:" in output,
-                sessions=[dict(evidence(body), session=int(number), exit=int(code))
-                          for number, code, body in zip(sections[1::3], sections[2::3], sections[3::3])])
+                sessions=sessions)
+
+
+def failure_rate(rows, expected):
+    reported = len(rows)
+    failed = sum(row["exit"] != 0 for row in rows)
+    return dict(expected=expected, reported=reported, unreported=expected - reported, failed=failed,
+                failure_rate=round(failed / reported, 3) if reported else None)
+
+
+def suite_summary(rows, elapsed_s):
+    sessions = [session for row in rows for session in row["sessions"]]
+    return dict(group="overlap-suites", summary=True, elapsed_s=elapsed_s,
+                suites=failure_rate(rows, len(rows)), sessions=failure_rate(sessions, len(rows) * len(SUITE_MODES)),
+                by_mode={mode: failure_rate([row for row in sessions if row["mode"] == mode],
+                                            len(rows) * SUITE_MODES.count(mode))
+                         for mode in ("interactive", *MODES)},
+                mini_failures=dict(Counter(row["failure"] for row in sessions if "failure" in row)))
 
 
 def suite_environment(root):
@@ -141,12 +189,15 @@ def overlap_suites(binary):
         roots = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="opencode-suite-")))
                  for _ in range(2)]
         environments = [suite_environment(root) for root in roots]
+        start = monotonic()
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(measure_suite, binary, root, env, barrier)
                        for root, env in zip(roots, environments)]
             rows = [future.result() for future in futures]
+        elapsed_s = round(monotonic() - start, 3)
     for index, row in enumerate(rows, 1):
         print(json.dumps(dict(row, suite=index)), flush=True)
+    print(json.dumps(suite_summary(rows, elapsed_s)), flush=True)
     return all(row["exit"] == 0 for row in rows)
 
 

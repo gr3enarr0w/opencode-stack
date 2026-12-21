@@ -83,8 +83,22 @@ python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode
 
 This starts two copies of `test_parallel_cli.py` together. Each runs four TUI
 and two Mini sessions with its own local gateway and disposable home. The
-command prints one JSON row per check and exits nonzero if either fails.
-A pass covers only those checks, not a complete `./test.sh --cli` run
+command prints both suite rows with their elapsed times and all reported
+session results, then one `summary` row with the elapsed time for the overlap
+and failure rates for suites, sessions, and each mode. Rates are fractions of
+reported results; unreported sessions are counted separately, not assumed to
+have passed or failed. A rate is `null` when no results were reported.
+
+For a failed Mini session, `failure` distinguishes a PTY deadline without a
+visible marker, a visible marker without a completed turn summary, and
+`no-capture` (no valid `MINI_FRAME`). The report infers `pty_stop` from EOF and
+the 45-second wait recorded in the frame; a runner or worker timeout is not
+evidence of a PTY deadline. The report keeps only redacted evidence,
+including numeric frame counts and timing, not raw terminal output or secrets.
+
+Either suite failing still yields a nonzero exit, with no retries. This is a
+local fixture diagnostic for #47; it does not establish the cause of missing
+replies. A pass covers only these checks, not a complete `./test.sh --cli` run
 alongside a live `./test.sh --integration` run.
 
 ## Check which deployment answered
