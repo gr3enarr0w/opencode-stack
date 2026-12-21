@@ -78,7 +78,12 @@ export default Plugin.define({
         execute: async (args, context) => {
           const { query } = args as { query: string }
           const { location: { directory: root } } = await ctx.session.get({ sessionID: context.sessionID })
-          return output(await local({ operation: "recall", root, query }, context.signal))
+          const notes = await local({ operation: "recall", root, query }, context.signal)
+          if (!Array.isArray(notes)) return output({ error: "Local memory recall failed." })
+          // Keep policy evidence and source metadata out of the model's tool response.
+          return output(notes.map(({ topic, kind, text, recorded, scope, status }) => ({
+            topic, kind, text, recorded, scope, status,
+          })))
         },
       })
       tools.add({
