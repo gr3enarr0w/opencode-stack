@@ -7,6 +7,7 @@ import pty
 import select
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -15,7 +16,7 @@ from test_cli_ux import ANSI, gateway_session
 from test_development_agents_integration import DevelopmentProvider, PARENT, SUCCESS, FAILURE, install, client_config
 
 
-def check(gateway, allow, alias="auto"):
+def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_source_dir=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = root / "project"
@@ -33,13 +34,31 @@ def check(gateway, allow, alias="auto"):
                "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_DISABLE_MODELS_FETCH": "true",
                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true"}
         env.update({f"XDG_{n.upper()}_HOME": str(root / n) for n in ("config", "data", "cache", "state")})
-        install(project, dict(developer_files=["candidate.json"], test_files=[], checks=[]),
-                "install", interactive=True, gateway_alias=alias)
+        target = project / write_path
+        original = None
+        if offer_source_dir is None:
+            install(project, dict(developer_files=[write_path], test_files=[], checks=[]),
+                    "install", interactive=True, gateway_alias=alias)
+        else:
+            target.parent.mkdir(parents=True)
+            original = b"value = 1\n"
+            target.write_bytes(original)
+            subprocess.run(["git", "add", "--", write_path], cwd=project, check=True)
+            installer = Path(__file__).resolve().parents[1] / "install_development_agents.py"
+            subprocess.run([sys.executable, str(installer), "install", "--project", ".",
+                            "--offer-source-dir", offer_source_dir], cwd=project, check=True)
         fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
         expected = "fixture-deep" if alias == "deep" else "fixture-light"
         (fixture / "assignment").write_text(json.dumps({
             "role": "stack-developer", "prompted": True, "expected_model": expected,
+            "write_path": write_path,
         }))
+        def assert_unchanged(message):
+            if original is None:
+                assert not target.exists(), message
+            else:
+                assert target.read_bytes() == original, message
+
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
         proc = subprocess.Popen([os.environ["OPENCODE_TEST_BINARY"], "mini", "--standalone", "--agent",
@@ -50,7 +69,7 @@ def check(gateway, allow, alias="auto"):
             raw = b""
             answered = False
             rejected = False
-            target = project / "candidate.json"
+            prompt_markers = (write_path.encode(), b"Allow once", b"Reject")
             outcome = (SUCCESS if allow else FAILURE).encode()
             end = time.monotonic() + 35
             while time.monotonic() < end:
@@ -65,8 +84,8 @@ def check(gateway, allow, alias="auto"):
                 if b"\x1b[6n" in chunk:
                     os.write(master, b"\x1b[1;1R")
                 visible = ANSI.sub(b"", raw)
-                if not answered and all(s in visible for s in (b"candidate.json", b"Allow once", b"Reject")):
-                    assert not target.exists(), "Child wrote before the user's decision"
+                if not answered and all(s in visible for s in prompt_markers):
+                    assert_unchanged("Child wrote before the user's decision")
                     os.write(master, b"\r" if allow else b"\x1b")
                     answered = True
                 if answered and not allow and not rejected and b"Reject permission" in visible:
@@ -79,7 +98,7 @@ def check(gateway, allow, alias="auto"):
             if allow:
                 assert target.read_bytes() == b"{}\n"
             else:
-                assert not target.exists(), "Rejected edit reached disk"
+                assert_unchanged("Rejected edit reached disk")
         finally:
             proc.terminate()
             os.close(master)
@@ -95,4 +114,6 @@ if __name__ == "__main__":
         check(session, False)
         check(session, True)
         check(session, True, "deep")
+        check(session, False, write_path="src/candidate.py", offer_source_dir="src")
+        check(session, True, write_path="src/candidate.py", offer_source_dir="src")
     print("OpenCode Mini respected denial and one-time approval of a delegated edit.")
