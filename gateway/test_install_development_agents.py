@@ -43,6 +43,29 @@ class ProjectRoles(unittest.TestCase):
         self.invoke("remove")
         self.assertFalse(self.target.exists())
 
+    def test_project_alias_stays_on_the_gateway_and_must_match_on_removal(self):
+        def invoke(action, alias, code):
+            cmd = [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                   action, "--project", self.project, "--assignment", self.assignment, "--gateway-alias", alias]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return result.stdout
+
+        for value in ["", "openai/model", "../outside", "foo *", "https://example.org", "a\nb"]:
+            invoke("install", value, 2)
+            self.assertFalse(self.target.exists())
+        preview = json.loads(invoke("preview", "team-1", 0))
+        original = json.loads(self.invoke("preview"))
+        for agent in original["agents"].values():
+            self.assertEqual(agent["model"], "local-gateway/auto")
+            agent["model"] = "local-gateway/team-1"
+        self.assertEqual(preview, original)
+        invoke("install", "team-1", 0)
+        self.invoke("remove", 2)
+        self.assertTrue(self.target.is_file())
+        invoke("remove", "team-1", 0)
+        self.assertFalse(self.target.exists())
+
     def test_drift_and_existing_definitions(self):
         self.target.parent.mkdir()
         self.target.write_text('{"agents":{"custom":{}}}')

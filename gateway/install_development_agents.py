@@ -2,12 +2,13 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from development_agents import RUN_TEST, build_agents
 
 
-def render(project, assignment, *, interactive=False, removing=False):
+def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto"):
     if not isinstance(assignment, dict) or set(assignment) != {
         "developer_files",
         "test_files",
@@ -15,6 +16,10 @@ def render(project, assignment, *, interactive=False, removing=False):
     }:
         raise ValueError("expected developer_files, test_files and checks")
     agents = build_agents(**assignment)
+    if not isinstance(gateway_alias, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", gateway_alias):
+        raise ValueError("expected a single local gateway alias")
+    for agent in agents.values():
+        agent["model"] = "local-gateway/" + gateway_alias
     if interactive:
         for name, agent in agents.items():
             for rule in agent["permissions"]:
@@ -46,7 +51,7 @@ def render(project, assignment, *, interactive=False, removing=False):
     return content
 
 
-def install(project, assignment, action, *, interactive=False):
+def install(project, assignment, action, *, interactive=False, gateway_alias="auto"):
     if project.is_symlink() or not project.is_dir():
         raise ValueError("expected an existing project directory")
     folder = project / ".opencode"
@@ -55,7 +60,7 @@ def install(project, assignment, action, *, interactive=False):
     target = folder / "opencode.json"
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise ValueError("refusing linked or non-file settings")
-    content = render(project, assignment, interactive=interactive, removing=action == "remove")
+    content = render(project, assignment, interactive=interactive, removing=action == "remove", gateway_alias=gateway_alias)
     if action == "remove":
         if target.read_bytes() != content.encode():
             raise ValueError("settings differ from the generated roles, leaving them untouched")
@@ -86,6 +91,7 @@ def main():
     parser.add_argument("action", choices=("preview", "install", "remove"))
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--assignment", type=Path, help="Preapproved JSON assignment")
+    parser.add_argument("--gateway-alias", default="auto", help="Existing LiteLLM alias for all project roles")
     parser.add_argument("--edit", action="append", default=[], help="Prompt before editing this developer file")
     parser.add_argument("--test", action="append", default=[], help="Assign a test path in interactive mode")
     parser.add_argument("--check", action="append", default=[], help="Prompt before running this approved check")
@@ -96,7 +102,7 @@ def main():
     try:
         assignment = (dict(developer_files=args.edit, test_files=args.test, checks=args.check)
                       if interactive else json.loads(args.assignment.read_text()))
-        print(install(args.project, assignment, args.action, interactive=interactive))
+        print(install(args.project, assignment, args.action, interactive=interactive, gateway_alias=args.gateway_alias))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

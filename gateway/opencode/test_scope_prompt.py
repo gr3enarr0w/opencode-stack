@@ -15,7 +15,7 @@ from test_cli_ux import ANSI, gateway_session
 from test_development_agents_integration import DevelopmentProvider, PARENT, SUCCESS, FAILURE, install, client_config
 
 
-def check(gateway, allow):
+def check(gateway, allow, alias="auto"):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = root / "project"
@@ -23,6 +23,8 @@ def check(gateway, allow):
             (root / name).mkdir(parents=True)
         subprocess.run(["git", "init", "-q", project], check=True)
         config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        models = config["providers"]["local-gateway"]["models"]
+        models[alias] = {**models["auto"], "name": alias}
         config["permissions"] = [{"action": "*", "resource": "*", "effect": "deny"}]
         conf = root / "config/opencode/opencode.json"
         conf.write_text(json.dumps(config))
@@ -32,9 +34,12 @@ def check(gateway, allow):
                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true"}
         env.update({f"XDG_{n.upper()}_HOME": str(root / n) for n in ("config", "data", "cache", "state")})
         install(project, dict(developer_files=["candidate.json"], test_files=[], checks=[]),
-                "install", interactive=True)
+                "install", interactive=True, gateway_alias=alias)
         fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
-        (fixture / "assignment").write_text(json.dumps({"role": "stack-developer", "prompted": True}))
+        expected = "fixture-deep" if alias == "deep" else "fixture-light"
+        (fixture / "assignment").write_text(json.dumps({
+            "role": "stack-developer", "prompted": True, "expected_model": expected,
+        }))
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
         proc = subprocess.Popen([os.environ["OPENCODE_TEST_BINARY"], "mini", "--standalone", "--agent",
@@ -89,4 +94,5 @@ if __name__ == "__main__":
     with gateway_session(DevelopmentProvider) as session:
         check(session, False)
         check(session, True)
+        check(session, True, "deep")
     print("OpenCode Mini respected denial and one-time approval of a delegated edit.")
