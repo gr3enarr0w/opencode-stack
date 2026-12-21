@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import binascii
 import json
 import os
 import re
@@ -32,6 +33,34 @@ PATHS = (
         for name in ("broker", "catalog", "cli-update", "laya", "litellm", "model-discovery", "postgres")
     ]
 )
+
+
+def validate_backup(record):
+    if type(record) is not dict or record.keys() != {"existed", "profile", "before", "after"}:
+        raise ValueError("Invalid backup fields")
+
+    existed, profile = record["existed"], record["profile"]
+    if type(existed) is not bool:
+        raise ValueError("Invalid existed flag")
+    if type(profile) is not str or not re.fullmatch(r"[0-9a-f]{64}", profile):
+        raise ValueError("Invalid profile digest")
+
+    def decode(key):
+        value = record[key]
+        if type(value) is not str or not value.isascii():
+            raise ValueError(f"Invalid {key} encoding")
+        try:
+            data = base64.b64decode(value, validate=True)
+        except binascii.Error:
+            raise ValueError(f"Invalid {key} encoding") from None
+        if base64.b64encode(data).decode("ascii") != value:
+            raise ValueError(f"Noncanonical {key} encoding")
+        return data
+
+    before = decode("before")
+    if not existed and before:
+        raise ValueError("Backup contains prior data for a nonexistent file")
+    return (before if existed else None), decode("after")
 
 
 def open_home(home):
@@ -78,7 +107,10 @@ def inspect(home, rel, read=False):
                 return "inaccessible", None
             os.close(fd)
             fd = child
-        mode = os.fstat(fd).st_mode
+        info = os.fstat(fd)
+        mode = info.st_mode
+        if read and stat.S_ISREG(mode) and info.st_nlink != 1:
+            return "hardlink", None
         kind = "directory" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
         if read and kind == "file":
             with os.fdopen(os.dup(fd), "rb") as stream:
@@ -111,23 +143,18 @@ def inventory(home):
                 or target_kind not in ("file", "absent")
                 or len(backup_data) > 10_000_000
             ):
-                raise ValueError()
+                raise OSError("Cannot verify migration files")
             record = json.loads(backup_data)
-            if (
-                type(record["existed"]) is not bool
-                or not isinstance(record["profile"], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", record["profile"])
-            ):
-                raise ValueError()
-            before = base64.b64decode(record["before"], validate=True) if record["existed"] else None
-            after = base64.b64decode(record["after"], validate=True)
+            before, after = validate_backup(record)
             if current is not None and len(current) > 10_000_000:
                 status = "unverified"
             else:
                 status = (
                     "managed" if current == after else "interrupted" if current == before else "drift"
                 )
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        except OSError:
+            status = "unverified"
+        except (ValueError, KeyError, TypeError, RecursionError):
             status = "invalid_backup"
     elif kinds[backup] != "absent":
         status = "unverified"
