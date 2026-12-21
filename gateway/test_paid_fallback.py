@@ -66,6 +66,15 @@ class PaidFallbackGeneratorTests(unittest.TestCase):
         self.assertEqual(gateway["router_settings"]["num_retries"], 0)
         self.assertTrue(all(row["litellm_params"]["max_retries"] == 0 for row in rows.values()))
 
+    def test_adds_an_explicit_text_only_primary_agent_without_global_overrides(self):
+        _, client = self.generate()
+        agent = client["agents"]["paid-text-only"]
+        self.assertEqual(agent["mode"], "primary")
+        self.assertEqual(agent["model"], "local-gateway/auto")
+        self.assertEqual(agent["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+        for key in ("default_agent", "permission", "permissions", "tools"):
+            self.assertNotIn(key, client)
+
     def test_requires_exact_opt_in_and_both_paths(self):
         for key, value in (("OPENCODE_PAID_FALLBACK", None), ("OPENCODE_PAID_FALLBACK", "true"),
                            ("OPENCODE_STACK_PROFILE", ""), ("OPENCODE_ALLOWANCE_POLICY", None)):
@@ -204,6 +213,7 @@ class PaidFallbackStagingTests(unittest.TestCase):
         client = json.loads((self.stage / "opencode.json").read_text(encoding="utf-8"))
         self.assertIn(PAID_ID, {row["model_info"]["id"] for row in gateway["model_list"]})
         self.assertNotIn("cash", client["providers"]["local-gateway"]["models"])
+        self.assertEqual(client["agents"]["paid-text-only"]["mode"], "primary")
         self.assertEqual(self.ledger.status("shared-cash")["used"], 0)
 
     def test_missing_or_stale_cash_balance_leaves_stage_empty(self):

@@ -23,6 +23,7 @@ NONPAID = {'free', 'included', 'unlimited'}
 BOUNDS = ('units', 'max_bytes', 'max_tokens', 'max_age_seconds')
 LOCAL = {'localhost', '127.0.0.1', '::1'}
 UNRESTRICTED = {'*', 'all-proxy-models', 'all-team-models'}
+TEXT_ONLY_AGENT = 'paid-text-only'
 
 
 def _admission_module():
@@ -169,6 +170,13 @@ def generate_guarded(profile, policies, environ=None):
     gateway['router_settings']['num_retries'] = 0
     for alias in paid:
         del client['providers']['local-gateway']['models'][alias]
+    # Select explicitly; normal development agents keep their own permissions.
+    client.setdefault('agents', {})[TEXT_ONLY_AGENT] = {
+        'mode': 'primary',
+        'model': client['model'],
+        'description': 'Bounded text chat for the allowance-guarded paid fallback; no tools.',
+        'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}],
+    }
     return gateway, client
 
 

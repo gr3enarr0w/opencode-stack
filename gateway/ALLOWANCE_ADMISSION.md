@@ -17,6 +17,15 @@ target: narrowing the key must not make a funded nonpaid peer appear
 unavailable. The metered alias is for internal fallback, not direct requests.
 Do not give OpenCode the upstream provider credential.
 
+The paid launch generates a `paid-text-only` primary agent. Select it explicitly
+with `opencode run --agent paid-text-only "Reply with plain text"`. A plain-text
+prompt alone is not enough: OpenCode 2.6.6 can advertise tools even for that
+prompt when using a normal agent. The dedicated agent denies all tool permissions
+without changing the default agent or normal development permissions. Use the
+standard no-paid launch for tool-enabled development. The paid gateway still
+rejects requests carrying tool definitions before any guarded upstream attempt
+or allowance reservation; the client agent does not replace server admission.
+
 To opt out, stop the metered-fallback session and relaunch with
 `OPENCODE_PAID_FALLBACK` unset and a no-paid profile (or unset
 `OPENCODE_STACK_PROFILE` for the standard configuration). Unset
@@ -120,8 +129,10 @@ it neither starts the services nor issues a client key. Keep the staged
 configuration, policy, and ledger private.
 
 The initial supported case is bounded OpenAI-compatible text chat, optionally
-streaming, with fixed routing. Use synthetic charges and isolated fixtures in
-tests. Dynamic routing and tool use are not verified for this paid path; do not
-rely on it for tools, multimodal requests, or other unverified request shapes.
+streaming, with fixed routing. The isolated integration test selects
+`paid-text-only` in native OpenCode and uses synthetic charges. It also sends
+a standard tool-bearing chat request and checks that denial leaves upstream
+traffic, balances, and reservations unchanged. Dynamic routing is not verified
+end to end for this path. Do not use it for tools or multimodal requests.
 This is an experimental admission control, not a provider-side spending cap or
 proof that all request shapes, retry paths, and provider billing are bounded.

@@ -9,10 +9,6 @@ import sys
 import tempfile
 import threading
 import time
-from unittest.mock import patch
-
-from test_mcp_integration import HOST, database, proxy, request
-from account_allowance import AllowanceLedger
 
 GATEWAY = Path(__file__).resolve().parents[1]
 UPSTREAMS = {
@@ -20,20 +16,32 @@ UPSTREAMS = {
     "metered": ("fixture-metered-key", "Metered fixture reply"),
 }
 DENIED = b"Account allowance admission denied"
+DISCOVERY_GETS = {("GET", "/included/v1/models"), ("GET", "/metered/v1/models")}
 
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # Match the raw target: BaseHTTPRequestHandler normalizes leading slashes.
+        call = (self.command, self.requestline.split()[1])
+        # Classify discovery by request, not by when a startup probe arrives.
+        with self.server.calls_lock:
+            if call in DISCOVERY_GETS:
+                self.server.discovery_calls.append(call)
+            else:
+                self.server.calls.append(call)
+        return True
+
     def reject(self):
-        self.server.calls.append((self.command, self.path))
         self.send_error(403)
 
     do_CONNECT = do_GET = reject
 
     def do_POST(self):
-        self.server.calls.append((self.command, self.path))
         for name, (key, text) in UPSTREAMS.items():
             if self.path == f"/{name}/v1/chat/completions":
                 break
@@ -55,6 +63,9 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def run(root, server, url, offline):
+    from account_allowance import AllowanceLedger
+    from test_mcp_integration import HOST, proxy, request
+
     upstream = f"http://{HOST}:{server.server_port}"
     profiles, credentials = [], {}
     for name, (key, _) in UPSTREAMS.items():
@@ -83,7 +94,7 @@ def run(root, server, url, offline):
                          remaining_kind="observed")
     policy = root / "policy.json"
     policy.write_text(json.dumps(dict(ledger=str(ledger_path), deployments=policies)))
-    guarded_env = dict(offline, **credentials, LITELLM_LOCAL_MODEL_COST_MAP="True", OPENCODE_PAID_FALLBACK="1",
+    guarded_env = dict(credentials, LITELLM_LOCAL_MODEL_COST_MAP="True", OPENCODE_PAID_FALLBACK="1",
                        OPENCODE_STACK_PROFILE=str(profile), OPENCODE_ALLOWANCE_POLICY=str(policy))
     env = dict(guarded_env, PATH=os.environ["PATH"], HOME=str(root))
     stage = root / "stage"
@@ -99,11 +110,17 @@ def run(root, server, url, offline):
     assert {alias: targets for entry in config["router_settings"]["fallbacks"]
             for alias, targets in entry.items()} == {alias: ["paid"] for alias in included_aliases}
     assert client["model"] == "local-gateway/auto"
+    agent = client["agents"]["paid-text-only"]
+    assert agent["mode"] == "primary"
+    assert agent["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
     provider = client["providers"]["local-gateway"]
     assert set(provider["models"]) == set(included_aliases)
 
     def check(expected_calls, included_used, metered_used, *expected_reservations):
-        assert server.calls == [("POST", f"/{name}/v1/chat/completions") for name in expected_calls], server.calls
+        with server.calls_lock:
+            calls = server.calls.copy()
+        assert calls == [("POST", f"/{name}/v1/chat/completions") for name in expected_calls], (
+            f"Unexpected upstream traffic: expected {len(expected_calls)} calls, saw {len(calls)}")
         for name, limit, used in (("included", 1, included_used), ("metered", 4, metered_used)):
             status = ledger.status(name)
             assert (status["terms"], status["limit_units"], status["used"], status["remaining_kind"]) == (
@@ -119,6 +136,9 @@ def run(root, server, url, offline):
                                           (account,)).fetchall()
         ledger.settle(reservation, units)
 
+    callbacks = config["litellm_settings"]["callbacks"]
+    assert callbacks[0] == "paid_fallback.fallback_only"
+    assert callbacks.count("allowance_admission.admission") == 1
     proxy_env = dict(guarded_env, PYTHONPATH=str(GATEWAY))
     with proxy(root, config, url, extra_env=proxy_env) as (port, master):
         def issue(models):
@@ -137,20 +157,36 @@ def run(root, server, url, offline):
             cfg = home / ".config/opencode/opencode.json"
             cfg.parent.mkdir(parents=True)
             cfg.write_text(json.dumps(client))
-            result = subprocess.run([os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--title",
-                                     "Paid fallback", "Reply with plain text"], cwd=home, capture_output=True,
-                                    timeout=60, env=dict(offline, HOME=str(home), PATH=os.environ["PATH"],
-                                                         OPENCODE_GATEWAY_KEY=credential,
-                                                         OPENCODE_DISABLE_MODELS_FETCH="1",
-                                                         OPENCODE_DISABLE_FREE_MODELS="1",
-                                                         OPENCODE_DISABLE_AUTOUPDATE="1"))
-            diagnostic = (label, result.returncode, result.stdout, result.stderr)
+            result = subprocess.run([os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--agent",
+                                     "paid-text-only", "--title", "Paid fallback", "Reply with plain text"],
+                                    cwd=home, capture_output=True, timeout=60,
+                                    env=dict(offline, HOME=str(home), PATH=os.environ["PATH"],
+                                             OPENCODE_GATEWAY_KEY=credential,
+                                             OPENCODE_DISABLE_MODELS_FETCH="1",
+                                             OPENCODE_DISABLE_FREE_MODELS="1",
+                                             OPENCODE_DISABLE_AUTOUPDATE="1"))
             replies = [text.encode() for _, text in UPSTREAMS.values() if text.encode() in result.stdout]
+            diagnostic = (f"{label}: exit={result.returncode}, allowance_denied={DENIED in result.stderr}, "
+                          f"fixture_replies={len(replies)}")
             if expected is None:
                 assert result.returncode and DENIED in result.stderr and not replies, diagnostic
             else:
                 assert result.returncode == 0 and replies == [UPSTREAMS[expected][1].encode()], diagnostic
 
+        def reject_tools():
+            status, body = request(port, "/v1/chat/completions", key, {
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Reply with plain text"}],
+                "max_tokens": 32,
+                "tools": [{"type": "function", "function": {
+                    "name": "fixture_tool", "description": "Synthetic tool that must not be called",
+                    "parameters": {"type": "object", "properties": {}},
+                }}],
+            })
+            assert 400 <= status < 500 and DENIED in body, f"Tool request returned HTTP {status}"
+
+        check([], 0, 0)
+        reject_tools()
         check([], 0, 0)
         session("included-available", key, "included")
         check(["included"], 1, 0, ("included", 1, "held"))
@@ -160,6 +196,8 @@ def run(root, server, url, offline):
 
         session("paid-out-of-scope", no_paid)
         check(["included"], 1, 0, exhausted)
+        reject_tools()
+        check(["included"], 1, 0, exhausted)
         session("included-exhausted", key, "metered")
         check(["included", "metered"], 1, 3, exhausted, ("metered", 3, "held"))
         confirm_charge("metered", 3)
@@ -168,19 +206,24 @@ def run(root, server, url, offline):
         # One synthetic cash unit remains, less than the three-unit request ceiling.
         session("insufficient-cash", key)
         check(["included", "metered"], 1, 3, exhausted, ("metered", 3, "settled"))
-    print("OpenCode Auto used included allowance, denied unscoped fallback, used metered fallback, and denied insufficient cash")
+    print("Native OpenCode paid-text-only used included and metered allowance; "
+          "unscoped fallback, insufficient cash, and tool-bearing requests were denied without charge")
 
 
 if __name__ == "__main__":
+    from test_mcp_integration import HOST, database
+
     with tempfile.TemporaryDirectory(prefix="paid-fallback-") as tmp, ThreadingHTTPServer((HOST, 0), Fixture) as server:
         server.calls = []
+        server.discovery_calls = []
+        server.calls_lock = threading.Lock()
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        # Reject accidental external HTTP(S) from proxy-aware clients, including Prisma setup.
+        # Intercept only OpenCode traffic; Prisma needs npm access during fixture setup.
         reject = f"http://{HOST}:{server.server_port}"
         offline = dict(HTTP_PROXY=reject, HTTPS_PROXY=reject, ALL_PROXY=reject, NO_PROXY=HOST,
                        http_proxy=reject, https_proxy=reject, all_proxy=reject, no_proxy=HOST)
         try:
-            with patch.dict(os.environ, offline), database(Path(tmp)) as url:
+            with database(Path(tmp)) as url:
                 run(Path(tmp), server, url, offline)
         finally:
             server.shutdown()
