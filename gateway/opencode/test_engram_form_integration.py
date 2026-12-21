@@ -32,6 +32,9 @@ CANDIDATE = {
 }
 
 
+OVERRIDE = "For this turn only, omit logs from the passing test report."
+PRECEDENCE = ("The latest explicit user instruction takes precedence over project preferences, "
+              "which take precedence over global preferences.")
 SYSTEM_ONE = "http://127.0.0.1:11434/v1/systemone"
 
 
@@ -131,7 +134,19 @@ class FixtureModel(BaseHTTPRequestHandler):
         saw_result = any(message.get("role") == "tool" for message in request.get("messages", []))
         delta = {"role": "assistant", "content": "Fixture completed."}
         finish = "stop"
-        if "local_memory_consider" in tools and not saw_result:
+        messages = request["messages"]
+        if any(m["role"] == "user" and OVERRIDE in str(m["content"]) for m in messages):
+            if not saw_result:
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [{"index": 0, "id": "call_recall", "type": "function", "function": {
+                        "name": "local_memory_recall", "arguments": json.dumps({"query": "logs"}),
+                    }}],
+                }
+                finish = "tool_calls"
+            else:
+                self.server.recall_messages = messages
+        elif "local_memory_consider" in tools and not saw_result:
             delta = {
                 "role": "assistant",
                 "tool_calls": [{"index": 0, "id": "call_memory", "type": "function", "function": {
@@ -230,7 +245,11 @@ def integration(simulated=False):
             policy.write_text(original.replace(SYSTEM_ONE, f"http://127.0.0.1:{provider.server_port}/v1/systemone"))
             config = json.loads((SOURCE / "opencode.json").read_text())
             config["plugins"] = [{"package": str(plugin)}]
-            config["instructions"] = []
+            # Exercise the shipped policy in the OpenCode system message.
+            instruction = "./plugins/engram-memory/instructions.md"
+            assert instruction in config["instructions"]
+            config["instructions"] = [str(plugin / "instructions.md")]
+            provider.recall_messages = []
             config["permissions"] = [{"action": "*", "resource": "*", "effect": "allow"}]
             config["providers"]["local-gateway"]["settings"] = {
                 "baseURL": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "fixture-only",
@@ -338,11 +357,33 @@ def integration(simulated=False):
                         provider.candidate = {**CANDIDATE, "topic": "testing/verbose",
                                               "text": "For this project only, always use verbose logs."}
                         exercise("narrow", "saved", "Resolve related standing preferences?")
+                        def policy_snapshot(db):
+                            return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                                    for table in ("notes", "retired_preferences", "preference_feedback",
+                                                  "preference_observations")]
+
                         with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                            before = policy_snapshot(db)
                             scopes = dict(db.execute("SELECT topic, project FROM notes"))
                             assert scopes["testing/logs"] == "opencode-global"
                             assert scopes["testing/verbose"] != "opencode-global"
                         print("Conflict forms kept, deferred, dismissed, replaced and narrowed rules.")
+                        session = object_with(api("/api/session", {"title": "One-turn override"}),
+                                              lambda row: str(row.get("id", "")).startswith("ses_"))
+                        ref = "/api/session/" + session["id"]
+                        api(ref + "/prompt", {"text": OVERRIDE})
+                        messages = poll(lambda: provider.recall_messages, stage="current turn after recall")
+                        assert any(m["role"] == "system" and PRECEDENCE in str(m["content"]) for m in messages)
+                        assert any(m["role"] == "user" and OVERRIDE in str(m["content"]) for m in messages)
+                        result, = [m["content"] for m in messages if m["role"] == "tool"]
+                        rules = json.loads(result)
+                        assert [(r["topic"], r["scope"]) for r in rules if r["topic"] in
+                                ("testing/logs", "testing/verbose")] == [
+                            ("testing/verbose", "project"), ("testing/logs", "global")]
+                        assert api(ref + "/form")["data"] == []
+                        with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                            assert policy_snapshot(db) == before
+                        print("OpenCode delivered the current instruction, precedence policy and scoped defaults.")
                     else:
                         print("Scoped conflict support absent in this checkout. Tested basic forms only.")
             finally:

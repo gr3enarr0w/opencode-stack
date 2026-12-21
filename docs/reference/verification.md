@@ -42,6 +42,7 @@ For a separate manual check, set the same scoped gateway, alias and key as above
 | Native routing | [test_work_routing.py](../../gateway/test_work_routing.py) | Tier defaults, escalation ledger, retry acknowledgments, cooldown evidence, and scoped fallback |
 | Paid admission | [test_paid_admission.py](../../gateway/test_paid_admission.py) | Concrete deployment prices, key/window matching, rejecting unreserved paid requests, and concurrent cap reservation |
 | Attachments | [test_attachment_routing.py](../../gateway/test_attachment_routing.py) | Image detection, vision-only route fallback and authentication scope |
+| Instruction precedence | [Native recall fixture](../../gateway/opencode/test_engram_form_integration.py) with `--fixture-services` | OpenCode sends the precedence policy, a one-turn override and project-before-global recall to a scripted model. No approval form or policy writes occur. Live model compliance remains unverified. |
 | Engram records | [preference regressions](../../gateway/opencode/test_engram_preference_feedback.py), [decision regressions](../../gateway/opencode/test_decision_feedback.py) | Defer versus dismissal, preservation of approved memory, migration, combined export, deduplication, and exclusion of raw tool arguments |
 | OpenCode client guards | [task signals](../../gateway/opencode/task-signals.test.ts), [budget recovery](../../gateway/opencode/free-budget-fallback.test.ts) | Stable acknowledgment IDs, qualifying failure detection, helper isolation, and one free retry at the native cap |
 
