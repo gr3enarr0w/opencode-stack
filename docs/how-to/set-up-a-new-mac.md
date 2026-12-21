@@ -229,4 +229,6 @@ The checked-in OpenCode template covers the gateway and local plugins. Wire opti
 4. After authorization, run a small provider smoke request on each newly approved real route. Record the effective deployment, response, and accrued charge when available. Use the local fixtures for budget exhaustion and outage scenarios.
 5. After restarting the user services, verify they still start from the new paths and reload the expected model configuration. Keep the new device's secrets, database, logs, and feedback exports outside Git.
 
+For an upgrade or cleanup review, run `python3 gateway/preview_install.py --home "$HOME"` from the repository root. The read-only preview identifies the migration-verified profile and retains other known resources as unverified. Drift or an interrupted or unverifiable migration returns a nonzero status and requires manual review. It does not remove or modify anything. This inventory does not cover every resource on the machine.
+
 [All how-to guides](../how-to.md)
