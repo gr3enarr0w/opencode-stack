@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from development_agents import build_agents
+from development_agents import RUN_TEST, build_agents
 
 
 def render(project, assignment):
@@ -21,6 +21,8 @@ def render(project, assignment):
             path /= part
             if path.is_symlink():
                 raise ValueError(f"linked assignment: {name}")
+        if RUN_TEST + name in assignment["checks"] and not path.is_file():
+            raise ValueError(f"expected an existing approved script: {name}")
         if path.exists() and (not path.is_file() or path.stat().st_nlink > 1):
             raise ValueError(f"expected a single regular file: {name}")
     return json.dumps({"agents": agents}, indent=2) + "\n"

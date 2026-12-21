@@ -2,6 +2,8 @@
 
 import re
 
+REVIEW_DIFF = "git diff --no-ext-diff --no-textconv HEAD -- "
+RUN_TEST = "python3 -I -B "
 _CHECKS = frozenset({"git diff --check", "git diff --cached --check"})
 _COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\Z")
 _PROTECTED = frozenset({"agents.md", "opencode.json", "opencode.jsonc", "package.json", "tsconfig.json"})
@@ -33,9 +35,13 @@ def build_agents(developer_files, test_files, checks):
     test_files = _paths(test_files)
     if {p.lower() for p in developer_files} & {p.lower() for p in test_files}:
         raise ValueError("file assignments overlap")
+    all_files = developer_files + test_files
+    review = {REVIEW_DIFF + path for path in all_files}
+    tests = {RUN_TEST + path for path in test_files if path.endswith(".py")}
+    permitted = _CHECKS | review | tests
     if (
         not isinstance(checks, list)
-        or any(not isinstance(c, str) or c not in _CHECKS for c in checks)
+        or any(not isinstance(c, str) or c not in permitted for c in checks)
         or len(set(checks)) != len(checks)
     ):
         raise ValueError("checks must be distinct approved commands")
@@ -51,6 +57,10 @@ def build_agents(developer_files, test_files, checks):
             permissions.extend(
                 {"action": action, "resource": resource, "effect": "allow"} for resource in resources
             )
+        if any(c.startswith((REVIEW_DIFF, RUN_TEST)) for c in commands):
+            system += " Use only these approved commands verbatim: " + ", ".join(commands)
+        if any(c.startswith(REVIEW_DIFF) for c in commands):
+            system += " Read assigned new files directly. An empty diff omits untracked files. Report missing HEAD or unavailable comparisons."
         return {
             "mode": mode,
             "model": "local-gateway/auto",
@@ -60,7 +70,10 @@ def build_agents(developer_files, test_files, checks):
             "permissions": permissions,
         }
 
-    all_files = developer_files + test_files
+    reviewer_commands = [c for c in checks if c in review]
+    tester_commands = [c for c in checks if c not in review]
+    # A script granted execution must not also be editable by the tester.
+    editable_tests = [path for path in test_files if RUN_TEST + path not in checks]
     return {
         "stack-orchestrator": agent(
             "primary",
@@ -78,12 +91,13 @@ def build_agents(developer_files, test_files, checks):
             "subagent",
             "Independently inspect the supplied diff and assigned files. Report defects, reproductions and gaps without editing.",
             reads=all_files,
+            commands=reviewer_commands,
         ),
         "stack-tester": agent(
             "subagent",
             "Maintain assigned tests and run only approved checks. Report actual outcomes, failures and skipped checks.",
             reads=all_files,
-            edits=test_files,
-            commands=checks,
+            edits=editable_tests,
+            commands=tester_commands,
         ),
     }
