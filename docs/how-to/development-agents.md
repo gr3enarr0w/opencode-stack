@@ -32,6 +32,16 @@ changing the list of eligible files.
 python3 gateway/install_development_agents.py remove --project "$project" --edit src/calculator.py --test tests/test_calculator.py
 ```
 
+## Choose a project gateway alias
+
+All four roles default to `local-gateway/auto`. To use another existing
+LiteLLM alias for this project, add `--gateway-alias team-1` to preview,
+installation and removal. Use the same value each time. The installer
+accepts a single alias and preserves the gateway provider and permissions.
+It does not provision a model or grant access. Confirm that the client lists
+the alias, the scoped gateway key permits it and its policy suits the project.
+A fixed alias can skip Auto tier selection. Leave the flag out for Auto.
+
 ## Preapprove files and checks using JSON
 
 Keep an assignment file outside the checkout. Use exact relative paths.

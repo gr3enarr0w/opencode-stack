@@ -46,6 +46,8 @@ class DevelopmentProvider(Provider):
         finish = "stop"
         assignment = json.loads((self.server.directory / "assignment").read_text())
         role = assignment["role"]
+        if assignment.get("expected_model") and data["model"] != assignment["expected_model"]:
+            return self.send_error(403)
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         operation = None
         if PARENT in users:
@@ -84,7 +86,7 @@ class DevelopmentProvider(Provider):
                                 else:
                                     delta["content"] = marker
         elif any(CHILD in text.splitlines() for text in users):
-            if data["model"] != "fixture-light":
+            if data["model"] != assignment.get("expected_model", "fixture-light"):
                 return self.send_error(403)
             if role == "workflow":
                 name = next(n for n in WORKFLOW if any(n in text.splitlines() for text in users))
