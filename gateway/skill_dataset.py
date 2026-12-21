@@ -46,12 +46,16 @@ def validate(rows, threshold=0.9):
         split, label = row['split'], row['class']
         if split not in SPLITS or label not in CLASSES:
             raise ValueError(f'{record_id}: invalid split or class')
-        for key in ('expected_skills', 'rejection_reasons', 'skill_families'):
+        for key in ('expected_skills', 'rejection_reasons', 'skill_families', 'rejected_skills'):
+            if key == 'rejected_skills' and key not in row:
+                continue
             values = row[key]
             if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
                 raise ValueError(f'{record_id}: {key} must be a list of non-empty strings')
             if len(values) != len(set(values)):
                 raise ValueError(f'{record_id}: duplicate {key}')
+        if set(row['expected_skills']) & set(row.get('rejected_skills', [])):
+            raise ValueError(f'{record_id}: expected and rejected skills overlap')
         expected_mode = 'any' if label == 'alternative' else 'all'
         if row['expected_mode'] != expected_mode:
             raise ValueError(f'{record_id}: {label} requires expected_mode={expected_mode}')
@@ -70,7 +74,7 @@ def validate(rows, threshold=0.9):
             if scenarios.setdefault(scenario, split) != split:
                 raise ValueError(f'Cross-split leakage: scenario {scenario}')
         task = normalized(row['task'])
-        groups[split].append((record_id, task, set(row['skill_families']), set(row['expected_skills'])))
+        groups[split].append((record_id, task, set(row['skill_families']), set(row['expected_skills']) | set(row.get('rejected_skills', []))))
 
     leaks = []
     for left, right in (('train', 'validation'), ('train', 'held-out'), ('validation', 'held-out')):
@@ -86,7 +90,9 @@ def validate(rows, threshold=0.9):
                 matcher.set_seq1(left_task)
                 if not overlap and matcher.quick_ratio() < threshold:
                     continue
-                similarity = matcher.ratio()
+                # SequenceMatcher can choose different blocks in reverse. Split
+                # assignment must not determine whether a pair passes the cutoff.
+                similarity = max(matcher.ratio(), SequenceMatcher(None, right_task, left_task).ratio())
                 if overlap or similarity >= threshold:
                     leaks.append({'ids': [left_id, right_id], 'overlapping_families': families,
                                   'overlapping_skills': skills, 'task_similarity': round(similarity, 4)})

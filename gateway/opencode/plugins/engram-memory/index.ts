@@ -95,6 +95,7 @@ export default Plugin.define({
             evidence: { type: "string", description: "Brief sanitized observations, test command/outcome, or why the preference is recurring" },
             source: { type: "string", description: "Project-relative source file for a fact, otherwise empty" },
             scope: { type: "string", enum: ["project", "global"], description: "Preference scope; defaults to project" },
+            observation: { type: "boolean", description: "Count this preference observation across independent sessions before proposing it for approval" },
           },
           required: ["kind", "category", "topic", "text", "evidence", "source"],
           additionalProperties: false,
@@ -102,8 +103,10 @@ export default Plugin.define({
         execute: async (args, context) => {
           const { sessionID, signal } = context
           const { location: { directory: root } } = await ctx.session.get({ sessionID })
-          const candidate = args as { kind: string; category: string; text: string; evidence: string }
-          const prepared = await local({ operation: "prepare", root, candidate }, signal)
+          const { observation, ...submitted } = args as { observation?: boolean; kind: string; category: string; text: string; evidence: string }
+          let candidate = submitted
+          const prepared = await local({ operation: observation ? "observation" : "prepare", root, candidate, session: sessionID }, signal)
+          if (prepared.candidate) candidate = prepared.candidate
           if (!prepared.plan || ["skip", "duplicate"].includes(prepared.plan.action)) {
             return output(prepared.plan ?? prepared)
           }

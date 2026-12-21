@@ -12,6 +12,9 @@ Test suites and the guarantees their fixtures check. See the [reference index](.
 | `./test.sh --live-mini` | Explicitly billable mini turn through a running local LiteLLM gateway and a selected hosted alias |
 | `./test.sh --comprehensive` | Both fixture and real preference checks, followed by an explicitly authorized hosted probe |
 | `python3 -B gateway/opencode/test_cli_ux.py --mode tui` | Exercise the installed CLI in a pseudo-terminal with two prompts and a local provider. [Other modes and limitations](../how-to/update-opencode.md). |
+| [Delegation](../../gateway/opencode/test_delegation_integration.py) in `./test.sh --cli` | OpenCode with a disposable LiteLLM Auto route and synthetic model. Verify denial by default, one permitted child without tools and a final answer only after the parent receives the child's unique result. This checks the handoff protocol. Independent code quality and repository edits require separate review. |
+| [Development roles](../../gateway/opencode/test_development_agents_integration.py) in `./test.sh --cli` | Two isolated OpenCode sessions must reach their developer children concurrently through separate LiteLLM proxies with synthetic providers. Check exact file contents, modes, ignored files and Git metadata in disposable repositories. Exercise reviewer and tester permissions, denied delegation and child failure reporting. Hosted concurrency and shared spending remain unverified. |
+| [Trial client](../../gateway/opencode/test_trial_integration.py) in `./test.sh --cli` | Run the original client, try the stack through a second disposable LiteLLM endpoint, then resume the original conversation. Check credential refusal and unchanged existing settings. |
 | `python3 -B gateway/opencode/test_routing_integration.py` | Isolated synthetic provider, typed failure replay and acknowledgment, free recovery at the budget cap, and read-only helper |
 | `python3 -B gateway/opencode/test_engram_form_integration.py` | Native preference approval, rejection, deferral, and dismissal against isolated Engram state with local Strands |
 | `python3 -B gateway/opencode/test_decision_review_integration.py` | Native forms over an observed read, isolated route telemetry, and a loaded skill |
@@ -39,7 +42,135 @@ For a separate manual check, set the same scoped gateway, alias and key as above
 | Native routing | [test_work_routing.py](../../gateway/test_work_routing.py) | Tier defaults, escalation ledger, retry acknowledgments, cooldown evidence, and scoped fallback |
 | Paid admission | [test_paid_admission.py](../../gateway/test_paid_admission.py) | Concrete deployment prices, key/window matching, rejecting unreserved paid requests, and concurrent cap reservation |
 | Attachments | [test_attachment_routing.py](../../gateway/test_attachment_routing.py) | Image detection, vision-only route fallback and authentication scope |
+| Instruction precedence | [Native recall fixture](../../gateway/opencode/test_engram_form_integration.py) with `--fixture-services` | OpenCode sends the precedence policy, a one-turn override and project-before-global recall to a scripted model. No approval form or policy writes occur. Live model compliance remains unverified. |
 | Engram records | [preference regressions](../../gateway/opencode/test_engram_preference_feedback.py), [decision regressions](../../gateway/opencode/test_decision_feedback.py) | Defer versus dismissal, preservation of approved memory, migration, combined export, deduplication, and exclusion of raw tool arguments |
 | OpenCode client guards | [task signals](../../gateway/opencode/task-signals.test.ts), [budget recovery](../../gateway/opencode/free-budget-fallback.test.ts) | Stable acknowledgment IDs, qualifying failure detection, helper isolation, and one free retry at the native cap |
 
 The fixtures covering the previous broker exercise that historical code path. The separate native routing and paid-admission suites target the active LiteLLM design. A loopback fixture can establish request and state behavior without establishing upstream availability.
+
+## Investigate Mini rendering
+
+From the repository root, run the following with the pinned LiteLLM environment.
+Use an absolute path to the installed or candidate binary.
+
+```sh
+python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode" --rounds 2
+```
+
+When a synthetic Mini reply is missing in a normal CLI suite, look for
+`MINI_FRAME` in that suite's output. The comparison command also
+retains those counts in `frame` on failure. Compare `started_ms` (Unix time)
+and `elapsed_ms` across runs. Turn 0 is startup. For each reply, counts cover
+only bytes read while waiting for that turn. Compare marker hits before and
+after ANSI removal, summaries before and after the last marker, and PTY
+closure (`eof`) versus a timeout. These are capture diagnostics, not proof
+of a rendering bug. The report omits raw terminal contents.
+
+Each round runs immediate and streamed replies separately, then launches both
+clients together with independent local gateways. Each client checks two visible
+answers and their summaries. The JSON rows contain timings, the CLI version,
+terminal size and fixed diagnostic fields. Receipt and UI commit flags come from
+failure traces only. The command keeps all failures and exits nonzero if any
+session fails. A passing run cannot rule out an intermittent bug across whole
+suites. No hosted credentials are needed.
+
+To overlap two six-terminal checks once instead of running the Mini comparison
+rounds, use the optional diagnostic:
+
+```sh
+python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode" --overlap-suites
+```
+
+This starts two copies of `test_parallel_cli.py` together. Each runs four TUI
+and two Mini sessions with its own local gateway and disposable home. The
+command prints one JSON row per check and exits nonzero if either fails.
+A pass covers only those checks, not a complete `./test.sh --cli` run
+alongside a live `./test.sh --integration` run.
+
+## Check which deployment answered
+
+A successful Auto response can come from a fallback. The native recovery scenario
+in the CLI suite uses two synthetic credentials behind a disposable LiteLLM proxy.
+It checks the ordered attempts and the gateway's `x-litellm-model-id` after a
+401 and after restoring the primary. Both providers return the requested token.
+The fixture supplies the known mapping between account and deployment.
+
+After a manual login, an operator who already knows the expected deployment ID
+from a trusted gateway configuration can opt into one potentially billable check.
+
+```sh
+python3 -B gateway/opencode/hosted_probe.py --endpoint "$OPENCODE_TEST_GATEWAY" \
+  --model auto --key-env OPENCODE_TEST_KEY --expect-deployment "${EXPECTED_DEPLOYMENT_ID:?}"
+```
+
+The probe fails if the exact response or deployment ID is missing, ambiguous
+or different. It does not force a route. A different selected deployment leaves
+the intended account unverified. A deployment ID alone cannot attest to an
+account when several credentials share a deployment or its mapping has changed.
+The probe neither signs in nor changes routing state. Never revoke a real login
+to exercise the regression.
+
+## Recover an account after signing in
+
+The profile launcher uses the configured operator and account together to group
+routes. Use the same pair for every alias of a subscription and distinct pairs
+for independent accounts. A credential reference must have one owner. This
+assumes one account per upstream credential, including one ChatGPT OAuth store.
+Shared or rotating identities behind another proxy cannot be verified this way.
+The legacy static gateway has no such mapping.
+
+The no-paid profile launcher registers a LiteLLM callback for credentialed
+routes. A provider authentication failure blocks the account across aliases.
+Configured fallbacks still run through LiteLLM. The callback adds no new routes
+and never signs in. The private runtime directory holds availability and
+one-use challenge state in SQLite. Keep this directory local to the gateway.
+
+After signing in outside the service, run the following from the installed
+gateway directory with the scoped OPENCODE_GATEWAY_KEY in the environment.
+For an environment key change, reload the service with the new key first.
+Use the chat alias Auto should select for a simple prompt.
+
+```sh
+runtime/litellm-venv/bin/python -B recover_account.py "$ROUTE_ALIAS"
+```
+
+This explicitly requests one synthetic OpenCode turn through local LiteLLM
+Auto. It may consume subscription quota. The gateway must admit the matching
+challenge once, then the client must receive the exact token and expected
+deployment ID within two minutes. A second in-flight probe for the same account
+is refused, even through another alias. A failed attempt releases the probe slot;
+an abandoned attempt releases it on expiry after two minutes. Another failure
+invalidates the attempt. A fallback, another tier, missing metadata or an active LiteLLM cooldown
+leaves the account blocked. Wait for cooldown expiry before trying again.
+A route Auto never selects cannot be verified by this check.
+
+The CLI regression uses the generated profile mapping, local provider and
+classifier fixtures, real OpenCode and real LiteLLM. It checks the healthy
+primary, rejection, unsuccessful probe, continued isolation, recovery and
+the next ordinary Auto turn. It shortens native cooldowns to one second.
+For hosted sign-off, use an already affected mapped account after login,
+then verify an ordinary Auto turn. Never revoke credentials to create a test.
+
+### Rehearse on a healthy gateway
+
+For an explicitly authorized live check, use the same command with
+`--rehearse`. It creates a synthetic unavailable record in a separate
+SQLite file. The live availability guard runs first. A real account block
+therefore cannot be bypassed by a rehearsal. Other callers continue using
+the normal availability database. The rehearsal sends one hosted request
+and verifies the exact response and deployment through the same claim and
+recovery path. Follow it with the ordinary hosted probe above using the
+same expected ID. Both requests can consume quota. This verifies routing
+and recovery handling without testing a real credential revocation.
+
+Operators of an existing static gateway can bind a subset of single-owner
+routes without changing their tiers. Assign each a unique LiteLLM
+`model_info.id` of the form `stack.<opaque-account-id>.<alias>` and put
+the corresponding model names and IDs in a private
+`runtime/profile-litellm.json` model list. Keep the binding file and active
+configuration synchronized. Set `STACK_RECOVERY_DIR` to that runtime
+directory and register `account_recovery.guard` as a LiteLLM callback with
+the gateway modules on the Python path. A local callback module can also
+construct `Guard(Accounts(runtime))` directly. Preserve the existing
+admission checks and authorized fallback policy. Back up the configuration,
+restart the service and compare the visible model roster before probing.

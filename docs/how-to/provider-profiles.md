@@ -24,6 +24,37 @@ Optional `helpers.text` and `helpers.image` arrays list enabled route aliases in
 
 Generation validates all enabled routes and references before writing either output. Use `--no-paid` to require `paid: false` on enabled remote profiles and reject profiles marked paid. A loopback profile can omit the field. Preflight relies on the configured account and capability information and runs without contacting providers.
 
+## Disconnect a backup account
+
+Set the account's `connected` flag to `false`, disable its routes and remove
+references to them from fallbacks, helpers and routing tiers. In a dynamic
+profile, replace any removed tier target or routing default with an enabled
+route. A stale tier reference makes preflight reject the profile without
+writing either generated file.
+
+Regenerate both files, restart LiteLLM with the new configuration, and reload
+OpenCode with the regenerated client configuration. This is not a hot reload:
+removing a credential or editing the input profile alone leaves the running
+gateway's route configuration unchanged. With `OPENCODE_STACK_PROFILE` set,
+the LiteLLM launcher regenerates the files at startup; a failed preflight
+stops startup.
+
+OpenCode still defaults to `local-gateway/auto`, and existing callers can keep
+using `local-gateway/work`. In a fixed profile the aliases share a backend and
+its fallbacks; in a dynamic profile both classify each request using the same
+tiers. Neither alias can use the removed backup after the restart.
+
+The CLI suite runs the [provider loss scenario](../../gateway/opencode/test_recovery_integration.py)
+with real OpenCode and LiteLLM and two disposable HTTP providers. Both aliases
+fall back to the backup when the primary is down. After regeneration and
+restart without the backup credential, both error on the unavailable primary
+instead of reaching the backup. The dynamic case also checks that a complex
+request moves from the backup to the remaining target and that the disconnected
+provider receives no requests. The fixture disables retries and cooldowns to
+count attempts. A one-request loopback relay checks the requested alias and
+converts upstream errors to a terminal rejection. This check uses no hosted
+credentials.
+
 ## Opt in on the installed gateway
 
 Set `OPENCODE_STACK_PROFILE` in the gateway service environment to the absolute path of the private input JSON. The LiteLLM launcher regenerates both configurations on startup, using the gateway virtual environment and `--no-paid`. Use only verified included or local routes here. The example above deliberately includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
@@ -86,3 +117,29 @@ python gateway/migrate_auto.py active.yaml policy.json opencode.json --apply
 Pass additional client files after the first. The first command validates without writing. The second creates exclusive sibling `.bak` files, rewrites YAML and JSON, and changes the selected model only for clients using `local-gateway/work`. Formatting and comments can change. Preserve older backups separately before repeating a migration.
 
 Restart the service. Confirm the scoped key lists both aliases, then check `opencode models` and any private launcher. Verify fresh sessions default to `auto`. With explicit spending approval, use `./test.sh --live-mini` with a scoped local gateway and compare the actual upstream recorded by LiteLLM with the selected tier. A successful response can come from a fallback. Review authentication failures separately. Keep `work` available for existing clients and sessions until they have migrated. To roll back, restore every sibling backup to its original path, restart LiteLLM and repeat the catalog checks.
+
+## Connect tools through LiteLLM
+
+The generated profile always configures the MCP gateway. With an empty `connectors` list OpenCode has no remote tool connection. Add a top-level list to the same private input profile to enable selected tools independently of the model roster.
+
+```json
+{
+  "connectors": [
+    {"name": "docs", "url": "http://127.0.0.1:4418/mcp", "tools": ["search", "read"]}
+  ]
+}
+```
+
+Use an approved endpoint and its exact unprefixed tool names. Configure upstream grants separately in LiteLLM. Keep tokens, authorization headers and query credentials out of the profile. The generated client connects only to the aggregate local LiteLLM endpoint. Search is allowed and tool execution asks for approval. The scoped key limits which underlying tools can run even after approval.
+
+Start LiteLLM with the generated profile and its database. From a private management shell with the local `LITELLM_MASTER_KEY` already set, run the following once. Choose a new destination outside the checkout in a private directory.
+
+```sh
+python gateway/mcp_profile.py profiles.json "$HOME/.config/rex/gateway-private/mcp-key"
+```
+
+The command contacts loopback port 4412 and creates an exclusive mode 0600 file. In the normal OpenCode launcher, load that file as `OPENCODE_MCP_KEY` alongside the separate inference key. Never give the client the management credential. Revoke the old LiteLLM key before removing a grant or changing scopes, provision a replacement if needed, and restart the client. Removing a file alone leaves a key valid.
+
+The CLI suite creates disposable PostgreSQL and LiteLLM services, a synthetic chat backend and a controlled HTTP MCP server. Install the pinned proxy dependencies with Prisma and its cached engine. Set `OPENCODE_TEST_PG_BIN` to the directory containing `initdb` and `pg_ctl` if they are outside PATH. The checks exercise empty discovery, one permitted read, native denial, gateway denial, inference isolation, expiry and revocation without external tools or real grants.
+
+To evaluate the client before migrating an existing installation, see [Try the stack alongside OpenCode](trial.md).

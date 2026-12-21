@@ -223,12 +223,19 @@ class SimpleLunaFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.choices[0].message.content, "OK")
         self.assertEqual(seen, list(models))
 
-        seen.clear()
-        failures[SIMPLE_MUSE] = 400
-        with self.assertRaises((litellm.BadRequestError, litellm.ServiceUnavailableError)):
-            await router.acompletion(model=SIMPLE_MUSE, messages=messages, metadata=await prepare_work())
-        self.assertIn(SIMPLE_MUSE, seen)
-        self.assertNotIn(SIMPLE_LUNA, seen)
+        # A provider refusing credentials must never unlock paid fallback.
+        for status, provider_error in (
+            (400, litellm.BadRequestError),
+            (401, litellm.AuthenticationError),
+            (403, litellm.PermissionDeniedError),
+        ):
+            with self.subTest(status=status):
+                seen.clear()
+                failures[SIMPLE_MUSE] = status
+                with self.assertRaises((provider_error, litellm.ServiceUnavailableError)):
+                    await router.acompletion(model=SIMPLE_MUSE, messages=messages, metadata=await prepare_work())
+                self.assertIn(SIMPLE_MUSE, seen)
+                self.assertNotIn(SIMPLE_LUNA, seen)
 
         seen.clear()
         failures[SIMPLE_MUSE] = 503

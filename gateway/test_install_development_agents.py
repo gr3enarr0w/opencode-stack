@@ -1,0 +1,244 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class ProjectRoles(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.project = root / "project"
+        self.project.mkdir()
+        self.target = self.project / ".opencode/opencode.json"
+        self.assignment = root / "assignment.json"
+        self.assignment.write_text(
+            json.dumps(dict(developer_files=["src/main.py"], test_files=["test.py"], checks=[]))
+        )
+
+    def invoke(self, action, expected=0):
+        cmd = [
+            sys.executable,
+            "-B",
+            Path(__file__).with_name("install_development_agents.py"),
+            action,
+            "--project",
+            self.project,
+            "--assignment",
+            self.assignment,
+        ]
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result.stdout
+
+    def test_preview_install_remove(self):
+        preview = self.invoke("preview")
+        self.assertFalse(self.target.parent.exists())
+        self.invoke("install")
+        self.assertEqual(json.loads(preview), json.loads(self.target.read_text()))
+        self.assertIn("Already installed", self.invoke("install"))
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())
+
+    def test_project_alias_stays_on_the_gateway_and_must_match_on_removal(self):
+        def invoke(action, alias, code):
+            cmd = [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                   action, "--project", self.project, "--assignment", self.assignment, "--gateway-alias", alias]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return result.stdout
+
+        for value in ["", "openai/model", "../outside", "foo *", "https://example.org", "a\nb"]:
+            invoke("install", value, 2)
+            self.assertFalse(self.target.exists())
+        preview = json.loads(invoke("preview", "team-1", 0))
+        original = json.loads(self.invoke("preview"))
+        for agent in original["agents"].values():
+            self.assertEqual(agent["model"], "local-gateway/auto")
+            agent["model"] = "local-gateway/team-1"
+        self.assertEqual(preview, original)
+        invoke("install", "team-1", 0)
+        self.invoke("remove", 2)
+        self.assertTrue(self.target.is_file())
+        invoke("remove", "team-1", 0)
+        self.assertFalse(self.target.exists())
+
+    def test_drift_and_existing_definitions(self):
+        self.target.parent.mkdir()
+        self.target.write_text('{"agents":{"custom":{}}}')
+        for action in ("install", "remove"):
+            self.invoke(action, 2)
+            self.assertEqual(self.target.read_text(), '{"agents":{"custom":{}}}')
+        self.target.unlink()
+        (self.target.parent / "agents").mkdir()
+        self.invoke("install", 2)
+        self.assertFalse(self.target.exists())
+
+    def test_linked_assignment_and_settings(self):
+        source = self.project / "src"
+        source.symlink_to(self.project.parent, target_is_directory=True)
+        self.invoke("install", 2)
+        source.unlink()
+        self.target.parent.symlink_to(self.project.parent, target_is_directory=True)
+        self.invoke("install", 2)
+        self.assertFalse(self.target.exists())
+
+    def test_approved_runner_must_exist_and_cannot_be_edited(self):
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=[], test_files=["test.py"], checks=["python3 -I -B test.py"]
+        )))
+        self.invoke("preview", 2)
+        (self.project / "test.py").write_text("print('ok')")
+        preview = json.loads(self.invoke("preview"))
+        rules = preview["agents"]["stack-tester"]["permissions"]
+        self.assertFalse(any(rule["action"] == "edit" for rule in rules))
+
+    def test_interactive_flags_prompt_without_assignment_file(self):
+        def run(action, *args, expected=0):
+            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                                     action, "--project", self.project, *args],
+                                    capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout
+        flags = ["--edit", "app.py", "--test", "test_app.py", "--check", "git diff --check"]
+        roles = json.loads(run("preview", *flags))["agents"]
+        self.assertFalse(self.target.exists())
+        for name in ("stack-developer", "stack-tester"):
+            actions = [p for p in roles[name]["permissions"] if p["action"] in ("edit", "shell")]
+            self.assertTrue(actions)
+            self.assertTrue(all(p["effect"] == "ask" for p in actions))
+        run("install", "--edit", "*.py", expected=2)
+        run("install", "--edit", "../outside.py", expected=2)
+        run("install", "--assignment", self.assignment, *flags, expected=2)
+        run("install", *flags)
+        self.assertEqual(json.loads(self.target.read_text())["agents"], roles)
+        run("remove", *flags)
+        self.assertFalse(self.target.exists())
+
+    def test_remove_after_approved_script_disappears_preserves_config_drift(self):
+        script = self.project / "test.py"
+        script.write_text("print('ok')")
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=[], test_files=["test.py"], checks=["python3 -I -B test.py"]
+        )))
+        self.invoke("install")
+        original = self.target.read_bytes()
+        script.unlink()
+        self.target.write_text("{}")
+        self.invoke("remove", 2)
+        self.assertEqual(self.target.read_text(), "{}")
+        self.target.write_bytes(original)
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())
+
+    def git(self, *args, input=None):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", *args], cwd=self.project, env=env, input=input, text=True,
+                              capture_output=True, check=True, timeout=8).stdout
+
+    def track(self, *paths):
+        for name in paths:
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# fixture\n")
+        self.git("add", "-f", "--", *paths)
+
+    def offer_cli(self, action, *flags, error=None):
+        result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                                 action, "--project", self.project, *flags],
+                                capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 2 if error else 0, result.stderr)
+        if error:
+            self.assertIn(error, result.stderr)
+            self.assertEqual(result.stdout, "")
+        return result.stdout
+
+    def test_source_offers_prompt_for_exact_paths_and_only_in_scope(self):
+        self.git("init", "-q")
+        offered = {"src/main.py", "src/nested/util.ts", "lib/view.jsx"}
+        excluded = {"src/test_main.py", "src/config/app.py", "src/.hidden.py", "src/notes.txt",
+                    "src/deleted.py", "src/hardlink.py", "src/link.py", "src/untracked.py", "src2/other.py"}
+        self.track(*sorted((offered | excluded) - {"src/link.py", "src/untracked.py"}))
+        (self.project / "src/deleted.py").unlink()
+        (self.project / "hardlink.py").hardlink_to(self.project / "src/hardlink.py")
+        (self.project / "src/link.py").symlink_to("main.py")
+        self.git("add", "-f", "--", "src/link.py")
+        (self.project / "src/untracked.py").write_text("# untracked\n")
+        flags = ("--offer-source-dir", "src", "--offer-source-dir", "lib")
+        manual = ("--edit", "manual.py", "--test", "test_app.py", "--check", "git diff --check")
+        roles = json.loads(self.offer_cli("preview", *flags, *manual))["agents"]
+        manual_only = json.loads(self.offer_cli("preview", *manual))["agents"]
+        self.assertFalse(self.target.parent.exists())
+        deny = dict(action="*", resource="*", effect="deny")
+        for name, agent in roles.items():
+            with self.subTest(role=name):
+                self.assertEqual(agent["permissions"][0], deny)
+                rules = {(p["action"], p["resource"], p["effect"]) for p in agent["permissions"][1:]
+                         if p["action"] != "subagent"}
+                expected = {("read", path, "ask") for path in offered}
+                expected |= {("read", path, "allow") for path in ("manual.py", "test_app.py")}
+                if name == "stack-developer":
+                    expected |= {("edit", path, "ask") for path in offered | {"manual.py"}}
+                if name == "stack-tester":
+                    expected |= {("edit", "test_app.py", "ask"), ("shell", "git diff --check", "ask")}
+                self.assertEqual(rules, expected)
+                self.assertEqual(
+                    [p for p in agent["permissions"] if p["resource"] not in offered],
+                    manual_only[name]["permissions"],
+                )
+        for path in excluded:
+            self.assertNotIn(path, roles["stack-orchestrator"]["system"])
+
+    def test_source_offer_install_and_exact_removal(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "lib/util.ts")
+        flags = ("--offer-source-dir", "src", "--offer-source-dir", "lib")
+        preview = self.offer_cli("preview", *flags)
+        self.offer_cli("install", *flags)
+        original = self.target.read_bytes()
+        self.assertEqual(json.loads(original), json.loads(preview))
+        self.offer_cli("remove", *flags[:2], error="settings differ")
+        self.track("src/new.py")
+        self.offer_cli("remove", *flags, error="settings differ")
+        self.assertEqual(self.target.read_bytes(), original)
+        (self.project / "src/new.py").unlink()
+        self.offer_cli("remove", *flags)
+        self.assertFalse(self.target.exists())
+
+    def test_invalid_source_offers_leave_project_untouched(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "src/nested/util.py", "tests/only.py", "docs/notes.txt")
+        (self.project / "alias").symlink_to("src", target_is_directory=True)
+        offer = ("--offer-source-dir", "src")
+        cases = [
+            (offer + ("--assignment", self.assignment), "choose interactive"),
+            (offer + ("--offer-source-dir", "SRC"), "duplicate file assignment"),
+            (offer + ("--offer-source-dir", "src/nested"), "overlapping source directories"),
+            (offer + ("--edit", "src/main.py"), "duplicate file assignment"),
+            (offer + ("--test", "src/main.py"), "file assignments overlap"),
+            (offer + ("--check", "git diff --no-ext-diff --no-textconv HEAD -- src/main.py"),
+             "shell checks cannot target offered source files"),
+            (("--offer-source-dir", "docs"), "no eligible tracked source files"),
+        ]
+        cases += [(("--offer-source-dir", path), "invalid workspace path")
+                  for path in ("", ".", "../src", "src/*", str(self.project / "src"))]
+        cases += [(("--offer-source-dir", path), "expected an eligible, unlinked source directory")
+                  for path in ("missing", "tests", "alias", "src/main.py")]
+        for flags, error in cases:
+            with self.subTest(flags=flags):
+                self.offer_cli("install", *flags, error=error)
+                self.assertFalse(self.target.parent.exists())
+
+    def test_source_offer_rejects_case_colliding_index_paths(self):
+        self.git("init", "-q")
+        self.track("src/main.py")
+        entry = self.git("ls-files", "--stage", "--", "src/main.py")
+        self.git("-c", "core.ignorecase=false", "update-index", "--index-info",
+                 input=entry.replace("\tsrc/main.py", "\tsrc/Main.py"))
+        self.offer_cli("install", "--offer-source-dir", "src", error="tracked source path collision")
+        self.assertFalse(self.target.parent.exists())

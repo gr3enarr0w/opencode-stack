@@ -2,10 +2,12 @@
 
 Use this guide to reproduce the architecture with an upstream model provider you are authorized to use. The repository contains pinned dependencies, templates, and local tests. It does not ship credentials, the PostgreSQL database, hosted-provider access, the Ollama model cache, or connector OAuth grants. The documented local tests passed on the existing Mac. Fresh-device provisioning remains a manual workflow and has not been tested end to end.
 
+Run the [installer preflight](installer-preflight.md) to inspect prerequisites and existing installations before setup.
+
 ## Gather the prerequisites
 
 - A Mac that can run the managed OpenCode binaries and host the local 2B Strands model. The checked-in scripts assume Apple silicon paths for Homebrew PostgreSQL. Verify and adapt those paths on a different installation.
-- Python 3.12 at `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3`, Node.js with TypeScript test support, npm, uv, Git, and Homebrew PostgreSQL matching [versions.json](../../gateway/versions.json).
+- [CPython 3.12](installer-preflight.md), Node.js with TypeScript test support, npm, uv, Git, and Homebrew PostgreSQL matching [versions.json](../../gateway/versions.json).
 - An Ollama build that serves the [Strands Decider](../reference.md) protocol and the exact `strands-decider:2b-nvfp4` checkpoint. The presence of an Ollama binary or a similar model name is insufficient to verify that it can serve the decision calls.
 - A verified Engram binary installed at `~/.local/bin/engram` if you want memory forms and the Engram integration fixture. The repository does not install or pin Engram.
 - An authorized upstream base URL, scoped credential, chosen API dialect, exact model IDs, and published input and output rates for any enabled paid model.
@@ -37,6 +39,8 @@ cd "$HOME/.config/rex/gateway"
 sh prepare-local.sh
 "$PWD/runtime/opencode/node_modules/.bin/opencode" --version
 ```
+
+Before updating the runtime, the script checks the LaunchAgent templates and any existing `runtime/launchagents-stage` directory. After successful preparation it stages the jobs there for review. Repeat runs reuse identical files only if the stage directory and files belong to the current user and have no group or world write bits. A partial or modified stage stops preparation before the CLI update. Inspect the differences, move the existing stage to a private backup location and rerun preparation if you want the current templates. A failed dependency install may leave a partial runtime. The script never changes active jobs.
 
 The script downloads dependencies and writes runtime state. Laya and the previous broker are optional fallback components. Preparing Laya does not select it as the active classifier. The script does not install Homebrew, Ollama, or Engram, set the user CLI path, provision database application credentials, create LiteLLM virtual keys, or load LaunchAgents. Make the managed OpenCode executable available at `~/.local/bin/opencode` if you plan to run the integration fixtures. Preserve an existing binary before changing that path. [Link the managed CLI and enable daily checks](update-opencode.md).
 
@@ -93,31 +97,42 @@ Expect a completion returned by the selected local Ollama model. A pass confirms
 
 ## Render and start the dedicated PostgreSQL job
 
-The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Render the PostgreSQL plist with the stable absolute gateway path. This example stages it in the gateway's runtime directory first and checks the result. Apply the same approach to the other templates when their prerequisites are ready.
+The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Preparation stages all templates using the stable absolute gateway path. To stage separately or verify an existing stage, use the following command. It refuses changed files and never starts jobs. Review the output and configure service credentials before installing any job.
 
 ```sh
 live_gateway="$HOME/.config/rex/gateway"
-sed "s|__OPENCODE_STACK_GATEWAY__|$live_gateway|g" \
-  "$live_gateway/local.opencodestack.postgres.plist" \
-  > "$live_gateway/runtime/local.opencodestack.postgres.plist"
-plutil -lint "$live_gateway/runtime/local.opencodestack.postgres.plist"
+stage_dir="$live_gateway/runtime/launchagents-stage"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destination "$stage_dir" --reuse-matching
+plutil -lint "$stage_dir/local.opencodestack.postgres.plist"
 ```
 
-If the path contains special XML or substitution characters, use an XML-aware plist tool to set its absolute `ProgramArguments` paths. After validation, install the rendered plist for the logged-in user and bootstrap it only if the label is not already loaded.
+To record ownership for a fresh stage, use a separate destination after preparation:
+
+```sh
+recorded_stage="$live_gateway/runtime/launchagents-stage-recorded"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" \
+  --destination "$recorded_stage" --record-ownership
+```
+
+Neither the destination nor its `.ownership.json` sibling may already exist. The parent directory must belong to your user and must not be group- or world-writable. `--record-ownership` cannot be combined with `--check` or `--reuse-matching`. The private manifest at `${recorded_stage}.ownership.json` maps staged plist filenames to SHA-256 hashes of their rendered contents. It records only the staged files; it does not install or start any jobs.
+
+After validation, install the PostgreSQL plist for the logged-in user and bootstrap it only if the label is not already loaded.
+
+Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
 
 ```sh
 install -d -m 700 "$HOME/Library/LaunchAgents"
-install -m 600 "$live_gateway/runtime/local.opencodestack.postgres.plist" \
+install -m 600 "$stage_dir/local.opencodestack.postgres.plist" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
 launchctl bootstrap "gui/$(id -u)" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
-/opt/homebrew/opt/postgresql@18/bin/pg_isready -h 127.0.0.1 -p 4414
+"$PG_BIN"/pg_isready -h 127.0.0.1 -p 4414
 ```
 
 The [service launcher](../../gateway/run-service.sh) creates a PostgreSQL socket in the runtime directory. The initialized cluster uses peer authentication on the local socket and SCRAM-SHA-256 over TCP. On a **new, empty cluster**, connect over the socket as the macOS account that ran `initdb`:
 
 ```sh
-/opt/homebrew/opt/postgresql@18/bin/psql -X -v ON_ERROR_STOP=1 \
+"$PG_BIN"/psql -X -v ON_ERROR_STOP=1 \
   -h "$live_gateway/runtime" -p 4414 -d postgres
 ```
 
@@ -133,7 +148,7 @@ CREATE DATABASE opencode_stack OWNER opencode_stack;
 Verify the role over TCP. This command prompts for the password and passes no credentials in its arguments:
 
 ```sh
-/opt/homebrew/opt/postgresql@18/bin/psql -X -W \
+"$PG_BIN"/psql -X -W \
   -h 127.0.0.1 -p 4414 -U opencode_stack -d opencode_stack \
   -c 'SELECT current_database(), current_user;'
 ```
@@ -201,6 +216,12 @@ Use the wrapper's absolute path as the sole `ProgramArguments` item in the rende
 
 For this Mac's EnMaaS integration, use the approved EnMaaS base URL, company rates, and the scope already documented in the [gateway runbook](../../gateway/README.md#enmaas-client-configuration). The [reference](../reference.md) records its aliases and budget windows. Treat them as example policy values when provisioning a different provider.
 
+## Preview a reversible profile migration
+
+From the checkout, run `python3 gateway/migrate_profile.py preview --profile PATH` to list proposed additions from a profile generated by `provider_profiles.py`. The migration adds missing template keys and preserves existing values, including existing arrays. Review paths and permissions in the preview before running `python3 gateway/migrate_profile.py apply --profile PATH`. Use the generated client `opencode.json` from your own machine. The tool retains an existing model choice. Preview and apply stop if provider lists exclude `local-gateway`, if the merged `auto` or `work` model is invalid, or if gateway settings or MCP permissions conflict. Review the reported setting and rerun preview. The tool never widens provider access to resolve a conflict. Close other configuration editors during migration. This only changes the profile; it does not install packages or start services. It saves the original bytes in a private `.opencode-stack-migration.json` alongside the profile. Keep that backup private: it may contain your existing configuration.
+
+Run `python3 gateway/migrate_profile.py rollback` to restore the original profile or remove a newly created one. Rollback refuses to overwrite subsequent changes. Repeat setup and rollback check the migration record, canonical base64 and JSON snapshots. The profile and backup must be regular files owned by the current user with one link and no group or world write bits. If verification fails, preserve both files and compare them privately with a trusted copy before attempting recovery. These consistency checks cannot authenticate a rewritten record. A repeated apply is a no-op while the migrated profile is unchanged. The tool accepts `--home PATH` for an isolated test home. JSONC profiles and separate configuration files are not merged; review them manually.
+
 ## Connect OpenCode and optional tools
 
 Merge the [tracked OpenCode template](../../gateway/opencode/opencode.json) into the new device's user config under `~/.config/opencode`. Back up existing settings first. Repoint local plugin packages and instruction files to the installed files if the relative paths no longer resolve from the active config. Merge provider and tool policies with the host configuration and verify the resulting permission rules. Load the pinned DCP plugin and select `local-gateway/auto` from a fresh OpenCode process.
@@ -219,5 +240,7 @@ The checked-in OpenCode template covers the gateway and local plugins. Wire opti
 3. Check that LiteLLM binds to loopback, the scoped key discovers `auto` and `work`, and the current OpenCode session resolves that alias. Validate enabled connector access with an [authorized MCP read](verify-mcp.md).
 4. After authorization, run a small provider smoke request on each newly approved real route. Record the effective deployment, response, and accrued charge when available. Use the local fixtures for budget exhaustion and outage scenarios.
 5. After restarting the user services, verify they still start from the new paths and reload the expected model configuration. Keep the new device's secrets, database, logs, and feedback exports outside Git.
+
+For an upgrade or cleanup review, run `python3 gateway/preview_install.py --home "$HOME"` from the repository root. The read-only preview identifies the migration-verified profile and retains other known resources as unverified. Drift or an interrupted or unverifiable migration returns a nonzero status and requires manual review. It does not remove or modify anything. This inventory does not cover every resource on the machine.
 
 [All how-to guides](../how-to.md)
