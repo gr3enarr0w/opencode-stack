@@ -29,12 +29,16 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
     config, client_config = generate(
         [{"id": "fixture", "operator": "fixture", "account": "fixture", "connected": True,
           "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"},
+         {"id": "backup", "operator": "fixture", "account": "backup", "connected": True,
+          "endpoint": upstream_url, "api_key_env": "FIXTURE_BACKUP_KEY"},
          {"id": "local", "operator": "local", "account": "local", "connected": True,
           "endpoint": classifier_url}],
-        [{"profile": "fixture", "alias": "light", "model": "openai/fixture-light"},
-         {"profile": "fixture", "alias": "deep", "model": "openai/fixture-deep"},
+        [{"profile": "fixture", "alias": "light", "model": "openai/fixture-light",
+          "fallbacks": ["deep"] if recovery_key else []},
+         {"profile": "backup" if recovery_key else "fixture", "alias": "deep", "model": "openai/fixture-deep"},
          {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"}],
-        environ={"FIXTURE_UPSTREAM_KEY": upstream_key}, allow_paid=False,
+        environ={"FIXTURE_UPSTREAM_KEY": upstream_key, "FIXTURE_BACKUP_KEY": recovery_key},
+        allow_paid=False, recovery=bool(recovery_key),
         routing={"classifier": "decider", "default": "light",
                  "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]}},
     )
@@ -47,16 +51,10 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
         elif params["api_base"] not in (classifier_url, upstream_url):
             raise ValueError("Generated profile contains a non-fixture upstream")
     if recovery_key:
-        for route in config["model_list"]:
-            if route["model_name"] == "light":
-                route["model_info"]["id"] = "fixture-A"
-            elif route["model_name"] == "deep":
-                route["model_info"]["id"] = "fixture-B"
-                route["litellm_params"]["api_key"] = "os.environ/FIXTURE_BACKUP_KEY"
-        config["router_settings"].update(num_retries=0, disable_cooldowns=True,
-                                         fallbacks=[{"light": ["deep"]}])
+        # Keep native cooldowns enabled but shorten the wait between CLI sessions.
+        config["router_settings"]["cooldown_time"] = 1
     (root / "opencode.json").write_text(json.dumps(client_config))
-    path = root / "proxy.json"
+    path = root / ("profile-litellm.json" if recovery_key else "proxy.json")
     path.write_text(json.dumps(config))
     token = "sk-" + secrets.token_hex(24)
     with socket.socket() as sock:
@@ -70,6 +68,8 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_MASTER_KEY": token,
                 "FIXTURE_UPSTREAM_KEY": upstream_key, "LITELLM_TELEMETRY": "False"}
     if recovery_key:
+        settings["STACK_RECOVERY_DIR"] = str(root)
+        settings["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
         settings["FIXTURE_BACKUP_KEY"] = recovery_key
     with (root / "proxy.log").open("w") as log:
         process = subprocess.Popen([executable, "--config", path, "--host", "127.0.0.1", "--port", str(port)],

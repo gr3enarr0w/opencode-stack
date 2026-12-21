@@ -86,3 +86,42 @@ the intended account unverified. A deployment ID alone cannot attest to an
 account when several credentials share a deployment or its mapping has changed.
 The probe neither signs in nor changes routing state. Never revoke a real login
 to exercise the regression.
+
+## Recover an account after signing in
+
+The profile launcher uses the configured operator and account together to group
+routes. Use the same pair for every alias of a subscription and distinct pairs
+for independent accounts. A credential reference must have one owner. This
+assumes one account per upstream credential, including one ChatGPT OAuth store.
+Shared or rotating identities behind another proxy cannot be verified this way.
+The legacy static gateway has no such mapping.
+
+The no-paid profile launcher registers a LiteLLM callback for credentialed
+routes. A provider authentication failure blocks the account across aliases.
+Configured fallbacks still run through LiteLLM. The callback adds no new routes
+and never signs in. The private runtime directory holds availability and
+one-use challenge state in SQLite. Keep this directory local to the gateway.
+
+After signing in outside the service, run the following from the installed
+gateway directory with the scoped OPENCODE_GATEWAY_KEY in the environment.
+For an environment key change, reload the service with the new key first.
+Use the chat alias Auto should select for a simple prompt.
+
+```sh
+runtime/litellm-venv/bin/python -B recover_account.py "$ROUTE_ALIAS"
+```
+
+This explicitly requests one synthetic OpenCode turn through local LiteLLM
+Auto. It may consume subscription quota. The gateway must admit the matching
+challenge once, then the client must receive the exact token and expected
+deployment ID within two minutes. Another failure invalidates that attempt.
+A fallback, another tier, missing metadata or an active LiteLLM cooldown
+leaves the account blocked. Wait for cooldown expiry before trying again.
+A route Auto never selects cannot be verified by this check.
+
+The CLI regression uses the generated profile mapping, local provider and
+classifier fixtures, real OpenCode and real LiteLLM. It checks the healthy
+primary, rejection, unsuccessful probe, continued isolation, recovery and
+the next ordinary Auto turn. It shortens native cooldowns to one second.
+For hosted sign-off, use an already affected mapped account after login,
+then verify an ordinary Auto turn. Never revoke credentials to create a test.

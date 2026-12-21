@@ -1,18 +1,22 @@
 """Native Auto probe with two disposable provider credentials and a reversible 401."""
 import json
 import os
+import re
 from http.server import HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import time_ns
+from time import sleep
+import sys
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from fixture_proxy import proxy
 from hosted_probe import OneShotGateway, deployment_verified, invoke
-from recovery_evidence import Outcome, TrustedEvidence, recovery_confirmed
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from account_recovery import Accounts as State
+from recover_account import probe
 from test_cli_ux import Provider
 
 
@@ -31,6 +35,8 @@ class Accounts(Provider):
         marker = self.server.marker
         if marker not in json.dumps(data["messages"]):
             return self.send_error(400)
+        if marker == "recovery_":
+            marker = re.search(r"recovery_[0-9a-f]{32}", json.dumps(data["messages"]))[0]
         self.server.attempts.append(model)
         if model == "fixture-light" and not self.server.healthy:
             self.send_response(401)
@@ -49,10 +55,10 @@ class Accounts(Provider):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def check(provider, endpoint, key, healthy):
+def check(provider, endpoint, key, healthy, state, expected):
     provider.healthy = healthy
     provider.attempts = []
-    login_at = time_ns()
+
     provider.marker = "recovery_" + secrets.token_hex(6)
     with HTTPServer(("127.0.0.1", 0), OneShotGateway) as gate:
         gate.token = secrets.token_urlsafe(24)
@@ -65,15 +71,8 @@ def check(provider, endpoint, key, healthy):
             gate.shutdown()
     print("Attempts", provider.attempts, "deployment", getattr(gate, "deployment_id", None))
     assert status == 0 and gate.posts == 1 and gate.completed
-    assert provider.attempts == (["fixture-light"] if healthy else ["fixture-light", "fixture-deep"])
-    identities = {"fixture-A": "account-A", "fixture-B": "account-B"}
-    deployment = gate.deployment_id
-    assert deployment_verified(gate, "fixture-A") is healthy
-    assert deployment == ("fixture-A" if healthy else "fixture-B")
-    evidence = TrustedEvidence(identities[deployment], deployment, gate.marker, time_ns(), Outcome.SUCCESS)
-    assert recovery_confirmed(evidence, account_id="account-A", deployment_id="fixture-A",
-                              attempt_id=provider.marker, login_at=login_at, now=time_ns(),
-                              max_age=120_000_000_000) is healthy
+    assert provider.attempts == expected
+    assert deployment_verified(gate, state.aliases[expected[-1].removeprefix("fixture-")])
 
 
 if __name__ == "__main__":
@@ -85,8 +84,21 @@ if __name__ == "__main__":
             url = f"http://127.0.0.1:{server.server_port}/v1"
             with proxy(server.directory, url, server.keys["fixture-light"],
                        recovery_key=server.keys["fixture-deep"]) as (endpoint, key):
-                check(server, endpoint, key, False)
-                check(server, endpoint, key, True)
+                state = State(server.directory)
+                check(server, endpoint, key, True, state, ["fixture-light"])
+                check(server, endpoint, key, False, state, ["fixture-light", "fixture-deep"])
+                sleep(1.1)  # allow the native fixture cooldown to expire
+                server.marker = "recovery_"
+                server.attempts = []
+                assert not probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint)
+                assert server.attempts == ["fixture-light", "fixture-deep"], server.attempts
+                check(server, endpoint, key, True, state, ["fixture-deep"])
+                sleep(1.1)  # allow the native fixture cooldown to expire
+                server.marker = "recovery_"
+                server.attempts = []
+                assert probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint)
+                assert server.attempts == ["fixture-light"]
+                check(server, endpoint, key, True, state, ["fixture-light"])
         finally:
             server.shutdown()
     print("Native Auto fallback did not confirm recovery. The restored primary did.")
