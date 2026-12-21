@@ -63,3 +63,89 @@ terminal size and fixed diagnostic fields. Receipt and UI commit flags come from
 failure traces only. The command keeps all failures and exits nonzero if any
 session fails. A passing run cannot rule out an intermittent bug across whole
 suites. No hosted credentials are needed.
+
+## Check which deployment answered
+
+A successful Auto response can come from a fallback. The native recovery scenario
+in the CLI suite uses two synthetic credentials behind a disposable LiteLLM proxy.
+It checks the ordered attempts and the gateway's `x-litellm-model-id` after a
+401 and after restoring the primary. Both providers return the requested token.
+The fixture supplies the known mapping between account and deployment.
+
+After a manual login, an operator who already knows the expected deployment ID
+from a trusted gateway configuration can opt into one potentially billable check.
+
+```sh
+python3 -B gateway/opencode/hosted_probe.py --endpoint "$OPENCODE_TEST_GATEWAY" \
+  --model auto --key-env OPENCODE_TEST_KEY --expect-deployment "${EXPECTED_DEPLOYMENT_ID:?}"
+```
+
+The probe fails if the exact response or deployment ID is missing, ambiguous
+or different. It does not force a route. A different selected deployment leaves
+the intended account unverified. A deployment ID alone cannot attest to an
+account when several credentials share a deployment or its mapping has changed.
+The probe neither signs in nor changes routing state. Never revoke a real login
+to exercise the regression.
+
+## Recover an account after signing in
+
+The profile launcher uses the configured operator and account together to group
+routes. Use the same pair for every alias of a subscription and distinct pairs
+for independent accounts. A credential reference must have one owner. This
+assumes one account per upstream credential, including one ChatGPT OAuth store.
+Shared or rotating identities behind another proxy cannot be verified this way.
+The legacy static gateway has no such mapping.
+
+The no-paid profile launcher registers a LiteLLM callback for credentialed
+routes. A provider authentication failure blocks the account across aliases.
+Configured fallbacks still run through LiteLLM. The callback adds no new routes
+and never signs in. The private runtime directory holds availability and
+one-use challenge state in SQLite. Keep this directory local to the gateway.
+
+After signing in outside the service, run the following from the installed
+gateway directory with the scoped OPENCODE_GATEWAY_KEY in the environment.
+For an environment key change, reload the service with the new key first.
+Use the chat alias Auto should select for a simple prompt.
+
+```sh
+runtime/litellm-venv/bin/python -B recover_account.py "$ROUTE_ALIAS"
+```
+
+This explicitly requests one synthetic OpenCode turn through local LiteLLM
+Auto. It may consume subscription quota. The gateway must admit the matching
+challenge once, then the client must receive the exact token and expected
+deployment ID within two minutes. Another failure invalidates that attempt.
+A fallback, another tier, missing metadata or an active LiteLLM cooldown
+leaves the account blocked. Wait for cooldown expiry before trying again.
+A route Auto never selects cannot be verified by this check.
+
+The CLI regression uses the generated profile mapping, local provider and
+classifier fixtures, real OpenCode and real LiteLLM. It checks the healthy
+primary, rejection, unsuccessful probe, continued isolation, recovery and
+the next ordinary Auto turn. It shortens native cooldowns to one second.
+For hosted sign-off, use an already affected mapped account after login,
+then verify an ordinary Auto turn. Never revoke credentials to create a test.
+
+### Rehearse on a healthy gateway
+
+For an explicitly authorized live check, use the same command with
+`--rehearse`. It creates a synthetic unavailable record in a separate
+SQLite file. The live availability guard runs first. A real account block
+therefore cannot be bypassed by a rehearsal. Other callers continue using
+the normal availability database. The rehearsal sends one hosted request
+and verifies the exact response and deployment through the same claim and
+recovery path. Follow it with the ordinary hosted probe above using the
+same expected ID. Both requests can consume quota. This verifies routing
+and recovery handling without testing a real credential revocation.
+
+Operators of an existing static gateway can bind a subset of single-owner
+routes without changing their tiers. Assign each a unique LiteLLM
+`model_info.id` of the form `stack.<opaque-account-id>.<alias>` and put
+the corresponding model names and IDs in a private
+`runtime/profile-litellm.json` model list. Keep the binding file and active
+configuration synchronized. Set `STACK_RECOVERY_DIR` to that runtime
+directory and register `account_recovery.guard` as a LiteLLM callback with
+the gateway modules on the Python path. A local callback module can also
+construct `Guard(Accounts(runtime))` directly. Preserve the existing
+admission checks and authorized fallback policy. Back up the configuration,
+restart the service and compare the visible model roster before probing.

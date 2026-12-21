@@ -35,8 +35,9 @@ case "$1" in
             : "${OPENCODE_STACK_PROFILE:?Profile path must not be empty}"
             # Regenerate on every launch. Never reuse a stale roster after preflight fails.
             stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
-            "$python" -B "$root/provider_profiles.py" --no-paid "$OPENCODE_STACK_PROFILE" "$stage"
+            "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
+            export STACK_RECOVERY_DIR="$runtime"
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
             mv "$stage/litellm.json" "$config"
             rmdir "$stage"
