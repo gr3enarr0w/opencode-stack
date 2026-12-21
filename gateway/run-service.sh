@@ -51,6 +51,7 @@ case "$1" in
         ;;
     litellm)
         python="$runtime/litellm-venv/bin/python"
+        config="$root/litellm.json"
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
@@ -63,7 +64,6 @@ case "$1" in
             mv "$stage/litellm.json" "$config"
             rmdir "$stage"
         else
-            config="$root/litellm.json"
             "$python" -B "$root/policy.py" "$config"
             if [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
                 : "${ENMAAS_KEYCHAIN_ACCOUNT:?EnMaaS Keychain account is unavailable}"
