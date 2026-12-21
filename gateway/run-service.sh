@@ -39,7 +39,6 @@ case "$1" in
             "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
             export STACK_RECOVERY_DIR="$runtime"
-            mv "$stage/opencode.json" "$runtime/profile-opencode.json"
             if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
                 : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
                 "$python" -B "$root/allowance_profile.py" "$stage/litellm.json" "$stage/allowance-litellm.json"
@@ -48,6 +47,7 @@ case "$1" in
             else
                 mv "$stage/litellm.json" "$config"
             fi
+            mv "$stage/opencode.json" "$runtime/profile-opencode.json"
             rmdir "$stage"
         else
             if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
@@ -67,7 +67,6 @@ case "$1" in
         fi
         # MCP pagination needs an explicit salt. Keep the existing database encryption key.
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
-        export LITELLM_LOCAL_MODEL_COST_MAP=True
         export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
         exec "$runtime/litellm-venv/bin/litellm" --config "$config" \
             --host 127.0.0.1 --port 4412

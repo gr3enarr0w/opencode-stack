@@ -40,6 +40,10 @@ class AllowanceLedger:
 
     def configure(self, account, terms, *, limit_units=None, used=0, reset_at=None,
                   source, observed_at, remaining_kind):
+        """Replace usage with an account-wide total, including settled local usage.
+
+        Refresh bounded pools with a newer observation after reconciling all holds.
+        """
         if not isinstance(account, str) or not account or terms not in {'free', 'included', 'unlimited', 'metered', 'unknown'}:
             raise ValueError('invalid account or terms')
         self._units(used)
@@ -59,9 +63,11 @@ class AllowanceLedger:
             raise ValueError('invalid reset time')
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            old = db.execute('SELECT generation FROM accounts WHERE account=?', (account,)).fetchone()
+            old = db.execute('SELECT generation, terms, observed_at FROM accounts WHERE account=?', (account,)).fetchone()
             if old and db.execute("SELECT 1 FROM reservations WHERE account=? AND state='held'", (account,)).fetchone():
                 raise ValueError('cannot reconfigure an account with outstanding reservations')
+            if old and old[1] in {'included', 'metered'} and observed_at <= old[2]:
+                raise ValueError('pool observation must be newer than the previous observation')
             generation = old[0] + 1 if old else 0
             db.execute('INSERT OR REPLACE INTO accounts VALUES (?,?,?,?,?,?,?,?,?)',
                        (account, terms, limit_units, used, reset_at, generation, source, observed_at, remaining_kind))
@@ -89,31 +95,41 @@ class AllowanceLedger:
             db.execute('INSERT INTO reservations VALUES (?,?,?,?,?)', (reservation, account, generation, amount, 'held'))
             return reservation
 
-    def reserve_after_included(self, account, amount, included, *, now=None, max_age=None):
-        """Atomically deny paid admission while an eligible included hold fits.
+    @staticmethod
+    def _fresh(now, reset_at, observed_at, max_age):
+        age = now - observed_at
+        return (0 <= age and (max_age is None or age <= max_age)
+                and (reset_at is None or now < reset_at))
 
-        Missing or stale evidence is not proof of exhaustion. `included` contains
-        (account, conservative attempt units) pairs from the authenticated scope.
+    def reserve_after_included(self, account, amount, included, *, now=None, max_age=None):
+        """Reserve paid units only if no eligible included hold fits.
+
+        `included` contains (account, conservative attempt units) pairs from the
+        authenticated scope, optionally with a per-peer maximum observation age.
+        Without a peer-specific maximum, use `max_age` for that peer as well.
         """
         self._units(amount)
-        now = time.time() if now is None else now
+        included = tuple(included)
+        if not included or amount == 0:
+            raise AllowanceDenied('paid admission requires included peers and a positive bound')
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            now = time.time() if now is None else now
             for item in included:
                 name, required = item[:2]
-                peer_age = item[2] if len(item) == 3 else None
+                peer_age = item[2] if len(item) == 3 and item[2] is not None else max_age
                 self._units(required)
+                if required == 0:
+                    raise AllowanceDenied('included admission requires a positive bound')
                 row = db.execute('SELECT terms, limit_units, used, reset_at, remaining_kind, observed_at FROM accounts WHERE account=?', (name,)).fetchone()
                 if (row is None or row[0] not in {'free', 'included', 'unlimited'}
-                        or row[4] == 'unknown' or (row[3] is not None and now >= row[3])
-                        or (peer_age is not None and not 0 <= now - row[5] <= peer_age)):
-                    raise AllowanceDenied('included allowance requires fresh evidence')
-                if row[0] in {'free', 'unlimited'} or (required > 0 and row[2] + required <= row[1]):
+                        or row[4] != 'observed' or not self._fresh(now, row[3], row[5], peer_age)):
+                    raise AllowanceDenied('included allowance requires fresh observed evidence')
+                if row[0] in {'free', 'unlimited'} or row[2] + required <= row[1]:
                     raise AllowanceDenied('eligible included allowance remains')
             row = db.execute('SELECT terms, limit_units, used, reset_at, generation, remaining_kind, observed_at FROM accounts WHERE account=?', (account,)).fetchone()
-            if (row is None or row[0] != 'metered' or row[5] == 'unknown'
-                    or (row[3] is not None and now >= row[3]) or (max_age is not None and not 0 <= now - row[6] <= max_age) or amount == 0
-                    or row[2] + amount > row[1]):
+            if (row is None or row[0] != 'metered' or row[5] != 'observed'
+                    or not self._fresh(now, row[3], row[6], max_age) or row[2] + amount > row[1]):
                 raise AllowanceDenied('paid allowance unavailable')
             reservation = uuid.uuid4().hex
             db.execute('UPDATE accounts SET used=used+? WHERE account=?', (amount, account))

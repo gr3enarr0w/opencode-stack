@@ -83,9 +83,9 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         ledger = AllowanceLedger(Path(tmp.name) / 'allowance.sqlite')
-        def configure(used=0, reset_at=None):
+        def configure(used=0, reset_at=None, remaining_kind='observed'):
             ledger.configure('shared', 'included', limit_units=10, used=used, reset_at=reset_at,
-                             source='fixture', observed_at=time.time(), remaining_kind='observed')
+                             source='fixture', observed_at=time.time(), remaining_kind=remaining_kind)
         configure()
         models = [{'model_name': alias, 'model_info': {'id': alias},
                    'litellm_params': {'model': 'openai/' + alias, 'api_key': 'fixture',
@@ -96,7 +96,10 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
                                      max_bytes=1024, max_tokens=20, max_age_seconds=60, evidence='fixture verified'),
                     'paid': dict(alias='paid', account='cash', terms='metered', units=4,
                                  max_bytes=1024, max_tokens=20, max_age_seconds=60, evidence='fixture verified', included=['included'])}
-        ledger.configure('cash', 'metered', limit_units=10, source='fixture', observed_at=time.time(), remaining_kind='observed')
+        def configure_cash(remaining_kind='observed'):
+            ledger.configure('cash', 'metered', limit_units=10, source='fixture',
+                             observed_at=time.time(), remaining_kind=remaining_kind)
+        configure_cash()
         guard = AllowanceAdmission(ledger, policies, router.registry().deployment_dict)
         self.addCleanup(setattr, litellm, 'callbacks', litellm.callbacks)
         litellm.callbacks = [guard]
@@ -107,6 +110,23 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             await request('paid')
         self.assertEqual(calls, [])
+        for kind in ('estimated', 'unknown'):
+            with self.subTest(pool='included', kind=kind):
+                configure(used=10, remaining_kind=kind)
+                with self.assertRaisesRegex(Exception, 'Account allowance admission denied'):
+                    await request('paid')
+        configure(used=10)
+        for kind in ('estimated', 'unknown'):
+            with self.subTest(pool='paid', kind=kind):
+                configure_cash(remaining_kind=kind)
+                with self.assertRaisesRegex(Exception, 'Account allowance admission denied'):
+                    await request('paid')
+        configure_cash()
+        with self.assertRaisesRegex(Exception, 'Account allowance admission denied'):
+            await request('paid', UserAPIKeyAuth(token='fixture-token', models=['paid']))
+        self.assertEqual(calls, [])
+        self.assertEqual(ledger.status('cash')['used'], 0)
+        configure()
         results = await asyncio.gather(request('included'), request('included'), return_exceptions=True)
         self.assertEqual(sum(not isinstance(r, Exception) for r in results), 1)
         self.assertEqual(calls, ['included'])
