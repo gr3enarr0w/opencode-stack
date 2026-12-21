@@ -94,3 +94,19 @@ class ProjectRoles(unittest.TestCase):
         self.assertEqual(json.loads(self.target.read_text())["agents"], roles)
         run("remove", *flags)
         self.assertFalse(self.target.exists())
+
+    def test_remove_after_approved_script_disappears_preserves_config_drift(self):
+        script = self.project / "test.py"
+        script.write_text("print('ok')")
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=[], test_files=["test.py"], checks=["python3 -I -B test.py"]
+        )))
+        self.invoke("install")
+        original = self.target.read_bytes()
+        script.unlink()
+        self.target.write_text("{}")
+        self.invoke("remove", 2)
+        self.assertEqual(self.target.read_text(), "{}")
+        self.target.write_bytes(original)
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())

@@ -7,7 +7,7 @@ from pathlib import Path
 from development_agents import RUN_TEST, build_agents
 
 
-def render(project, assignment, *, interactive=False):
+def render(project, assignment, *, interactive=False, removing=False):
     if not isinstance(assignment, dict) or set(assignment) != {
         "developer_files",
         "test_files",
@@ -28,6 +28,11 @@ def render(project, assignment, *, interactive=False):
                     + ". Test files: " + ", ".join(assignment["test_files"])
                     + ". Checks: " + ", ".join(assignment["checks"])
                 )
+    content = json.dumps({"agents": agents}, indent=2) + "\n"
+    # Removal checks the exact generated config below. It never uses assigned
+    # paths, which may have been deleted or replaced since installation.
+    if removing:
+        return content
     for name in assignment["developer_files"] + assignment["test_files"]:
         path = project
         for part in name.split("/"):
@@ -38,7 +43,7 @@ def render(project, assignment, *, interactive=False):
             raise ValueError(f"expected an existing approved script: {name}")
         if path.exists() and (not path.is_file() or path.stat().st_nlink > 1):
             raise ValueError(f"expected a single regular file: {name}")
-    return json.dumps({"agents": agents}, indent=2) + "\n"
+    return content
 
 
 def install(project, assignment, action, *, interactive=False):
@@ -50,7 +55,7 @@ def install(project, assignment, action, *, interactive=False):
     target = folder / "opencode.json"
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise ValueError("refusing linked or non-file settings")
-    content = render(project, assignment, interactive=interactive)
+    content = render(project, assignment, interactive=interactive, removing=action == "remove")
     if action == "remove":
         if target.read_bytes() != content.encode():
             raise ValueError("settings differ from the generated roles, leaving them untouched")
