@@ -53,6 +53,33 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(models['absent']['identity_match']['status'], 'unmatched')
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
+    def test_cli_unmatched_outcomes_suppress_verified_task_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'roster').write_text(json.dumps([{'id': 'm'}]))
+            (root / 'evidence').write_text(json.dumps({'intelligence': {'m': {'index': 25}}}))
+            (root / 'attempts').write_text(json.dumps(dict(
+                task='a', task_hash='owner', recorded_cost_usd=0.25, prompt_tokens=10)) + '\n')
+            command = [sys.executable, '-B', str(Path(__file__).with_name('audit_task_evidence.py')),
+                       '--roster', str(root / 'roster'), '--evidence', str(root / 'evidence'),
+                       '--attempts', str(root / 'attempts'), '--outcomes', str(root / 'outcomes')]
+            matched = dict(task='a', execution='succeeded', observed_check='passed')
+            passed = dict(matched, task='b')
+            failed = dict(matched, task='c', observed_check='failed')
+            for i, extra in enumerate(((), (passed,), (failed,), (passed, failed))):
+                with self.subTest(extra=extra):
+                    (root / 'outcomes').write_text(''.join(json.dumps(row) + '\n' for row in (matched, *extra)))
+                    output = root / f'out-{i}'
+                    done = subprocess.run(command + ['--output', str(output)], capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    data = json.loads(output.read_text())
+                    self.assertEqual(data['unmatched_outcomes'], len(extra))
+                    self.assertEqual(data['verified_tasks'], 1)
+                    totals = data['overall_totals']
+                    self.assertEqual(totals['recorded_cost_usd'], {'known_sum': 0.25, 'missing_count': 0})
+                    self.assertEqual(totals['prompt_tokens'], {'known_sum': 10, 'missing_count': 0})
+                    self.assertEqual(data['recorded_usd_per_verified_task'], None if extra else 0.25)
+
     def test_actual_outcomes_and_variant_mismatch(self):
         evidence = {'intelligence': {'m': {'index': 25, 'variant': 'high'}}}
         roster = [{'id': 'm', 'variant': 'low'}]

@@ -104,14 +104,20 @@ def report(roster, evidence, attempts, token_mix=None, outcomes=()):
     totals = measure(attempts)
     cost = totals['recorded_cost_usd']
     passed = sum(t['outcome'] == 'verified_success' for t in result)
-    complete = passed and not cost['missing_count'] and all(t['outcome'] in ('verified_success', 'failed') for t in result)
+    unmatched_outcomes = len(set(verified) - set(task_counts))
+    complete = (passed and not unmatched_outcomes and not cost['missing_count'] and
+                all(t['outcome'] in ('verified_success', 'failed') for t in result))
     return {'benchmark': coverage, 'tasks': result, 'overall_totals': totals,
-            'verified_tasks': passed, 'unmatched_outcomes': len(set(verified) - set(task_counts)),
+            'verified_tasks': passed, 'unmatched_outcomes': unmatched_outcomes,
             'recorded_usd_per_verified_task': cost['known_sum'] / passed if complete else None,
             'ungrouped_timing_count': sum(r.get('response_time_seconds') is not None and
                                           (not r.get('endpoint') or not r.get('backend')) for r in attempts),
             'response_times': latency, 'missing_response_time_count': sum(r.get('response_time_seconds') is None for r in attempts),
-            'note': 'Known sums exclude missing measurements. Outcome signals are client-reported; HTTP success is not task verification. Cross-host latency and outcome rates are not scored. No route scoring is performed.'}
+            'note': ('Known sums exclude missing measurements. Cost per verified task requires at least one verified task, '
+                     'usage for every outcome, a recorded cost for every attempt, and a verified success or failure '
+                     'for every task with usage. Recorded amounts are not confirmed provider debits. '
+                     'Outcome signals are client-reported; HTTP success is not task verification. '
+                     'Cross-host latency and outcome rates are not scored. No route scoring is performed.')}
 
 
 def main():
