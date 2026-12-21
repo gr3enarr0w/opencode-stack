@@ -86,6 +86,27 @@ class RecoveryState(unittest.TestCase):
         self.assertTrue(self.state.finish(target, marker, target))
         self.assertTrue(observer.allowed(other_target, []))
 
+    def test_concurrent_requests_can_claim_same_probe_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from account_recovery import Accounts
+
+        self.assertTrue(self.state.begin(self.a, 'challenge'))
+        contenders = [Accounts(self.root) for _ in range(4)]
+        ready = Barrier(len(contenders), timeout=5)
+
+        def claim(state):
+            ready.wait()
+            return state.allowed(self.a, self.prompt), state.allowed(self.b, [])
+
+        with ThreadPoolExecutor(max_workers=len(contenders)) as pool:
+            results = list(pool.map(claim, contenders))
+        self.assertEqual(sum(claimed for claimed, _ in results), 1, results)
+        self.assertTrue(all(allowed for _, allowed in results), results)
+        self.assertFalse(self.state.allowed(self.sibling, self.prompt))
+        self.assertTrue(self.state.finish(self.a, 'challenge', self.a))
+        self.assertTrue(self.state.allowed(self.sibling, []))
+
     def test_expired_probe_can_be_replaced_without_old_finish_invalidating_it(self):
         from unittest.mock import patch
         from account_recovery import Accounts, TTL
@@ -121,6 +142,60 @@ class RecoveryState(unittest.TestCase):
         self.assertFalse(other.allowed(self.a, []))
         self.assertTrue(other.begin(self.sibling, 'alternate'))
 
+    def test_only_classified_failures_quarantine_mapped_deployments(self):
+        import asyncio
+        from litellm import AuthenticationError, RateLimitError
+        from account_recovery import Guard
+
+        guard = Guard(self.state)
+        error = AuthenticationError(message='synthetic', llm_provider='openai', model='backup')
+        limited = RateLimitError(message='synthetic', llm_provider='openai', model='backup')
+
+        async def report(deployment, exception):
+            await guard.async_post_call_failure_deployment_hook(
+                {'model_info': {'id': deployment}}, exception, 'acompletion')
+
+        asyncio.run(report('unmapped', error))
+        asyncio.run(report(self.b, limited))
+        self.assertTrue(self.state.allowed(self.b, []))
+        self.assertFalse(self.state.allowed(self.sibling, []))
+        asyncio.run(report(self.b, error))
+        self.assertFalse(self.state.allowed(self.b, []))
+
+    def test_tool_history_disables_fallbacks_only_for_that_request(self):
+        import asyncio
+        from account_recovery import Guard
+
+        guard = Guard(self.state)
+        clean = {'model': 'backup', 'stream': True,
+                 'messages': [{'role': 'user', 'content': 'hello'}],
+                 'tools': [{'type': 'function', 'function': {'name': 'fixture'}}]}
+        assistant_call = {'role': 'assistant', 'tool_calls': [
+            {'id': 'call_fixture', 'type': 'function',
+             'function': {'name': 'fixture', 'arguments': '{}'}}]}
+        tool_result = {'role': 'tool', 'tool_call_id': 'call_fixture', 'content': 'result'}
+        history = {**clean, 'messages': [*clean['messages'], assistant_call, tool_result],
+                   'disable_fallbacks': False}
+
+        async def pre_call(data):
+            updated = await guard.async_pre_call_hook(None, None, data, 'completion')
+            return data if updated is None else updated
+
+        async def check():
+            protected, concurrent_clean = await asyncio.gather(pre_call(history), pre_call(clean))
+            # Only the fallback policy changes: the initial deployment still gets the full history.
+            self.assertEqual(protected, {**history, 'disable_fallbacks': True})
+            self.assertIs(history['disable_fallbacks'], False)
+            self.assertNotIn('disable_fallbacks', concurrent_clean)
+            self.assertNotIn('disable_fallbacks', await pre_call(clean))
+            for message in (assistant_call, tool_result,
+                            {'role': 'assistant', 'function_call': {'name': 'fixture'}},
+                            {'role': 'function', 'name': 'fixture', 'content': 'result'}):
+                with self.subTest(message=message):
+                    self.assertIs((await pre_call({**clean, 'messages': [message]}))['disable_fallbacks'], True)
+
+        asyncio.run(check())
+
     def test_requires_gateway_claim_and_fresh_attempt(self):
         from unittest.mock import patch
         self.state.begin(self.a, 'challenge')
@@ -138,13 +213,37 @@ class ProviderFailures(unittest.TestCase):
     def test_only_typed_provider_authentication_errors(self):
         from account_recovery import login_failed, GetAccessTokenError, RefreshAccessTokenError
         for kind in (GetAccessTokenError, RefreshAccessTokenError):
-            wrapper = ValueError('bad request')
-            wrapper.__cause__ = kind(message='synthetic', status_code=401)
-            self.assertTrue(login_failed(wrapper))
-            wrapper.__cause__ = kind(message='synthetic', status_code=429)
-            self.assertFalse(login_failed(wrapper))
+            for status in (401, 403, 429, 503):
+                with self.subTest(kind=kind.__name__, status=status):
+                    error = kind(message='synthetic', status_code=status)
+                    wrapper = ValueError('bad request')
+                    wrapper.__cause__ = error
+                    self.assertEqual(login_failed(wrapper), status == 401)
+                    wrapper.__cause__ = None
+                    wrapper.__context__ = error
+                    self.assertEqual(login_failed(wrapper), status == 401)
         for error in (ValueError('401 refresh_token_revoked'), TimeoutError(), ConnectionError()):
             self.assertFalse(login_failed(error))
+
+    def test_caller_credential_failure_does_not_quarantine_provider(self):
+        from account_recovery import AuthenticationError, CallerCredentialAuthenticationError, login_failed
+
+        kwargs = dict(message='synthetic', llm_provider='openai', model='one')
+        provider = AuthenticationError(**kwargs)
+        caller = CallerCredentialAuthenticationError(**kwargs)
+        caller.__cause__ = provider
+        wrapper = RuntimeError('wrapped')
+        wrapper.__cause__ = caller
+        self.assertTrue(login_failed(provider))
+        self.assertFalse(login_failed(wrapper))
+
+    def test_failure_classification_terminates_on_cyclic_exception_chain(self):
+        from account_recovery import login_failed
+
+        error = RuntimeError('outer')
+        error.__cause__ = ValueError('inner')
+        error.__cause__.__context__ = error
+        self.assertFalse(login_failed(error))
 
     def test_one_oauth_store_cannot_represent_different_accounts(self):
         profiles = [dict(id=name, operator='oauth', account=name, connected=True,

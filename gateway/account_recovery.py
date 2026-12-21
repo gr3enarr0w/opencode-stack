@@ -102,6 +102,19 @@ class Guard(CustomLogger):
         super().__init__()
         self.state = accounts
 
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        messages = data.get('messages')
+        if isinstance(messages, list) and any(
+            isinstance(message, dict) and (
+                message.get('role') in ('tool', 'function')
+                or message.get('tool_calls') or message.get('function_call')
+            )
+            for message in messages
+        ):
+            # Set the router's per-request option before it selects a deployment.
+            # The initial call stays eligible, but even an unmapped fallback cannot replay it.
+            return {**data, 'disable_fallbacks': True}
+
     async def async_post_call_failure_deployment_hook(self, request_data, exception, call_type, **kwargs):
         deployment = (request_data.get('model_info') or {}).get('id')
         if deployment in self.state.accounts and login_failed(exception):
