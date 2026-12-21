@@ -1,0 +1,86 @@
+import plistlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import stage_launchagents
+
+SCRIPT = Path(__file__).with_name('stage_launchagents.py')
+
+class StageTests(unittest.TestCase):
+    def test_repository_templates_render_all_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / 'stage'
+            result = subprocess.run([sys.executable, SCRIPT, '--gateway', SCRIPT.parent.resolve(),
+                                     '--destination', destination], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            templates = list(SCRIPT.parent.glob('local.opencodestack.*.plist'))
+            self.assertEqual(len(list(destination.iterdir())), len(templates))
+            for output in destination.iterdir():
+                self.assertNotIn(b'__OPENCODE_STACK_GATEWAY__', output.read_bytes())
+                self.assertEqual(plistlib.loads(output.read_bytes())['Label'], output.stem)
+
+    def test_stage_and_refuse_existing_or_bad_templates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gateway = root / 'gateway & special'
+            gateway.mkdir()
+            template = gateway / 'local.opencodestack.test.plist'
+            template.write_bytes(plistlib.dumps({'Label': template.stem, 'ProgramArguments': ['/bin/sh', '__OPENCODE_STACK_GATEWAY__/run.sh']}))
+            target = root / 'stage'
+            def run():
+                return subprocess.run([sys.executable, SCRIPT, '--gateway', gateway, '--destination', target], capture_output=True, text=True)
+            self.assertEqual(run().returncode, 0)
+            output = target / template.name
+            self.assertEqual(plistlib.loads(output.read_bytes())['ProgramArguments'][1], str(gateway / 'run.sh'))
+            before = output.read_bytes()
+            self.assertNotEqual(run().returncode, 0)
+            self.assertEqual(output.read_bytes(), before)
+            template.write_bytes(b'bad plist')
+            other = root / 'other'
+            result = subprocess.run([sys.executable, SCRIPT, '--gateway', gateway, '--destination', other], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(other.exists())
+
+    def test_linked_ancestors_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / 'real'
+            (real / 'parent').mkdir(parents=True)
+            link = root / 'link'
+            link.symlink_to(real, target_is_directory=True)
+            for gateway, target in ((SCRIPT.parent.resolve(), link / 'parent/stage'),
+                                    (link / 'parent', root / 'stage')):
+                result = subprocess.run([sys.executable, SCRIPT, '--gateway', gateway,
+                                         '--destination', target], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((real / 'parent/stage').exists())
+            self.assertFalse((root / 'stage').exists())
+
+    def test_write_failure_cleans_only_created_stage_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'stage'
+            sentinel = root / 'unrelated'
+            sentinel.write_text('keep')
+            with patch.object(stage_launchagents.os, 'fdopen', side_effect=OSError('fixture failure')):
+                with self.assertRaises(OSError):
+                    stage_launchagents.stage(SCRIPT.parent.resolve(), target)
+            self.assertFalse(target.exists())
+            self.assertEqual(sentinel.read_text(), 'keep')
+            self.assertGreater(stage_launchagents.stage(SCRIPT.parent.resolve(), target), 0)
+
+    def test_linked_staging_parent_is_refused_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'live'
+            live.mkdir()
+            link = root / 'alias'
+            link.symlink_to(live, target_is_directory=True)
+            result = subprocess.run([sys.executable, SCRIPT, '--gateway', SCRIPT.parent.resolve(),
+                                     '--destination', link / 'new'], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(live.iterdir()), [])

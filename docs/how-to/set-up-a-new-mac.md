@@ -95,23 +95,22 @@ Expect a completion returned by the selected local Ollama model. A pass confirms
 
 ## Render and start the dedicated PostgreSQL job
 
-The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Render the PostgreSQL plist with the stable absolute gateway path. This example stages it in the gateway's runtime directory first and checks the result. Apply the same approach to the other templates when their prerequisites are ready.
+The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Stage all templates in a new directory using the stable absolute gateway path. The command validates plist structure and labels, renders XML safely, and refuses an existing destination; it does not install or start jobs. Review the output and configure service credentials before installing any job.
 
 ```sh
 live_gateway="$HOME/.config/rex/gateway"
-sed "s|__OPENCODE_STACK_GATEWAY__|$live_gateway|g" \
-  "$live_gateway/local.opencodestack.postgres.plist" \
-  > "$live_gateway/runtime/local.opencodestack.postgres.plist"
-plutil -lint "$live_gateway/runtime/local.opencodestack.postgres.plist"
+stage_dir="$live_gateway/runtime/launchagents-stage"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destination "$stage_dir"
+plutil -lint "$stage_dir/local.opencodestack.postgres.plist"
 ```
 
-If the path contains special XML or substitution characters, use an XML-aware plist tool to set its absolute `ProgramArguments` paths. After validation, install the rendered plist for the logged-in user and bootstrap it only if the label is not already loaded.
+After validation, install the PostgreSQL plist for the logged-in user and bootstrap it only if the label is not already loaded.
 
 Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
 
 ```sh
 install -d -m 700 "$HOME/Library/LaunchAgents"
-install -m 600 "$live_gateway/runtime/local.opencodestack.postgres.plist" \
+install -m 600 "$stage_dir/local.opencodestack.postgres.plist" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
 launchctl bootstrap "gui/$(id -u)" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
@@ -229,5 +228,7 @@ The checked-in OpenCode template covers the gateway and local plugins. Wire opti
 3. Check that LiteLLM binds to loopback, the scoped key discovers `auto` and `work`, and the current OpenCode session resolves that alias. Validate enabled connector access with an [authorized MCP read](verify-mcp.md).
 4. After authorization, run a small provider smoke request on each newly approved real route. Record the effective deployment, response, and accrued charge when available. Use the local fixtures for budget exhaustion and outage scenarios.
 5. After restarting the user services, verify they still start from the new paths and reload the expected model configuration. Keep the new device's secrets, database, logs, and feedback exports outside Git.
+
+For an upgrade or cleanup review, run `python3 gateway/preview_install.py --home "$HOME"` from the repository root. The read-only preview identifies the migration-verified profile and retains other known resources as unverified. Drift or an interrupted or unverifiable migration returns a nonzero status and requires manual review. It does not remove or modify anything. This inventory does not cover every resource on the machine.
 
 [All how-to guides](../how-to.md)

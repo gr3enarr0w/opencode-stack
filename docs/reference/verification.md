@@ -46,3 +46,20 @@ For a separate manual check, set the same scoped gateway, alias and key as above
 | OpenCode client guards | [task signals](../../gateway/opencode/task-signals.test.ts), [budget recovery](../../gateway/opencode/free-budget-fallback.test.ts) | Stable acknowledgment IDs, qualifying failure detection, helper isolation, and one free retry at the native cap |
 
 The fixtures covering the previous broker exercise that historical code path. The separate native routing and paid-admission suites target the active LiteLLM design. A loopback fixture can establish request and state behavior without establishing upstream availability.
+
+## Investigate Mini rendering
+
+From the repository root, run the following with the pinned LiteLLM environment.
+Use an absolute path to the installed or candidate binary.
+
+```sh
+python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode" --rounds 2
+```
+
+Each round runs immediate and streamed replies separately, then launches both
+clients together with independent local gateways. Each client checks two visible
+answers and their summaries. The JSON rows contain timings, the CLI version,
+terminal size and fixed diagnostic fields. Receipt and UI commit flags come from
+failure traces only. The command keeps all failures and exits nonzero if any
+session fails. A passing run cannot rule out an intermittent bug across whole
+suites. No hosted credentials are needed.
