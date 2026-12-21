@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Exercise the tracker CLI with real Git and a disposable gh executable."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from reconcile_tracker import issue_snapshot
+
+
+CLI = Path(__file__).with_name("reconcile_tracker.py").resolve()
+REPO = "example/opencode"
+REF = "git/ref/heads/main"
+ISSUES = "issues?state=all&sort=created&direction=asc&per_page=100"
+PULLS = "pulls?state=closed&base=main&sort=created&direction=asc&per_page=100"
+
+GH_FIXTURE = '''#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["TRACKER_FIXTURE"])
+args = sys.argv[1:]
+assert args[:5] == ["api", "--hostname", "github.com", "--method", args[4]]
+method = args[4]
+assert method in ("GET", "PATCH")
+assert args[-1].startswith("repos/example/opencode/")
+endpoint = args[-1][len("repos/example/opencode/"):]
+assert os.environ["GH_PROMPT_DISABLED"] == "1"
+data = json.load(sys.stdin) if method == "PATCH" else None
+if method == "PATCH":
+    assert args[-3:-1] == ["--input", "-"]
+assert ("--paginate" in args) == ("per_page=" in endpoint)
+assert ("--slurp" in args) == ("--paginate" in args)
+key = method + " " + endpoint
+log = root / "requests.jsonl"
+count = sum(json.loads(line)["key"] == key for line in log.read_text().splitlines())
+with log.open("a") as stream:
+    stream.write(json.dumps({"key": key, "data": data}) + "\\n")
+responses = json.loads((root / "routes.json").read_text())[key]
+print(json.dumps(responses[min(count, len(responses) - 1)]))
+'''
+
+
+class ReconcileTrackerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(GH_FIXTURE, encoding="utf-8")
+        gh.chmod(0o755)
+        self.env = {"PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"])),
+                    "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
+                    "TRACKER_FIXTURE": str(self.root)}
+        self.git("init", "-q", "--template=")
+        (self.checkout / "feature.py").write_text("enabled = True\n", encoding="utf-8")
+        (self.checkout / "test_feature.py").write_text("assert True\n", encoding="utf-8")
+        self.git("add", "--", "feature.py", "test_feature.py")
+        self.git("-c", "user.name=Reviewer", "-c", "user.email=reviewer@example.invalid",
+                 "commit", "-qm", "fixture main")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.issue = self.issue_row(91, "Reconcile tracker")
+        self.closed = dict(self.issue, state="closed", updated_at="2026-12-02T00:00:00Z")
+        self.check_path = f"commits/{self.commit}/check-runs?filter=latest&per_page=100"
+        self.check = {"id": 42, "head_sha": self.commit, "status": "completed", "conclusion": "success"}
+        self.routes = {
+            f"GET {REF}": [self.main_ref(self.commit)],
+            f"GET {ISSUES}": [[[self.issue], []]],
+            f"GET {PULLS}": [[[]]],
+            "GET issues/91/timeline?per_page=100": [[[]]],
+            "GET issues/91": [self.issue],
+            "PATCH issues/91": [self.closed],
+            f"GET {self.check_path}": [[{"check_runs": []}, {"check_runs": [self.check]}]],
+        }
+        self.criterion = {"id": "works", "description": "Feature works", "status": "met",
+                          "note": "Reviewed the behavior and the matching test run",
+                          "implementation": {"feature.py": self.git("rev-parse", "HEAD:feature.py")},
+                          "tests": {"test_feature.py": self.git("rev-parse", "HEAD:test_feature.py")},
+                          "checks": [42]}
+        self.entry = {"number": 91, "snapshot": issue_snapshot(self.issue)["snapshot"],
+                      "complete": True, "criteria": [self.criterion]}
+        self.review = {"repo": REPO, "main_sha": self.commit, "reviewer": "maintainer",
+                       "issues": [self.entry]}
+
+    @staticmethod
+    def main_ref(commit):
+        return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit}}
+
+    @staticmethod
+    def issue_row(number, title, **changes):
+        return dict({"number": number, "title": title, "state": "open",
+                     "updated_at": "2026-12-01T00:00:00Z", "body": "Acceptance criteria"}, **changes)
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.checkout, env=self.env, capture_output=True,
+                              check=True, text=True, timeout=30).stdout.strip()
+
+    def invoke(self, *args, reviewed=True, ok=True):
+        routes = self.root / "routes.json"
+        routes.write_text(json.dumps(self.routes), encoding="utf-8")
+        log = self.root / "requests.jsonl"
+        log.write_text("", encoding="utf-8")
+        command = [sys.executable, "-B", str(CLI), "--checkout", str(self.checkout)]
+        if reviewed:
+            evidence = self.root / "review.json"
+            evidence.write_text(json.dumps(self.review), encoding="utf-8")
+            command += ["--evidence", str(evidence)]
+        if "--repo" not in args:
+            command += ["--repo", REPO]
+        result = subprocess.run([*command, *args], env=self.env, capture_output=True,
+                                text=True, timeout=30)
+        self.requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assert_no_write()
+        return result.stderr
+
+    def assert_no_write(self):
+        self.assertFalse(any(row["key"].startswith("PATCH ") for row in self.requests), self.requests)
+
+    def test_read_only_full_inventory_and_roadmap(self):
+        duplicate = self.issue_row(15, "  RECONCILE  tracker ", state="closed")
+        unrelated = self.issue_row(16, "Tracker keyword overlap", state="closed")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue, dict(self.issue, number=73, pull_request={})],
+                                        [duplicate, unrelated]]]
+        self.routes[f"GET {PULLS}"] = [[[dict(number=71, merged_at=None)], [
+            dict(number=73, title="Not a keyword match", merged_at="2026-12-01T00:00:00Z",
+                 merge_commit_sha=self.commit, base={"ref": "main"}),
+            dict(number=74, title="Reconcile tracker", merged_at="2026-12-01T00:00:00Z",
+                 merge_commit_sha=self.commit, base={"ref": "main"}),
+        ]]]
+        source = dict(number=73, pull_request={}, repository_url=f"https://api.github.com/repos/{REPO}")
+        self.routes["GET issues/91/timeline?per_page=100"] = [[[], [
+            dict(event="cross-referenced", source={"issue": source}),
+            dict(event="cross-referenced", source={"issue": dict(
+                source, number=74, repository_url="https://api.github.com/repos/elsewhere/opencode")}),
+        ]]]
+        result = self.invoke("--proposed-title", "Reconcile tracker", reviewed=False)
+        self.assertEqual(result["issue_count"], 3)
+        self.assertEqual(result["merged_main_pr_count"], 2)
+        issue, = result["open_issues"]
+        related, = issue["related_merged_prs"]
+        self.assertEqual(related["number"], 73)
+        self.assertTrue(related["on_verified_main"])
+        self.assertEqual(result["roadmap"]["review_missed_merges"], [91])
+        self.assertEqual(result["roadmap"]["needs_review"], [91])
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assertEqual([item["number"] for item in issue["duplicate_candidates"]], [15])
+        self.assertEqual([item["number"] for item in result["proposed_title_candidates"]], [15, 91])
+        self.assert_no_write()
+
+    def test_verified_criterion_ready_without_writing(self):
+        result = self.invoke()
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [91])
+        self.assert_no_write()
+
+    def test_review_links_report_unresolved_ids_and_unverified_ancestry(self):
+        self.entry["related_prs"] = [92, 93]
+        self.entry["duplicate_candidates"] = [80, 81]
+        other = self.issue_row(80, "Different title", state="closed")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [other]]]
+        self.routes[f"GET {PULLS}"] = [[[dict(number=92, title="Earlier work", merged_at="2026-12-01",
+                                              merge_commit_sha="3" * 40, base={"ref": "main"})]]]
+        result = self.invoke()
+        issue, = result["open_issues"]
+        pr, = issue["related_merged_prs"]
+        self.assertEqual(pr["sources"], ["review"])
+        self.assertFalse(pr["on_verified_main"])
+        candidate, = issue["duplicate_candidates"]
+        self.assertEqual(candidate["number"], 80)
+        self.assertEqual(candidate["sources"], ["review"])
+        self.assertEqual(issue["unresolved_review_links"], {"related_prs": [93], "duplicate_candidates": [81]})
+        self.assertEqual(result["roadmap"]["review_missed_merges"], [])
+        self.assert_no_write()
+
+    def test_check_api_failure_blocks_apply(self):
+        del self.routes[f"GET {self.check_path}"]
+        self.assertIn("gh exited", self.invoke("--apply", "91", ok=False))
+
+    def test_unfinished_criterion_prevents_partial_close(self):
+        self.entry["criteria"].append(dict(id="second", description="Support another case",
+                                           status="unfinished", note="Add its regression"))
+        result = self.invoke()
+        unfinished, = result["open_issues"][0]["unfinished_criteria"]
+        self.assertEqual(unfinished["id"], "second")
+        self.assertEqual(result["roadmap"]["finish_criteria"], [91])
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_proof_requires_exact_tree_and_successful_check(self):
+        self.criterion["implementation"]["feature.py"] = "1" * 40
+        self.criterion["tests"]["test_feature.py"] = "2" * 40
+        for check in (dict(self.check, conclusion="failure"), dict(self.check, head_sha="3" * 40)):
+            with self.subTest(check=check):
+                self.routes[f"GET {self.check_path}"] = [[{"check_runs": [check]}]]
+                result = self.invoke()
+                reasons = result["open_issues"][0]["unfinished_criteria"][0]["reasons"]
+                self.assertIn("implementation blob missing or changed: feature.py", reasons)
+                self.assertIn("tests blob missing or changed: test_feature.py", reasons)
+                self.assertIn("check run 42 is not a latest successful run on main", reasons)
+                self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_valid_closed_write_then_idempotent_noop(self):
+        self.assertEqual(self.invoke("--apply", "91")["result"], "closed")
+        self.assertEqual(self.requests[-3:], [
+            {"key": "GET issues/91", "data": None}, {"key": f"GET {REF}", "data": None},
+            {"key": "PATCH issues/91", "data": {"state": "closed", "state_reason": "completed"}},
+        ])
+        self.routes["GET issues/91"] = [self.closed]
+        self.assertEqual(self.invoke("--apply", "91")["result"], "already_closed")
+        self.assert_no_write()
+
+    def test_requires_explicit_evidence_and_complete_review(self):
+        self.invoke("--apply", "91", reviewed=False, ok=False)
+        self.assertEqual(self.requests, [])
+        self.entry["complete"] = False
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+        self.entry["complete"] = True
+        self.entry["criteria"] = []
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_refuses_stale_review_even_if_only_body_changed(self):
+        self.routes["GET issues/91"] = [dict(self.issue, body="Another criterion")]
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+        self.routes["GET issues/91"] = [self.issue]
+        self.review["main_sha"] = "3" * 40
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+        self.review["main_sha"] = self.commit
+        self.review["repo"] = "elsewhere/opencode"
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_refuses_changes_during_apply(self):
+        self.routes["GET issues/91"] = [self.issue, dict(self.issue, title="Edited")]
+        self.assertIn("issue changed", self.invoke("--apply", "91", ok=False))
+        self.routes["GET issues/91"] = [self.issue]
+        self.routes[f"GET {REF}"] = [self.main_ref(self.commit), self.main_ref("3" * 40)]
+        self.assertIn("main moved", self.invoke("--apply", "91", ok=False))
+
+    def test_rejects_dirty_or_wrong_checkout_and_duplicates_in_inventory(self):
+        self.routes[f"GET {REF}"] = [self.main_ref("3" * 40)]
+        self.assertIn("checkout HEAD", self.invoke(ok=False))
+        self.routes[f"GET {REF}"] = [self.main_ref(self.commit)]
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [self.issue]]]
+        self.assertIn("duplicate issue", self.invoke(ok=False))
+        (self.checkout / "feature.py").write_text("enabled = False\n", encoding="utf-8")
+        self.assertIn("not clean", self.invoke(ok=False))
+
+    def test_rejects_input_that_could_be_interpreted_as_options(self):
+        self.invoke("--repo", "example/opencode?per_page=1", ok=False)
+        self.assertEqual(self.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
