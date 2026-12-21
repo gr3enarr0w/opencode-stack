@@ -78,6 +78,30 @@ class ProjectRoles(unittest.TestCase):
         self.invoke("install", 2)
         self.assertFalse(self.target.exists())
 
+    def test_install_and_remove_preserve_permission_drift(self):
+        self.invoke("install")
+        original = self.target.read_bytes()
+        cases = (
+            ("stack-orchestrator", "subagent", "general"),
+            ("stack-reviewer", "subagent", "stack-developer"),
+            ("stack-tester", "role_fixture_status", "*"),
+            ("stack-developer", "edit", "src/*"),
+        )
+        for role, action, resource in cases:
+            with self.subTest(role=role, action=action, resource=resource):
+                settings = json.loads(original)
+                settings["agents"][role]["permissions"].append(
+                    dict(action=action, resource=resource, effect="allow")
+                )
+                drifted = (json.dumps(settings, indent=2) + "\n").encode()
+                self.target.write_bytes(drifted)
+                for operation in ("install", "remove"):
+                    self.invoke(operation, 2)
+                    self.assertEqual(self.target.read_bytes(), drifted)
+        self.target.write_bytes(original)
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())
+
     def test_linked_assignment_and_settings(self):
         source = self.project / "src"
         source.symlink_to(self.project.parent, target_is_directory=True)
