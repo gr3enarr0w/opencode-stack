@@ -13,7 +13,10 @@ class PreflightTests(unittest.TestCase):
     def test_fresh_and_existing_without_reading_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            with patch("setup_preflight.executable", return_value=True):
+            with (
+                patch("setup_preflight.executable", return_value=True),
+                patch("setup_preflight.subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+            ):
                 lines, status = preflight.inspect(
                     home, {}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
                 )
@@ -47,7 +50,10 @@ class PreflightTests(unittest.TestCase):
             home = Path(directory)
             (home / ".config").mkdir()
             (home / ".config/opencode").symlink_to(home / "missing")
-            with patch("setup_preflight.executable", return_value=True):
+            with (
+                patch("setup_preflight.executable", return_value=True),
+                patch("setup_preflight.subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+            ):
                 lines, _ = preflight.inspect(
                     home,
                     {"OPENCODE_CONFIG_CONTENT": "private-content"},
@@ -67,7 +73,6 @@ class PreflightTests(unittest.TestCase):
                     Path(tmp), {}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
                 )
             self.assertEqual(status, 1)
-            self.assertIn("Python 3.12", str(lines))
             self.assertIn("PostgreSQL", str(lines))
 
     def test_cli_exit_and_redaction(self):

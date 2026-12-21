@@ -2,6 +2,7 @@
 set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python=$(/bin/sh "$root/resolve-python.sh")
 if [ -z "${AA_API_KEY:-}" ]; then
     service=${AA_KEYCHAIN_SERVICE:-artificial-analysis-api-key}
     account=${AA_KEYCHAIN_ACCOUNT:-$(/usr/bin/id -un)}
@@ -18,12 +19,12 @@ if [ -z "${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ] && [ -r /etc/ssl/cert.pem ]; the
     export SSL_CERT_FILE
 fi
 if [ "${1:-}" = "--discover-only" ]; then
-    exec /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B \
+    exec "$python" -B \
         "$root/catalog.py" "$root/runtime/model-discovery.json" --discover-only \
         --discovery-baseline "$root/runtime/catalog.json" \
         --source-discovery "$root/runtime/model-discovery-sources.json"
 fi
-exec /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B \
+exec "$python" -B \
     "$root/catalog.py" "$root/runtime/catalog.json" --deployments "$root/deployments.json" \
     --enmaas-pricing "$root/enmaas-pricing.csv" --ranking-policy "$root/ranking-policy.json" \
     --free-tier-only --public-evidence "$root/public-benchmarks-2026-12-14.json" --external-benchmarks "$@"

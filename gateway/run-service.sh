@@ -4,6 +4,9 @@ set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
+if [ "$1" = broker ]; then
+    python=$(/bin/sh "$root/resolve-python.sh")
+fi
 mkdir -p "$runtime"
 
 case "$1" in
@@ -54,7 +57,7 @@ case "$1" in
             --host 127.0.0.1 --port 4412
         ;;
     broker)
-        exec /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B \
+        exec "$python" -B \
             "$root/broker.py" "$root/routes.json" "$runtime"
         ;;
     *) exit 64 ;;

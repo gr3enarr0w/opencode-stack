@@ -7,7 +7,7 @@ Run the [installer preflight](installer-preflight.md) to inspect prerequisites a
 ## Gather the prerequisites
 
 - A Mac that can run the managed OpenCode binaries and host the local 2B Strands model. The checked-in scripts assume Apple silicon paths for Homebrew PostgreSQL. Verify and adapt those paths on a different installation.
-- Python 3.12 at `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3`, Node.js with TypeScript test support, npm, uv, Git, and Homebrew PostgreSQL matching [versions.json](../../gateway/versions.json).
+- [CPython 3.12](installer-preflight.md), Node.js with TypeScript test support, npm, uv, Git, and Homebrew PostgreSQL matching [versions.json](../../gateway/versions.json).
 - An Ollama build that serves the [Strands Decider](../reference.md) protocol and the exact `strands-decider:2b-nvfp4` checkpoint. The presence of an Ollama binary or a similar model name is insufficient to verify that it can serve the decision calls.
 - A verified Engram binary installed at `~/.local/bin/engram` if you want memory forms and the Engram integration fixture. The repository does not install or pin Engram.
 - An authorized upstream base URL, scoped credential, chosen API dialect, exact model IDs, and published input and output rates for any enabled paid model.
