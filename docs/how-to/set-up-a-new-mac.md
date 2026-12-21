@@ -95,23 +95,22 @@ Expect a completion returned by the selected local Ollama model. A pass confirms
 
 ## Render and start the dedicated PostgreSQL job
 
-The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Render the PostgreSQL plist with the stable absolute gateway path. This example stages it in the gateway's runtime directory first and checks the result. Apply the same approach to the other templates when their prerequisites are ready.
+The [LaunchAgent templates](../../gateway/local.opencodestack.postgres.plist) carry a path marker. Stage all templates in a new directory using the stable absolute gateway path. The command validates plist structure and labels, renders XML safely, and refuses an existing destination; it does not install or start jobs. Review the output and configure service credentials before installing any job.
 
 ```sh
 live_gateway="$HOME/.config/rex/gateway"
-sed "s|__OPENCODE_STACK_GATEWAY__|$live_gateway|g" \
-  "$live_gateway/local.opencodestack.postgres.plist" \
-  > "$live_gateway/runtime/local.opencodestack.postgres.plist"
-plutil -lint "$live_gateway/runtime/local.opencodestack.postgres.plist"
+stage_dir="$live_gateway/runtime/launchagents-stage"
+python3 "$live_gateway/stage_launchagents.py" --gateway "$live_gateway" --destination "$stage_dir"
+plutil -lint "$stage_dir/local.opencodestack.postgres.plist"
 ```
 
-If the path contains special XML or substitution characters, use an XML-aware plist tool to set its absolute `ProgramArguments` paths. After validation, install the rendered plist for the logged-in user and bootstrap it only if the label is not already loaded.
+After validation, install the PostgreSQL plist for the logged-in user and bootstrap it only if the label is not already loaded.
 
 Set `PG_BIN` to the resolved PostgreSQL bin directory (for example, `PG_BIN=$(sh gateway/resolve-postgres.sh 18.3)` from the repository root). For a custom installation, export `OPENCODE_STACK_POSTGRES_BIN` during setup and in the service environment.
 
 ```sh
 install -d -m 700 "$HOME/Library/LaunchAgents"
-install -m 600 "$live_gateway/runtime/local.opencodestack.postgres.plist" \
+install -m 600 "$stage_dir/local.opencodestack.postgres.plist" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"
 launchctl bootstrap "gui/$(id -u)" \
   "$HOME/Library/LaunchAgents/local.opencodestack.postgres.plist"

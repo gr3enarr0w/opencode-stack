@@ -9,7 +9,7 @@ GATEWAY_FILES = {
     "migrate_profile.py", "handoff_verification.py", "development_agents.py", "install_development_agents.py", "trial.py", "resolve-python.sh", "run-catalog.sh",
     "provider_profiles.py", "mcp_profile.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
-    "run-service.sh", "prepare-local.sh", "resolve-postgres.sh", "skill-router-local.py", "codex-mcp.toml",
+    "run-service.sh", "prepare-local.sh", "stage_launchagents.py", "resolve-postgres.sh", "skill-router-local.py", "codex-mcp.toml",
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
 }
 
