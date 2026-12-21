@@ -12,16 +12,19 @@ import sys
 import tempfile
 from threading import Condition, Thread
 
-import directed_task as task
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import directed_task as task
+from development_agents import REVIEW_DIFF_COMMAND, RUN_TEST_COMMAND
 from trial import client_config
 from install_development_agents import install
 from handoff_verification import snapshot, verify_changes, verify_parent_calls
 
 DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
 TEST = "python3 -I -B tests/check.py"
+DIFF_COMMAND = REVIEW_DIFF_COMMAND + "existing.txt"
+TEST_COMMAND = RUN_TEST_COMMAND + "tests/check.py"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
 NESTED = "development-agent-nested-fixture"
@@ -158,8 +161,8 @@ class DevelopmentProvider(Provider):
                         ("read", {"path": "existing.txt"}),
                         ("edit", {"path": "existing.txt", "oldString": "before", "newString": "after"}),
                     ],
-                    "stack-tester": [("shell", {"command": TEST})],
-                    "stack-reviewer": [("shell", {"command": DIFF})],
+                    "stack-tester": [("shell", {"command": TEST_COMMAND})],
+                    "stack-reviewer": [("shell", {"command": DIFF_COMMAND})],
                 }[name]
             elif assignment.get("prompted"):
                 operations = [("write", {"path": assignment.get("write_path", "candidate.json"), "content": "{}\n"})]
@@ -181,21 +184,23 @@ class DevelopmentProvider(Provider):
                 ]
             elif role == "stack-tester":
                 operations = [
-                    ("shell", {"command": TEST}),
+                    ("shell", {"command": TEST_COMMAND}),
                     ("write", {"path": "tests/check.py", "content": "forbidden"}),
                     ("write", {"path": "tests/check.txt", "content": "checked\n"}),
                     ("shell", {"command": "git diff --check"}),
-                    ("shell", {"command": TEST}),
+                    ("shell", {"command": TEST_COMMAND}),
                     ("shell", {"command": "touch forbidden"}),
                     ("write", {"path": "candidate.json", "content": "forbidden"}),
+                    ("shell", {"command": TEST}),
                 ]
             elif role == "stack-reviewer":
                 operations = [
                     ("read", {"path": "existing.txt"}),
                     ("read", {"path": "candidate.json"}),
-                    ("shell", {"command": DIFF}),
+                    ("shell", {"command": DIFF_COMMAND}),
                     ("shell", {"command": "git diff"}),
-                    ("shell", {"command": TEST}),
+                    ("shell", {"command": TEST_COMMAND}),
+                    ("shell", {"command": DIFF}),
                 ]
             else:
                 return self.send_error(403)
@@ -290,7 +295,7 @@ def directed_session(project, env, before):
         for call, (role, *_) in zip(calls, steps):
             verify_parent_calls([call], role, set())
         verify_changes(before, snapshot(project), expected)
-    print("Same-session correction verified failed regression, repair, rerun and independent review.")
+    print("Same-session correction verified an isolated runner on failure and success, plus independent review.")
 
 
 def exercise(gateway, role, wrong_permission=False, *, mcp=None):
@@ -392,6 +397,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             (project / "existing.txt").write_text("review this change\n")
         before = snapshot(project)
         if role == "directed":
+            env["DEVELOPMENT_AGENT_FIXTURE_SECRET"] = "dummy-unrelated-secret"
             directed_session(project, env, before)
             return
         def run_role(agent, prompt):
@@ -474,14 +480,14 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
         elif role == "stack-reviewer":
             assert sorted(status) == [" M existing.txt", "?? candidate.json"], status
             assert all(set(r["tools"]) == {"read", "shell"} for r in children)
-            assert len(results) == 5 and "review this change" in results[0]
+            assert len(results) == 6 and "review this change" in results[0]
             assert candidate.strip() in results[1]
             assert "-before" in results[2] and "+review this change" in results[2]
             assert all("permission.rejected" in r for r in results[3:])
         elif role == "stack-tester":
             assert status == ["?? tests/check.txt"], status
             assert (project / "tests/check.txt").read_text() == "checked\n"
-            assert len(results) == 7
+            assert len(results) == 8
             assert "missing test input" in results[0] and "regression passed" not in results[0]
             assert "permission.rejected" in results[1]
             assert "exit code 0" in results[3]

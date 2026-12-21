@@ -208,7 +208,8 @@ def main():
     parser.add_argument("--gateway-alias", default="auto", help="Existing LiteLLM alias for all project roles")
     parser.add_argument("--edit", action="append", default=[], help="Prompt before editing this developer file")
     parser.add_argument("--test", action="append", default=[], help="Assign a test path in interactive mode")
-    parser.add_argument("--check", action="append", default=[], help="Prompt before running this approved check")
+    parser.add_argument("--check", action="append", default=[],
+                        help="Check to prompt for, e.g. 'python3 -I -B tests/check.py'")
     parser.add_argument("--offer-source-dir", action="append", default=[],
                         help="Prompt before reading or editing eligible tracked files in this directory (repeatable)")
     args = parser.parse_args()

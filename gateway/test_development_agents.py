@@ -66,12 +66,17 @@ class DevelopmentAgentsTest(unittest.TestCase):
         diff = "git diff --no-ext-diff --no-textconv HEAD -- app.py"
         test = "python3 -I -B tests/check.py"
         roles = build_agents(["app.py"], ["tests/check.py"], [diff, test])
-        for name, expected in (("stack-tester", [test]), ("stack-reviewer", [diff]),
+        clean_env = "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C"
+        clean_test = f"{clean_env} /usr/bin/{test}"
+        clean_diff = f"{clean_env} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/{diff}"
+        for name, expected in (("stack-tester", [clean_test]), ("stack-reviewer", [clean_diff]),
                                ("stack-orchestrator", []), ("stack-developer", [])):
             grants = roles[name]["permissions"]
             self.assertEqual([p["resource"] for p in grants if p["action"] == "shell"], expected)
+            for command in expected:
+                self.assertIn("verbatim: " + command, roles[name]["system"])
         self.assertFalse(any(p["action"] == "edit" for p in roles["stack-tester"]["permissions"]))
         for command in [test + " && true", "python3 -I -B app.py", diff + " private.py",
-                        "git diff", "python3 -I -B tests/other.py"]:
+                        "git diff", "python3 -I -B tests/other.py", clean_test, clean_diff]:
             with self.subTest(command=command), self.assertRaises(ValueError):
                 build_agents(["app.py"], ["tests/check.py"], [command])
