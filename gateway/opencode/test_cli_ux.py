@@ -229,13 +229,13 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
 
 
 @contextmanager
-def gateway_session():
+def gateway_session(provider=Provider):
     if __package__:
         from .fixture_proxy import proxy
     else:
         from fixture_proxy import proxy
     with tempfile.TemporaryDirectory(prefix="opencode-gateway-") as tmp, ThreadingHTTPServer(
-            ("127.0.0.1", 0), Provider) as server:
+            ("127.0.0.1", 0), provider) as server:
         root = Path(tmp)
         server.directory = root
         server.calls = []

@@ -56,6 +56,7 @@ class CandidateChecks(unittest.TestCase):
              patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
+        self.assertIn("test_delegation_integration.py", [args[2].name for args in commands])
         self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
         self.assertIn("test_mcp_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])
