@@ -19,7 +19,7 @@ def probe(state, alias, key, binary, endpoint='http://127.0.0.1:4412/v1', *, reh
         state.fail(target)
     marker = ('rehearsal_' if rehearse else 'recovery_') + secrets.token_hex(16)
     if not target or not state.begin(target, marker):
-        print('No unavailable account for that configured route.')
+        print('No unavailable account for that configured route, or a recovery probe is already pending.')
         return False
     observed = None
     try:

@@ -52,9 +52,10 @@ class Accounts:
                    (self.accounts[deployment],))
 
     def begin(self, deployment, marker):
+        now = time_ns()
         return self.query('UPDATE unavailable SET target=?, marker=?, started=?, claimed=0 '
-                          'WHERE account=? RETURNING started',
-                          (deployment, marker, time_ns(), self.accounts[deployment]))
+                          'WHERE account=? AND (marker IS NULL OR started<?) RETURNING started',
+                          (deployment, marker, now, self.accounts[deployment], now-TTL))
 
     def allowed(self, deployment, messages):
         account = self.accounts[deployment]

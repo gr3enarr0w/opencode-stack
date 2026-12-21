@@ -183,6 +183,15 @@ if __name__ == "__main__":
                 sleep(1.1)  # allow the native fixture cooldown to expire
                 server.marker = "recovery_"
                 server.attempts = []
+                target = state.aliases["light"]
+                pending = "recovery_" + secrets.token_hex(16)
+                assert state.begin(target, pending)
+                posts = server.posts
+                assert not probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint)
+                assert server.posts == posts and server.attempts == [], server.attempts
+                assert state.query("SELECT marker FROM unavailable WHERE account=?",
+                                   (state.accounts[target],)) == (pending,)
+                assert not state.finish(target, pending, None)
                 assert not probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint)
                 assert server.attempts == ["fixture-light", "fixture-deep"], server.attempts
                 check(server, endpoint, key, True, state, ["fixture-deep"])
