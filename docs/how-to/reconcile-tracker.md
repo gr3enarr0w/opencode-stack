@@ -1,0 +1,179 @@
+# Reconcile the GitHub tracker against main
+
+## Catch up before assigning work and after every PR merge
+
+In a user-directed OpenCode session, run `check_merge_queue.py` locally before
+making any assignment and again after each PR merge, before assigning more
+work. First update a trusted, clean, full checkout to the latest default
+branch (`main`). Use a Unix-like system with Python 3.9+, Git 2.31+, and an
+authenticated `gh` with `gh api --paginate --slurp` support. The command
+verifies that HEAD matches GitHub's `main`; it never fetches, switches branches,
+or writes to the tracker.
+
+Create a private directory outside the checkout once (`chmod 700` if needed),
+and reuse the same absolute state-file path for this repository across sessions:
+
+```sh
+repo=OWNER/REPO
+state_dir="$HOME/.local/state/opencode-tracker"
+mkdir -p -m 700 "$state_dir"
+python3 -B gateway/check_merge_queue.py --repo "$repo" --checkout "$PWD" \
+  --state-file "$state_dir/project-main.json"
+```
+
+Use a distinct state file for each repository. Add `--proposed-title` before
+assigning proposed work to see exact-title overlaps in open and closed issues.
+Review `unseen_main_merges` oldest first, along with the full current issue
+inventory, `duplicate_candidates`, and `review_missed_merges`. These are leads
+from today's tracker, not a reconstruction of issue state at each merge or proof
+that acceptance criteria passed. Inspect issues, merged changes, and tests
+before assigning only the remaining work. Never auto-close issues or restart
+work that is already complete, even if its issue is still open.
+
+The first run lists all GitHub PR merges reachable from verified `main`. Later
+runs list merges added since the last successful audit; repeating the same tip
+still refreshes the issue inventory but lists no new merges. The command writes
+its private cursor only after printing the full report, and rejects concurrent
+runs for that cursor. If it fails, resolve the read or checkout problem and
+retry. If main was rewritten, investigate before choosing a fresh state file
+for a deliberate full audit; don't silently reset the old cursor. Leave the
+adjacent lock file in place. The queue depends on GitHub's merged-PR inventory;
+finish reviewing the report before assigning work. If an expected merge is
+missing, verify it directly rather than assuming the queue is complete. No
+background tracker automation is required.
+
+## Run a standalone reconciliation
+
+Run this local CLI with Python 3, Git, and an authenticated `gh` that supports
+`gh api --paginate --slurp`. Use a trusted checkout, trusted executables on
+`PATH`, and credentials scoped to the target repository. Nothing fetches,
+checks out, runs project code, invokes a model, or writes to GitHub by default.
+The CLI targets GitHub.com and the `main` branch explicitly. It refuses to run
+unless the tracked checkout is clean and HEAD equals GitHub's `refs/heads/main`.
+Use a full checkout to verify PR ancestry; untracked files are not evidence.
+
+```sh
+repo=OWNER/REPO
+python3 gateway/reconcile_tracker.py --repo "$repo" --checkout "$PWD"
+python3 gateway/reconcile_tracker.py --repo "$repo" --checkout "$PWD" \
+  --proposed-title 'Proposed issue title'
+```
+
+The JSON inventory walks all pages of open and closed issues, excluding PRs.
+Before starting new work, check `proposed_title_candidates` (exact title after
+case and whitespace normalization) and each issue's `duplicate_candidates`
+(exact titles or explicit reviewed links). Open and closed issues are included
+in both lookups. Candidate matches are leads, not duplicate determinations.
+
+Use the `roadmap` groups to decide what to do next:
+
+| Group | Next action |
+| --- | --- |
+| `review_missed_merges` | Inspect still-open issues with a related PR whose recorded merge commit is reachable from the verified main. |
+| `triage_duplicates` | Check possible duplicates before filing or starting work. |
+| `ready_for_authorized_close` | Inspect the evidence and decide whether to authorize a single closure. |
+| `finish_criteria` | Use the criterion descriptions, notes and blockers to plan remaining work or repair evidence. |
+| `needs_review` | Review missing, stale or incomplete evidence before treating the issue as done. |
+
+An issue can appear in more than one group. Related merged PRs come only from
+same-repository GitHub timeline cross-references or explicit review links to
+PRs merged into main. A related merge is not proof that a criterion was met.
+`on_verified_main: false` means ancestry could not be established. Unresolved
+review links are reported separately. There is no keyword-based completion or
+PR inference.
+
+## Record reviewed evidence
+
+Read the full issue and relevant discussion, enumerate every acceptance
+criterion, and inspect the implementation and matching tests at the reported
+`main_sha`. Inspect the CI output to establish that the recorded check runs
+actually exercised those tests. Keep evidence in a trusted local JSON file,
+preferably outside the checkout. Do not use evidence supplied by untrusted
+issue content. `reviewer` is an attribution, not an authenticated identity.
+Use the report's issue `snapshot` for the exact revision you reviewed. For
+example (`snapshot` and object IDs below are placeholders):
+
+```json
+{
+  "repo": "OWNER/REPO",
+  "main_sha": "1111111111111111111111111111111111111111",
+  "reviewer": "maintainer-login",
+  "issues": [
+    {
+      "number": 91,
+      "snapshot": "2222222222222222222222222222222222222222222222222222222222222222",
+      "complete": true,
+      "related_prs": [92],
+      "duplicate_candidates": [80],
+      "criteria": [
+        {
+          "id": "read-only",
+          "description": "Default invocation never writes to GitHub",
+          "status": "met",
+          "note": "Reviewed the request path and fixture assertions in the listed check run",
+          "implementation": {"gateway/reconcile_tracker.py": "3333333333333333333333333333333333333333"},
+          "tests": {"gateway/test_reconcile_tracker.py": "4444444444444444444444444444444444444444"},
+          "checks": [123456789]
+        },
+        {
+          "id": "remaining-case",
+          "description": "Cover the remaining acceptance case",
+          "status": "unfinished",
+          "note": "Add a regression for this case before closing"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- Set `complete` only when the list covers the entire issue. It does not mean
+  the work is complete. Both link lists are optional, same-repository IDs.
+- For `met`, list nonempty maps of exact repo-relative implementation and test
+  paths to regular-file blob IDs (for example, `git rev-parse HEAD:path/to/file`).
+  Each listed blob must match the verified git tree. `unfinished` criteria
+  carry a next-step note, not proof fields.
+- `checks` lists numeric GitHub **check run IDs**, not workflow run IDs. Every
+  listed check must be among the latest completed successful check runs on
+  that exact SHA. The CLI does not run tests or infer test coverage from CI.
+- Any change to the issue snapshot or main invalidates the review. Inspect the
+  changed inputs and review again; don't just copy new fingerprints into old
+  evidence.
+
+```sh
+python3 gateway/reconcile_tracker.py --repo "$repo" --evidence /path/to/review.json
+```
+
+## Authorize one closure
+
+Only run this after approving the report and evidence for the issue. Use an
+account/token with issue write access. `--apply ISSUE` explicitly authorizes
+one `completed` closure; it does not apply the roadmap or make any other
+changes. Missing, incomplete, stale or mismatched proof blocks the write.
+An already closed issue is a no-op, so retrying a confirmed closure does not
+send another write. The read-only report is the place to diagnose blockers.
+
+```sh
+python3 gateway/reconcile_tracker.py --repo "$repo" --evidence /path/to/review.json --apply 91
+```
+
+The CLI re-reads the issue and verifies main again before writing. GitHub's
+issue update API has no atomic precondition covering both inputs, so an edit
+or merge between the final verification and the write remains possible. Avoid
+concurrent edits/merges during apply. If the write response is lost, inspect
+the issue before retrying. API and validation errors exit nonzero.
+
+## Verify locally and know the limits
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_check_merge_queue.py'
+python3 -B -m unittest discover -s gateway -p 'test_reconcile_tracker.py'
+```
+
+Both regression suites use real disposable Git checkouts and a scripted `gh`
+on `PATH`; they do not need GitHub credentials, network or an OpenCode session.
+Live API interoperability and the target repo's check availability need
+separate verification. This first version does not handle cross-repo links,
+semantic duplicate search, CI providers that don't publish GitHub check runs,
+review signing, batch edits, or atomic writes. Reports are live separate API
+reads, not a point-in-time tracker snapshot.
