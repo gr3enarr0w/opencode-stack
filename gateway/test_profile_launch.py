@@ -30,6 +30,7 @@ class ProfileLaunchTests(unittest.TestCase):
             '[ "$LITELLM_SALT_KEY" = "${EXPECTED_SALT:-$LITELLM_MASTER_KEY}" ]\n'
             'if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then\n'
             '    [ "$STACK_RECOVERY_DIR/profile-litellm.json" = "$2" ]\n'
+            '    [ "$OPENCODE_STACK_PROFILE" = "${EXPECTED_PROFILE:-$OPENCODE_STACK_PROFILE}" ]\n'
             'fi\n'
             'cat "$2"\n')
         cli.chmod(0o700)
@@ -94,6 +95,16 @@ class ProfileLaunchTests(unittest.TestCase):
         self.assertEqual(result.stdout, self.legacy.read_text())
         self.assertFalse((self.runtime / "profile-litellm.json").exists())
         self.assert_refused(self.launch(OPENCODE_STACK_LEGACY="1", REFUSE_POLICY="1"), "Policy refused")
+
+    def test_profile_accepts_dash_prefixed_relative_path(self):
+        filename = "-private profile.json"
+        self.profile.rename(self.root / filename)
+
+        result = self.launch(OPENCODE_STACK_PROFILE=filename, EXPECTED_PROFILE=f"./{filename}")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        gateway = json.loads(result.stdout)
+        self.assertEqual(gateway["model_list"][0]["litellm_params"]["model"], "openai/deepseek-test")
 
     def test_profile_skips_legacy_and_never_reuses_stale_routes(self):
         settings = dict(OPENCODE_STACK_PROFILE=str(self.profile), ENMAAS_KEYCHAIN_SERVICE="must-not-be-read")

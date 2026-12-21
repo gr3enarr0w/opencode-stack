@@ -16,6 +16,9 @@ case "$1" in
                 ;;
             x:)
                 : "${OPENCODE_STACK_PROFILE:?Set OPENCODE_STACK_PROFILE to the path of a private provider profile JSON file}"
+                case "$OPENCODE_STACK_PROFILE" in
+                    -*) OPENCODE_STACK_PROFILE="./$OPENCODE_STACK_PROFILE" ;;
+                esac
                 ;;
             :x)
                 if [ "$OPENCODE_STACK_LEGACY" != 1 ]; then
@@ -57,7 +60,7 @@ case "$1" in
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
             # Regenerate on every launch. Never reuse a stale roster after preflight fails.
             stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
-            "$python" -B "$root/provider_profiles.py" --no-paid --recovery -- "$OPENCODE_STACK_PROFILE" "$stage"
+            "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
             export STACK_RECOVERY_DIR="$runtime"
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
