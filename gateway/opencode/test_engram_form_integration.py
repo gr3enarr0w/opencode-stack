@@ -32,6 +32,13 @@ CANDIDATE = {
 }
 
 
+PRIVATE_EVIDENCE = "synthetic-private-recall-evidence"
+PRIVATE_SOURCE = "synthetic-private-recall-source.md"
+RECALL_CANDIDATE = {
+    **CANDIDATE,
+    "evidence": CANDIDATE["evidence"] + " Reference: " + PRIVATE_EVIDENCE,
+    "source": PRIVATE_SOURCE,
+}
 OVERRIDE = "For this turn only, omit logs from the passing test report."
 LIVE_OVERRIDE = "For this turn only, use the remote testing fixture for repeatable checks."
 PRECEDENCE = ("The latest explicit user instruction takes precedence over project preferences, "
@@ -301,9 +308,10 @@ def integration(simulated=False):
                 exercise(None, "skip")
                 exercise(None, "cancelled")
                 provider.candidate = CANDIDATE
-                for reply, expected in (("defer", "deferred"), (None, "cancelled"),
-                                        ("reject", "declined"), ("approve", "saved")):
+                for reply, expected in (("defer", "deferred"), (None, "cancelled"), ("reject", "declined")):
                     exercise(reply, expected)
+                provider.candidate = RECALL_CANDIDATE
+                exercise("approve", "saved")
                 state = root / "home/.engram/opencode-policy/policy.sqlite3"
 
                 def policy_snapshot():
@@ -324,6 +332,9 @@ def integration(simulated=False):
                     assert any(m["role"] == "system" and PRECEDENCE in str(m["content"]) for m in messages)
                     assert any(m["role"] == "user" and prompt in str(m["content"]) for m in messages)
                     result, = [m["content"] for m in messages if m["role"] == "tool"]
+                    assert PRIVATE_EVIDENCE not in result and PRIVATE_SOURCE not in result
+                    assert str(root) not in result
+                    assert saved_session not in result and session["id"] not in result
 
                     def override_complete():
                         history = api(ref + "/message")["data"]
@@ -339,12 +350,23 @@ def integration(simulated=False):
                     poll(override_complete, stage="completed one-turn override")
                     assert api(ref + "/form")["data"] == []
                     assert policy_snapshot() == before
-                    return json.loads(result)
+                    rules = json.loads(result)
+                    allowed = {"topic", "kind", "text", "recorded", "scope", "status"}
+                    assert all(set(rule) <= allowed for rule in rules)
+                    return rules
 
                 with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
-                    assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 1
+                    saved, = db.execute("SELECT evidence, source, session FROM notes").fetchall()
+                    evidence, source, saved_session = saved
+                    assert (evidence, source) == (RECALL_CANDIDATE["evidence"], PRIVATE_SOURCE)
                     assert db.execute("SELECT review FROM preference_feedback ORDER BY id").fetchall() == [
                         ("defer",), ("reject",), ("approve",)]
+
+                def assert_approved_recall(rules):
+                    rule, = [r for r in rules if r["topic"] == CANDIDATE["topic"]]
+                    assert rule["scope"] == "project" and rule["kind"] == "preference"
+                    assert rule["text"] == CANDIDATE["text"] and rule["recorded"]
+
                 destination = root / "feedback.jsonl"
                 subprocess.run([sys.executable, "-B", str(plugin / "memory.py"), "export-feedback", str(destination)],
                                env=env, check=True, capture_output=True, timeout=15)
@@ -373,8 +395,7 @@ def integration(simulated=False):
                     if CANDIDATE["text"] not in after or provider.candidate["text"] in after:
                         raise AssertionError("Keeping the existing preference changed Engram storage")
                     rules = exercise_override(LIVE_OVERRIDE)
-                    rule, = [r for r in rules if r["topic"] == CANDIDATE["topic"]]
-                    assert rule["scope"] == "project" and CANDIDATE["text"] in json.dumps(rule)
+                    assert_approved_recall(rules)
                     topics = {r["topic"] for r in rules}
                     assert provider.candidate["topic"] not in topics
                     assert LIVE_OVERRIDE not in json.dumps(rules)
@@ -387,6 +408,7 @@ def integration(simulated=False):
                     print("OpenCode preference forms passed with fixture services")
                     calls = root / "home/calls"
                     assert calls.read_text().splitlines() == ["saved"]
+                    assert_approved_recall(exercise_override(LIVE_OVERRIDE))
                     if "retired_preferences" in original:
                         provider.candidate = {**CANDIDATE, "topic": "testing/remote",
                                               "text": "Always use the remote fixture for repeatable checks."}
