@@ -60,6 +60,39 @@ class ProviderProfilesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate(profiles, routes, {'text': ['backup']}, self.env)
 
+    def test_cli_two_combinations_and_disconnected_account(self):
+        for models in (('openai/first', 'openai/second'),
+                       ('anthropic/first', 'gemini/second')):
+            with self.subTest(models=models), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profiles = [dict(profile, endpoint=f'http://127.0.0.1:{11434 + i}/v1', paid=False)
+                            for i, profile in enumerate(self.profiles)]
+                for profile in profiles:
+                    del profile['api_key_env']
+                routes = [dict(route, model=model, fallbacks=[])
+                          for route, model in zip(self.routes, models)]
+                for disconnected in (False, True):
+                    profiles[1]['connected'] = not disconnected
+                    routes[1]['enabled'] = not disconnected
+                    source = root / 'profile.json'
+                    source.write_text(json.dumps({'profiles': profiles, 'routes': routes}))
+                    output = root / str(disconnected)
+                    result = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('provider_profiles.py')),
+                                             str(source), str(output), '--no-paid'], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    gateway = json.loads((output / 'litellm.json').read_text())
+                    client = json.loads((output / 'opencode.json').read_text())
+                    self.assertEqual(client['model'], 'local-gateway/auto')
+                    self.assertEqual(client['providers']['local-gateway']['models']['auto']['name'], 'Auto')
+                    deployments = {row['model_name']: row['litellm_params']['model']
+                                   for row in gateway['model_list']}
+                    self.assertEqual(deployments['work'], models[0])
+                    self.assertEqual(deployments['auto'], models[0])
+                    self.assertEqual('backup' in deployments, not disconnected)
+                    self.assertEqual('backup' in client['providers']['local-gateway']['models'], not disconnected)
+                    if not disconnected:
+                        self.assertEqual(deployments['backup'], models[1])
+
     def test_stable_work_entry_point(self):
         for routes in (list(reversed(self.routes)), [dict(self.routes[0], alias='fast'), self.routes[1]]):
             gateway, client = generate(self.profiles, routes, environ=self.env)
