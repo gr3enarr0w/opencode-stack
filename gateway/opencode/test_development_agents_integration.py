@@ -102,7 +102,7 @@ class DevelopmentProvider(Provider):
                     "stack-reviewer": [("shell", {"command": DIFF})],
                 }[name]
             elif assignment.get("prompted"):
-                operations = [("write", {"path": "candidate.json", "content": "{}\n"})]
+                operations = [("write", {"path": assignment.get("write_path", "candidate.json"), "content": "{}\n"})]
             elif role == "stack-developer":
                 if not calls and "write" in tools:
                     # Hold both first child turns until distinct proxies have

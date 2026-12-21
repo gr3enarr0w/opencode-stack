@@ -20,17 +20,46 @@ python3 gateway/install_development_agents.py install --project "$project" --edi
 Describe the desired behavior in the session. For example, ask to fix negative
 inputs and add a regression. Inspect each proposed edit before choosing
 **Allow once** or **Reject**. Avoid `--auto` and **Always allow** when you want
-a decision on every change. Read access to the listed files is preapproved.
-Other files remain out of scope. You can repeat `--edit`, `--test` and
-`--check` for additional exact paths and approved commands. A test path
-alone does not enable execution. The approved check types are described below.
+a decision on every change. Read access to files listed with `--edit` or
+`--test` is preapproved. You can repeat `--edit`, `--test` and `--check` for
+additional exact paths and approved commands. A test path alone does not enable
+execution. The approved check types are described below.
 
-Close the session and remove the project settings with the same flags before
-changing the list of eligible files.
+To let the roles ask for access to source files without listing each path,
+use `--offer-source-dir src` with `preview` and `install`. Repeat the option
+for additional, non-overlapping project-relative directories. This is an
+interactive option and cannot be combined with `--assignment`. Preview shows
+which exact paths are offered; it does not grant access to the whole directory.
+
+Each directory must contain at least one eligible file. An offered file must
+be in the Git index and present as a regular file, without symlinks in its
+path or hard links to the file. Eligible extensions are `.py`, `.js`, `.jsx`,
+`.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts`. Paths with test, spec,
+config, settings, conftest, setup, fixture (`fixtures`), or mock (`mocks`)
+name markers are excluded. Untracked files and unresolved index entries are
+not offered.
+
+Mini prompts before reading an offered file or letting the developer edit it.
+Inspect the requested action and path, then choose **Allow once** or **Reject**.
+Offering a directory does not grant shell access to its files. You can approve
+other files in the installed offer set without restarting. Files outside the
+installed scope remain unavailable: to add them, close the session, remove the
+old settings, preview and install the new scope, then start a fresh session.
+
+For removal, reuse the installation flags, including every `--offer-source-dir`
+and any `--gateway-alias`. For example, if you installed with only
+`--offer-source-dir src`:
 
 ```sh
-python3 gateway/install_development_agents.py remove --project "$project" --edit src/calculator.py --test tests/test_calculator.py
+python3 gateway/install_development_agents.py remove --project "$project" --offer-source-dir src
 ```
+
+Removal rechecks the offered set and deletes only `.opencode/opencode.json`,
+and only if it exactly matches the regenerated settings. Remove before making
+changes that affect eligibility, such as staging new source paths or deleting
+an offered file. If the set or settings have changed, review the differences
+before manually removing the generated settings; the installer leaves them
+untouched.
 
 ## Choose a project gateway alias
 
@@ -113,8 +142,9 @@ failure and leave the source untouched. The second must keep the same
 session ID, fix the source, pass the test and inspect the tracked diff
 and untracked test. Snapshots check both turns for any other file changes.
 Scripted upstream replies test the workflow. Hosted model behavior requires
-separate evidence. Choosing additional eligible files still requires a
-new session.
+separate evidence. In Mini, choosing another file from the installed offer set
+does not require a restart. Adding a file outside the installed scope requires
+regenerating the settings and starting a new session.
 
 The reviewer can run the listed diff for that exact assigned file. Git needs
 a commit for this comparison. Read untracked files directly and report any
