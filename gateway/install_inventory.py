@@ -60,7 +60,11 @@ def validate_backup(record):
     before = decode("before")
     if not existed and before:
         raise ValueError("Backup contains prior data for a nonexistent file")
-    return (before if existed else None), decode("after")
+    after = decode("after")
+    for data in (before, after) if existed else (after,):
+        if not isinstance(json.loads(data), dict):
+            raise ValueError("Migration snapshots must contain JSON objects")
+    return (before if existed else None), after
 
 
 def open_home(home):
@@ -109,6 +113,8 @@ def inspect(home, rel, read=False):
             fd = child
         info = os.fstat(fd)
         mode = info.st_mode
+        if read and (info.st_uid != os.geteuid() or mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return "untrusted", None
         if read and stat.S_ISREG(mode) and info.st_nlink != 1:
             return "hardlink", None
         kind = "directory" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
@@ -165,7 +171,7 @@ def inventory(home):
         "interrupted": "Review the retained backup and migration state before recovery.",
         "drift": "Review local changes and backup; do not automatically roll back.",
         "invalid_backup": "Inspect the backup manually; ownership cannot be verified.",
-        "unverified": "Inspect oversized, inaccessible or linked paths manually; ownership cannot be verified.",
+        "unverified": "Inspect ownership, write permissions, oversized, inaccessible or linked paths manually; ownership cannot be verified.",
     }
     binaries = [p for p in BINARIES if kinds[p] in ("file", "symlink")]
     duplicates = []

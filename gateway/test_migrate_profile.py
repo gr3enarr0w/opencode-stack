@@ -161,6 +161,44 @@ class ProfileMigrationTest(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), original)
         self.assertFalse(self.state.exists())
 
+    def test_inconsistent_backup_blocks_reapply_and_rollback(self):
+        self.target.parent.mkdir(parents=True)
+        original = b'{ "model": "mine" }\n'
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        installed = self.target.read_bytes()
+        valid = self.state.read_bytes()
+        record = json.loads(valid)
+        for changes in ({"existed": False}, {"before": record["before"] + "!"}, {"before": "W10="},
+                        {"profile": "invalid"}, {"extra": True}):
+            damaged = json.dumps(dict(record, **changes)).encode()
+            self.state.write_bytes(damaged)
+            for action in ("apply", "rollback"):
+                with self.subTest(action=action, changes=changes):
+                    self.run_tool(action, 1)
+                    self.assertEqual(self.target.read_bytes(), installed)
+                    self.assertEqual(self.state.read_bytes(), damaged)
+        self.state.write_bytes(valid)
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_untrusted_files_do_not_allow_rollback(self):
+        self.run_tool("apply")
+        installed = self.target.read_bytes()
+        backup = self.state.read_bytes()
+        for path in (self.target, self.state):
+            path.chmod(0o620)
+            self.run_tool("rollback", 1)
+            path.chmod(0o600)
+            link = self.home / "alias"
+            link.hardlink_to(path)
+            self.run_tool("rollback", 1)
+            link.unlink()
+            self.assertEqual(self.target.read_bytes(), installed)
+            self.assertEqual(self.state.read_bytes(), backup)
+        self.run_tool("rollback")
+        self.assertFalse(self.target.exists())
+
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)
         original = b'{ "model": "mine" }\n'
