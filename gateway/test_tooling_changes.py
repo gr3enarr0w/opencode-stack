@@ -4,7 +4,7 @@ from tooling_changes import affects_cli
 
 class ToolingChangeTests(unittest.TestCase):
     def test_tool_and_runtime_changes_select_cli_regressions(self):
-        for path in ["test.sh", "gateway/handoff_verification.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
+        for path in ["test.sh", "gateway/recovery_evidence.py", "gateway/handoff_verification.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
                      "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/mcp_profile.py", "gateway/migrate_auto.py"]:
@@ -60,4 +60,5 @@ class CandidateChecks(unittest.TestCase):
         self.assertIn("test_delegation_integration.py", [args[2].name for args in commands])
         self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
         self.assertIn("test_mcp_integration.py", [args[2].name for args in commands])
+        self.assertIn("test_recovery_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

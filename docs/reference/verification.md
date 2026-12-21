@@ -63,3 +63,26 @@ terminal size and fixed diagnostic fields. Receipt and UI commit flags come from
 failure traces only. The command keeps all failures and exits nonzero if any
 session fails. A passing run cannot rule out an intermittent bug across whole
 suites. No hosted credentials are needed.
+
+## Check which deployment answered
+
+A successful Auto response can come from a fallback. The native recovery scenario
+in the CLI suite uses two synthetic credentials behind a disposable LiteLLM proxy.
+It checks the ordered attempts and the gateway's `x-litellm-model-id` after a
+401 and after restoring the primary. Both providers return the requested token.
+The fixture supplies the known mapping between account and deployment.
+
+After a manual login, an operator who already knows the expected deployment ID
+from a trusted gateway configuration can opt into one potentially billable check.
+
+```sh
+python3 -B gateway/opencode/hosted_probe.py --endpoint "$OPENCODE_TEST_GATEWAY" \
+  --model auto --key-env OPENCODE_TEST_KEY --expect-deployment "${EXPECTED_DEPLOYMENT_ID:?}"
+```
+
+The probe fails if the exact response or deployment ID is missing, ambiguous
+or different. It does not force a route. A different selected deployment leaves
+the intended account unverified. A deployment ID alone cannot attest to an
+account when several credentials share a deployment or its mapping has changed.
+The probe neither signs in nor changes routing state. Never revoke a real login
+to exercise the regression.

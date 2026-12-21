@@ -17,7 +17,7 @@ from provider_profiles import generate
 
 
 @contextmanager
-def proxy(root: Path, upstream_url: str, upstream_key: str):
+def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None):
     root = Path(root)
     url = urlparse(upstream_url)
     if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/v1"
@@ -46,6 +46,15 @@ def proxy(root: Path, upstream_url: str, upstream_key: str):
                 raise ValueError("Static alias cannot verify complexity routing")
         elif params["api_base"] not in (classifier_url, upstream_url):
             raise ValueError("Generated profile contains a non-fixture upstream")
+    if recovery_key:
+        for route in config["model_list"]:
+            if route["model_name"] == "light":
+                route["model_info"]["id"] = "fixture-A"
+            elif route["model_name"] == "deep":
+                route["model_info"]["id"] = "fixture-B"
+                route["litellm_params"]["api_key"] = "os.environ/FIXTURE_BACKUP_KEY"
+        config["router_settings"].update(num_retries=0, disable_cooldowns=True,
+                                         fallbacks=[{"light": ["deep"]}])
     (root / "opencode.json").write_text(json.dumps(client_config))
     path = root / "proxy.json"
     path.write_text(json.dumps(config))
@@ -60,6 +69,8 @@ def proxy(root: Path, upstream_url: str, upstream_key: str):
     settings = {"PATH": os.environ["PATH"], "HOME": str(root / "home"),
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_MASTER_KEY": token,
                 "FIXTURE_UPSTREAM_KEY": upstream_key, "LITELLM_TELEMETRY": "False"}
+    if recovery_key:
+        settings["FIXTURE_BACKUP_KEY"] = recovery_key
     with (root / "proxy.log").open("w") as log:
         process = subprocess.Popen([executable, "--config", path, "--host", "127.0.0.1", "--port", str(port)],
                                    env=settings, cwd=root, stdout=log, stderr=subprocess.STDOUT)
