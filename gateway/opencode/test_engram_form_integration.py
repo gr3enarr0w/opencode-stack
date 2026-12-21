@@ -380,6 +380,19 @@ def integration(simulated=False):
                         assert [(r["topic"], r["scope"]) for r in rules if r["topic"] in
                                 ("testing/logs", "testing/verbose")] == [
                             ("testing/verbose", "project"), ("testing/logs", "global")]
+
+                        def override_complete():
+                            history = api(ref + "/message")["data"]
+                            if not history or history[0].get("type") != "idle":
+                                return False
+                            assert history[0].get("outcome") == "succeeded"
+                            return any(row.get("type") == "assistant" and row.get("finish") == "stop"
+                                       and row.get("time", {}).get("completed")
+                                       and any(part.get("text") == "Fixture completed."
+                                               for part in row.get("content", []))
+                                       for row in history)
+
+                        poll(override_complete, stage="completed one-turn override")
                         assert api(ref + "/form")["data"] == []
                         with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
                             assert policy_snapshot(db) == before
