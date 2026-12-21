@@ -48,6 +48,14 @@ class MiniTerminalTests(unittest.TestCase):
         self.assertTrue(ux.mini_turn_complete(marker + summary.lower(), marker, b"work"))
         self.assertFalse(ux.mini_turn_complete(marker + summary, marker, b"another-route"))
 
+    def test_redraw_requires_a_new_summary_and_exact_model(self):
+        marker = b"reply"
+        summary = " Work · 12ms".encode()
+        self.assertFalse(ux.mini_turn_complete(marker + summary + marker, marker))
+        self.assertFalse(ux.mini_turn_complete(marker + " OverWork · 12ms".encode(), marker))
+        self.assertTrue(ux.mini_turn_complete(marker + summary + marker + summary, marker))
+        self.assertTrue(ux.mini_turn_complete(marker + " A+B · 1s".encode(), marker, b"A+B"))
+
     def test_gateway_requires_loopback_and_a_real_route(self):
         from opencode.fixture_proxy import proxy
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "loopback"):

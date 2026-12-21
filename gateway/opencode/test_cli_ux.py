@@ -148,11 +148,15 @@ def mini_diagnostics(root, marker):
     return f"mini text received={received}, assistant UI commit={marker in commits.values()}"
 
 
-def mini_turn_complete(visible, marker, model=b"Work"):
-    # A streamed marker can be visible before the UI has finished the turn.
-    # Only the summary after this marker counts, never the Work model picker.
-    _, found, tail = visible.partition(marker)
-    return bool(found and re.search(re.escape(model) + rb"\s+\xc2\xb7\s+[0-9]", tail))
+def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") -> bool:
+    """Check ANSI-stripped bytes using a marker unique to the current turn."""
+    if not marker or not model:
+        return False
+    _, found, tail = visible.rpartition(marker)
+    if not found:
+        return False
+    summary = rb"(?<!\w)" + re.escape(model) + rb"\s+\xc2\xb7\s+[0-9]+"
+    return re.search(summary, tail) is not None
 
 
 def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
