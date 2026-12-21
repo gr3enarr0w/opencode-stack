@@ -296,6 +296,16 @@ def run(binary, mode, generated=False):
     return run_client(binary, mode, generated, os.environ)
 
 
+def terminal_flags(mode):
+    flags = ["--standalone"]
+    if mode in ("mini", "mini-stream"):
+        flags.insert(0, "mini")
+    # The 2.6.6 TUI rejects --model; use the configured default.
+    if mode != "interactive":
+        flags.extend(["--prompt", ALPHA])
+    return flags
+
+
 def run_client(binary, mode, generated, gateway):
     endpoint = gateway["OPENCODE_FIXTURE_GATEWAY"]
     if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+/v1", endpoint):
@@ -411,12 +421,8 @@ def run_client(binary, mode, generated, gateway):
                 if result.returncode or marker not in result.stdout + result.stderr:
                     raise AssertionError((result.returncode, result.stdout[-500:], result.stderr[-500:]))
         else:
-            flags = ["--standalone"]
-            if mode in ("mini", "mini-stream"):
-                flags.insert(0, "mini")
-            if mode != "interactive":
-                flags.extend(["--prompt", ALPHA])
-            terminal(cmd + flags, root, env, requests, display_model=provider["models"][alias]["name"])
+            terminal(cmd + terminal_flags(mode), root, env, requests,
+                     display_model=provider["models"][alias]["name"])
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
         if observed != [ALPHA, BETA]:
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
