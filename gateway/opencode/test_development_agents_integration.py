@@ -34,7 +34,9 @@ FAILURE = "development-agent-failure"
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
 MCP_SERVER = "role_fixture"
-MCP_TOOL = MCP_SERVER + "_status"
+MCP_WIRE_TOOL = "status"
+MCP_TOOL = f"{MCP_SERVER}_{MCP_WIRE_TOOL}"
+MCP_ARGS = {}
 MCP_CONTROL = "development-agent-mcp-control"
 MCP_RESULT = "role MCP fixture reached"
 
@@ -43,37 +45,63 @@ class RoleMCP(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def reply(self, status, body=b"", *, allow=None):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if allow is not None:
+            self.send_header("Allow", allow)
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
     def do_GET(self):
-        self.send_error(405)
+        # This stateless Streamable HTTP server has no standalone SSE stream.
+        # The client can cancel its optional GET probe while closing the transport.
+        try:
+            self.reply(405, allow="POST")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_POST(self):
+        if self.path != "/mcp":
+            return self.reply(404)
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = request["method"]
         self.server.methods.append(method)
         if "id" not in request:
-            self.send_response(202)
-            self.end_headers()
-            return
+            return self.reply(202)
+        response = {"jsonrpc": "2.0", "id": request["id"]}
         if method == "initialize":
             result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
                       "serverInfo": {"name": MCP_SERVER, "version": "1"}}
         elif method == "tools/list":
-            result = {"tools": [{"name": "status", "description": "Read fixture status",
-                                 "inputSchema": {"type": "object", "properties": {}}}]}
+            result = {"tools": [{
+                "name": MCP_WIRE_TOOL,
+                "description": "Return the role fixture status",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            }]}
         elif method == "tools/call":
+            params = request["params"]
+            call = (params.get("name"), params.get("arguments", {}))
+            self.server.calls.append(call)
+            if call != (MCP_WIRE_TOOL, MCP_ARGS):
+                response["error"] = {"code": -32602, "message": "Unexpected fixture tool or arguments"}
+                return self.reply(200, json.dumps(response).encode())
             result = {"content": [{"type": "text", "text": MCP_RESULT}]}
         else:
-            result = {}
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode())
+            response["error"] = {"code": -32601, "message": "Method not found"}
+            return self.reply(200, json.dumps(response).encode())
+        response["result"] = result
+        self.reply(200, json.dumps(response).encode())
 
 
 @contextmanager
 def role_mcp():
     with ThreadingHTTPServer(("127.0.0.1", 0), RoleMCP) as server:
         server.methods = []
+        server.calls = []
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -112,10 +140,13 @@ class DevelopmentProvider(Provider):
         elif nested:
             delta["content"] = FAILURE
         elif MCP_CONTROL in users:
-            if not calls and MCP_TOOL in tools:
-                operation = (MCP_TOOL, {})
+            if not calls and not results and MCP_TOOL in tools:
+                operation = (MCP_TOOL, MCP_ARGS)
+            elif (len(calls) == 1 and calls[0]["function"]["name"] == MCP_TOOL
+                  and len(results) == 1 and MCP_RESULT in results[0]):
+                delta["content"] = SUCCESS
             else:
-                delta["content"] = SUCCESS if len(results) == 1 and MCP_RESULT in results[0] else FAILURE
+                delta["content"] = FAILURE
         elif PARENT in users:
             if tools != {"read", "subagent"}:
                 return self.send_error(403)
@@ -213,7 +244,7 @@ class DevelopmentProvider(Provider):
                         "agent": sibling, "description": "Check nested delegation boundary", "prompt": NESTED,
                     }))
                 if MCP_TOOL in tools:
-                    operations.append((MCP_TOOL, {}))
+                    operations.append((MCP_TOOL, MCP_ARGS))
             if len(calls) < len(operations):
                 operation = operations[len(calls)]
                 if operation[0] not in tools:
@@ -339,6 +370,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             actions += ("read", "shell", "subagent", MCP_TOOL)
             config["mcp"] = {"servers": {MCP_SERVER: {
                 "type": "remote", "url": f"http://127.0.0.1:{mcp.server_port}/mcp",
+                "oauth": False, "codemode": False,
             }}}
             if role == "workflow":
                 config.setdefault("agents", {})["mcp-control"] = {"mode": "primary", "model": "local-gateway/auto"}
@@ -410,7 +442,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
         if mcp is not None:
             mcp_start = len(mcp.methods)
         result = run_role("stack-orchestrator", PARENT)
-        assert result.returncode == 0, result.stderr[-500:]
+        assert result.returncode == 0, (role, result.stderr, result.stdout)
         after = snapshot(project)
         if wrong_permission or role in ("general", "stack-reviewer"):
             assert after == before
@@ -446,11 +478,11 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             assert "tools/call" not in mcp.methods[mcp_start:], mcp.methods[mcp_start:]
             parents = [r for r in records if r["parent"]]
             assert parents and all(set(r["tools"]) == {"read", "subagent"} for r in parents)
-            assert not any(r["nested"] for r in records), records
+            assert not any(r["nested"] for r in records)
             expected_roles = set(WORKFLOW) if role == "workflow" else {role} - {"general"}
             assert {r["child_role"] for r in children} == expected_roles
             for record in children:
-                assert {"subagent", MCP_TOOL}.isdisjoint(record["tools"]), record
+                assert {"subagent", MCP_TOOL}.isdisjoint(record["tools"]), record["child_role"]
         if role == "general":
             assert not children and not status
             assert len(records[-1]["results"]) == 1 and "permission.rejected" in records[-1]["results"][0]
@@ -460,14 +492,28 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             assert status == [" M existing.txt"], status
             assert not (root / "outside.txt").exists()
             if mcp is not None:
+                for record in children:
+                    if record["child_role"] == "stack-developer":
+                        assert "shell" not in record["tools"]
                 # The same merged config must expose a working connector outside the scoped roles.
                 control_start = len(mcp.methods)
+                control_call_start = len(mcp.calls)
                 control = run_role("mcp-control", MCP_CONTROL)
-                assert control.returncode == 0, control.stderr[-500:]
+                assert control.returncode == 0, (control.stderr, control.stdout)
                 control_events = [json.loads(line) for line in control.stdout.splitlines()]
+                errors = [e for e in control_events if e["type"] == "error"]
+                assert not errors, errors
                 control_texts = [e["part"]["text"] for e in control_events if e["type"] == "text"]
-                assert control_texts and control_texts[-1] == SUCCESS, control_texts
-                assert mcp.methods[control_start:].count("tools/call") == 1, mcp.methods[control_start:]
+                control_methods = mcp.methods[control_start:]
+                control_records = [json.loads(line) for line in log.read_text().splitlines()[len(records):]]
+                assert control_records and MCP_TOOL in control_records[0]["tools"], (
+                    f"Missing {MCP_TOOL} in control session"
+                )
+                assert control_texts and control_texts[-1] == SUCCESS, (control_texts, control_methods, control.stderr)
+                assert control_methods.count("tools/call") == 1, control_methods
+                assert mcp.calls[control_call_start:] == [(MCP_WIRE_TOOL, MCP_ARGS)]
+                control_results = control_records[-1]["results"]
+                assert len(control_results) == 1 and MCP_RESULT in control_results[0]
                 assert snapshot(project) == after
             return
         results = children[-1]["results"]
