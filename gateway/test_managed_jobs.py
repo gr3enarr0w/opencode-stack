@@ -1,0 +1,218 @@
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import managed_jobs
+import stage_launchagents
+
+SCRIPT = Path(__file__).with_name('managed_jobs.py').resolve()
+
+
+class ManagedJobsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.target = self.home / 'Library/LaunchAgents'
+        self.backup = self.target / managed_jobs.BACKUP
+        self.stage = self.root / 'stage'
+        self.manifest = self.root / 'stage.ownership.json'
+        gateway = self.root / 'gateway'
+        gateway.mkdir()
+        self.names = ['local.opencodestack.broker.plist', 'local.opencodestack.catalog.plist']
+        for name in self.names:
+            (gateway / name).write_bytes(plistlib.dumps({
+                'Label': name[:-6],
+                'ProgramArguments': ['/bin/sh', '__OPENCODE_STACK_GATEWAY__/run.sh'],
+            }))
+        stage_launchagents.stage(gateway, self.stage, record_ownership=True)
+        self.payloads = {name: (self.stage / name).read_bytes() for name in self.names}
+
+    def cli(self, *args, ok=True):
+        result = subprocess.run([sys.executable, SCRIPT, '--home', self.home, *args],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+        return result.stdout if ok else result.stderr
+
+    def test_preview_apply_and_rollback_are_repeatable(self):
+        self.assertIn('Would provision', self.cli('--stage', self.stage))
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.cli('--rollback')
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.target.mkdir(parents=True)
+        unrelated = self.target / 'other.plist'
+        unrelated.write_text('keep')
+        self.cli('--apply', '--stage', self.stage)
+        record = (self.backup / 'backup.json').read_bytes()
+        inodes = {name: (self.target / name).stat().st_ino for name in self.names}
+        for name in self.names:
+            self.assertEqual((self.target / name).read_bytes(), self.payloads[name])
+        self.assertIn('already provisioned', self.cli('--apply', '--stage', self.stage))
+        self.assertEqual(inodes, {name: (self.target / name).stat().st_ino for name in self.names})
+        self.manifest.unlink()
+        self.assertIn('already provisioned', self.cli())
+        self.cli('--rollback')
+        self.assertIn('already rolled back', self.cli('--rollback'))
+        self.assertEqual(set(self.target.iterdir()), {self.backup, unrelated})
+        self.assertEqual(unrelated.read_text(), 'keep')
+        self.assertEqual((self.backup / 'backup.json').read_bytes(), record)
+        self.cli('--apply', ok=False)
+
+    def test_refuses_untracked_even_if_bytes_match(self):
+        self.target.mkdir(parents=True)
+        conflict = self.target / self.names[-1]
+        conflict.write_bytes(self.payloads[conflict.name])
+        for mode in ((), ('--apply',)):
+            self.assertIn('unmanaged', self.cli(*mode, '--stage', self.stage, ok=False))
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(list(self.target.iterdir()), [conflict])
+        self.cli('--rollback')
+        self.assertEqual(conflict.read_bytes(), self.payloads[conflict.name])
+
+    def test_stage_manifest_and_payload_validation(self):
+        original = self.manifest.read_bytes()
+        invalid = [b'{"jobs": {}, "jobs": {}}', b'{"jobs": {"../other.plist": "bad"}}']
+        jobs = json.loads(original)['jobs']
+        jobs[self.names[0]] = '0' * 64
+        invalid.append(json.dumps({'jobs': jobs}).encode())
+        for data in invalid:
+            with self.subTest(data=data):
+                self.manifest.write_bytes(data)
+                self.cli('--apply', '--stage', self.stage, ok=False)
+                self.assertEqual(list(self.home.iterdir()), [])
+        self.manifest.write_bytes(original)
+        self.manifest.chmod(0o644)
+        self.cli('--stage', self.stage, ok=False)
+        self.manifest.chmod(0o600)
+        os.link(self.stage / self.names[0], self.root / 'extra-link')
+        self.cli('--stage', self.stage, ok=False)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_refuses_links_and_unsafe_directories(self):
+        library = self.target.parent
+        outside = self.root / 'outside'
+        outside.mkdir()
+        library.symlink_to(outside, target_is_directory=True)
+        self.cli('--apply', '--stage', self.stage, ok=False)
+        self.assertEqual(list(outside.iterdir()), [])
+        library.unlink()
+        self.target.mkdir(parents=True)
+        library.chmod(0o777)
+        self.cli('--apply', '--stage', self.stage, ok=False)
+        library.chmod(0o700)
+        dest = self.target / self.names[0]
+        sentinel = outside / 'keep'
+        sentinel.write_text('untouched')
+        dest.symlink_to(sentinel)
+        self.cli('--apply', '--stage', self.stage, ok=False)
+        self.assertTrue(dest.is_symlink())
+        self.assertEqual(sentinel.read_text(), 'untouched')
+        self.assertFalse(self.backup.exists())
+        self.backup.symlink_to(outside, target_is_directory=True)
+        self.cli('--rollback', ok=False)
+        self.assertTrue(self.backup.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+
+    def test_refuses_drift_before_removing_any_job(self):
+        self.cli('--apply', '--stage', self.stage)
+        first, second = (self.target / name for name in self.names)
+        second.write_bytes(b'drift')
+        self.cli('--rollback', ok=False)
+        self.assertEqual(first.read_bytes(), self.payloads[first.name])
+        self.assertEqual(second.read_bytes(), b'drift')
+        second.write_bytes(self.payloads[second.name])
+        second.unlink()
+        second.write_bytes(self.payloads[second.name])
+        self.cli('--rollback', ok=False)  # Identical bytes, different inode.
+        self.assertTrue(first.exists())
+        self.assertFalse((self.backup / 'rollback').exists())
+
+    def test_refuses_untrusted_backup_and_additional_hard_link(self):
+        self.cli('--apply', '--stage', self.stage)
+        record = self.backup / 'backup.json'
+        record.chmod(0o644)
+        self.cli('--rollback', ok=False)
+        record.chmod(0o600)
+        link = self.root / 'extra-link'
+        os.link(self.target / self.names[-1], link)
+        self.cli('--rollback', ok=False)
+        self.assertTrue(all((self.target / name).exists() for name in self.names))
+        self.assertTrue(link.exists())
+
+    def test_interrupted_apply_and_rollback_resume(self):
+        link = os.link
+
+        def fail_second_link(src, dst, **kwargs):
+            if dst == self.names[-1]:
+                raise OSError('fixture interrupted publication')
+            return link(src, dst, **kwargs)
+
+        with patch.object(managed_jobs.os, 'link', side_effect=fail_second_link):
+            with self.assertRaisesRegex(OSError, 'interrupted publication'):
+                managed_jobs.manage(self.home, self.stage, 'apply')
+        first, second = (self.target / name for name in self.names)
+        inode = first.stat().st_ino
+        self.assertFalse(second.exists())
+        self.assertIn(second.name, self.cli())
+        self.cli('--apply')
+        self.assertEqual(first.stat().st_ino, inode)
+        unlink = os.unlink
+
+        def fail_second_unlink(name, **kwargs):
+            if name == second.name:
+                raise OSError('fixture interrupted rollback')
+            return unlink(name, **kwargs)
+
+        with patch.object(managed_jobs.os, 'unlink', side_effect=fail_second_unlink):
+            with self.assertRaisesRegex(OSError, 'interrupted rollback'):
+                managed_jobs.manage(self.home, None, 'rollback')
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        self.assertIn('Rollback interrupted', self.cli())
+        self.cli('--apply', ok=False)
+        self.cli('--rollback')
+        self.assertFalse(second.exists())
+
+    def test_rollback_can_abandon_partially_published_batch(self):
+        link = os.link
+
+        def fail_second_link(src, dst, **kwargs):
+            if dst == self.names[-1]:
+                raise OSError('fixture interrupted publication')
+            return link(src, dst, **kwargs)
+
+        with patch.object(managed_jobs.os, 'link', side_effect=fail_second_link):
+            with self.assertRaises(OSError):
+                managed_jobs.manage(self.home, self.stage, 'apply')
+        self.assertTrue((self.target / self.names[0]).exists())
+        self.cli('--rollback')
+        self.assertEqual(list(self.target.iterdir()), [self.backup])
+        self.assertIn('already rolled back', self.cli('--rollback'))
+
+    def test_interrupted_backup_never_publishes_and_requires_review(self):
+        write_new = managed_jobs.write_new
+
+        def fail_record(fd, name, data):
+            if name == 'backup.json':
+                raise OSError('fixture interrupted backup')
+            return write_new(fd, name, data)
+
+        with patch.object(managed_jobs, 'write_new', side_effect=fail_record):
+            with self.assertRaisesRegex(OSError, 'interrupted backup'):
+                managed_jobs.manage(self.home, self.stage, 'apply')
+        self.assertEqual(list(self.target.iterdir()), [self.backup])
+        for mode in ((), ('--apply',), ('--rollback',)):
+            self.assertIn('incomplete backup', self.cli(*mode, ok=False))
+        self.assertEqual(list(self.target.iterdir()), [self.backup])
+
+
+if __name__ == '__main__':
+    unittest.main()
