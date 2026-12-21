@@ -92,3 +92,26 @@ class ProviderFailures(unittest.TestCase):
         routes = [dict(alias=name, profile=name, model='chatgpt/model') for name in ('one', 'two')]
         with self.assertRaisesRegex(ValueError, 'multiple accounts'):
             generate(profiles, routes, allow_paid=False, recovery=True)
+
+    def test_rehearsal_cannot_override_real_failure(self):
+        from account_recovery import Accounts, Guard
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from litellm import ServiceUnavailableError
+        import asyncio
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'profile-litellm.json').write_text(
+                '{"model_list":[{"model_name":"one","model_info":{"id":"stack.a.one"}}]}')
+            state = Accounts(root)
+            target = 'stack.a.one'
+            trial = state.rehearsal()
+            trial.fail(target)
+            trial.begin(target, 'rehearsal_123')
+            self.assertTrue(state.allowed(target, []))
+            state.fail(target)
+            data = {'model_info': {'id': target}, 'model': 'one',
+                    'messages': [{'role': 'user', 'content': 'Reply with exactly this token and nothing else: rehearsal_123'}]}
+            with self.assertRaises(ServiceUnavailableError):
+                asyncio.run(Guard(state).async_pre_call_deployment_hook(data, 'acompletion'))
+            self.assertFalse(trial.finish(target, 'rehearsal_123', target))

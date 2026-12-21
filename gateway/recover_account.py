@@ -12,9 +12,12 @@ from account_recovery import Accounts
 from opencode.hosted_probe import OneShotGateway, deployment_verified, invoke
 
 
-def probe(state, alias, key, binary, endpoint='http://127.0.0.1:4412/v1'):
+def probe(state, alias, key, binary, endpoint='http://127.0.0.1:4412/v1', *, rehearse=False):
     target = state.aliases.get(alias)
-    marker = 'recovery_' + secrets.token_hex(16)
+    if rehearse and target:
+        state = state.rehearsal()
+        state.fail(target)
+    marker = ('rehearsal_' if rehearse else 'recovery_') + secrets.token_hex(16)
     if not target or not state.begin(target, marker):
         print('No unavailable account for that configured route.')
         return False
@@ -39,6 +42,7 @@ def probe(state, alias, key, binary, endpoint='http://127.0.0.1:4412/v1'):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('alias', help='Configured upstream route expected from Auto')
+    parser.add_argument('--rehearse', action='store_true', help='Use an isolated synthetic outage')
     parser.add_argument('--binary', default=str(Path.home() / '.local/bin/opencode'))
     args = parser.parse_args()
     key = os.environ.get('OPENCODE_GATEWAY_KEY')
@@ -47,6 +51,6 @@ if __name__ == '__main__':
     runtime = Path(__file__).resolve().parent / 'runtime'
     if not (runtime / 'profile-litellm.json').is_file():
         parser.error('No generated profile installed')
-    if not probe(Accounts(runtime), args.alias, key, args.binary):
+    if not probe(Accounts(runtime), args.alias, key, args.binary, rehearse=args.rehearse):
         raise SystemExit('Recovery unconfirmed. Check login and Auto routing.')
-    print('Verified login and restored account availability.')
+    print('Verified isolated recovery.' if args.rehearse else 'Verified login and restored account availability.')

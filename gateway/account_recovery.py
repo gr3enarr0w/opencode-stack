@@ -28,9 +28,20 @@ class Accounts:
                 self.accounts[deployment] = account
                 self.aliases[alias] = deployment
         self.path = runtime / 'account-recovery.sqlite'
+        self.initialize()
+
+    def initialize(self):
         self.path.touch(mode=0o600, exist_ok=True)
         self.query('CREATE TABLE IF NOT EXISTS unavailable '
                    '(account TEXT PRIMARY KEY, target TEXT, marker TEXT, started INTEGER, claimed INTEGER)')
+
+    def rehearsal(self):
+        # Separate storage prevents a simulated outage from blocking other callers.
+        import copy
+        trial = copy.copy(self)
+        trial.path = self.path.with_name('rehearsal.sqlite')
+        trial.initialize()
+        return trial
 
     def query(self, sql, args=()):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -97,9 +108,16 @@ class Guard(CustomLogger):
 
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         deployment = (kwargs.get('model_info') or {}).get('id')
-        if deployment in self.state.accounts and not self.state.allowed(deployment, kwargs.get('messages') or []):
+        if deployment not in self.state.accounts:
+            return
+        messages = kwargs.get('messages') or []
+        if not self.state.allowed(deployment, messages):
             raise ServiceUnavailableError(message='Provider login required. Reauthenticate and run recover_account.py.',
                                           llm_provider='openai', model=kwargs.get('model'))
+        # Never grant access from a rehearsal. The normal guard above runs first.
+        if any(isinstance(m.get('content'), str) and m['content'].startswith(
+                'Reply with exactly this token and nothing else: rehearsal_') for m in messages):
+            self.state.rehearsal().allowed(deployment, messages)
 
 
 if 'STACK_RECOVERY_DIR' in os.environ:

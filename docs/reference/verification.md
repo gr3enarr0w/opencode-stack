@@ -125,3 +125,27 @@ primary, rejection, unsuccessful probe, continued isolation, recovery and
 the next ordinary Auto turn. It shortens native cooldowns to one second.
 For hosted sign-off, use an already affected mapped account after login,
 then verify an ordinary Auto turn. Never revoke credentials to create a test.
+
+### Rehearse on a healthy gateway
+
+For an explicitly authorized live check, use the same command with
+`--rehearse`. It creates a synthetic unavailable record in a separate
+SQLite file. The live availability guard runs first. A real account block
+therefore cannot be bypassed by a rehearsal. Other callers continue using
+the normal availability database. The rehearsal sends one hosted request
+and verifies the exact response and deployment through the same claim and
+recovery path. Follow it with the ordinary hosted probe above using the
+same expected ID. Both requests can consume quota. This verifies routing
+and recovery handling without testing a real credential revocation.
+
+Operators of an existing static gateway can bind a subset of single-owner
+routes without changing their tiers. Assign each a unique LiteLLM
+`model_info.id` of the form `stack.<opaque-account-id>.<alias>` and put
+the corresponding model names and IDs in a private
+`runtime/profile-litellm.json` model list. Keep the binding file and active
+configuration synchronized. Set `STACK_RECOVERY_DIR` to that runtime
+directory and register `account_recovery.guard` as a LiteLLM callback with
+the gateway modules on the Python path. A local callback module can also
+construct `Guard(Accounts(runtime))` directly. Preserve the existing
+admission checks and authorized fallback policy. Back up the configuration,
+restart the service and compare the visible model roster before probing.

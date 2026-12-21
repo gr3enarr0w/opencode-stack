@@ -35,8 +35,8 @@ class Accounts(Provider):
         marker = self.server.marker
         if marker not in json.dumps(data["messages"]):
             return self.send_error(400)
-        if marker == "recovery_":
-            marker = re.search(r"recovery_[0-9a-f]{32}", json.dumps(data["messages"]))[0]
+        if marker in ("recovery_", "rehearsal_"):
+            marker = re.search(marker + r"[0-9a-f]{32}", json.dumps(data["messages"]))[0]
         self.server.attempts.append(model)
         if model == "fixture-light" and not self.server.healthy:
             self.send_response(401)
@@ -86,6 +86,9 @@ if __name__ == "__main__":
                        recovery_key=server.keys["fixture-deep"]) as (endpoint, key):
                 state = State(server.directory)
                 check(server, endpoint, key, True, state, ["fixture-light"])
+                server.marker = "rehearsal_"
+                assert probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint, rehearse=True)
+                assert state.allowed(state.aliases["light"], [])
                 check(server, endpoint, key, False, state, ["fixture-light", "fixture-deep"])
                 sleep(1.1)  # allow the native fixture cooldown to expire
                 server.marker = "recovery_"
