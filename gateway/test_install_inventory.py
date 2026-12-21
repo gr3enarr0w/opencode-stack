@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,26 @@ class InventoryTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 2)
             self.assertFalse(result.stdout)
+
+    def test_rejects_inconsistent_record_and_linked_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ".config/opencode"
+            directory.mkdir(parents=True)
+            target = directory / "opencode.json"
+            target.write_bytes(b"{}")
+            backup = directory / ".opencode-stack-migration.json"
+            record = {"profile": "a" * 64, "existed": False, "before": "e30=", "after": "e30="}
+            backup.write_text(json.dumps(record))
+            def status():
+                result = subprocess.run([sys.executable, str(SCRIPT), "--home", tmp],
+                                        capture_output=True, text=True, check=True)
+                return json.loads(result.stdout)["profile_status"]
+            self.assertEqual(status(), "invalid_backup")
+            record["before"] = ""
+            backup.write_text(json.dumps(record))
+            self.assertEqual(status(), "managed")
+            os.link(target, Path(tmp) / "linked")
+            self.assertEqual(status(), "unverified")
 
     def test_real_migration_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
