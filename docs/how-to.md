@@ -21,3 +21,5 @@ Choose the procedure that matches the task on the installed Mac. Make source cha
 [Documentation index](../README.md)
 
 [Inspect an existing installation](how-to/installation-lifecycle.md) before planning cleanup or recovery.
+
+[Delegate a scoped development task](how-to/development-agents.md) in a disposable checkout.
