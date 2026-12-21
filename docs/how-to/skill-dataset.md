@@ -45,3 +45,15 @@ python3 gateway/score_skill_dataset.py --evaluation /tmp/skill-dataset/validatio
 ```
 
 The report includes class coverage, micro precision and recall, exact-set accuracy, abstentions, explicit rejected skill predictions, and changes between ordered stages. For alternatives, one accepted skill satisfies recall; additional acceptable alternatives do not count as false positives. Precision and recall are null when their denominator is zero. Add `rejected_skills` as explicit skill IDs to reviewed records when identifying hard negatives; free-text rejection reasons are not skill IDs. Stage ordering is lexical. Both other split files are required for contamination checks.
+
+## Compare selection on synthetic held-out cases
+
+From the repository root, run the selector against the literal-trigger baseline:
+
+```sh
+node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixture
+```
+
+`--fixture` answers classifier questions from the expected labels for shortlisted skills. It checks shortlisting and selection without measuring Strands classifier quality. Omit `--fixture` to call a running Strands classifier at `http://127.0.0.1:11434/v1/systemone`, or set `OPENCODE_SKILL_CLASSIFIER_URL` to use a different endpoint. Add `--skill-router` to either run for a top-one comparison with a running SkillRouter at `http://127.0.0.1:4417/rank`; that call is live even in fixture mode.
+
+These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. The report measures skill selection against labels, not held-out task success: no tasks are executed.
