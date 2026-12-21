@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -30,15 +30,26 @@ test('indexes approved local content and selects compatible workflows independen
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('evaluate CLI runs the synthetic held-out cases only when requested', () => {
-  const script = fileURLToPath(new URL('./evaluate.mjs', import.meta.url))
-  const run = (...args) => JSON.parse(execFileSync(process.execPath, [script, '--fixture', ...args], {
+const evaluator = fileURLToPath(new URL('./evaluate.mjs', import.meta.url))
+function evaluate(args, fetchFixture = () => { throw Error('Unexpected fetch') }) {
+  const preload = `data:text/javascript,${encodeURIComponent(`globalThis.fetch = ${fetchFixture}`)}`
+  const result = spawnSync(process.execPath, ['--import', preload, evaluator, '--fixture', ...args], {
     encoding: 'utf8',
     env: { ...process.env, OPENCODE_SKILL_CLASSIFIER_URL: 'http://127.0.0.1:9/v1/systemone' },
     timeout: 10000,
-  }))
+  })
+  if (result.error) throw result.error
+  return result
+}
 
-  const defaults = run()
+function runEvaluation(args, fetchFixture) {
+  const result = evaluate(args, fetchFixture)
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout)
+}
+
+test('evaluate CLI runs the synthetic held-out cases only when requested', () => {
+  const defaults = runEvaluation([])
   assert.equal(defaults.cases, 4)
   assert.deepEqual(defaults.detail.map(row => row.required), [
     ['bug-reproduction-brief', 'test-gap-audit'],
@@ -48,7 +59,7 @@ test('evaluate CLI runs the synthetic held-out cases only when requested', () =>
   ])
   assert.ok(defaults.detail.every(row => !('shortlist_recall' in row)))
 
-  const heldOut = run('--held-out')
+  const heldOut = runEvaluation(['--held-out'])
   assert.equal(heldOut.dataset, 'synthetic held-out')
   assert.equal(heldOut.mode, 'oracle fixture')
   assert.equal(heldOut.cases, heldOut.detail.length)
@@ -70,4 +81,82 @@ test('evaluate CLI runs the synthetic held-out cases only when requested', () =>
     else assert.equal(row.required.length, 1)
   }
   assert.equal(heldOut.trigger_baseline.selected, heldOut.detail.reduce((sum, row) => sum + row.previous.length, 0))
+})
+
+test('evaluate CLI joins task evidence by exact query and selection for every strategy', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-task-results-'))
+  const path = join(root, 'results.json')
+  const rank = async (url, opts) => {
+    if (url !== 'http://127.0.0.1:4417/rank' || opts.redirect !== 'error') throw Error('Unexpected ranking request')
+    return { ok: true, json: async () => ({ ranked: [{ id: 'code-review' }] }) }
+  }
+  try {
+    const args = ['--held-out', '--skill-router']
+    const selection = runEvaluation(args, rank)
+    const row = selection.detail.find(row => row.class === 'abstention' && row.previous.length === 0)
+    assert.ok(row)
+    assert.deepEqual(row.chosen, [])
+    assert.deepEqual(row.ranker, ['code-review'])
+
+    // Test-only records model an observed pass and failure on distinct selections.
+    const pass = { query: row.query, selected: [], success: true, evidence: 'test fixture: pass' }
+    const fail = { query: row.query, selected: row.ranker, success: false, evidence: 'test fixture: fail' }
+    writeFileSync(path, JSON.stringify([pass, fail]))
+    const report = runEvaluation([...args, '--task-results', path], rank)
+    const { selector, trigger_baseline, skill_router_top_one } = report.verified_task_success
+    assert.deepEqual(selector, {
+      verified: 1, succeeded: 1, failed: 0, unknown: report.cases - 1,
+      coverage: 1 / report.cases, success_rate: 1,
+    })
+    assert.deepEqual(trigger_baseline, selector)
+    assert.deepEqual(skill_router_top_one, { ...selector, succeeded: 0, failed: 1, success_rate: 0 })
+    assert.deepEqual(report.detail.find(item => item.query === row.query).verified_task_success, {
+      selector: { success: true, evidence: pass.evidence },
+      trigger_baseline: { success: true, evidence: pass.evidence },
+      skill_router_top_one: { success: false, evidence: fail.evidence },
+    })
+    assert.ok(report.detail.filter(item => item.query !== row.query).every(item =>
+      Object.values(item.verified_task_success).every(result => result === null)))
+    assert.deepEqual(report.selector, selection.selector)
+    assert.deepEqual(report.trigger_baseline, selection.trigger_baseline)
+    assert.equal(report.skill_router_top_one.precision, selection.skill_router_top_one.precision)
+
+    writeFileSync(path, '[]')
+    const empty = runEvaluation(['--held-out', '--task-results', path])
+    assert.deepEqual(empty.verified_task_success.selector, {
+      verified: 0, succeeded: 0, failed: 0, unknown: empty.cases, coverage: 0, success_rate: null,
+    })
+    assert.ok(!('skill_router_top_one' in empty.verified_task_success))
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('evaluate CLI rejects malformed, duplicate and mismatched task evidence', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-task-results-'))
+  const path = join(root, 'results.json')
+  try {
+    const selection = runEvaluation(['--held-out'])
+    const row = selection.detail.find(row => row.class === 'abstention')
+    const evidence = { query: row.query, selected: row.chosen, success: true, evidence: 'test fixture' }
+    for (const [records, error] of [
+      [{}, /Expected a JSON array/],
+      [[evidence, { ...evidence, success: false }], /Duplicate task result/],
+      [[{ ...evidence, query: row.query + ' ' }], /Unknown held-out query/],
+      [[{ ...evidence, selected: ['code-review', 'docker-expert'] }], /does not match a current selection/],
+      [[{ ...evidence, selected: ['code-review', 'code-review'] }], /Invalid task result/],
+      [[{ ...evidence, success: 'true' }], /Invalid task result/],
+      [[{ ...evidence, evidence: ' ' }], /Invalid task result/],
+    ]) {
+      writeFileSync(path, JSON.stringify(records))
+      const result = evaluate(['--held-out', '--task-results', path])
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, error)
+      assert.equal(result.stdout, '')
+    }
+    for (const args of [['--task-results', path], ['--held-out', '--task-results'],
+      ['--held-out', '--task-results', path, '--task-results', path]]) {
+      const result = evaluate(args)
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, /Use --task-results <file> once with --held-out/)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })

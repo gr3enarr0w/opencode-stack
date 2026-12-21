@@ -56,4 +56,19 @@ node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixtu
 
 `--fixture` answers classifier questions from the expected labels for shortlisted skills. It checks shortlisting and selection without measuring Strands classifier quality. Omit `--fixture` to call a running Strands classifier at `http://127.0.0.1:11434/v1/systemone`, or set `OPENCODE_SKILL_CLASSIFIER_URL` to use a different endpoint. Add `--skill-router` to either run for a top-one comparison with a running SkillRouter at `http://127.0.0.1:4417/rank`; that call is live even in fixture mode.
 
-These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. The report measures skill selection against labels, not held-out task success: no tasks are executed.
+These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. Shortlist recall, selection precision and recall, and exact-set rate all compare against relevance labels. None measures whether a task succeeded.
+
+### Score independently checked task results
+
+1. Run the comparison and use `detail` to identify the exact `query` and the selected IDs (`chosen`, `previous`, or `ranker`).
+2. Outside the evaluator, run each task with exactly those skills, in that order, against a fixed task fixture and executable acceptance check. Use the same starting state and check for each strategy. Record the observed pass or failure and retain the check output. Do not fill in results from relevance labels, classifier answers, or a recommendation alone. Omit cases you have not checked.
+3. Write a JSON array with one object per checked query and selection. Each object has `query` (the exact text from `detail`), `selected` (the ordered array of skill IDs, or `[]` for no skills), `success` (a JSON boolean from the check), and `evidence` (a nonempty reference to the saved check output). If two strategies selected the same IDs in the same order for a query, supply one record, not two.
+4. Rerun with the same selection flags and add `--task-results`. For example, to score the fixture selector and trigger baseline without calling either routing service:
+
+```sh
+node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixture --task-results /tmp/task-results.json
+```
+
+Include `--skill-router` on both runs if scoring the pinned local top-one comparison. A duplicate query/selection record, unknown query, or selection that matches no active strategy for that query rejects the file. If selections change between runs, results for the old selections cannot be applied to the new ones.
+
+With a results file, `verified_task_success` reports succeeded, failed, and unknown counts per active strategy. `coverage` is the fraction of cases with a checked result; `success_rate` is the fraction of checked cases that passed, or `null` if none were checked. Missing results are unknown, not failures. Compare rates only alongside coverage and check which cases were measured. Without a file, `verified_task_success` remains `null`. The evaluator checks the match, not the authenticity of the evidence reference, and does not execute tasks or call any task provider.

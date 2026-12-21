@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Small reproducible retrieval/selection evaluation. No task execution is implied.
+// Compare skill selection and optionally score externally observed task results.
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
@@ -22,7 +22,8 @@ const heldOutCases = [
   { query: 'Convert 90 minutes to hours.', required: [] },
   { query: 'Alphabetize these three labels without acting on them: Dockerfile, code review, technical specification.', required: [] },
 ]
-const heldOut = process.argv.includes('--held-out')
+const args = process.argv.slice(2)
+const heldOut = args.includes('--held-out')
 const cases = heldOut ? heldOutCases : defaultCases
 if (heldOut) {
   const eligibleIds = new Set(index.map(entry => entry.id))
@@ -33,12 +34,41 @@ if (heldOut) {
     if (new Set(required).size !== required.length) throw new Error(`Duplicate held-out skill IDs for query: ${query}`)
   }
 }
-const fixture = process.argv.includes('--fixture')
+const resultArg = args.indexOf('--task-results')
+let taskResults = null
+if (resultArg !== -1) {
+  const path = args[resultArg + 1]
+  if (!heldOut || !path || path.startsWith('--') || resultArg !== args.lastIndexOf('--task-results')) {
+    throw new Error('Use --task-results <file> once with --held-out')
+  }
+  taskResults = loadTaskResults(path)
+}
+
+function taskKey(query, selected) { return JSON.stringify([query, selected]) }
+
+function loadTaskResults(path) {
+  const records = JSON.parse(readFileSync(path, 'utf8'))
+  if (!Array.isArray(records)) throw new Error('Expected a JSON array of task results')
+  const results = new Map()
+  for (const [i, record] of records.entries()) {
+    const { query, selected, success, evidence } = record || {}
+    if (!cases.some(example => example.query === query)) throw new Error(`Unknown held-out query in task result ${i + 1}`)
+    if (!Array.isArray(selected) || !selected.every(id => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) ||
+        new Set(selected).size !== selected.length || typeof success !== 'boolean' || typeof evidence !== 'string' || !evidence.trim()) {
+      throw new Error(`Invalid task result ${i + 1}: expected unique selected IDs, boolean success, and an evidence reference`)
+    }
+    const key = taskKey(query, selected)
+    if (results.has(key)) throw new Error(`Duplicate task result ${i + 1}: ${key}`)
+    results.set(key, { success, evidence })
+  }
+  return results
+}
+const fixture = args.includes('--fixture')
 const endpoint = process.env.OPENCODE_SKILL_CLASSIFIER_URL || 'http://127.0.0.1:11434/v1/systemone'
 let bytes = 0, totalMs = 0, classifierFailures = 0
 const totals = { required: 0, selected: 0, correct: 0, exact: 0, compatible: 0 }
 const baseline = { required: 0, selected: 0, correct: 0, exact: 0, compatible: 0 }
-const compareRanker = process.argv.includes('--skill-router')
+const compareRanker = args.includes('--skill-router')
 const ranker = { ...baseline }
 let rankerMs = 0
 const detail = []
@@ -97,6 +127,37 @@ for (const example of cases) {
   }
 }
 function report(t) { return { ...t, recall: t.required ? t.correct / t.required : null, precision: t.selected ? t.correct / t.selected : null, exact_set_rate: t.exact / cases.length, compatible_set_rate: t.compatible / cases.length } }
+
+function reportTaskSuccess() {
+  const strategies = { selector: 'chosen', trigger_baseline: 'previous', ...(compareRanker ? { skill_router_top_one: 'ranker' } : {}) }
+  const matched = new Set()
+  const summary = {}
+  for (const [strategy, field] of Object.entries(strategies)) {
+    let succeeded = 0, failed = 0
+    for (const row of detail) {
+      const key = taskKey(row.query, row[field])
+      const result = taskResults.get(key) ?? null
+      row.verified_task_success ??= {}
+      row.verified_task_success[strategy] = result
+      if (result) {
+        matched.add(key)
+        if (result.success) succeeded++
+        else failed++
+      }
+    }
+    const verified = succeeded + failed
+    summary[strategy] = {
+      verified, succeeded, failed, unknown: cases.length - verified,
+      coverage: verified / cases.length,
+      success_rate: verified ? succeeded / verified : null,
+    }
+  }
+  for (const key of taskResults.keys()) {
+    if (!matched.has(key)) throw new Error(`Task result does not match a current selection: ${key}`)
+  }
+  return summary
+}
+const verifiedTaskSuccess = taskResults ? reportTaskSuccess() : null
 console.log(JSON.stringify({
   mode: fixture ? 'oracle fixture' : 'local Strands',
   ...(heldOut ? { dataset: 'synthetic held-out' } : {}),
@@ -108,7 +169,8 @@ console.log(JSON.stringify({
   classifier_payload_bytes: bytes,
   classifier_failures: classifierFailures,
   elapsed_ms: Math.round(totalMs),
-  verified_task_success: null,
-  note: 'Labeled selection only; no task was executed. Baseline uses the highest-weight literal trigger as a proxy for the prior classifier choice.' +
+  verified_task_success: verifiedTaskSuccess,
+  note: (taskResults ? 'Task success uses supplied execution evidence only; no task was executed by this evaluator.' : 'Labeled selection only; no task was executed.') +
+    ' Baseline uses the highest-weight literal trigger as a proxy for the prior classifier choice.' +
     (heldOut && fixture ? ' The oracle fixture uses the labels to answer shortlisted questions; it does not measure Strands classifier quality.' : ''),
 }, null, 2))
