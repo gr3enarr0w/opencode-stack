@@ -11,6 +11,11 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_classifier_changes_select_cli_regressions(self):
+        for path in ("gateway/select_classifier.py", "gateway/compare_local_classifiers.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_unrelated_changes_do_not_launch_opencode(self):
         for path in ["docs/how-to/update-opencode.md", "README.md", "gateway/skill_dataset.py",
                      "gateway/score_personal_usage.py", "gateway/README.md"]:
