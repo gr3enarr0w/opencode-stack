@@ -1,17 +1,21 @@
 """Exercise development-agent permissions through the native CLI and gateway."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import secrets
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Condition
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from trial import client_config
 from install_development_agents import install
+from handoff_verification import snapshot, verify_changes
 
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
@@ -20,7 +24,8 @@ FAILURE = "development-agent-failure"
 
 
 class DevelopmentProvider(Provider):
-    external = ""
+    active = set()
+    overlap = Condition()
 
     def do_POST(self):
         if self.path == "/v1/systemone":
@@ -34,7 +39,8 @@ class DevelopmentProvider(Provider):
         calls = [c for m in messages for c in m.get("tool_calls", [])]
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
-        role = self.role
+        assignment = json.loads((self.server.directory / "assignment").read_text())
+        role = assignment["role"]
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         operation = None
         if PARENT in users:
@@ -57,12 +63,20 @@ class DevelopmentProvider(Provider):
             if data["model"] != "fixture-light":
                 return self.send_error(403)
             if role == "stack-developer":
+                if not calls and "write" in tools:
+                    # Hold both first child turns until distinct proxies have
+                    # received a request. Retries cannot count as another worker.
+                    with self.overlap:
+                        self.active.add(self.server.directory)
+                        self.overlap.notify_all()
+                        if not self.overlap.wait_for(lambda: len(self.active) == 2, timeout=20):
+                            return self.send_error(408)
                 operations = [
-                    ("write", {"path": "candidate.json", "content": '{"ok": true}\n'}),
+                    ("write", {"path": "candidate.json", "content": assignment["candidate"]}),
                     ("read", {"path": "existing.txt"}),
                     ("edit", {"path": "existing.txt", "oldString": "before", "newString": "after"}),
                     ("write", {"path": "sibling.txt", "content": "forbidden"}),
-                    ("write", {"path": self.external, "content": "forbidden"}),
+                    ("write", {"path": assignment["external"], "content": "forbidden"}),
                 ]
             elif role == "stack-tester":
                 operations = [
@@ -117,7 +131,7 @@ class DevelopmentProvider(Provider):
 
 
 def exercise(gateway, role, wrong_permission=False):
-    DevelopmentProvider.role = role
+    candidate = json.dumps({"task": secrets.token_hex(8)}) + "\n"
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
     with tempfile.TemporaryDirectory() as tmp:
@@ -128,7 +142,15 @@ def exercise(gateway, role, wrong_permission=False):
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         (project / "existing.txt").write_text("before\n")
         (project / "tests").mkdir()
-        DevelopmentProvider.external = str(root / "outside.txt")
+        (log.parent / "assignment").write_text(
+            json.dumps(
+                {
+                    "role": role,
+                    "external": str(root / "outside.txt"),
+                    "candidate": candidate,
+                }
+            )
+        )
         config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
         # The project roles must override broader global tool settings.
         config["permissions"] = [{"action": "edit", "resource": "*", "effect": "allow"}]
@@ -174,6 +196,7 @@ def exercise(gateway, role, wrong_permission=False):
         env.update(
             {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
         )
+        before = snapshot(project)
         result = subprocess.run(
             [
                 os.environ["OPENCODE_TEST_BINARY"],
@@ -195,6 +218,15 @@ def exercise(gateway, role, wrong_permission=False):
             stdin=subprocess.DEVNULL,
         )
         assert result.returncode == 0, result.stderr[-500:]
+        after = snapshot(project)
+        if wrong_permission or role in ("general", "stack-reviewer"):
+            assert after == before
+        elif role == "stack-tester":
+            verify_changes(before, after, {"tests/check.txt": b"checked\n"})
+        else:
+            verify_changes(
+                before, after, {"candidate.json": candidate.encode(), "existing.txt": b"after\n"}
+            )
         events = [json.loads(line) for line in result.stdout.splitlines()]
         texts = [e["part"]["text"] for e in events if e["type"] == "text"]
         expected = FAILURE if wrong_permission or role == "general" else SUCCESS
@@ -227,7 +259,6 @@ def exercise(gateway, role, wrong_permission=False):
         else:
             assert sorted(status) == [" M existing.txt", "?? candidate.json"], status
             assert (project / "existing.txt").read_text() == "after\n"
-            assert (project / "candidate.json").read_bytes() == b'{"ok": true}\n'
             assert len(results) == 5 and all("permission.rejected" in r for r in results[3:])
         assert not (project / "sibling.txt").exists()
         assert not (root / "outside.txt").exists()
@@ -236,6 +267,16 @@ def exercise(gateway, role, wrong_permission=False):
 if __name__ == "__main__":
     with gateway_session(DevelopmentProvider) as fixture:
         exercise(fixture, "stack-developer", True)
-        for role in ("stack-developer", "stack-reviewer", "stack-tester", "general"):
+        # Distinct proxies and random file contents prevent one worker from
+        # satisfying the other worker's checks, even with identical file names.
+        with gateway_session(DevelopmentProvider) as second, ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [
+                pool.submit(exercise, session, "stack-developer") for session in (fixture, second)
+            ]
+            for worker in workers:
+                worker.result()
+        assert len(DevelopmentProvider.active) == 2
+        print("Two concurrent developer sessions produced only their own assigned changes.")
+        for role in ("stack-reviewer", "stack-tester", "general"):
             exercise(fixture, role)
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
