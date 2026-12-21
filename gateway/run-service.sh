@@ -55,6 +55,7 @@ case "$1" in
     litellm)
         python="$runtime/litellm-venv/bin/python"
         config="$root/litellm.json"
+        export LITELLM_LOCAL_MODEL_COST_MAP=True
         : "${LITELLM_MASTER_KEY:?LiteLLM master-key reference is unavailable}"
         : "${DATABASE_URL:?LiteLLM database connection reference is unavailable}"
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
@@ -63,10 +64,21 @@ case "$1" in
             "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
             export STACK_RECOVERY_DIR="$runtime"
+            if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
+                : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
+                "$python" -B "$root/allowance_profile.py" "$stage/litellm.json" "$stage/allowance-litellm.json"
+                mv "$stage/allowance-litellm.json" "$config"
+                rm "$stage/litellm.json"
+            else
+                mv "$stage/litellm.json" "$config"
+            fi
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
-            mv "$stage/litellm.json" "$config"
             rmdir "$stage"
         else
+            if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
+                printf '%s\n' 'Allowance policy requires OPENCODE_STACK_PROFILE.' >&2
+                exit 1
+            fi
             "$python" -B "$root/policy.py" "$config"
             if [ -n "${ENMAAS_KEYCHAIN_SERVICE:-}" ]; then
                 : "${ENMAAS_KEYCHAIN_ACCOUNT:?EnMaaS Keychain account is unavailable}"
@@ -80,7 +92,6 @@ case "$1" in
         fi
         # MCP pagination needs an explicit salt. Keep the existing database encryption key.
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
-        export LITELLM_LOCAL_MODEL_COST_MAP=True
         export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
         exec "$runtime/litellm-venv/bin/litellm" --config "$config" \
             --host 127.0.0.1 --port 4412

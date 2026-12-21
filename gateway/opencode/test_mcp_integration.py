@@ -115,12 +115,13 @@ def database(root):
 
 
 @contextmanager
-def proxy(root, config, url):
+def proxy(root, config, url, *, extra_env=None):
     bin_dir = Path(sys.executable).parent
     number = port()
     master = "sk-" + secrets.token_hex(24)
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "DATABASE_URL": url, "LITELLM_MASTER_KEY": master,
            "LITELLM_SALT_KEY": secrets.token_hex(32), "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_TELEMETRY": "False"}
+    env.update(extra_env or {})
     (root / "config.json").write_text(json.dumps(config))
     import prisma
     schema = Path(prisma.__file__).with_name("schema.prisma")
