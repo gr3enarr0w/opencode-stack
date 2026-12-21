@@ -72,3 +72,25 @@ class ProjectRoles(unittest.TestCase):
         preview = json.loads(self.invoke("preview"))
         rules = preview["agents"]["stack-tester"]["permissions"]
         self.assertFalse(any(rule["action"] == "edit" for rule in rules))
+
+    def test_interactive_flags_prompt_without_assignment_file(self):
+        def run(action, *args, expected=0):
+            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                                     action, "--project", self.project, *args],
+                                    capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout
+        flags = ["--edit", "app.py", "--test", "test_app.py", "--check", "git diff --check"]
+        roles = json.loads(run("preview", *flags))["agents"]
+        self.assertFalse(self.target.exists())
+        for name in ("stack-developer", "stack-tester"):
+            actions = [p for p in roles[name]["permissions"] if p["action"] in ("edit", "shell")]
+            self.assertTrue(actions)
+            self.assertTrue(all(p["effect"] == "ask" for p in actions))
+        run("install", "--edit", "*.py", expected=2)
+        run("install", "--edit", "../outside.py", expected=2)
+        run("install", "--assignment", self.assignment, *flags, expected=2)
+        run("install", *flags)
+        self.assertEqual(json.loads(self.target.read_text())["agents"], roles)
+        run("remove", *flags)
+        self.assertFalse(self.target.exists())

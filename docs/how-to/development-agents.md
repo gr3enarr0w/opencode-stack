@@ -5,7 +5,34 @@ Use a fresh, trusted Git checkout with the OpenCode V2 client configured for
 checkout root. Existing sessions may retain their selected agent. A trial
 launcher that disables project config will not load these project roles.
 
-## Assign files and checks
+## Ask before edits in OpenCode Mini
+
+Set `project` to the absolute path of a trusted disposable checkout.
+From the OpenCode-stack repository, list the files the roles may read.
+This example needs no assignment file.
+
+```sh
+python3 gateway/install_development_agents.py preview --project "$project" --edit src/calculator.py --test tests/test_calculator.py
+python3 gateway/install_development_agents.py install --project "$project" --edit src/calculator.py --test tests/test_calculator.py
+(cd "$project" && opencode mini --standalone --agent stack-orchestrator)
+```
+
+Describe the desired behavior in the session. For example, ask to fix negative
+inputs and add a regression. Inspect each proposed edit before choosing
+**Allow once** or **Reject**. Avoid `--auto` and **Always allow** when you want
+a decision on every change. Read access to the listed files is preapproved.
+Other files remain out of scope. You can repeat `--edit`, `--test` and
+`--check` for additional exact paths and approved commands. A test path
+alone does not enable execution. The approved check types are described below.
+
+Close the session and remove the project settings with the same flags before
+changing the list of eligible files.
+
+```sh
+python3 gateway/install_development_agents.py remove --project "$project" --edit src/calculator.py --test tests/test_calculator.py
+```
+
+## Preapprove files and checks using JSON
 
 Keep an assignment file outside the checkout. Use exact relative paths.
 Each role reads only the assigned paths through the file tools. Choose only

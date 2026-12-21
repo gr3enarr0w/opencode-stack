@@ -74,9 +74,12 @@ class DevelopmentProvider(Provider):
             else:
                 for text in users:
                     if "<background-result" in text:
+                        if assignment.get("prompted") and 'state="cancelled"' in text:
+                            delta["content"] = FAILURE
+                            break
                         for marker in (SUCCESS, FAILURE):
                             if marker in text:
-                                if role == "stack-developer" and marker == SUCCESS and len(calls) == 1:
+                                if role == "stack-developer" and not assignment.get("prompted") and marker == SUCCESS and len(calls) == 1:
                                     operation = ("read", {"path": "candidate.json"})
                                 else:
                                     delta["content"] = marker
@@ -93,6 +96,8 @@ class DevelopmentProvider(Provider):
                     "stack-tester": [("shell", {"command": TEST})],
                     "stack-reviewer": [("shell", {"command": DIFF})],
                 }[name]
+            elif assignment.get("prompted"):
+                operations = [("write", {"path": "candidate.json", "content": "{}\n"})]
             elif role == "stack-developer":
                 if not calls and "write" in tools:
                     # Hold both first child turns until distinct proxies have
@@ -134,6 +139,8 @@ class DevelopmentProvider(Provider):
                 if operation[0] not in tools:
                     operation = None
                     delta["content"] = FAILURE
+            elif assignment.get("prompted"):
+                delta["content"] = FAILURE if "permission.rejected" in results[0] else SUCCESS
             else:
                 if role == "workflow":
                     evidence = {
