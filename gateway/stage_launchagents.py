@@ -13,9 +13,17 @@ from install_inventory import open_home
 MARKER = '__OPENCODE_STACK_GATEWAY__'
 
 
+def verify_access(fd, name):
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError(f'unsafe ownership or write permissions on {name}')
+    return info
+
+
 def verify_existing(destination, rendered):
     directory = open_home(destination)
     try:
+        verify_access(directory, destination)
         if set(os.listdir(directory)) != set(rendered):
             raise ValueError('existing stage has missing or extra files')
         for name, expected in rendered.items():
@@ -24,6 +32,9 @@ def verify_existing(destination, rendered):
                 raise ValueError(f'expected regular staged file {name}')
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, 'rb') as source:
+                opened = verify_access(fd, name)
+                if not os.path.samestat(info, opened):
+                    raise ValueError(f'staged file changed during verification at {name}')
                 if source.read(len(expected) + 1) != expected:
                     raise ValueError(f'existing stage differs at {name}')
     finally:
