@@ -162,6 +162,40 @@ class RecoveryState(unittest.TestCase):
         asyncio.run(report(self.b, error))
         self.assertFalse(self.state.allowed(self.b, []))
 
+    def test_tool_history_disables_fallbacks_only_for_that_request(self):
+        import asyncio
+        from account_recovery import Guard
+
+        guard = Guard(self.state)
+        clean = {'model': 'backup', 'stream': True,
+                 'messages': [{'role': 'user', 'content': 'hello'}],
+                 'tools': [{'type': 'function', 'function': {'name': 'fixture'}}]}
+        assistant_call = {'role': 'assistant', 'tool_calls': [
+            {'id': 'call_fixture', 'type': 'function',
+             'function': {'name': 'fixture', 'arguments': '{}'}}]}
+        tool_result = {'role': 'tool', 'tool_call_id': 'call_fixture', 'content': 'result'}
+        history = {**clean, 'messages': [*clean['messages'], assistant_call, tool_result],
+                   'disable_fallbacks': False}
+
+        async def pre_call(data):
+            updated = await guard.async_pre_call_hook(None, None, data, 'completion')
+            return data if updated is None else updated
+
+        async def check():
+            protected, concurrent_clean = await asyncio.gather(pre_call(history), pre_call(clean))
+            # Only the fallback policy changes: the initial deployment still gets the full history.
+            self.assertEqual(protected, {**history, 'disable_fallbacks': True})
+            self.assertIs(history['disable_fallbacks'], False)
+            self.assertNotIn('disable_fallbacks', concurrent_clean)
+            self.assertNotIn('disable_fallbacks', await pre_call(clean))
+            for message in (assistant_call, tool_result,
+                            {'role': 'assistant', 'function_call': {'name': 'fixture'}},
+                            {'role': 'function', 'name': 'fixture', 'content': 'result'}):
+                with self.subTest(message=message):
+                    self.assertIs((await pre_call({**clean, 'messages': [message]}))['disable_fallbacks'], True)
+
+        asyncio.run(check())
+
     def test_requires_gateway_claim_and_fresh_attempt(self):
         from unittest.mock import patch
         self.state.begin(self.a, 'challenge')
