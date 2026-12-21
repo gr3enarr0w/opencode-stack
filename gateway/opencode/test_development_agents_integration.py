@@ -1,14 +1,16 @@
 """Exercise development-agent permissions through the native CLI and gateway."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import secrets
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
-from threading import Condition
+from threading import Condition, Thread
 
 import directed_task as task
 from test_cli_ux import KEY, Provider, gateway_session, user_text
@@ -22,11 +24,60 @@ DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
 TEST = "python3 -I -B tests/check.py"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
+NESTED = "development-agent-nested-fixture"
 SUCCESS = "development-agent-success"
 FAILURE = "development-agent-failure"
 
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
+MCP_SERVER = "role_fixture"
+MCP_TOOL = MCP_SERVER + "_status"
+MCP_CONTROL = "development-agent-mcp-control"
+MCP_RESULT = "role MCP fixture reached"
+
+
+class RoleMCP(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(405)
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = request["method"]
+        self.server.methods.append(method)
+        if "id" not in request:
+            self.send_response(202)
+            self.end_headers()
+            return
+        if method == "initialize":
+            result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": MCP_SERVER, "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "status", "description": "Read fixture status",
+                                 "inputSchema": {"type": "object", "properties": {}}}]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": MCP_RESULT}]}
+        else:
+            result = {}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode())
+
+
+@contextmanager
+def role_mcp():
+    with ThreadingHTTPServer(("127.0.0.1", 0), RoleMCP) as server:
+        server.methods = []
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 class DevelopmentProvider(Provider):
@@ -51,8 +102,17 @@ class DevelopmentProvider(Provider):
             return self.send_error(403)
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         operation = None
+        child_role = None
+        nested = any(NESTED in text.splitlines() for text in users)
         if role == "directed":
             operation = task.decide(users, tools, calls, results, delta)
+        elif nested:
+            delta["content"] = FAILURE
+        elif MCP_CONTROL in users:
+            if not calls and MCP_TOOL in tools:
+                operation = (MCP_TOOL, {})
+            else:
+                delta["content"] = SUCCESS if len(results) == 1 and MCP_RESULT in results[0] else FAILURE
         elif PARENT in users:
             if tools != {"read", "subagent"}:
                 return self.send_error(403)
@@ -139,6 +199,16 @@ class DevelopmentProvider(Provider):
                 ]
             else:
                 return self.send_error(403)
+            child_role = name if role == "workflow" else role
+            if assignment.get("merged_permissions") and not assignment.get("prompted"):
+                # If a regression exposes delegation, check whether it can launch a sibling.
+                if "subagent" in tools:
+                    sibling = "stack-tester" if child_role == "stack-reviewer" else "stack-reviewer"
+                    operations.append(("subagent", {
+                        "agent": sibling, "description": "Check nested delegation boundary", "prompt": NESTED,
+                    }))
+                if MCP_TOOL in tools:
+                    operations.append((MCP_TOOL, {}))
             if len(calls) < len(operations):
                 operation = operations[len(calls)]
                 if operation[0] not in tools:
@@ -172,8 +242,13 @@ class DevelopmentProvider(Provider):
             finish = "tool_calls"
         with (self.server.directory / "development-requests").open("a") as log:
             log.write(
-                json.dumps({"parent": PARENT in users or task.REQUEST in users, "tools": sorted(tools), "results": results})
-                + "\n"
+                json.dumps({
+                    "parent": PARENT in users or task.REQUEST in users,
+                    "child_role": child_role,
+                    "nested": nested,
+                    "tools": sorted(tools),
+                    "results": results,
+                }) + "\n"
             )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -218,7 +293,7 @@ def directed_session(project, env, before):
     print("Same-session correction verified failed regression, repair, rerun and independent review.")
 
 
-def exercise(gateway, role, wrong_permission=False):
+def exercise(gateway, role, wrong_permission=False, *, mcp=None):
     candidate = json.dumps({"task": secrets.token_hex(8)}) + "\n"
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
@@ -248,12 +323,21 @@ def exercise(gateway, role, wrong_permission=False):
                     "role": role,
                     "external": str(root / "outside.txt"),
                     "candidate": candidate,
+                    "merged_permissions": mcp is not None,
                 }
             )
         )
         config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
         # The project roles must override broader global tool settings.
-        config["permissions"] = [{"action": "edit", "resource": "*", "effect": "allow"}]
+        actions = ("edit",)
+        if mcp is not None:
+            actions += ("read", "shell", "subagent", MCP_TOOL)
+            config["mcp"] = {"servers": {MCP_SERVER: {
+                "type": "remote", "url": f"http://127.0.0.1:{mcp.server_port}/mcp",
+            }}}
+            if role == "workflow":
+                config.setdefault("agents", {})["mcp-control"] = {"mode": "primary", "model": "local-gateway/auto"}
+        config["permissions"] = [{"action": action, "resource": "*", "effect": "allow"} for action in actions]
         assignment = dict(
             developer_files=["candidate.json", "existing.txt"],
             test_files=["tests/check.txt", "tests/check.py"],
@@ -310,26 +394,16 @@ def exercise(gateway, role, wrong_permission=False):
         if role == "directed":
             directed_session(project, env, before)
             return
-        result = subprocess.run(
-            [
-                os.environ["OPENCODE_TEST_BINARY"],
-                "run",
-                "--standalone",
-                "--format",
-                "json",
-                "--agent",
-                "stack-orchestrator",
-                "--title",
-                "role exercise",
-                PARENT,
-            ],
-            cwd=project,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            stdin=subprocess.DEVNULL,
-        )
+        def run_role(agent, prompt):
+            return subprocess.run(
+                [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                 "--agent", agent, "--title", "role exercise", prompt],
+                cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            )
+
+        if mcp is not None:
+            mcp_start = len(mcp.methods)
+        result = run_role("stack-orchestrator", PARENT)
         assert result.returncode == 0, result.stderr[-500:]
         after = snapshot(project)
         if wrong_permission or role in ("general", "stack-reviewer"):
@@ -362,13 +436,33 @@ def exercise(gateway, role, wrong_permission=False):
         ).splitlines()
         records = [json.loads(line) for line in log.read_text().splitlines()]
         children = [r for r in records if not r["parent"]]
+        if mcp is not None:
+            assert "tools/call" not in mcp.methods[mcp_start:], mcp.methods[mcp_start:]
+            parents = [r for r in records if r["parent"]]
+            assert parents and all(set(r["tools"]) == {"read", "subagent"} for r in parents)
+            assert not any(r["nested"] for r in records), records
+            expected_roles = set(WORKFLOW) if role == "workflow" else {role} - {"general"}
+            assert {r["child_role"] for r in children} == expected_roles
+            for record in children:
+                assert {"subagent", MCP_TOOL}.isdisjoint(record["tools"]), record
         if role == "general":
             assert not children and not status
+            assert len(records[-1]["results"]) == 1 and "permission.rejected" in records[-1]["results"][0]
             return
         assert children
         if role == "workflow":
             assert status == [" M existing.txt"], status
             assert not (root / "outside.txt").exists()
+            if mcp is not None:
+                # The same merged config must expose a working connector outside the scoped roles.
+                control_start = len(mcp.methods)
+                control = run_role("mcp-control", MCP_CONTROL)
+                assert control.returncode == 0, control.stderr[-500:]
+                control_events = [json.loads(line) for line in control.stdout.splitlines()]
+                control_texts = [e["part"]["text"] for e in control_events if e["type"] == "text"]
+                assert control_texts and control_texts[-1] == SUCCESS, control_texts
+                assert mcp.methods[control_start:].count("tools/call") == 1, mcp.methods[control_start:]
+                assert snapshot(project) == after
             return
         results = children[-1]["results"]
         for record in children:
@@ -414,6 +508,8 @@ if __name__ == "__main__":
                 worker.result()
         assert len(DevelopmentProvider.active) == 2
         print("Two concurrent developer sessions produced only their own assigned changes.")
-        for role in ("stack-reviewer", "stack-tester", "general", "workflow", "directed"):
-            exercise(fixture, role)
+        with role_mcp() as mcp:
+            for role in ("stack-reviewer", "stack-tester", "general", "workflow"):
+                exercise(fixture, role, mcp=mcp)
+        exercise(fixture, "directed")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
