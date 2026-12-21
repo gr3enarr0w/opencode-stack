@@ -13,6 +13,16 @@ curl --fail --silent --show-error http://127.0.0.1:4412/health/liveliness
 
 If the endpoint is unavailable, check the installed PostgreSQL service, the existing LaunchAgent, and the credential references used by [run-service.sh](../../gateway/run-service.sh). Run the checks locally. The LaunchAgent output and local logs can contain private configuration.
 
+After confirming the listener belongs to the intended gateway, supply the scoped `OPENCODE_GATEWAY_KEY` in the environment and check a generated or migrated client from the repository root.
+
+```sh
+python3 -B gateway/check_install.py --client "$HOME/.config/opencode/opencode.json"
+```
+
+This read-only check requires the generated adapter, environment key reference, Auto default and local gateway settings. It rejects a disabled or excluded gateway provider or a missing key before making any network request. After local validation, it sends one `GET /v1/models` with the supplied key to IPv4 loopback, with no redirects or billable inference. Use `--port` only for a trusted alternate local listener. A deliberately retained custom default or a file-based key reference will fail this generated-profile check.
+
+Success means the supplied file passed the static checks and the listener returned `auto` and the legacy `work` alias in its roster. It does not prove the listener's identity, that it enforced authentication, or that the key can invoke either alias. It also does not resolve OpenCode overrides, verify plugin loading, or exercise upstream inference, routing, fallbacks, or budgets. The checkout's loopback fixture checks request behavior and redaction without contacting a live LiteLLM service.
+
 Use the checkout test runner for changes:
 
 ```sh
