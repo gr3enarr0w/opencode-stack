@@ -70,7 +70,7 @@ class PreflightTests(unittest.TestCase):
                 patch.object(Path, "is_file", return_value=False),
             ):
                 lines, status = preflight.inspect(
-                    Path(tmp), {}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
+                    Path(tmp), {"OPENCODE_STACK_POSTGRES_BIN": tmp}, system=lambda: "Darwin", which=lambda _: "/bin/tool"
                 )
             self.assertEqual(status, 1)
             self.assertIn("PostgreSQL", str(lines))

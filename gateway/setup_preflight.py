@@ -56,14 +56,14 @@ def inspect(home, environ, system=platform.system, which=shutil.which, socket_fa
             report("INFO", "Python 3.12 runtime verified.")
     except (OSError, subprocess.TimeoutExpired):
         report("ERROR", "Unable to verify Python 3.12 runtime.")
-    major = json.loads((Path(__file__).parent / "versions.json").read_text())["postgres_local"].split(
-        "."
-    )[0]
-    if not executable(f"/opt/homebrew/opt/postgresql@{major}/bin/psql"):
-        report(
-            "ERROR",
-            f"Homebrew PostgreSQL {major} executable is missing or not executable; install it or adapt the documented paths.",
-        )
+    version = json.loads((Path(__file__).parent / "versions.json").read_text())["postgres_local"]
+    try:
+        pg = subprocess.run(["/bin/sh", Path(__file__).with_name("resolve-postgres.sh"), version],
+                            env=environ, timeout=15, capture_output=True, check=False)
+        if pg.returncode:
+            report("ERROR", f"Pinned PostgreSQL {version} executables are unavailable.")
+    except (OSError, subprocess.TimeoutExpired):
+        report("ERROR", "Unable to verify PostgreSQL executables.")
     gateway = home / ".config/rex/gateway"
     config = home / ".config/opencode"
     overrides = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "XDG_CONFIG_HOME")
