@@ -79,6 +79,13 @@ class MiniTerminalTests(unittest.TestCase):
                 live_mini.main()
             terminal.assert_not_called()
 
+    def test_immediate_tui_pins_the_configured_model_and_keeps_the_startup_prompt(self):
+        for model in ("local-gateway/work", "local-gateway/auto"):
+            with self.subTest(model=model):
+                self.assertEqual(ux.terminal_flags("tui", model),
+                                 ["--standalone", "--model", model, "--prompt", ux.ALPHA])
+        self.assertEqual(ux.terminal_flags("interactive", "local-gateway/auto"), ["--standalone"])
+
     def test_missing_terminal_reply_reports_request_and_render_status(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
                 patch.object(ux.select, "select", return_value=([], [], [])), patch("builtins.print"):
