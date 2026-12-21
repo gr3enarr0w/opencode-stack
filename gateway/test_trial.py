@@ -25,13 +25,109 @@ class TrialTest(unittest.TestCase):
         )
         self.path = self.home / ".local/share/opencode-stack/trial"
 
-    def call(self, *args):
+    def call(self, *args, answer=""):
+        discard = "--discard" in args
+        binary = [] if discard else ["--binary", str(self.binary)]
+        env = self.env
+        if discard:
+            env = {"OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]}
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--home", str(self.home), "--binary", str(self.binary), *args],
-            env=self.env,
+            [sys.executable, "-B", str(SCRIPT), "--home", str(self.home), *binary, *args],
+            env=env,
             capture_output=True,
             text=True,
+            input=answer,
+            timeout=10,
         )
+
+    def test_discard_previews_then_quarantines_without_launching(self):
+        self.assertEqual(self.call().returncode, 0)
+        storage = self.path / "data/opencode"
+        storage.mkdir()
+        (storage / "session").write_bytes(b"trial session")
+        quarantine = self.path.with_name("trial.discarded")
+        for answer in ("", "no\n"):
+            result = self.call("--discard", answer=answer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Discard preview:", result.stdout)
+            self.assertIn(str(quarantine / "trial"), result.stdout)
+            self.assertIn("cancelled", result.stdout)
+            self.assertTrue(self.path.is_dir())
+            self.assertFalse(quarantine.exists())
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+        self.assertNotIn("ARGS:", result.stdout)
+        self.assertFalse(self.path.exists())
+        retained = quarantine / "trial/data/opencode/session"
+        self.assertEqual(retained.read_bytes(), b"trial session")
+        self.assertEqual(self.call().returncode, 0)
+        self.assertFalse((self.path / "data/opencode/session").exists())
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("quarantine already exists", result.stderr)
+        self.assertTrue(self.path.is_dir())
+        self.assertEqual(retained.read_bytes(), b"trial session")
+
+    def test_discard_missing_and_incompatible_options_do_not_create_paths(self):
+        for options in (("--continue",), ("--prompt", "hello"), ("--binary", str(self.binary))):
+            self.assertEqual(self.call("--discard", *options, answer="discard\n").returncode, 2)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no trial to discard", result.stderr)
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_discard_refuses_unknown_trial_contents_and_links(self):
+        self.assertEqual(self.call().returncode, 0)
+        manifest = self.path / "trial.json"
+        original_manifest = manifest.read_bytes()
+        manifest.write_text('{"version": 2}\n')
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("trial configuration has changed", result.stderr)
+        manifest.write_bytes(original_manifest)
+        unknown = self.path / "other"
+        unknown.write_text("not trial state")
+        self.assertEqual(self.call("--discard", answer="discard\n").returncode, 2)
+        unknown.unlink()
+        original = self.home / "ordinary-session"
+        original.write_text("untouched")
+        storage = self.path / "data/opencode"
+        storage.mkdir()
+        linked = storage / "session"
+        for link in (linked.symlink_to, linked.hardlink_to):
+            link(original)
+            result = self.call("--discard", answer="discard\n")
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertNotIn("Discard preview:", result.stdout)
+            linked.unlink()
+        self.assertEqual(original.read_text(), "untouched")
+        self.assertTrue(self.path.is_dir())
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
+
+    def test_discard_rechecks_trial_after_preview(self):
+        self.assertEqual(self.call().returncode, 0)
+        with subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), "--home", str(self.home), "--discard"],
+            env={"OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process:
+            try:
+                self.assertIn("Discard preview:", process.stdout.readline())
+                storage = self.path / "data/opencode"
+                storage.mkdir()
+                (storage / "session").write_text("new state after preview")
+                _, stderr = process.communicate("discard\n", timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            self.assertEqual(process.returncode, 2)
+            self.assertIn("trial changed after preview", stderr)
+        self.assertTrue(self.path.is_dir())
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
 
     def test_initialization_resume_and_isolation(self):
         result = self.call()
@@ -75,6 +171,10 @@ class TrialTest(unittest.TestCase):
         self.assertIn("ARGS:--standalone --continue", self.call("--continue").stdout)
         self.env["OPENCODE_TRIAL_GATEWAY_URL"] = "http://127.0.0.1:4002/v1"
         self.assertEqual(self.call().returncode, 2)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("trial configuration has changed", result.stderr)
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
         self.assertNotIn("trial-key", (self.path / "config/opencode/opencode.json").read_text())
 
     def test_linked_config_cannot_redirect_trial(self):
