@@ -1,21 +1,34 @@
 # OpenCode and LiteLLM checklist
 
-Work through Up next in order. Add follow-ups under Later unless their priority changes explicitly. Model intake runs when a candidate appears. Mark work complete after verification is recorded.
+Track remaining work in the linked issues. Mark work complete only after recording the relevant [verification](../docs/reference/verification.md).
 
-## Up next
+## Provider-independent status
 
-The active setup queue is complete.
+The checkout contains the OpenCode and LiteLLM stack, local classification and feedback, and fixture tests. The existing installation uses `~/.config/rex/gateway`, `~/.config/opencode`, and user LaunchAgents in `~/Library/LaunchAgents`. Changes in the checkout do not deploy automatically. [Set up a new Mac](../docs/how-to/set-up-a-new-mac.md) with an authorized provider; fresh-device setup remains manual and has not been verified end to end.
+
+## Remaining work
+
+The setup queue is still open. Follow the tracker for scope and acceptance criteria:
+[#13](../../../issues/13), [#42](../../../issues/42), [#43](../../../issues/43),
+[#4](../../../issues/4), [#30](../../../issues/30), [#5](../../../issues/5),
+[#6](../../../issues/6), [#7](../../../issues/7), [#10](../../../issues/10),
+[#11](../../../issues/11), [#49](../../../issues/49), [#53](../../../issues/53),
+and [#91](../../../issues/91).
 
 ## Ongoing maintenance
 
-- [ ] **Verify model evidence before live promotion.** Follow the model intake runbook to match published observations to exact model variants and confirm endpoint eligibility and capability. Use published results for ranking and setup fixtures for gateway behavior. Preserve current routing when the evidence is incomplete. Automated discovery and refresh are working. Reviewed evidence intake and route promotion require a separate review.
+- [ ] **Verify model evidence before live promotion.** Follow [model intake](README.md#add-or-update-a-model) to match published observations to exact variants and confirm endpoint eligibility and capability. Use published results for ranking and fixtures for gateway behavior. Preserve current routing when the evidence is incomplete. Discovery does not authorize promotion.
 
-## Later
+## EnMaaS deployment history and examples
+
+The entries below record work on the existing Mac. They are not default provider settings or evidence that a fresh installation is ready. See the [gateway runbook](README.md) for deployment details and the [model comparison](COMPARISON.md) for benchmark results.
+
+### Deferred routing research
 
 - [ ] **Verify token savings and the direct-frontier rule.** Evaluate a read-only free OpenCode helper, stable cache prefixes, and bounded tool results. Compare whole-task cost and verified outcomes for direct frontier and one quality escalation. See the [research evidence and implementation plan](ROUTING_RESEARCH.md).
 - [ ] Improve the cost ranking with measured gateway usage. Use end-to-end EnMaaS cost per verified completed task, with separately tracked input, cache reads, cache writes, and output. Include failed attempts, helpers, and compaction. Keep publisher estimates and fixed token-mix estimates separately labeled. Compare matched task classes, exact efforts, and coverage, and document uncertainty before changing the model order or enabling automatic Astra-first.
 
-## Completed setup
+### Completed setup on the existing Mac
 
 - [x] **Audit upstream skills and build the proposed catalog.** Reviewed all 4,807 candidates with local Strands. The proposed catalog contains 3,984 entries after the follow-up and scope review. See the [review and decisions](SKILL_DEDUPLICATION.md). Adoption into the live stack remains a separate step.
 
@@ -44,7 +57,7 @@ The active setup queue is complete.
 - [x] **Define when to use free or paid models.** Keep Strands 2B for complexity and use meaningful failed checks or repeated no-progress tool failures for one quality escalation. Simple's paid exception is availability only. Reasoning has a separate ordered provider failover. Automatic Astra-first is deferred pending evidence from comparable tasks.
 - [x] **Activate the approved tier map and verify paid routing.** The five paid presets passed live smoke testing. The production `work` alias streamed an Inkling response and a separate Haiku escalation, with spend recorded on the paid attempt. The standalone Simple outage chain into Luna and free recovery at the cap passed local fixtures. Production and testing use the existing $250 and $40 monthly windows.
 
-## Routing implementation subtasks
+### Routing implementation subtasks
 
 - [x] Record the current ranking decision. Keep the published available-mean quality ranking and the planned Reasoning order for now. Published whole-task costs differ by workload and lack a matched OpenCode and EnMaaS comparison. See the [research ledger](ROUTING_RESEARCH.md).
 - [x] Complete the paid availability path. The native chain is live, and a loopback provider fixture verified the isolated Simple-only Luna branch after three free outages.
@@ -54,21 +67,21 @@ The active setup queue is complete.
 - [x] Add metadata-only task usage and outcome measurement. The real OpenCode fixture confirmed the free helper and output cap. The live gateway recorded an actual free deployment and token usage for the streamed tool call.
 - [x] Run integrated local fixtures and verify the deployed free path. The gateway and OpenCode fixtures passed. Scoped live discovery and a free streamed tool call passed. See [deployed behavior and rollback](README.md#routing-behavior).
 
-## Live tier map
+### Live tier map
 
-| Tier | Free candidate | Paid candidates in proposed order |
+This is the tier map recorded for the EnMaaS rollout.
+
+| Tier | Free candidate | Paid candidates in rollout order |
 | --- | --- | --- |
 | Simple | Muse Spark Open Xhigh → Inkling 2 Small → GLM 5.3 Max | GPT-6 Luna at provider default, after confirmed outages on all three free routes |
 | Medium | Inkling 2 Small | Claude Haiku 5.5 Max |
 | Complex | GLM 5.3 Max | GPT-6.2 Sol Xhigh |
 | Reasoning | GLM 5.3 Max for degraded recovery | Gemini 4 Neon Xhigh → Claude Opus 5.5 Max → GPT-6.2 Astra Xhigh |
 
-LiteLLM 1.113.4 accepts five custom tiers with native stall escalation disabled. The current plan uses four tiers and ordered provider-error fallbacks within Reasoning. Use the coding mean as the primary quality score, the AA Intelligence Index to break close calls, and the EnMaaS company rates for cost. The map is active in LiteLLM.
+The rollout used four tiers and ordered provider-error fallbacks within Reasoning. It ranked quality by the coding mean, broke close calls with the AA Intelligence Index, and used EnMaaS company rates for cost.
 
-## Already working
+### Other verified behavior on the existing Mac
 
-- OpenCode reaches LiteLLM through the single `work` alias. Strands 2B classifies requests. The free tiers are Muse Spark Open Xhigh, Inkling 2 Small, and GLM 5.3 Max.
-- The shared LiteLLM MCP connection exposes search and call for Grounded Docs, Artificial Analysis, and Atlassian.
-- The local LiteLLM response cache is verified for opt-in exact repeats.
-
-See [gateway configuration notes](README.md) and [model comparison](COMPARISON.md).
+- OpenCode reached LiteLLM through `work`, with local Strands 2B classification.
+- The shared LiteLLM MCP connection exposed search and call for Grounded Docs, Artificial Analysis, and Atlassian.
+- The local LiteLLM response cache served opt-in exact repeats.
