@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Render LaunchAgent templates into a new staging directory; never install them."""
 import argparse
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -41,7 +43,22 @@ def verify_existing(destination, rendered):
         os.close(directory)
 
 
-def stage(gateway, destination, *, reuse_matching=False, check=False):
+def write_new(directory, name, content, created):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    try:
+        created.append((directory, name, os.fstat(fd)))
+        output = os.fdopen(fd, 'wb')
+    except BaseException:
+        os.close(fd)
+        raise
+    with output:
+        output.write(content)
+
+
+def stage(gateway, destination, *, reuse_matching=False, check=False, record_ownership=False):
+    if record_ownership and (check or reuse_matching):
+        raise ValueError('recording ownership requires fresh staging')
     if not gateway.is_absolute() or '..' in gateway.parts or not gateway.is_dir():
         raise ValueError('gateway must be an existing absolute directory without parent traversal')
     if not destination.is_absolute() or '..' in destination.parts:
@@ -91,29 +108,26 @@ def stage(gateway, destination, *, reuse_matching=False, check=False):
             else:
                 verify_existing(destination, rendered)
                 return len(rendered)
+        if record_ownership:
+            # Don't attest to entries in a parent other users can modify.
+            verify_access(parent_fd, destination.parent)
+            manifest = {'jobs': {name: sha256(content).hexdigest()
+                                 for name, content in rendered.items()}}
+            record = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('utf-8')
         os.mkdir(destination.name, mode=0o700, dir_fd=parent_fd)
         stage_fd = os.open(destination.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         try:
             for name, content in rendered.items():
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=stage_fd)
-                info = os.fstat(fd)
-                created.append((name, info.st_dev, info.st_ino))
-                try:
-                    output = os.fdopen(fd, 'wb')
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with output:
-                    output.write(content)
+                write_new(stage_fd, name, content, created)
+            if record_ownership:
+                write_new(parent_fd, destination.name + '.ownership.json', record, created)
         except BaseException:
-            # Only remove files we created, and only unlink the directory if it
-            # still denotes our open inode; never delete pre-existing entries.
-            for name, device, inode in created:
+            # Roll back only entries that still denote the inodes we created.
+            for directory, name, info in reversed(created):
                 try:
-                    current_file = os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
-                    if (current_file.st_dev, current_file.st_ino) == (device, inode):
-                        os.unlink(name, dir_fd=stage_fd)
+                    current_file = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if os.path.samestat(current_file, info):
+                        os.unlink(name, dir_fd=directory)
                 except OSError:
                     pass
             try:
@@ -138,9 +152,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='Validate templates and any existing stage without writing')
     mode.add_argument('--reuse-matching', action='store_true', help='Accept an unchanged stage without rewriting it')
+    mode.add_argument('--record-ownership', action='store_true',
+                      help='Write a private sibling <destination>.ownership.json for a fresh stage')
     args = parser.parse_args()
     try:
-        count = stage(args.gateway, args.destination, reuse_matching=args.reuse_matching, check=args.check)
+        count = stage(args.gateway, args.destination, reuse_matching=args.reuse_matching,
+                      check=args.check, record_ownership=args.record_ownership)
     except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
         print(f'Cannot stage LaunchAgents: {exc}', file=sys.stderr)
         return 1

@@ -1,3 +1,5 @@
+from hashlib import sha256
+import json
 import os
 import stat
 import plistlib
@@ -24,6 +26,53 @@ class StageTests(unittest.TestCase):
             for output in destination.iterdir():
                 self.assertNotIn(b'__OPENCODE_STACK_GATEWAY__', output.read_bytes())
                 self.assertEqual(plistlib.loads(output.read_bytes())['Label'], output.stem)
+
+    def test_record_ownership_writes_private_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'stage'
+            result = subprocess.run([sys.executable, SCRIPT, '--gateway', SCRIPT.parent.resolve(),
+                                     '--destination', target, '--record-ownership'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = target.with_name('stage.ownership.json')
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            expected = {p.name: sha256(p.read_bytes()).hexdigest() for p in target.iterdir()}
+            self.assertTrue(expected)
+            self.assertEqual(json.loads(record.read_text()), {'jobs': expected})
+
+    def test_record_ownership_refuses_matching_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = SCRIPT.parent.resolve()
+            target = Path(tmp) / 'stage'
+            stage_launchagents.stage(gateway, target)
+            before = {p.name: p.read_bytes() for p in target.iterdir()}
+            with self.assertRaises(FileExistsError):
+                stage_launchagents.stage(gateway, target, record_ownership=True)
+            for mode in ('check', 'reuse_matching'):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'fresh'):
+                    stage_launchagents.stage(gateway, target, record_ownership=True, **{mode: True})
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, before)
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_record_ownership_refuses_existing_file_or_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = SCRIPT.parent.resolve()
+            target = Path(tmp) / 'stage'
+            record = target.with_name('stage.ownership.json')
+            record.write_text('keep')
+            with self.assertRaises(FileExistsError):
+                stage_launchagents.stage(gateway, target, record_ownership=True)
+            self.assertEqual(record.read_text(), 'keep')
+            self.assertFalse(target.exists())
+
+            missing = target.with_name('missing')
+            record.unlink()
+            record.symlink_to(missing)
+            with self.assertRaises(FileExistsError):
+                stage_launchagents.stage(gateway, target, record_ownership=True)
+            self.assertEqual(record.readlink(), missing)
+            self.assertFalse(missing.exists())
+            self.assertFalse(target.exists())
 
     def test_stage_and_refuse_existing_or_bad_templates(self):
         with tempfile.TemporaryDirectory() as tmp:
