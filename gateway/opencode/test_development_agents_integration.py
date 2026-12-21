@@ -10,6 +10,7 @@ import sys
 import tempfile
 from threading import Condition
 
+import directed_task as task
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -48,7 +49,9 @@ class DevelopmentProvider(Provider):
         role = assignment["role"]
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         operation = None
-        if PARENT in users:
+        if role == "directed":
+            operation = task.decide(users, tools, calls, results, delta)
+        elif PARENT in users:
             if tools != {"read", "subagent"}:
                 return self.send_error(403)
             if role == "workflow":
@@ -167,7 +170,7 @@ class DevelopmentProvider(Provider):
             finish = "tool_calls"
         with (self.server.directory / "development-requests").open("a") as log:
             log.write(
-                json.dumps({"parent": PARENT in users, "tools": sorted(tools), "results": results})
+                json.dumps({"parent": PARENT in users or task.REQUEST in users, "tools": sorted(tools), "results": results})
                 + "\n"
             )
         self.send_response(200)
@@ -183,6 +186,34 @@ class DevelopmentProvider(Provider):
             }
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
         self.wfile.write(b"data: [DONE]\n\n")
+
+
+def directed_session(project, env, before):
+    command = [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+               "--agent", "stack-orchestrator"]
+    session = None
+    expected = {"tests/add.json": task.CASE.encode()}
+    for prompt, report, steps in [(task.REQUEST, task.BLOCKER, task.STEPS[:1]),
+                                  (task.CORRECTION, task.DONE, task.STEPS[1:])]:
+        opts = ["--continue"] if session else ["--title", "Calculator regression"]
+        run = subprocess.run(command + opts + [prompt], cwd=project, env=env, capture_output=True,
+                             text=True, timeout=90, stdin=subprocess.DEVNULL, check=True)
+        events = [json.loads(line) for line in run.stdout.splitlines()]
+        texts = [e for e in events if e["type"] == "text"]
+        assert not any(event["type"] == "error" for event in events)
+        assert texts and texts[-1]["part"]["text"] == report, texts
+        assert all(e["part"]["text"] == "Pending" for e in texts[:-1])
+        if session:
+            assert texts[-1]["sessionID"] == session
+            expected["calculator.py"] = task.SOURCE.replace("a - b", "a + b").encode()
+        session = texts[-1]["sessionID"]
+        assert session
+        calls = [e["part"] for e in events if e["type"] == "tool_use"]
+        assert len(calls) == len(steps)
+        for call, (role, *_) in zip(calls, steps):
+            verify_parent_calls([call], role, set())
+        verify_changes(before, snapshot(project), expected)
+    print("Same-session correction verified failed regression, repair, rerun and independent review.")
 
 
 def exercise(gateway, role, wrong_permission=False):
@@ -226,11 +257,18 @@ def exercise(gateway, role, wrong_permission=False):
             test_files=["tests/check.txt", "tests/check.py"],
             checks=["git diff --check", TEST, DIFF],
         )
+        if role == "directed":
+            (project / "calculator.py").write_text(task.SOURCE)
+            (project / "tests/check.py").write_text(task.RUNNER)
+            assignment = dict(developer_files=["calculator.py"], test_files=["tests/add.json", "tests/check.py"],
+                              checks=[task.CHECK, task.DIFF])
         install(project, assignment, "install")
         target = project / ".opencode/opencode.json"
         if wrong_permission:
             target.write_text(target.read_text().replace('"action": "edit"', '"action": "write"'))
         git = ["git", "-C", str(project)]
+        if role == "directed":
+            subprocess.run([*git, "add", "calculator.py"], check=True)
         subprocess.run([*git, "add", "existing.txt", "tests/check.py", ".opencode/opencode.json"], check=True)
         subprocess.run(
             [
@@ -267,6 +305,9 @@ def exercise(gateway, role, wrong_permission=False):
             (project / "candidate.json").write_text(candidate)
             (project / "existing.txt").write_text("review this change\n")
         before = snapshot(project)
+        if role == "directed":
+            directed_session(project, env, before)
+            return
         result = subprocess.run(
             [
                 os.environ["OPENCODE_TEST_BINARY"],
@@ -371,6 +412,6 @@ if __name__ == "__main__":
                 worker.result()
         assert len(DevelopmentProvider.active) == 2
         print("Two concurrent developer sessions produced only their own assigned changes.")
-        for role in ("stack-reviewer", "stack-tester", "general", "workflow"):
+        for role in ("stack-reviewer", "stack-tester", "general", "workflow", "directed"):
             exercise(fixture, role)
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
