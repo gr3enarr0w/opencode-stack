@@ -31,6 +31,50 @@ class ModelIdentityTests(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=10).returncode, 0)
             self.assertEqual(json.loads(output.read_text()), report)
 
+    def test_configured_operator_offline_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster, evidence, output = [root / name for name in ('roster', 'evidence', 'report')]
+            release = 'deepseek-v4-20261201'
+            route = 'Cloud-' + release
+            roster.write_text(json.dumps([{'id': route, 'observed_model': release},
+                                          'cloud-deepseek-v4-20261202', 'cloud-' + release + '-high']))
+            data = {'intelligence': {release: {'index': 61}},
+                    'operator_prefixes': {'cloud-': 'fixture operator catalog'}}
+            evidence.write_text(json.dumps(data))
+            command = [sys.executable, '-B', Path(__file__).with_name('score_personal_usage.py'),
+                       '--roster', roster, '--evidence', evidence, '--output', output]
+            subprocess.run(command, check=True, capture_output=True, timeout=10)
+            report = json.loads(output.read_text())
+            self.assertEqual(report['quality_coverage']['after_resolution'], 1)
+            self.assertEqual(report['quality_coverage']['before_resolution'], 0)
+            first = report['models'][0]
+            self.assertEqual(first['alias'], route)
+            self.assertEqual(first['identity_match']['target'], release)
+            self.assertEqual(first['identity_match']['source'], 'fixture operator catalog')
+            self.assertEqual(first['identity_match']['prefix'], 'cloud-')
+            self.assertIsNone(compare([{'id': route, 'observed_model': 'deepseek-v4-20261202'}],
+                                      data)['models'][0]['quality'])
+
+    def test_configured_prefix_conflicts_and_validation(self):
+        prefixes = {'vendor-': 'review A', 'vendor-east-': 'review B'}
+        rows = {'east-luna-6.1': {}, 'luna-6.1': {}}
+        def match(name, evidence=rows, **kwargs):
+            return resolve(name, evidence, operator_prefixes=prefixes, **kwargs)
+        self.assertEqual(match('vendor-east-luna-6.1')['status'], 'ambiguous')
+        self.assertEqual(match('vendor-east-luna-6.1', observed_model='luna-6.1')['status'], 'ambiguous')
+        self.assertEqual(match('VENDOR-LUNA_6_1', {'vendor-luna-6.1': {}, 'luna-6.1': {}})['status'],
+                         'ambiguous')
+        self.assertEqual(match('vendor-vendor-luna-6.1')['status'], 'unmatched')
+        self.assertEqual(match('luna-6.1', {'vendor-luna-6.1': {}})['status'], 'unmatched')
+        self.assertEqual(match('vendor-luna-latest')['status'], 'rolling_alias_unverified')
+        self.assertEqual(match('vendor-luna-6.1', {'vendor-luna-6.1': {}, **rows})['status'], 'exact')
+        self.assertEqual(match('vendor-east-luna-6.1', aliases={'vendor-east-luna-6.1':
+                         {'target': 'luna-6.1', 'source': 'reviewed'}})['status'], 'evidence_alias')
+        for bad in ({'vendor': 'test'}, {'vendor-': ' '}, {'*-': 'test'}, [], {'A-': 'a', 'a-': 'b'}):
+            with self.assertRaises(ValueError):
+                resolve('vendor-luna-6.1', rows, operator_prefixes=bad)
+
     def test_observed_release_overrides_an_apparent_match(self):
         evidence = {'intelligence': {'luna-6.1': {'index': 42}},
                     'intelligence_aliases': {'luna': {'target': 'luna-6.1', 'source': 'publisher'}}}
