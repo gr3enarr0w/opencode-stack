@@ -44,7 +44,7 @@ def run(binary, *, live=False):
         parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]
         subprocess.run(parallel, check=True, env=cli_env, timeout=200)
     for name in ("routing", "recovery", "delegation", "development_agents", "trial", "mcp",
-                 "allowance", "decision_review", "engram_form"):
+                 "allowance", "paid_fallback", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
