@@ -19,11 +19,27 @@ else:
 MODES = ("mini", "mini-stream")
 
 
+def frame_counts(output):
+    fields = ("started_ms", "elapsed_ms", "reads", "eof", "raw_bytes", "stripped_bytes",
+              "raw_hits", "stripped_hits", "prior_summaries", "later_summaries", "rows", "columns", "turn")
+    for line in output.splitlines():
+        if not line.startswith(b"MINI_FRAME "):
+            continue
+        try:
+            frame = json.loads(line[len(b"MINI_FRAME "):])
+        except ValueError:
+            continue
+        if isinstance(frame, dict) and all(type(frame.get(k)) is int for k in fields):
+            return {k: frame[k] for k in fields}
+    return None
+
+
 def evidence(output):
     """Keep fixed diagnostic fields only. Never publish terminal contents."""
     match = re.search(rb"opencode v([0-9]+\.[0-9]+\.[0-9]+)", output)
     return {
         "version": match[1].decode() if match else None,
+        "frame": frame_counts(output),
         "visible_turns_verified": b"PASS: LiteLLM light and deep tiers" in output,
         "missing_reply": b"Missing visible reply" in output,
         "missing_summary": b"Missing turn summary" in output,
