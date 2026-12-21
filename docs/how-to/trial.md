@@ -21,4 +21,18 @@ Exit normally and run `opencode` to return to your existing setup. To resume the
 
 The launcher runs the existing binary with a private server and stores trial settings, sessions, state and caches under `~/.local/share/opencode-stack/trial`. It ignores ambient provider keys and client configuration. It refuses to take over an unrecognized trial directory. If a check fails, inspect the directory and gateway settings before proceeding.
 
-This is client isolation under your current OS account. Tools can still affect files in your working directory. Use a disposable checkout when evaluating edits. The trial does not provision Engram, MCP grants or plugins. Closing the client retains trial state for later use. Guided removal and explicit replacement with backup and rollback are tracked in [#42](https://github.com/gr3enarr0w/opencode-stack/issues/42) and [#43](https://github.com/gr3enarr0w/opencode-stack/issues/43).
+This is client isolation under your current OS account. Tools can still affect files in your working directory. Use a disposable checkout when evaluating edits. The trial does not provision Engram, MCP grants or plugins. Closing the client retains trial state for later use.
+
+## Discard the trial
+
+Close all trial clients, then run the launcher with the same `OPENCODE_TRIAL_GATEWAY_URL` used to start the trial. You do not need a gateway key, a running gateway, or an OpenCode binary to discard.
+
+```sh
+python3 gateway/trial.py --discard
+```
+
+Review the source and destination in the preview. Type `discard` to confirm, or press Enter to cancel. The launcher moves the trial directory to `~/.local/share/opencode-stack/trial.discarded/trial`; it does not delete its settings or sessions. It refuses to proceed if the trial is missing, the destination already exists, or ownership checks detect changes, links, or unrecognized state. The ordinary `opencode` command and its sessions are unaffected.
+
+Starting the trial again creates a fresh trial. To restore the retained trial manually, close all trial clients and move the retained `trial` directory back to its original location only if that location is absent. After restoring, you can remove the empty `trial.discarded` directory to make room for a future discard.
+
+Discard does not replace the ordinary installation, start or stop services, or import user data.
