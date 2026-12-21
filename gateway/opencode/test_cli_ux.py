@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +149,10 @@ def mini_diagnostics(root, marker):
     return f"mini text received={received}, assistant UI commit={marker in commits.values()}"
 
 
+def mini_summary(model):
+    return rb"(?<!\w)" + re.escape(model) + rb"\s+\xc2\xb7\s+[0-9]+"
+
+
 def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") -> bool:
     """Check ANSI-stripped bytes using a marker unique to the current turn."""
     if not marker or not model:
@@ -155,8 +160,7 @@ def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") ->
     _, found, tail = visible.rpartition(marker)
     if not found:
         return False
-    summary = rb"(?<!\w)" + re.escape(model) + rb"\s+\xc2\xb7\s+[0-9]+"
-    return re.search(summary, tail) is not None
+    return re.search(mini_summary(model), tail) is not None
 
 
 def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
@@ -171,17 +175,31 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
     raw = bytearray()
     cursor_scan = 0
 
-    def expect(marker, *, ready=False):
+    def expect(marker, *, turn_number=0):
         nonlocal cursor_scan
-        deadline = time.monotonic() + 45
+        ready = turn_number == 0
+        start = time.monotonic()
+        started_ms = time.time_ns() // 1_000_000
+        deadline = start + 45
+        offset = len(raw)
+        reads = 0
+        eof = False
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.2)[0]:
                 if child.poll() is not None:
                     break
                 continue
-            chunk = os.read(master, 65536)
+            try:
+                chunk = os.read(master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO or "mini" not in command:
+                    raise
+                # Some PTYs signal a closed slave with EIO rather than empty bytes.
+                chunk = b""
             if not chunk:
+                eof = True
                 break
+            reads += 1
             raw.extend(chunk)
             while True:
                 request = raw.find(b"\x1b[6n", cursor_scan)
@@ -198,10 +216,26 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                 return
         if turns is not None:
             raise AssertionError("Live mini did not display the expected " + ("model" if ready else "reply and summary"))
+        elapsed_ms = int((time.monotonic() - start) * 1000)
         trace = mini_diagnostics(root, marker.decode()) if "mini" in command else ""
         observed = calls
         if isinstance(calls, Path):
             observed = [line for line in calls.read_text().splitlines() if line in (ALPHA, BETA)]
+        if "mini" in command:
+            # Keep only counts and timing. A trace commit alone can never pass.
+            turn = raw[offset:]
+            stripped = ANSI.sub(b"", turn)
+            before, found, after = stripped.rpartition(marker)
+            summary = mini_summary(display_model.encode())
+            frame = dict(started_ms=started_ms, elapsed_ms=elapsed_ms,
+                         reads=reads, eof=int(eof), raw_bytes=len(turn), stripped_bytes=len(stripped),
+                         raw_hits=turn.count(marker), stripped_hits=stripped.count(marker),
+                         prior_summaries=len(re.findall(summary, before if found else stripped)),
+                         later_summaries=len(re.findall(summary, after)) if found else 0,
+                         rows=36, columns=120, turn=turn_number)
+            print("MINI_FRAME " + json.dumps(frame), flush=True)
+            missing = "turn summary after" if found else "visible reply"
+            raise AssertionError(f"Missing {missing} {marker!r}; exit={child.poll()}; calls={observed}; {trace}")
         decoded = ANSI.sub(b"", raw).decode(errors="replace")
         missing = "turn summary after" if marker.decode() in decoded else "visible reply"
         raise AssertionError(f"Missing {missing} {marker!r}; exit={child.poll()}; calls={observed}; {trace} "
@@ -216,11 +250,11 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
         if "--prompt" not in command:
             # The TUI discovers ambient providers before the configured model
             # is ready. Wait for the configured display name before typing.
-            expect(display_model.encode(), ready=True)
+            expect(display_model.encode())
         for index, (prompt, marker) in enumerate(turns or [(ALPHA, FIRST), (BETA, SECOND)]):
             if index or "--prompt" not in command:
                 submit(prompt)
-            expect(marker.encode() if isinstance(marker, str) else marker)
+            expect(marker.encode() if isinstance(marker, str) else marker, turn_number=index + 1)
     finally:
         os.close(master)
         if child.poll() is None:

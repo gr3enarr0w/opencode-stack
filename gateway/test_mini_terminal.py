@@ -77,7 +77,7 @@ class MiniTerminalTests(unittest.TestCase):
 
     def test_missing_terminal_reply_reports_request_and_render_status(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
-                patch.object(ux.select, "select", return_value=([], [], [])):
+                patch.object(ux.select, "select", return_value=([], [], [])), patch("builtins.print"):
             root = Path(tmp)
             calls = root / "requests"
             calls.write_text("background\n" + ux.ALPHA + "\n")
@@ -86,6 +86,35 @@ class MiniTerminalTests(unittest.TestCase):
                 ux.terminal(["cli", "mini", "--prompt", ux.ALPHA], root, {}, calls)
             self.assertIn(ux.ALPHA, str(error.exception))
             self.assertIn("assistant UI commit=False", str(error.exception))
+
+    def test_mini_frame_on_closed_pty_is_redacted_and_turn_specific(self):
+        from opencode.diagnose_mini import evidence
+        import errno
+        from contextlib import redirect_stdout
+
+        summary = " Work · 14ms".encode()
+        first = ux.FIRST.encode() + summary
+        # A prior summary and a redrawn reply split by ANSI cannot pass.
+        second = b"private-value" + summary + ux.SECOND[:3].encode() + b"\033[0m" + ux.SECOND[3:].encode()
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                patch.object(ux.select, "select", return_value=([1], [], [])), \
+                patch.object(ux.os, "read", side_effect=[first, second, OSError(errno.EIO, "closed")]), \
+                patch.object(ux.os, "write"), patch.object(ux.time, "sleep"), redirect_stdout(output):
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(AssertionError, "Missing turn summary") as error:
+                ux.terminal(["cli", "mini", "--prompt", ux.ALPHA], Path(tmp), {}, [])
+        self.assertNotIn("private-value", output.getvalue() + str(error.exception))
+        frame = evidence(output.getvalue().encode())["frame"]
+        self.assertEqual((frame["turn"], frame["reads"], frame["eof"]), (2, 1, 1))
+        self.assertEqual(frame["raw_bytes"], len(second))
+        self.assertEqual((frame["raw_hits"], frame["stripped_hits"]), (0, 1))
+        self.assertEqual((frame["prior_summaries"], frame["later_summaries"]), (1, 0))
+        frame["extra"] = "private-value"
+        row = evidence(b"MINI_FRAME " + json.dumps(frame).encode())
+        self.assertNotIn("private-value", json.dumps(row))
+        frame["reads"] = "private-value"
+        self.assertIsNone(evidence(b"MINI_FRAME " + json.dumps(frame).encode())["frame"])
 
     def test_trace_distinguishes_receipt_from_assistant_rendering(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -56,6 +56,15 @@ Use an absolute path to the installed or candidate binary.
 python3 -B gateway/opencode/diagnose_mini.py --binary "$HOME/.local/bin/opencode" --rounds 2
 ```
 
+When a synthetic Mini reply is missing in a normal CLI suite, look for
+`MINI_FRAME` in that suite's output. The comparison command also
+retains those counts in `frame` on failure. Compare `started_ms` (Unix time)
+and `elapsed_ms` across runs. Turn 0 is startup. For each reply, counts cover
+only bytes read while waiting for that turn. Compare marker hits before and
+after ANSI removal, summaries before and after the last marker, and PTY
+closure (`eof`) versus a timeout. These are capture diagnostics, not proof
+of a rendering bug. The report omits raw terminal contents.
+
 Each round runs immediate and streamed replies separately, then launches both
 clients together with independent local gateways. Each client checks two visible
 answers and their summaries. The JSON rows contain timings, the CLI version,
