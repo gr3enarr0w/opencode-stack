@@ -7,7 +7,7 @@ from pathlib import Path
 from development_agents import RUN_TEST, build_agents
 
 
-def render(project, assignment):
+def render(project, assignment, *, interactive=False, removing=False):
     if not isinstance(assignment, dict) or set(assignment) != {
         "developer_files",
         "test_files",
@@ -15,6 +15,24 @@ def render(project, assignment):
     }:
         raise ValueError("expected developer_files, test_files and checks")
     agents = build_agents(**assignment)
+    if interactive:
+        for name, agent in agents.items():
+            for rule in agent["permissions"]:
+                if rule["action"] in ("edit", "shell") and rule["effect"] == "allow":
+                    rule["effect"] = "ask"
+            if name == "stack-orchestrator":
+                agent["system"] += (
+                    " Start from the user's request. Coordinate implementation, testing and independent review."
+                    " Stop after a denial and ask the user how to proceed. Respect corrections and cancellation."
+                    " Never publish changes. Assigned developer files: " + ", ".join(assignment["developer_files"])
+                    + ". Test files: " + ", ".join(assignment["test_files"])
+                    + ". Checks: " + ", ".join(assignment["checks"])
+                )
+    content = json.dumps({"agents": agents}, indent=2) + "\n"
+    # Removal checks the exact generated config below. It never uses assigned
+    # paths, which may have been deleted or replaced since installation.
+    if removing:
+        return content
     for name in assignment["developer_files"] + assignment["test_files"]:
         path = project
         for part in name.split("/"):
@@ -25,10 +43,10 @@ def render(project, assignment):
             raise ValueError(f"expected an existing approved script: {name}")
         if path.exists() and (not path.is_file() or path.stat().st_nlink > 1):
             raise ValueError(f"expected a single regular file: {name}")
-    return json.dumps({"agents": agents}, indent=2) + "\n"
+    return content
 
 
-def install(project, assignment, action):
+def install(project, assignment, action, *, interactive=False):
     if project.is_symlink() or not project.is_dir():
         raise ValueError("expected an existing project directory")
     folder = project / ".opencode"
@@ -37,7 +55,7 @@ def install(project, assignment, action):
     target = folder / "opencode.json"
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise ValueError("refusing linked or non-file settings")
-    content = render(project, assignment)
+    content = render(project, assignment, interactive=interactive, removing=action == "remove")
     if action == "remove":
         if target.read_bytes() != content.encode():
             raise ValueError("settings differ from the generated roles, leaving them untouched")
@@ -67,10 +85,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preview", "install", "remove"))
     parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--assignment", type=Path, required=True)
+    parser.add_argument("--assignment", type=Path, help="Preapproved JSON assignment")
+    parser.add_argument("--edit", action="append", default=[], help="Prompt before editing this developer file")
+    parser.add_argument("--test", action="append", default=[], help="Assign a test path in interactive mode")
+    parser.add_argument("--check", action="append", default=[], help="Prompt before running this approved check")
     args = parser.parse_args()
+    interactive = bool(args.edit or args.test or args.check)
+    if interactive == bool(args.assignment):
+        parser.error("choose interactive file flags or --assignment")
     try:
-        print(install(args.project, json.loads(args.assignment.read_text()), args.action))
+        assignment = (dict(developer_files=args.edit, test_files=args.test, checks=args.check)
+                      if interactive else json.loads(args.assignment.read_text()))
+        print(install(args.project, assignment, args.action, interactive=interactive))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
