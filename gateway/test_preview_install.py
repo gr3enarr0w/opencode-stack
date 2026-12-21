@@ -15,16 +15,16 @@ class PreviewTest(unittest.TestCase):
             config = home / '.config/opencode'
             config.mkdir(parents=True)
             target = config / 'opencode.json'
-            target.write_bytes(b'after')
+            target.write_bytes(b'{"phase":"after"}')
             backup = config / '.opencode-stack-migration.json'
             backup.write_text(json.dumps({'existed': True, 'profile': 'a' * 64,
-                'before': base64.b64encode(b'before').decode(), 'after': base64.b64encode(b'after').decode()}))
+                'before': base64.b64encode(b'{"phase":"before"}').decode(), 'after': base64.b64encode(b'{"phase":"after"}').decode()}))
             def run():
                 return subprocess.run([sys.executable, SCRIPT, '--home', tmp], capture_output=True, text=True)
             result = run()
             self.assertEqual(result.returncode, 0)
             self.assertEqual(json.loads(result.stdout)['managed_candidates'], ['.config/opencode/opencode.json'])
-            self.assertEqual(target.read_bytes(), b'after')
+            self.assertEqual(target.read_bytes(), b'{"phase":"after"}')
             target.write_bytes(b'changed')
             result = run()
             self.assertEqual(result.returncode, 1)

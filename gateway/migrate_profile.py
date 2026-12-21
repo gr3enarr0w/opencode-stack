@@ -9,6 +9,9 @@ from pathlib import Path
 import tempfile
 import fcntl
 import hashlib
+import stat
+
+from install_inventory import validate_backup
 
 
 def merge(existing, defaults):
@@ -91,10 +94,14 @@ def migrate(args, directory):
     for path in (directory, target, state):
         if path.is_symlink():
             raise ValueError(f"Refusing symlink: {path}")
+    for path in (target, state):
+        if path.exists():
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                raise ValueError(f"Refusing untrusted migration file: {path}")
     if args.action == "rollback":
-        record = json.loads(state.read_text())
-        before = base64.b64decode(record["before"]) if record["existed"] else None
-        after = base64.b64decode(record["after"])
+        before, after = validate_backup(json.loads(state.read_bytes()))
         current = target.read_bytes() if target.exists() else None
         if current != after and current != before:
             raise ValueError("Profile changed since migration; refusing rollback")
@@ -113,12 +120,13 @@ def migrate(args, directory):
     raw = args.profile.read_bytes()
     profile_id = hashlib.sha256(raw).hexdigest()
     if state.exists():
-        record = json.loads(state.read_text())
+        record = json.loads(state.read_bytes())
+        _, after = validate_backup(record)
         current = target.read_bytes() if target.exists() else None
         if (
             args.action == "apply"
             and record.get("profile") == profile_id
-            and current == base64.b64decode(record["after"])
+            and current == after
         ):
             validate_access(json.loads(current))
             print("Migration already applied")
@@ -188,5 +196,5 @@ def migrate(args, directory):
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError) as exc:
         raise SystemExit(str(exc))

@@ -318,6 +318,16 @@ def run_client(binary, mode, generated, gateway):
             config = json.loads(target.read_text())
             if original:
                 assert config["enabled_providers"] == ["local-gateway"]
+                # A contradictory backup must never remove an existing client.
+                backup = target.parent / ".opencode-stack-migration.json"
+                valid, installed = backup.read_bytes(), target.read_bytes()
+                damaged = json.dumps(dict(json.loads(valid), existed=False)).encode()
+                backup.write_bytes(damaged)
+                result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                         "rollback", "--home", home], capture_output=True, timeout=15)
+                assert result.returncode != 0 and b"Backup contains prior data" in result.stderr, result.stderr
+                assert backup.read_bytes() == damaged and target.read_bytes() == installed
+                backup.write_bytes(valid)
         else:
             config = json.loads((HERE / "opencode.json").read_text())
         provider = config["providers"]["local-gateway"]
