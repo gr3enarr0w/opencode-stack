@@ -84,6 +84,34 @@ class PreferenceFeedbackTests(unittest.TestCase):
         self.assertEqual([row["scope"] for row in memory.recall("fixture")], ["project", "global"])
         self.assertEqual([row["scope"] for row in other.recall("fixture")], ["global"])
 
+    def test_preferences_survive_reopening_with_project_isolation(self):
+        memory = self.open_memory()
+        global_rule = {**self.candidate, "scope": "global", "topic": "testing/global"}
+        with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="unrelated"):
+            self.submit(memory, "approve", global_rule)
+            self.submit(memory, "approve")
+        memory.db.close()
+        # A fresh interpreter opens only the temporary policy store; no classifier service is used.
+        code = """import importlib.util, json, sys
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location('policy', sys.argv[1])
+policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
+with patch.object(policy, 'strands', return_value={}):
+    db = policy.Memory(Path(sys.argv[2]), Path(sys.argv[3]))
+    print(json.dumps(db.recall('fixture')))
+    db.db.close()
+"""
+        other_root = self.home / "other-after-restart"
+        other_root.mkdir()
+        def recalled(root):
+            result = subprocess.run([sys.executable, "-B", "-c", code, str(SCRIPT), str(root),
+                                     str(self.directory)], check=True, capture_output=True, text=True)
+            return json.loads(result.stdout)
+        self.assertEqual([row["scope"] for row in recalled(self.root)], ["project", "global"])
+        self.assertEqual([row["scope"] for row in recalled(other_root)], ["global"])
+
     def test_uncertain_relationship_preserves_existing_memory(self):
         memory = self.open_memory()
         with patch.object(memory, "engram"), patch.object(policy, "relationship", return_value="uncertain"):
