@@ -89,9 +89,22 @@ enable additional commands. Inspect the script and the code it executes first.
 After preview and installation, open `opencode` in the project and choose
 `stack-orchestrator`. Ask it to delegate the change, have the tester run the
 approved check, request independent review, and show the results before
-continuing. Give corrections in the same session. The CLI fixture uses scripted replies
-to exercise all three children in one session. A hosted multi-role conversation
-and in-session approval of new file assignments remain to be verified.
+continuing. Give corrections in the same session. For a test-first change, ask the tester
+to add a failing case and stop before editing production code. Inspect the
+failure, then ask for a fix, a rerun and a review. In the CLI, use
+`opencode run --standalone --continue --agent stack-orchestrator` with the
+follow-up prompt in the same isolated checkout and home. Continue only if
+the intended conversation is the most recent session there.
+
+The regression uses a disposable calculator project. The tester creates
+a JSON test vector and runs an approved script. The script parses the
+calculator without executing generated code. The first turn must report
+failure and leave the source untouched. The second must keep the same
+session ID, fix the source, pass the test and inspect the tracked diff
+and untracked test. Snapshots check both turns for any other file changes.
+Scripted upstream replies test the workflow. Hosted model behavior requires
+separate evidence. Choosing additional eligible files still requires a
+new session.
 
 The reviewer can run the listed diff for that exact assigned file. Git needs
 a commit for this comparison. Read untracked files directly and report any
