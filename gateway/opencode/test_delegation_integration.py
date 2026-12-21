@@ -146,7 +146,12 @@ def exercise(gateway, allowed):
     ]
     if allowed:
         assert stages == ["dispatch", "child", "resumed"], stages
-        assert calls == [("subagent", "completed")] and texts[-1] == ANSWER
+        assert calls == [("subagent", "completed")]
+        dispatch = next(i for i, event in enumerate(events) if event["type"] == "tool_use")
+        visible = [(i, e["part"]["text"]) for i, e in enumerate(events) if e["type"] == "text"]
+        assert visible and visible[-1][0] > dispatch and visible[-1][1] == ANSWER
+        assert all(text == "Pending" for _, text in visible[:-1])
+        assert events[-1]["type"] == "step_finish" and events[-1]["part"]["reason"] == "stop"
     else:
         assert stages == ["denied"] and not calls and texts == ["Delegation unavailable"]
 
