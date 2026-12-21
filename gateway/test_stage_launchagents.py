@@ -84,3 +84,26 @@ class StageTests(unittest.TestCase):
                                      '--destination', link / 'new'], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(live.iterdir()), [])
+
+    def test_check_and_reuse_reject_extra_missing_or_linked_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = SCRIPT.parent.resolve()
+            target = Path(tmp) / 'stage'
+            stage_launchagents.stage(gateway, target, check=True)
+            self.assertFalse(target.exists())
+            stage_launchagents.stage(gateway, target, reuse_matching=True)
+            output = next(target.iterdir())
+            moved = Path(tmp) / 'saved'
+            extra = target / 'unmanaged'
+            extra.write_text('keep')
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, reuse_matching=True)
+            self.assertEqual(extra.read_text(), 'keep')
+            extra.unlink()
+            output.rename(moved)
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, check=True)
+            output.symlink_to(moved)
+            with self.assertRaises(ValueError):
+                stage_launchagents.stage(gateway, target, reuse_matching=True)
+            self.assertTrue(output.is_symlink())

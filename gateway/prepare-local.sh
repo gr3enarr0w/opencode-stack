@@ -15,6 +15,12 @@ pg=$(/bin/sh "$root/resolve-postgres.sh" "$(pin postgres_local)") || { printf '%
 "$python" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close()'
 mkdir -p "$runtime"
 
+stage_services() {
+    "$python" -B "$root/stage_launchagents.py" --gateway "$root" \
+        --destination "$runtime/launchagents-stage" "$1"
+}
+stage_services --check
+
 "$python" -B "$root/update_opencode.py"
 
 install_python_service() {
@@ -34,3 +40,5 @@ HF_HOME="$runtime/huggingface" "$runtime/laya-venv/bin/python" -I -c \
 if [ ! -f "$runtime/postgres/PG_VERSION" ]; then
     "$pg/initdb" -D "$runtime/postgres" --auth-local=peer --auth-host=scram-sha-256
 fi
+
+stage_services --reuse-matching
