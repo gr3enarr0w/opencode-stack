@@ -46,3 +46,22 @@ def verify_changes(before, after, expected):
             raise ValueError(f"unexpected executable or special mode: {path}")
         if after[path][0] != hashlib.sha256(content).hexdigest():
             raise ValueError(f"wrong content: {path}")
+
+
+def verify_parent_calls(calls, role, readable):
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("Expected a nonempty list of tool parts")
+
+    for index, part in enumerate(calls):
+        tool, key = ("subagent", "agent") if index == 0 else ("read", "path")
+        if not isinstance(part, dict) or part.get("tool") != tool:
+            raise ValueError(f"Expected {tool} tool part at index {index}")
+
+        state = part.get("state")
+        if not isinstance(state, dict) or state.get("status") != "completed":
+            raise ValueError(f"Expected completed state at index {index}")
+
+        args = state.get("input")
+        value = args.get(key) if isinstance(args, dict) else None
+        if not isinstance(value, str) or not (value == role if index == 0 else value in readable):
+            raise ValueError(f"Invalid {key} at index {index}")

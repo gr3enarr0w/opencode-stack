@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from handoff_verification import snapshot, verify_changes
+from handoff_verification import snapshot, verify_changes, verify_parent_calls
 
 
 class VerificationTests(unittest.TestCase):
@@ -68,3 +68,25 @@ class VerificationTests(unittest.TestCase):
                 verify_changes(initial, snapshot(root), {"assigned": b""})
             with self.assertRaises(ValueError):
                 snapshot(root / "missing")
+
+
+def tool_part(tool, **args):
+    return {"type": "tool", "tool": tool, "state": {"status": "completed", "input": args}}
+
+
+class VerifyParentCallsTests(unittest.TestCase):
+    def test_accepts_dispatch_with_optional_reads(self):
+        dispatch = tool_part("subagent", agent="reviewer")
+        verify_parent_calls([dispatch], "reviewer", {"src.py"})
+        verify_parent_calls(
+            [dispatch, tool_part("read", path="src.py")], "reviewer", {"src.py"}
+        )
+
+    def test_rejects_invalid_sequences(self):
+        dispatch = tool_part("subagent", agent="reviewer")
+        read = tool_part("read", path="src.py")
+        for calls in ([], [read, dispatch], [dispatch, dispatch],
+                      [dispatch, tool_part("read", path="secret.py")],
+                      [dispatch, {"type": "tool", "tool": "read", "state": None}]):
+            with self.subTest(calls=calls), self.assertRaises(ValueError):
+                verify_parent_calls(calls, "reviewer", {"src.py"})

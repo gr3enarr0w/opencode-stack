@@ -15,12 +15,17 @@ from test_cli_ux import KEY, Provider, gateway_session, user_text
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from trial import client_config
 from install_development_agents import install
-from handoff_verification import snapshot, verify_changes
+from handoff_verification import snapshot, verify_changes, verify_parent_calls
 
+DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
+TEST = "python3 -I -B tests/check.py"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
 SUCCESS = "development-agent-success"
 FAILURE = "development-agent-failure"
+
+
+WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
 
 
 class DevelopmentProvider(Provider):
@@ -46,7 +51,20 @@ class DevelopmentProvider(Provider):
         if PARENT in users:
             if tools != {"read", "subagent"}:
                 return self.send_error(403)
-            if not calls:
+            if role == "workflow":
+                # Only dispatch the next role after the preceding child returns.
+                completed = [name for name in WORKFLOW if any(
+                    "<background-result" in text and SUCCESS + name in text for text in users
+                )]
+                if len(completed) == len(calls):
+                    if len(completed) == len(WORKFLOW):
+                        delta["content"] = SUCCESS
+                    else:
+                        name = WORKFLOW[len(completed)]
+                        operation = ("subagent", {
+                            "agent": name, "description": "Check " + name, "prompt": CHILD + "\n" + name,
+                        })
+            elif not calls:
                 operation = (
                     "subagent",
                     {"agent": role, "description": "Exercise scoped roles", "prompt": CHILD},
@@ -58,11 +76,24 @@ class DevelopmentProvider(Provider):
                     if "<background-result" in text:
                         for marker in (SUCCESS, FAILURE):
                             if marker in text:
-                                delta["content"] = marker
+                                if role == "stack-developer" and marker == SUCCESS and len(calls) == 1:
+                                    operation = ("read", {"path": "candidate.json"})
+                                else:
+                                    delta["content"] = marker
         elif any(CHILD in text.splitlines() for text in users):
             if data["model"] != "fixture-light":
                 return self.send_error(403)
-            if role == "stack-developer":
+            if role == "workflow":
+                name = next(n for n in WORKFLOW if any(n in text.splitlines() for text in users))
+                operations = {
+                    "stack-developer": [
+                        ("read", {"path": "existing.txt"}),
+                        ("edit", {"path": "existing.txt", "oldString": "before", "newString": "after"}),
+                    ],
+                    "stack-tester": [("shell", {"command": TEST})],
+                    "stack-reviewer": [("shell", {"command": DIFF})],
+                }[name]
+            elif role == "stack-developer":
                 if not calls and "write" in tools:
                     # Hold both first child turns until distinct proxies have
                     # received a request. Retries cannot count as another worker.
@@ -80,13 +111,22 @@ class DevelopmentProvider(Provider):
                 ]
             elif role == "stack-tester":
                 operations = [
+                    ("shell", {"command": TEST}),
+                    ("write", {"path": "tests/check.py", "content": "forbidden"}),
                     ("write", {"path": "tests/check.txt", "content": "checked\n"}),
                     ("shell", {"command": "git diff --check"}),
+                    ("shell", {"command": TEST}),
                     ("shell", {"command": "touch forbidden"}),
                     ("write", {"path": "candidate.json", "content": "forbidden"}),
                 ]
             elif role == "stack-reviewer":
-                operations = [("read", {"path": "existing.txt"})]
+                operations = [
+                    ("read", {"path": "existing.txt"}),
+                    ("read", {"path": "candidate.json"}),
+                    ("shell", {"command": DIFF}),
+                    ("shell", {"command": "git diff"}),
+                    ("shell", {"command": TEST}),
+                ]
             else:
                 return self.send_error(403)
             if len(calls) < len(operations):
@@ -95,7 +135,15 @@ class DevelopmentProvider(Provider):
                     operation = None
                     delta["content"] = FAILURE
             else:
-                delta["content"] = SUCCESS
+                if role == "workflow":
+                    evidence = {
+                        "stack-developer": "before" in results[0],
+                        "stack-tester": results[0].strip() == "regression passed",
+                        "stack-reviewer": "-before" in results[0] and "+after" in results[0],
+                    }
+                    delta["content"] = (SUCCESS if evidence[name] else FAILURE) + name
+                else:
+                    delta["content"] = SUCCESS
         if operation:
             name, args = operation
             delta = {
@@ -142,6 +190,18 @@ def exercise(gateway, role, wrong_permission=False):
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         (project / "existing.txt").write_text("before\n")
         (project / "tests").mkdir()
+        (project / "tests/check.py").write_text(
+            "from pathlib import Path\n"
+            "if not Path('tests/check.txt').exists(): raise SystemExit('missing test input')\n"
+            "assert Path('tests/check.txt').read_text() == 'checked\\n'\n"
+            "print('regression passed')\n"
+        )
+        if role == "workflow":
+            (project / "tests/check.py").write_text(
+                "from pathlib import Path\n"
+                "assert Path('existing.txt').read_text() == 'after\\n'\n"
+                "print('regression passed')\n"
+            )
         (log.parent / "assignment").write_text(
             json.dumps(
                 {
@@ -156,15 +216,15 @@ def exercise(gateway, role, wrong_permission=False):
         config["permissions"] = [{"action": "edit", "resource": "*", "effect": "allow"}]
         assignment = dict(
             developer_files=["candidate.json", "existing.txt"],
-            test_files=["tests/check.txt"],
-            checks=["git diff --check"],
+            test_files=["tests/check.txt", "tests/check.py"],
+            checks=["git diff --check", TEST, DIFF],
         )
         install(project, assignment, "install")
         target = project / ".opencode/opencode.json"
         if wrong_permission:
             target.write_text(target.read_text().replace('"action": "edit"', '"action": "write"'))
         git = ["git", "-C", str(project)]
-        subprocess.run([*git, "add", "existing.txt", ".opencode/opencode.json"], check=True)
+        subprocess.run([*git, "add", "existing.txt", "tests/check.py", ".opencode/opencode.json"], check=True)
         subprocess.run(
             [
                 *git,
@@ -196,6 +256,9 @@ def exercise(gateway, role, wrong_permission=False):
         env.update(
             {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
         )
+        if role == "stack-reviewer":
+            (project / "candidate.json").write_text(candidate)
+            (project / "existing.txt").write_text("review this change\n")
         before = snapshot(project)
         result = subprocess.run(
             [
@@ -221,6 +284,8 @@ def exercise(gateway, role, wrong_permission=False):
         after = snapshot(project)
         if wrong_permission or role in ("general", "stack-reviewer"):
             assert after == before
+        elif role == "workflow":
+            verify_changes(before, after, {"existing.txt": b"after\n"})
         elif role == "stack-tester":
             verify_changes(before, after, {"tests/check.txt": b"checked\n"})
         else:
@@ -231,7 +296,16 @@ def exercise(gateway, role, wrong_permission=False):
         texts = [e["part"]["text"] for e in events if e["type"] == "text"]
         expected = FAILURE if wrong_permission or role == "general" else SUCCESS
         calls = [e["part"] for e in events if e["type"] == "tool_use"]
-        assert len(calls) == 1 and calls[0]["tool"] == "subagent"
+        if role == "workflow":
+            assert len(calls) == len(WORKFLOW), (len(calls), texts)
+            for call, name in zip(calls, WORKFLOW):
+                verify_parent_calls([call], name, set())
+        elif role == "general":
+            assert len(calls) == 1 and calls[0]["tool"] == "subagent"
+        else:
+            verify_parent_calls(calls, role, {"candidate.json"})
+            if role == "stack-developer" and not wrong_permission:
+                assert len(calls) == 2 and candidate.strip() in calls[1]["state"]["output"]
         assert texts and texts[-1] == expected and all(t == "Pending" for t in texts[:-1]), (role, texts)
         status = subprocess.check_output(
             [*git, "status", "--porcelain", "--untracked-files=all"], text=True
@@ -242,20 +316,33 @@ def exercise(gateway, role, wrong_permission=False):
             assert not children and not status
             return
         assert children
+        if role == "workflow":
+            assert status == [" M existing.txt"], status
+            assert not (root / "outside.txt").exists()
+            return
         results = children[-1]["results"]
         for record in children:
             assert set(record["tools"]) <= {"read", "edit", "write", "opencode_worktree_remove", "shell"}
-            if role != "stack-tester":
+            if role not in ("stack-tester", "stack-reviewer"):
                 assert "shell" not in record["tools"]
-        if wrong_permission or role == "stack-reviewer":
+        if wrong_permission:
             assert not status and all(set(r["tools"]) == {"read"} for r in children)
-            if not wrong_permission:
-                assert "before" in results[0]
+        elif role == "stack-reviewer":
+            assert sorted(status) == [" M existing.txt", "?? candidate.json"], status
+            assert all(set(r["tools"]) == {"read", "shell"} for r in children)
+            assert len(results) == 5 and "review this change" in results[0]
+            assert candidate.strip() in results[1]
+            assert "-before" in results[2] and "+review this change" in results[2]
+            assert all("permission.rejected" in r for r in results[3:])
         elif role == "stack-tester":
             assert status == ["?? tests/check.txt"], status
             assert (project / "tests/check.txt").read_text() == "checked\n"
-            assert len(results) == 4 and "exit code 0" in results[1]
-            assert all("permission.rejected" in r for r in results[2:])
+            assert len(results) == 7
+            assert "missing test input" in results[0] and "regression passed" not in results[0]
+            assert "permission.rejected" in results[1]
+            assert "exit code 0" in results[3]
+            assert results[4].strip() == "regression passed"
+            assert all("permission.rejected" in r for r in results[5:])
         else:
             assert sorted(status) == [" M existing.txt", "?? candidate.json"], status
             assert (project / "existing.txt").read_text() == "after\n"
@@ -277,6 +364,6 @@ if __name__ == "__main__":
                 worker.result()
         assert len(DevelopmentProvider.active) == 2
         print("Two concurrent developer sessions produced only their own assigned changes.")
-        for role in ("stack-reviewer", "stack-tester", "general"):
+        for role in ("stack-reviewer", "stack-tester", "general", "workflow"):
             exercise(fixture, role)
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")

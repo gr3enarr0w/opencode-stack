@@ -62,3 +62,13 @@ class ProjectRoles(unittest.TestCase):
         self.target.parent.symlink_to(self.project.parent, target_is_directory=True)
         self.invoke("install", 2)
         self.assertFalse(self.target.exists())
+
+    def test_approved_runner_must_exist_and_cannot_be_edited(self):
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=[], test_files=["test.py"], checks=["python3 -I -B test.py"]
+        )))
+        self.invoke("preview", 2)
+        (self.project / "test.py").write_text("print('ok')")
+        preview = json.loads(self.invoke("preview"))
+        rules = preview["agents"]["stack-tester"]["permissions"]
+        self.assertFalse(any(rule["action"] == "edit" for rule in rules))

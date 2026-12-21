@@ -61,3 +61,17 @@ class DevelopmentAgentsTest(unittest.TestCase):
         for check in ["git diff --check; touch bad", "python3 -B -m unittest discover -s tests"]:
             with self.assertRaises(ValueError):
                 build_agents([], [], [check])
+
+    def test_project_checks_are_opt_in_and_role_specific(self):
+        diff = "git diff --no-ext-diff --no-textconv HEAD -- app.py"
+        test = "python3 -I -B tests/check.py"
+        roles = build_agents(["app.py"], ["tests/check.py"], [diff, test])
+        for name, expected in (("stack-tester", [test]), ("stack-reviewer", [diff]),
+                               ("stack-orchestrator", []), ("stack-developer", [])):
+            grants = roles[name]["permissions"]
+            self.assertEqual([p["resource"] for p in grants if p["action"] == "shell"], expected)
+        self.assertFalse(any(p["action"] == "edit" for p in roles["stack-tester"]["permissions"]))
+        for command in [test + " && true", "python3 -I -B app.py", diff + " private.py",
+                        "git diff", "python3 -I -B tests/other.py"]:
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                build_agents(["app.py"], ["tests/check.py"], [command])
