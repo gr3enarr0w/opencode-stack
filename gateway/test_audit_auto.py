@@ -1,0 +1,207 @@
+"""Offline regression tests for the post-migration audit."""
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import plistlib
+import tempfile
+import unittest
+
+import yaml
+
+from audit_auto import main
+from migrate_auto import plan
+from migrate_profile import migrate
+
+
+SECRET = "fixture-value-not-for-diagnostics"
+
+
+def roster(*names):
+    return {"data": [{"id": name, "object": "model"} for name in names]}
+
+
+class AuditAutoTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.plist = self.root / "gateway.plist"
+        self.settings = self.root / "settings.yaml"
+        self.roster = self.root / "roster.json"
+        self.before_client = self.root / "before-client.json"
+        self.before_roster = self.root / "before-roster.json"
+        self.client = self.root / ".config/opencode/opencode.json"
+        self.client.parent.mkdir(parents=True)
+        self.profile = self.root / "generated-profile.json"
+        self.launchd = {
+            "ProgramArguments": ["/fixture/litellm", "--config", self.settings.name, "--port=4412"],
+            "WorkingDirectory": str(self.root),
+            "EnvironmentVariables": {"OPENCODE_CONFIG": str(self.client), "FIXTURE_TOKEN": SECRET},
+        }
+        self.plist.write_bytes(plistlib.dumps(self.launchd))
+        backend = {"model": "openai/fixture-base", "api_base": "http://127.0.0.1:1/v1", "api_key": SECRET}
+        self.static = {"model_list": [
+            {"model_name": "fixture-base", "litellm_params": dict(backend)},
+            {"model_name": "work", "litellm_params": dict(backend)},
+            {"model_name": "fixture-second", "litellm_params": {**backend, "model": "openai/fixture-second"}},
+        ]}
+        source = {
+            "model": "local-gateway/work",
+            "policies": [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+            ],
+            "providers": {"local-gateway": {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": "http://127.0.0.1:4412/v1", "apiKey": "{env:OPENCODE_GATEWAY_KEY}"},
+                "models": {"work": {"name": "Work"}, "fixture-base": {"name": "Fixture"}},
+            }},
+        }
+        self.dynamic, (profile,) = plan(
+            self.static, [source], ["fixture-base", "fixture-second"],
+            {"SIMPLE": ["fixture-base"], "MEDIUM": ["fixture-base"],
+             "COMPLEX": ["fixture-second"], "REASONING": ["fixture-second"]},
+            {"model_name": "fixture-classifier", "litellm_params": {
+                "model": "strands_decider/fixture-classifier", "api_base": "http://127.0.0.1:2/v1",
+            }},
+            "fixture-base", replace_static="fixture-base",
+        )
+        self.write_settings(self.dynamic)
+        self.write_json(self.profile, profile)
+        self.write_json(self.roster, roster("auto", "work", "fixture-base"))
+        self.write_json(self.before_roster, roster("work", "fixture-base"))
+
+    @staticmethod
+    def write_json(path, value):
+        path.write_text(json.dumps(value))
+
+    def write_settings(self, config):
+        self.settings.write_text(yaml.safe_dump(config))
+
+    def run_audit(self, *extra, status=0, diagnostic="Audit passed"):
+        argv = ["--plist", str(self.plist), "--client", str(self.client),
+                "--settings", str(self.settings), "--roster", str(self.roster), *extra]
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(argv), status)
+        self.assertIn(diagnostic, out.getvalue() if status == 0 else err.getvalue())
+        self.assertEqual(err.getvalue() if status == 0 else out.getvalue(), "")
+        for value in (SECRET, str(self.root), "fixture-classifier", "fixture-base"):
+            self.assertNotIn(value, out.getvalue() + err.getvalue())
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+
+    def test_generated_default_profile(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        self.run_audit()
+
+    def test_explicit_other_provider_and_work_selections(self):
+        client = json.loads(self.profile.read_bytes())
+        for selection in ("other-provider/fixture-base", "local-gateway/work"):
+            with self.subTest(selection=selection):
+                self.write_json(self.client, {**client, "model": selection})
+                self.run_audit()
+
+    def test_migration_retains_explicit_model_and_grants(self):
+        before = {"model": "local-gateway/fixture-base", "enabled_providers": ["local-gateway"],
+                  "permissions": {"edit": "ask"}}
+        self.write_json(self.before_client, before)
+        self.client.write_bytes(self.before_client.read_bytes())
+        self.client.chmod(0o600)
+        with redirect_stdout(io.StringIO()):
+            migrate(Namespace(action="apply", profile=self.profile), self.client.parent)
+        baseline = ("--before-client", str(self.before_client), "--before-roster", str(self.before_roster))
+        self.run_audit(*baseline)
+        migrated = json.loads(self.client.read_bytes())
+        for key, value in (("model", "local-gateway/auto"), ("permissions", {"edit": "allow"})):
+            with self.subTest(key=key):
+                self.write_json(self.client, {**migrated, key: value})
+                self.run_audit(*baseline, status=1, diagnostic="changed since the supplied baseline")
+        self.write_json(self.client, migrated)
+        self.write_json(self.roster, roster("auto", "work", "fixture-base", "fixture-classifier"))
+        self.run_audit(*baseline, status=1, diagnostic="Concrete scoped model grants changed")
+        self.client.write_bytes(self.profile.read_bytes())
+        self.write_json(self.roster, roster("auto", "work"))
+        self.run_audit("--before-roster", str(self.before_roster), status=1,
+                       diagnostic="Concrete scoped model grants changed")
+
+    def test_launchd_and_profile_reference_drift(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        for changed, diagnostic in (
+            (dict(self.launchd, ProgramArguments=["litellm", "--config", SECRET, "--port=4412"]),
+             "gateway config reference"),
+            (dict(self.launchd, EnvironmentVariables={"OPENCODE_CONFIG": SECRET}), "OpenCode config reference"),
+            (dict(self.launchd, ProgramArguments=[*self.launchd["ProgramArguments"], "--port", SECRET]),
+             "Ambiguous launchd"),
+            (dict(self.launchd, ProgramArguments=[*self.launchd["ProgramArguments"][:-1], "--port=4413"]),
+             "loopback gateway"),
+        ):
+            self.plist.write_bytes(plistlib.dumps(changed))
+            self.run_audit(status=1, diagnostic=diagnostic)
+        self.plist.write_bytes(plistlib.dumps(self.launchd))
+        client = json.loads(self.client.read_bytes())
+        client["providers"]["local-gateway"]["settings"]["apiKey"] = SECRET
+        self.write_json(self.client, client)
+        self.run_audit(status=1, diagnostic="scoped key environment variable")
+
+    def test_static_mixed_and_dynamic_policy_drift(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        rows = {row["model_name"]: row for row in self.dynamic["model_list"]}
+        self.write_settings(self.static)
+        self.run_audit(status=1, diagnostic="routing is static")
+        for alias, diagnostic in (("auto", "mixes static and dynamic"), ("work", "routing is static")):
+            rows[alias]["litellm_params"] = dict(self.static["model_list"][0]["litellm_params"])
+            self.write_settings(self.dynamic)
+            self.run_audit(status=1, diagnostic=diagnostic)
+
+    def test_dynamic_parameter_drift(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        work = next(row for row in self.dynamic["model_list"] if row["model_name"] == "work")
+        work["litellm_params"] = {**work["litellm_params"], "audit_fixture_override": SECRET}
+        self.write_settings(self.dynamic)
+        self.run_audit(status=1, diagnostic="routing parameters differ")
+
+    def test_alias_access_policy_drift(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        work = next(row for row in self.dynamic["model_list"] if row["model_name"] == "work")
+        work["model_info"] = {**work.get("model_info", {}), "access_groups": [SECRET]}
+        self.write_settings(self.dynamic)
+        self.run_audit(status=1, diagnostic="access groups differ")
+
+    def test_fallback_policy_and_roster_drift(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        self.write_json(self.roster, roster("auto", "fixture-base"))
+        self.run_audit(status=1, diagnostic="Scoped model roster is missing")
+        self.write_json(self.roster, roster("auto", "work", "fixture-base"))
+        self.dynamic["router_settings"]["context_window_fallbacks"] = [{"auto": ["fixture-base"]}]
+        self.write_settings(self.dynamic)
+        self.run_audit(status=1, diagnostic="fallback policies differ")
+
+    def test_invalid_usage_does_not_echo_arguments(self):
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            main(["--plist", SECRET, "--client", SECRET, "--settings", SECRET,
+                  "--roster", SECRET, "--" + SECRET])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Invalid arguments", err.getvalue())
+        self.assertNotIn(SECRET, err.getvalue())
+
+    def test_malformed_inputs_do_not_leak_values(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        for path, data, label in (
+            (self.plist, f"<plist>{SECRET}".encode(), "launchd plist"),
+            (self.client, ('{"model": 1, "model": "' + SECRET + '"}').encode(), "active OpenCode profile"),
+            (self.settings, f"model_list: []\nmodel_list: {SECRET}\n".encode(), "LiteLLM settings"),
+            (self.roster, f"{{ {SECRET}".encode(), "scoped model roster"),
+        ):
+            with self.subTest(label=label):
+                original = path.read_bytes()
+                path.write_bytes(data)
+                self.run_audit(status=1, diagnostic=f"Cannot read {label}")
+                path.write_bytes(original)
+
+
+if __name__ == "__main__":
+    unittest.main()
