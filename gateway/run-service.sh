@@ -4,6 +4,9 @@ set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
+if [ "$1" = broker ]; then
+    python=$(/bin/sh "$root/resolve-python.sh")
+fi
 mkdir -p "$runtime"
 
 case "$1" in
@@ -12,7 +15,10 @@ case "$1" in
             printf '%s\n' 'The dedicated PostgreSQL cluster needs initialization.' >&2
             exit 1
         fi
-        exec /opt/homebrew/opt/postgresql@18/bin/postgres -D "$runtime/postgres" \
+        python=$(/bin/sh "$root/resolve-python.sh")
+        version=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["postgres_local"])' "$root/versions.json")
+        pg=$(/bin/sh "$root/resolve-postgres.sh" "$version") || { printf '%s\n' 'Pinned PostgreSQL executables unavailable.' >&2; exit 1; }
+        exec "$pg/postgres" -D "$runtime/postgres" \
             -p 4414 -h 127.0.0.1 -k "$runtime"
         ;;
     laya)
@@ -30,8 +36,9 @@ case "$1" in
             : "${OPENCODE_STACK_PROFILE:?Profile path must not be empty}"
             # Regenerate on every launch. Never reuse a stale roster after preflight fails.
             stage=$(mktemp -d "$runtime/profile.XXXXXXXX")
-            "$python" -B "$root/provider_profiles.py" --no-paid "$OPENCODE_STACK_PROFILE" "$stage"
+            "$python" -B "$root/provider_profiles.py" --no-paid --recovery "$OPENCODE_STACK_PROFILE" "$stage"
             config="$runtime/profile-litellm.json"
+            export STACK_RECOVERY_DIR="$runtime"
             mv "$stage/opencode.json" "$runtime/profile-opencode.json"
             if [ "${OPENCODE_ALLOWANCE_POLICY+x}" = x ]; then
                 : "${OPENCODE_ALLOWANCE_POLICY:?Allowance policy path must not be empty}"
@@ -66,7 +73,7 @@ case "$1" in
             --host 127.0.0.1 --port 4412
         ;;
     broker)
-        exec /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B \
+        exec "$python" -B \
             "$root/broker.py" "$root/routes.json" "$runtime"
         ;;
     *) exit 64 ;;

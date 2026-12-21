@@ -1,5 +1,6 @@
 """Preflight and generate isolated LiteLLM and OpenCode provider configurations."""
 import argparse
+import hashlib
 if __package__:
     from .mcp_profile import configure as configure_mcp
 else:
@@ -56,10 +57,14 @@ def configure_auto(config, tiers, classifier, default):
         models.append({'model_name': alias, 'litellm_params': params.copy()})
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None):
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False):
     """Generate configs only after validating every enabled route and helper."""
     environ = os.environ if environ is None else environ
     helpers = helpers or {}
+    if recovery and allow_paid:
+        raise ValueError('recovery requires a no-paid profile')
+    accounts = {}
+    owners = {}
     connected = {}
     seen = set()
     for profile in profiles:
@@ -123,6 +128,14 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
                 type(capabilities.get(flag, False)) is not bool for flag in ('image', 'tools')):
             raise ValueError(f'invalid capabilities for {alias}')
         entry = {'model_name': alias, 'litellm_params': params, 'model_info': {'mode': 'chat', 'supports_vision': capabilities.get('image') is True}}
+        oauth = model.startswith('chatgpt/')
+        if recovery and (key or oauth) and not model.startswith('strands_decider/'):
+            identity = json.dumps([profile['operator'], profile['account']]).encode()
+            account = hashlib.sha256(identity).hexdigest()
+            credential = ('chatgpt',) if oauth else ('env', key)
+            if owners.setdefault(credential, account) != account:
+                raise ValueError('one credential cannot identify multiple accounts')
+            accounts[alias] = account
         models.append(entry)
         active[alias] = (route, entry)
         client_models[alias] = {'name': route.get('name', alias), 'capabilities': {'tools': capabilities.get('tools') is True, 'input': ['text'] + (['image'] if capabilities.get('image') is True else []), 'output': ['text']}}
@@ -170,6 +183,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         alias = kind + '-helper'
         primary = active[targets[0]][1]
         models.append({**primary, 'model_name': alias})
+        accounts[alias] = accounts.get(targets[0])
         client_models[alias] = {**client_models[targets[0]], 'name': kind.title() + ' helper'}
         agents[alias] = {'mode': 'subagent', 'model': 'local-gateway/' + alias}
         if len(targets) > 1:
@@ -178,6 +192,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     if routing is None and 'work' not in active:
         first = models[0]['model_name']
         models.append({**models[0], 'model_name': 'work'})
+        accounts['work'] = accounts.get(first)
         client_models['work'] = {**client_models[first], 'name': 'Work'}
         targets = active[first][0].get('fallbacks', [])
         if targets:
@@ -201,6 +216,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             raise ValueError('auto route collision')
         work = next(m for m in models if m['model_name'] == 'work')
         models.append({**work, 'model_name': 'auto'})
+        accounts['auto'] = accounts.get('work')
         work_fallback = next((f['work'] for f in fallbacks if 'work' in f), [])
         if work_fallback:
             fallbacks.append({'auto': list(work_fallback)})
@@ -232,6 +248,14 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             'store_prompts_in_spend_logs': False,
         },
     }
+    if any(accounts.values()):
+        for row in models:
+            account = accounts.get(row['model_name'])
+            if account:
+                alias = row['model_name']
+                row['model_info'] = dict(row['model_info'], id=f"stack.{account}.{alias}")
+        gateway['router_settings']['num_retries'] = 0
+        gateway['litellm_settings'] = {'callbacks': ['account_recovery.guard']}
     configure_mcp(gateway, opencode, [] if connectors is None else connectors)
     return gateway, opencode
 
@@ -240,11 +264,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path)
     parser.add_argument('output_directory', type=Path)
+    parser.add_argument('--recovery', action='store_true')
     parser.add_argument('--no-paid', action='store_true', help='Reject enabled paid routes')
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
-                                 allow_paid=not args.no_paid, routing=data.get('routing'), connectors=data.get('connectors'))
+                                 allow_paid=not args.no_paid, recovery=args.recovery, routing=data.get('routing'), connectors=data.get('connectors'))
     if data.get('routing') is None:
         print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]

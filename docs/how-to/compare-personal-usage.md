@@ -49,3 +49,23 @@ observed upstream ID as `observed_model` in that route's saved roster row. The
 report attaches the score only when these IDs agree. An alias ending in
 `-latest` requires this evidence and observation automatically. A changed or
 unobserved rolling alias stays unscored.
+
+### Review an operator prefix
+
+When an operator consistently adds a prefix to its published model IDs, add
+an optional `operator_prefixes` mapping to the offline evidence JSON. Use a
+source you have checked. This synthetic example shows the format.
+
+```json
+{
+  "operator_prefixes": {"vendor-": "Example operator catalog, 2026-12-01"},
+  "intelligence": {"luna-6.1": {"index": 42}}
+}
+```
+
+The report keeps the original route ID and records the prefix and source in
+`identity_match` for a resolved match. Only one configured prefix can be
+removed. Exact IDs and reviewed aliases take precedence. Conflicting candidates
+remain ambiguous. A new version, date or effort needs separate evidence.
+A rolling alias still requires a matching current observation. Prefix mappings
+do not change costs, permissions or routing.

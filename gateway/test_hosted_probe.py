@@ -106,3 +106,17 @@ class HostedProbeTest(unittest.TestCase):
         result = subprocess.run([sys.executable, *args], env=env, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn(b'empty or missing', result.stderr)
+
+    @patch("builtins.print")
+    def test_explicit_deployment_requires_the_exact_gateway_header(self, _print):
+        args = [str(PROBE), "--endpoint", "http://127.0.0.1:1/v1", "--model", "auto",
+                "--key-env", "FIXTURE_KEY", "--expect-deployment", "fixture-A"]
+        for reported, expected in [(None, 1), ("fixture-B", 1), ("fixture-A, fixture-B", 1), ("fixture-A", 0)]:
+            def reply(args, gate):
+                gate.posts, gate.completed, gate.deployment_id = 1, True, reported
+                return 0
+
+            with self.subTest(reported=reported), patch.object(sys, "argv", args), \
+                 patch.dict(os.environ, FIXTURE_KEY="fixture"), patch.object(hosted_probe, "HTTPServer"), \
+                 patch.object(hosted_probe, "Thread"), patch.object(hosted_probe, "invoke", side_effect=reply):
+                self.assertEqual(hosted_probe.main(), expected)

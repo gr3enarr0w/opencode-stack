@@ -36,16 +36,21 @@ def run(binary, *, live=False):
         for mode in ("run", "mini", "mini-stream", "tui", "probe"):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env=cli_env, timeout=120)
-        print("Checking the generated work alias", flush=True)
+        print("Checking fresh and migrated OpenCode profiles", flush=True)
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", "run", "--generated"], check=True, env=cli_env, timeout=120)
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                         "--mode", "tui", "--generated"], check=True, env=cli_env, timeout=120)
         parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]
         subprocess.run(parallel, check=True, env=cli_env, timeout=200)
-    for name in ("routing", "mcp", "allowance", "decision_review", "engram_form"):
+    for name in ("routing", "recovery", "delegation", "development_agents", "trial", "mcp", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
         subprocess.run(args, check=True, env=env, timeout=240)
+    subprocess.run([sys.executable, "-B", HERE / "test_scope_prompt.py"], check=True, env=env, timeout=150)
+    subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
+                   check=True, env=env, timeout=240)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import importlib.util
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -31,7 +32,58 @@ CANDIDATE = {
 }
 
 
+OVERRIDE = "For this turn only, omit logs from the passing test report."
+LIVE_OVERRIDE = "For this turn only, use the remote testing fixture for repeatable checks."
+PRECEDENCE = ("The latest explicit user instruction takes precedence over project preferences, "
+              "which take precedence over global preferences.")
 SYSTEM_ONE = "http://127.0.0.1:11434/v1/systemone"
+
+
+def observation_regressions():
+    spec = importlib.util.spec_from_file_location("memory_fixture", SOURCE / "plugins/engram-memory/memory.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    def classify_observation(state, questions):
+        assert state == "Proposed rule: " + CANDIDATE["text"]
+        assert set(questions["memory"]["criteria"]) == {"skip", "preference"}
+        return {"memory": "preference"}
+    module.strands = classify_observation
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "project").mkdir()
+        (root / "other").mkdir()
+        state = root / "state"
+        memory = module.Memory(root / "project", state)
+        memory.engram = lambda *args: None
+        assert memory.observe(CANDIDATE, "one")["plan"]["action"] == "skip"
+        assert memory.observe(CANDIDATE, "one")["plan"]["action"] == "skip"
+        other = module.Memory(root / "other", state)
+        assert other.observe(CANDIDATE, "two")["plan"]["action"] == "skip"
+        memory.db.close()
+        memory = module.Memory(root / "project", state)
+        memory.engram = lambda *args: None
+        assert memory.observe(dict(CANDIDATE, topic="testing/other"), "two")["plan"]["action"] == "skip"
+        result = memory.observe(CANDIDATE, "two")
+        assert result["plan"]["action"] == "review"
+        assert memory.commit(result["candidate"], "two", result["verdict"], result["plan"], None)["action"] == "cancelled"
+        assert not memory.preferences()
+        for session in ("one", "two", "three"):
+            assert memory.observe(CANDIDATE, session)["plan"]["action"] == "skip"
+        result = memory.observe(CANDIDATE, "four")
+        assert memory.commit(result["candidate"], "four", result["verdict"], result["plan"], "approve")["action"] == "saved"
+        rows = memory.db.execute("SELECT * FROM preference_observations").fetchall()
+        assert all(CANDIDATE["text"] not in str(tuple(row)) and "one" not in str(tuple(row)) for row in rows)
+        module.strands = lambda *_: {}
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "first")["plan"]["action"] == "skip"
+        assert memory.observe(dict(CANDIDATE, text="For this run only"), "second")["plan"]["action"] == "skip"
+        assert len(memory.preferences()) == 1
+        for header in ("Authorization: Bearer abcdefghijklmnop", "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l"):
+            assert module.SECRET.search(header)
+            try:
+                memory.observe({**CANDIDATE, "evidence": header}, "three")
+                raise AssertionError("credential accepted")
+            except ValueError:
+                pass
 
 
 def live_answers(payload):
@@ -83,7 +135,21 @@ class FixtureModel(BaseHTTPRequestHandler):
         saw_result = any(message.get("role") == "tool" for message in request.get("messages", []))
         delta = {"role": "assistant", "content": "Fixture completed."}
         finish = "stop"
-        if "local_memory_consider" in tools and not saw_result:
+        messages = request["messages"]
+        recall_query = next((query for prompt, query in ((OVERRIDE, "logs"), (LIVE_OVERRIDE, "repeatable"))
+                             if any(m["role"] == "user" and prompt in str(m["content"]) for m in messages)), None)
+        if recall_query:
+            if not saw_result:
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [{"index": 0, "id": "call_recall", "type": "function", "function": {
+                        "name": "local_memory_recall", "arguments": json.dumps({"query": recall_query}),
+                    }}],
+                }
+                finish = "tool_calls"
+            else:
+                self.server.recall_messages = messages
+        elif "local_memory_consider" in tools and not saw_result:
             delta = {
                 "role": "assistant",
                 "tool_calls": [{"index": 0, "id": "call_memory", "type": "function", "function": {
@@ -182,7 +248,11 @@ def integration(simulated=False):
             policy.write_text(original.replace(SYSTEM_ONE, f"http://127.0.0.1:{provider.server_port}/v1/systemone"))
             config = json.loads((SOURCE / "opencode.json").read_text())
             config["plugins"] = [{"package": str(plugin)}]
-            config["instructions"] = []
+            # Exercise the shipped policy in the OpenCode system message.
+            instruction = "./plugins/engram-memory/instructions.md"
+            assert instruction in config["instructions"]
+            config["instructions"] = [str(plugin / "instructions.md")]
+            provider.recall_messages = []
             config["permissions"] = [{"action": "*", "resource": "*", "effect": "allow"}]
             config["providers"]["local-gateway"]["settings"] = {
                 "baseURL": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "fixture-only",
@@ -207,6 +277,11 @@ def integration(simulated=False):
                         return object_with(api(ref + "/form"),
                                            lambda row: row.get("title") == title)
 
+                    if expected == "skip":
+                        poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == "skip"),
+                             stage="single observation without approval")
+                        assert not pending() and not provider.observed
+                        return
                     form = poll(pending, seconds=45, stage=f"OpenCode form {title!r}")
                     if not simulated:
                         required = {"memory", "relation"} if reply == "keep" else {"memory"}
@@ -222,10 +297,50 @@ def integration(simulated=False):
                     poll(lambda: object_with(api(ref + "/message"), lambda row: row.get("action") == expected),
                          stage=f"OpenCode decision {expected!r}")
                     assert not pending()
+                provider.candidate = dict(CANDIDATE, observation=True, evidence="One observed correction.")
+                exercise(None, "skip")
+                exercise(None, "cancelled")
+                provider.candidate = CANDIDATE
                 for reply, expected in (("defer", "deferred"), (None, "cancelled"),
                                         ("reject", "declined"), ("approve", "saved")):
                     exercise(reply, expected)
                 state = root / "home/.engram/opencode-policy/policy.sqlite3"
+
+                def policy_snapshot():
+                    with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
+                        return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                                for table in ("notes", "retired_preferences", "preference_feedback",
+                                              "preference_observations")]
+
+                def exercise_override(prompt):
+                    before = policy_snapshot()
+                    provider.recall_messages = []
+                    session = object_with(api("/api/session", {"title": "One-turn override"}),
+                                          lambda row: str(row.get("id", "")).startswith("ses_"))
+                    assert session
+                    ref = "/api/session/" + session["id"]
+                    api(ref + "/prompt", {"text": prompt})
+                    messages = poll(lambda: provider.recall_messages, stage="current turn after recall")
+                    assert any(m["role"] == "system" and PRECEDENCE in str(m["content"]) for m in messages)
+                    assert any(m["role"] == "user" and prompt in str(m["content"]) for m in messages)
+                    result, = [m["content"] for m in messages if m["role"] == "tool"]
+
+                    def override_complete():
+                        history = api(ref + "/message")["data"]
+                        if not history or history[0].get("type") != "idle":
+                            return False
+                        assert history[0].get("outcome") == "succeeded"
+                        return any(row.get("type") == "assistant" and row.get("finish") == "stop"
+                                   and row.get("time", {}).get("completed")
+                                   and any(part.get("text") == "Fixture completed."
+                                           for part in row.get("content", []))
+                                   for row in history)
+
+                    poll(override_complete, stage="completed one-turn override")
+                    assert api(ref + "/form")["data"] == []
+                    assert policy_snapshot() == before
+                    return json.loads(result)
+
                 with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True) as db:
                     assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 1
                     assert db.execute("SELECT review FROM preference_feedback ORDER BY id").fetchall() == [
@@ -257,7 +372,17 @@ def integration(simulated=False):
                     after = readback()
                     if CANDIDATE["text"] not in after or provider.candidate["text"] in after:
                         raise AssertionError("Keeping the existing preference changed Engram storage")
-                    print("Live Strands conflict review and isolated Engram readback passed")
+                    rules = exercise_override(LIVE_OVERRIDE)
+                    rule, = [r for r in rules if r["topic"] == CANDIDATE["topic"]]
+                    assert rule["scope"] == "project" and CANDIDATE["text"] in json.dumps(rule)
+                    topics = {r["topic"] for r in rules}
+                    assert provider.candidate["topic"] not in topics
+                    assert LIVE_OVERRIDE not in json.dumps(rules)
+                    after_override = readback()
+                    if (CANDIDATE["text"] not in after_override or provider.candidate["text"] in after_override
+                            or LIVE_OVERRIDE in after_override):
+                        raise AssertionError("One-turn override changed Engram storage")
+                    print("Live Strands conflict review, one-turn precedence and isolated Engram readback passed")
                 else:
                     print("OpenCode preference forms passed with fixture services")
                     calls = root / "home/calls"
@@ -286,6 +411,12 @@ def integration(simulated=False):
                             assert scopes["testing/logs"] == "opencode-global"
                             assert scopes["testing/verbose"] != "opencode-global"
                         print("Conflict forms kept, deferred, dismissed, replaced and narrowed rules.")
+                        rules = exercise_override(OVERRIDE)
+                        assert [(r["topic"], r["scope"]) for r in rules if r["topic"] in
+                                ("testing/logs", "testing/verbose")] == [
+                            ("testing/verbose", "project"), ("testing/logs", "global")]
+
+                        print("OpenCode delivered the current instruction, precedence policy and scoped defaults.")
                     else:
                         print("Scoped conflict support absent in this checkout. Tested basic forms only.")
             finally:
@@ -301,4 +432,5 @@ def integration(simulated=False):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Integration checks require Python assertions")
+    observation_regressions()
     integration(simulated="--fixture-services" in sys.argv)

@@ -4,10 +4,15 @@ from tooling_changes import affects_cli
 
 class ToolingChangeTests(unittest.TestCase):
     def test_tool_and_runtime_changes_select_cli_regressions(self):
-        for path in ["test.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
+        for path in ["test.sh", "gateway/account_recovery.py", "gateway/recover_account.py", "gateway/recovery_evidence.py", "gateway/handoff_verification.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
-                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/mcp_profile.py", "gateway/migrate_auto.py"]:
+                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/mcp_profile.py", "gateway/check_install.py", "gateway/install_inventory.py", "gateway/migrate_profile.py", "gateway/migrate_auto.py"]:
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
+    def test_classifier_changes_select_cli_regressions(self):
+        for path in ("gateway/select_classifier.py", "gateway/compare_local_classifiers.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
@@ -56,5 +61,9 @@ class CandidateChecks(unittest.TestCase):
              patch.object(subprocess, "run", side_effect=check), self.assertRaises(subprocess.CalledProcessError):
             cli_regressions.run(candidate)
         self.assertEqual(commands[-1][2].name, "test_decision_review_integration.py")
+        self.assertIn("test_development_agents_integration.py", [args[2].name for args in commands])
+        self.assertIn("test_delegation_integration.py", [args[2].name for args in commands])
+        self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
         self.assertIn("test_mcp_integration.py", [args[2].name for args in commands])
+        self.assertIn("test_recovery_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])

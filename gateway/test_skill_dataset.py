@@ -64,6 +64,27 @@ class DatasetTest(unittest.TestCase):
         self.assertEqual(leak['overlapping_families'], [])
         self.assertGreaterEqual(leak['task_similarity'], 0.9)
 
+    def test_near_duplicate_rejected_in_either_split_direction(self):
+        # Forward and reverse ratios are 0.875 and 0.9167 respectively.
+        tasks = ('Summarize report on TIDE.', 'Summarize report on DIET.')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'examples.jsonl'
+            for train, held in (tasks, tasks[::-1]):
+                with self.subTest(train=train):
+                    rows = [dict(self.rows[0], task=train),
+                            dict(self.rows[0], task=held, split='held-out', id='other',
+                                 expected_skills=['other'], skill_families=['other'])]
+                    source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                    result = subprocess.run(
+                        [sys.executable, '-B', Path(__file__).with_name('skill_dataset.py'),
+                         '--input', source, '--output', root / 'export'],
+                        capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Cross-split leakage', result.stderr)
+                    self.assertIn('"task_similarity": 0.9167', result.stderr)
+                    self.assertFalse((root / 'export').exists())
+
     def test_rejects_cross_split_family_overlap_without_task_similarity(self):
         row = dict(self.rows[0], id='other', split='held-out', task='Read.', expected_skills=['other'])
         leak, = validate([self.rows[0], row])

@@ -88,6 +88,7 @@ class OneShotGateway(BaseHTTPRequestHandler):
             self.end_headers()
             while chunk := response.read1(65536):
                 self.wfile.write(chunk)
+            gate.deployment_id = response.getheader("x-litellm-model-id")
             gate.completed = True
         except (HTTPException, OSError):
             print('Gateway transport failed')
@@ -96,13 +97,25 @@ class OneShotGateway(BaseHTTPRequestHandler):
             upstream.close()
 
 
+def deployment_verified(gate, expected):
+    """Only a complete single response with exact gateway attribution qualifies."""
+    return (gate.posts == 1 and gate.completed and isinstance(expected, str)
+            and bool(expected.strip()) and "," not in expected
+            and getattr(gate, "deployment_id", None) == expected)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--endpoint', required=True, help='Gateway OpenAI-compatible base URL')
     parser.add_argument('--model', required=True, help='Gateway model identifier')
+    parser.add_argument('--expect-deployment', help='Require this LiteLLM deployment ID as well as the exact reply')
     parser.add_argument('--key-env', required=True, help='Environment variable holding gateway key')
     parser.add_argument('--binary', default=str(Path.home() / '.local/bin/opencode'))
     args = parser.parse_args()
+    if args.expect_deployment is not None and (
+            not args.expect_deployment.strip() or ',' in args.expect_deployment
+            or args.expect_deployment != args.expect_deployment.strip()):
+        parser.error('Expected one nonempty deployment identifier')
     url = urlsplit(args.endpoint)
     if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
         parser.error('endpoint must be an HTTP(S) URL without credentials')
@@ -124,6 +137,11 @@ def main():
         if gate.posts != 1 or not gate.completed:
             print(f'Expected one completed inference request, observed {gate.posts} POSTs.')
             return 1
+        if status == 0 and args.expect_deployment is not None:
+            if not deployment_verified(gate, args.expect_deployment):
+                print("The route replied but the requested deployment was not verified.")
+                return 1
+            print("Verified the expected LiteLLM deployment.")
         if status == 0:
             print('Verified one exact OpenCode response for route:', args.model)
         return status
