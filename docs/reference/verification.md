@@ -1,12 +1,33 @@
 # Verification matrix
 
-Test suites and the guarantees their fixtures check. See the [reference index](../reference.md) for related sections.
+Use fixture results to verify behavior and live checks to verify your installation. Neither a passing fixture nor a model roster proves that a new device is fully activated. See the [reference index](../reference.md) for related sections.
+
+## Verify the running installation
+
+1. Inspect the loaded LaunchAgent in the logged-in user's launchd domain and confirm which process owns the loopback listener ([service operations](../how-to/operate-services.md)). Check the installed plist and any private wrapper for the selected mode and effective config path, without printing the service's secret environment. A plist on disk, an inactive bundle, or a generated file left by an earlier run does not prove it was loaded.
+2. Confirm that the running gateway uses the intended [explicit launcher mode](../how-to/provider-profiles.md#choose-a-mode-for-the-installed-gateway): generated (`runtime/profile-litellm.json`) or legacy (tracked `litellm.json`). Compare the live `/v1/models` roster with the approved aliases using the **OpenCode scoped inference key**, never a master key. The [setup guide](../how-to/setup-mac.md#scope) points to `gateway/check_install.py` for this roster check without inference. Check the effective model in a fresh OpenCode session as well: a visible alias need not be the selected one.
+3. For a direct-config dynamic deployment, the [offline Auto audit](../how-to/audit-auto.md) checks supplied config and saved scoped rosters. Capture those rosters with the same scope before and after a migration. The audit does not interpret wrapper scripts, prove the roster came from the running process, or send inference.
+4. Verify inference separately for the intended route, with explicit authorization for any hosted request. Verify optional connectors with a separate [authorized MCP read](../how-to/verify-mcp.md). Repeat the live checks after a restart or rollback; a healthy response may have used a fallback.
+
+**Remaining activation work:** Preparing files and provisioning managed plists do not configure private launchd inputs or start jobs. Fresh-device sign-off ([#13](https://github.com/gr3enarr0w/opencode-stack/issues/13)) still needs local provisioning, an actual restart, and live checks. A dynamic profile needs a compatible Strands service; hosted routes and connectors need their own authorization. Generated mode does not support paid admission ([#5](https://github.com/gr3enarr0w/opencode-stack/issues/5)).
+
+## Explain a routing decision
+
+| Evidence | Source and limit |
+| --- | --- |
+| Approved candidates | Review the active [profile and tier policy](../how-to/provider-profiles.md#route-through-existing-tiers) and scoped roster. The policy defines the fixed backend or dynamic tiers, outage default and ordered fallbacks; it does not say which deployment answered. |
+| Why a route was attempted | Compare observed classifier result or outage with configured tiers and defaults, then correlate authorized gateway logs for attempt order, cooldown, admission or account failures. If telemetry is missing, report the tier or reason as unknown, not inferred from the reply. Legacy EnMaaS admission and escalation are not generic profile rules. |
+| Which route answered | Compare `x-litellm-model-id` with the deployment mapping in use for that request ([deployment check](#check-which-deployment-answered)). An alias or successful reply alone cannot distinguish a fallback or identify the billing account. |
+| Price, usage and quality | Use authorized rates, gateway usage and provider billing or quota records; keep estimates and unknown rates separate from observed charges. Use [catalog and evaluation records](../how-to/evaluate-models-and-budgets.md) for dated capability or quality evidence, not as proof of compatibility with the current deployment. |
+
+Record the requested alias, policy revision, observed tier or default, attempts and reasons, and final deployment, marking unavailable facts as unknown. Keep prompts, personal settings and credentials out of shared reports. Recheck after model, endpoint, capability, pricing, account, fallback, key scope or classifier changes. Regenerate and restart for profile changes; editing the input alone does not update the running policy.
 
 ## Verification inventory
 
 | Command | Coverage |
 | --- | --- |
 | `./test.sh` | Gateway Python fixtures, Engram feedback Python regressions, and OpenCode routing signal and budget recovery Node tests |
+| `python3 -B -m unittest discover -s gateway -p test_docs_links.py` | Local Markdown file targets and the documented setup and cleanup previews against disposable homes; no launchd, inference, or live installation checks |
 | `./test.sh --cli` | Default suite, immediate and streamed mini replies, four TUI and two mini sessions sharing a temporary LiteLLM proxy, including a generated profile, hosted probe transport over loopback, routing recovery and review forms with fixture services |
 | `./test.sh --integration` | CLI checks with actual local Strands classification and isolated Engram readback in place of simulated preference forms |
 | `./test.sh --live-mini` | Explicitly billable mini turn through a running local LiteLLM gateway and a selected hosted alias |
@@ -97,7 +118,7 @@ evidence of a PTY deadline. The report keeps only redacted evidence,
 including numeric frame counts and timing, not raw terminal output or secrets.
 
 Either suite failing still yields a nonzero exit, with no retries. This is a
-local fixture diagnostic for #47; it does not establish the cause of missing
+local fixture diagnostic for [#47](https://github.com/gr3enarr0w/opencode-stack/issues/47); it does not establish the cause of missing
 replies. A pass covers only these checks, not a complete `./test.sh --cli` run
 alongside a live `./test.sh --integration` run.
 
