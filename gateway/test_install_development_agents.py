@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class ProjectRoles(unittest.TestCase):
@@ -204,8 +205,9 @@ class ProjectRoles(unittest.TestCase):
                 self.assertEqual(agent["permissions"][0], deny)
                 rules = {(p["action"], p["resource"], p["effect"]) for p in agent["permissions"][1:]
                          if p["action"] != "subagent"}
-                expected = {("read", path, "ask") for path in offered}
-                expected |= {("read", path, "allow") for path in ("manual.py", "test_app.py")}
+                expected = {("read", path, "allow") for path in ("manual.py", "test_app.py")}
+                if name in ("stack-developer", "stack-reviewer"):
+                    expected |= {("read", path, "ask") for path in offered}
                 if name == "stack-developer":
                     expected |= {("edit", path, "ask") for path in offered | {"manual.py"}}
                 if name == "stack-tester":
@@ -229,8 +231,11 @@ class ProjectRoles(unittest.TestCase):
         flags = ("--offer-source-dir", "src", "--offer-source-dir", "lib")
         preview = self.offer_cli("preview", *flags)
         self.offer_cli("install", *flags)
+        snapshot = self.target.with_name("development-source-offers.json")
+        self.assertTrue(snapshot.is_file())
         original = self.target.read_bytes()
         self.assertEqual(json.loads(original), json.loads(preview))
+        self.assertIn("Already installed", self.offer_cli("install", *flags))
         self.offer_cli("remove", *flags[:2], error="settings differ")
         self.track("src/new.py")
         self.offer_cli("remove", *flags, error="settings differ")
@@ -238,6 +243,74 @@ class ProjectRoles(unittest.TestCase):
         (self.project / "src/new.py").unlink()
         self.offer_cli("remove", *flags)
         self.assertFalse(self.target.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_initial_assignment_and_pending_scope_are_distinct(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "src/extra.py")
+        roles = json.loads(self.offer_cli("preview", "--edit", "src/main.py",
+                                         "--offer-source-dir", "src"))["agents"]
+        self.assertIn("Assigned developer files: src/main.py.", roles["stack-orchestrator"]["system"])
+        orchestrator = roles["stack-orchestrator"]
+        self.assertIn("Offered source files (not assigned): src/extra.py.", orchestrator["system"])
+        self.assertIn("follow-up in this session explicitly adding that path", orchestrator["system"])
+        self.assertIn("An updated assignment is not permission approval", orchestrator["system"])
+        self.assertFalse(any(p["resource"] == "src/extra.py" for p in orchestrator["permissions"]))
+        developer = roles["stack-developer"]["permissions"]
+        self.assertIn(dict(action="read", resource="src/main.py", effect="allow"), developer)
+        self.assertIn(dict(action="read", resource="src/extra.py", effect="ask"), developer)
+        self.assertIn(dict(action="edit", resource="src/extra.py", effect="ask"), developer)
+
+    def test_checked_start_launches_mini_from_project(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            from install_development_agents import main
+
+        self.git("init", "-q")
+        self.track("src/main.py")
+        flags = ("--offer-source-dir", "src", "--gateway-alias", "deep")
+        self.offer_cli("install", *flags)
+        argv = ["installer", "start", "--project", str(self.project), *flags, "--prompt", "initial task"]
+        original_cwd = Path.cwd()
+        self.addCleanup(os.chdir, original_cwd)
+
+        def exec_mini(binary, args):
+            self.assertEqual(Path.cwd(), self.project.resolve())
+            self.assertEqual(binary, "opencode")
+            self.assertEqual(args, ["opencode", "mini", "--standalone", "--agent", "stack-orchestrator",
+                                    "--prompt", "initial task"])
+            raise SystemExit(0)
+
+        with patch.object(sys, "argv", argv), patch("install_development_agents.os.execvp", side_effect=exec_mini) as launch:
+            with self.assertRaises(SystemExit) as exit_status:
+                main()
+            self.assertEqual(exit_status.exception.code, 0)
+            launch.assert_called_once()
+
+    def test_checked_start_refuses_substituted_offers(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "src/nested/extra.py")
+        flags = ("--edit", "src/main.py", "--offer-source-dir", "src")
+        self.offer_cli("install", *flags)
+        snapshot = self.target.with_name("development-source-offers.json")
+        settings, identities = self.target.read_bytes(), snapshot.read_bytes()
+        path = self.project / "src/nested/extra.py"
+        outside = self.project.parent / "outside.py"
+        outside.write_bytes(path.read_bytes())
+        saved = path.with_name("saved.py")
+        path.rename(saved)
+        cases = (
+            (lambda: path.symlink_to(outside), "installed settings differ"),
+            (lambda: path.hardlink_to(outside), "installed settings differ"),
+            (lambda: path.write_bytes(outside.read_bytes()), "installed source offers changed"),
+        )
+        for substitute, error in cases:
+            with self.subTest(error=error):
+                substitute()
+                self.offer_cli("start", *flags, error=error)
+                self.assertEqual(self.target.read_bytes(), settings)
+                self.assertEqual(snapshot.read_bytes(), identities)
+                self.assertEqual(outside.read_bytes(), b"# fixture\n")
+                path.unlink()
 
     def test_invalid_source_offers_leave_project_untouched(self):
         self.git("init", "-q")
@@ -248,7 +321,7 @@ class ProjectRoles(unittest.TestCase):
             (offer + ("--assignment", self.assignment), "choose interactive"),
             (offer + ("--offer-source-dir", "SRC"), "duplicate file assignment"),
             (offer + ("--offer-source-dir", "src/nested"), "overlapping source directories"),
-            (offer + ("--edit", "src/main.py"), "duplicate file assignment"),
+            (offer + ("--edit", "src/Main.py"), "duplicate file assignment"),
             (offer + ("--test", "src/main.py"), "file assignments overlap"),
             (offer + ("--check", "git diff --no-ext-diff --no-textconv HEAD -- src/main.py"),
              "shell checks cannot target offered source files"),
