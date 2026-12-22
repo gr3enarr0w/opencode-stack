@@ -60,38 +60,87 @@ class ProviderProfilesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate(profiles, routes, {'text': ['backup']}, self.env)
 
-    def test_cli_two_combinations_and_disconnected_account(self):
-        for models in (('openai/first', 'openai/second'),
-                       ('anthropic/first', 'gemini/second')):
-            with self.subTest(models=models), tempfile.TemporaryDirectory() as directory:
+    def test_cli_two_operator_sets_remove_backup_then_generate_local_only(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'personal',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        operator_sets = [('openai', 'mistral'), ('anthropic', 'gemini')]
+        remotes = {provider: {'id': provider, 'connected': True, 'paid': False,
+                              'operator': 'operator-' + provider, 'account': 'account-' + provider,
+                              'endpoint': f'https://api.{provider}.com/v1',
+                              'api_key_env': 'PORTABLE_' + provider.upper()}
+                   for pair in operator_sets for provider in pair}
+        env = {profile['api_key_env']: 'fixture-secret-' + provider
+               for provider, profile in remotes.items()}
+        env.update(ENMAAS_KEY='fixture-legacy-secret', OPENAI_API_KEY='fixture-ambient-secret',
+                   DATABASE_URL='fixture-db-secret', LITELLM_MASTER_KEY='fixture-master-secret',
+                   OPENCODE_GATEWAY_KEY='fixture-client-secret')
+        for pair in operator_sets:
+            with self.subTest(operators=pair), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                profiles = [dict(profile, endpoint=f'http://127.0.0.1:{11434 + i}/v1', paid=False)
-                            for i, profile in enumerate(self.profiles)]
-                for profile in profiles:
-                    del profile['api_key_env']
-                routes = [dict(route, model=model, fallbacks=[])
-                          for route, model in zip(self.routes, models)]
-                for disconnected in (False, True):
-                    profiles[1]['connected'] = not disconnected
-                    routes[1]['enabled'] = not disconnected
-                    source = root / 'profile.json'
-                    source.write_text(json.dumps({'profiles': profiles, 'routes': routes}))
-                    output = root / str(disconnected)
-                    result = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('provider_profiles.py')),
-                                             str(source), str(output), '--no-paid'], capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    gateway = json.loads((output / 'litellm.json').read_text())
-                    client = json.loads((output / 'opencode.json').read_text())
-                    self.assertEqual(client['model'], 'local-gateway/auto')
-                    self.assertEqual(client['providers']['local-gateway']['models']['auto']['name'], 'Auto')
-                    deployments = {row['model_name']: row['litellm_params']['model']
-                                   for row in gateway['model_list']}
-                    self.assertEqual(deployments['work'], models[0])
-                    self.assertEqual(deployments['auto'], models[0])
-                    self.assertEqual('backup' in deployments, not disconnected)
-                    self.assertEqual('backup' in client['providers']['local-gateway']['models'], not disconnected)
-                    if not disconnected:
-                        self.assertEqual(deployments['backup'], models[1])
+                source = root / 'profile.json'
+                profiles = [dict(remotes[p]) for p in pair] + [dict(local)]
+                for stage, enabled in enumerate(([*pair, 'local'], [pair[0], 'local'], ['local'])):
+                    with self.subTest(enabled=enabled):
+                        stage_env = env.copy()
+                        for provider in remotes.keys() - set(enabled):
+                            del stage_env[remotes[provider]['api_key_env']]
+                        routes = []
+                        for profile in profiles:
+                            alias = profile['id']
+                            is_enabled = alias in enabled
+                            profile['connected'] = is_enabled
+                            routes.append({'alias': alias, 'profile': alias, 'enabled': is_enabled,
+                                           'model': 'openai/local' if alias == 'local' else f'{alias}/fixture',
+                                           'fallbacks': enabled[enabled.index(alias) + 1:] if is_enabled else []})
+                        source.write_text(json.dumps({'profiles': profiles, 'routes': routes,
+                                                      'helpers': {'text': enabled}}))
+                        output = root / str(stage)
+                        command = [sys.executable, '-B', str(Path(__file__).with_name('provider_profiles.py')),
+                                   str(source), str(output), '--no-paid', '--recovery']
+                        result = subprocess.run(command, env=stage_env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        gateway_text = (output / 'litellm.json').read_text()
+                        client_text = (output / 'opencode.json').read_text()
+                        gateway, client = json.loads(gateway_text), json.loads(client_text)
+                        combined = gateway_text + client_text
+                        for forbidden in (*env.values(), 'ENMAAS_KEY', 'OPENAI_API_KEY', 'work_routing',
+                                          'paid_admission', 'enmaas-', 'opencode-native-auto',
+                                          'work-simple-muse', 'work-complex-glm-max', 'work-simple-luna',
+                                          'max_budget', 'monthly_limit', '285000000'):
+                            self.assertNotIn(forbidden, combined)
+                        self.assertNotRegex(combined, r'(?<![\w.])285(?:\.0+)?(?![\w.])')
+                        for p, profile in remotes.items():
+                            for field in ('operator', 'account'):
+                                self.assertNotIn(profile[field], combined)
+                            for value in (profile['endpoint'], profile['api_key_env'], f'{p}/fixture'):
+                                self.assertNotIn(value, client_text)
+                                if p not in enabled:
+                                    self.assertNotIn(value, gateway_text)
+                        self.assertEqual(gateway['general_settings']['master_key'], 'os.environ/LITELLM_MASTER_KEY')
+                        self.assertEqual(gateway['general_settings']['database_url'], 'os.environ/DATABASE_URL')
+                        self.assertEqual(client['model'], 'local-gateway/auto')
+                        self.assertEqual(set(client['providers']), {'local-gateway'})
+                        self.assertEqual(client['providers']['local-gateway']['settings'], {
+                            'baseURL': 'http://127.0.0.1:4412/v1', 'apiKey': '{env:OPENCODE_GATEWAY_KEY}'})
+                        expected = {alias: alias for alias in enabled}
+                        expected.update({alias: enabled[0] for alias in ('auto', 'work', 'text-helper')})
+                        deployments = {row['model_name']: row for row in gateway['model_list']}
+                        self.assertEqual(set(deployments), set(expected))
+                        self.assertEqual(set(client['providers']['local-gateway']['models']), set(expected))
+                        for alias, target in expected.items():
+                            params = ({'model': 'openai/local', 'api_base': local['endpoint'],
+                                       'api_key': 'local-no-auth'} if target == 'local' else
+                                      {'model': f'{target}/fixture', 'api_base': remotes[target]['endpoint'],
+                                       'api_key': 'os.environ/' + remotes[target]['api_key_env']})
+                            self.assertEqual(deployments[alias]['litellm_params'], params)
+                        self.assertCountEqual(gateway['router_settings']['fallbacks'],
+                                              [{alias: enabled[enabled.index(target) + 1:]}
+                                               for alias, target in expected.items()
+                                               if target != enabled[-1]])
+                        self.assertEqual(gateway.get('litellm_settings', {}).get('callbacks', []),
+                                         ['account_recovery.guard'] if stage < 2 else [])
+                        if stage == 2:
+                            self.assertTrue(all('id' not in row['model_info'] for row in deployments.values()))
 
     def test_stable_work_entry_point(self):
         for routes in (list(reversed(self.routes)), [dict(self.routes[0], alias='fast'), self.routes[1]]):
@@ -177,6 +226,16 @@ class ProviderProfilesTest(unittest.TestCase):
             config = json.loads((root / 'out' / 'litellm.json').read_text())
             self.assertTrue(any(m['model_name'] == 'auto' and m['litellm_params']['model'] ==
                                 'auto_router/complexity_router' for m in config['model_list']))
+
+    def test_display_name_is_literal_text(self):
+        routes = [dict(self.routes[0], fallbacks=[], name='Primary (included)')]
+        _, client = generate(self.profiles, routes, environ=self.env)
+        model = client['providers']['local-gateway']['models']['work']
+        self.assertEqual(model['name'], 'Primary (included)')
+        for name in ({'max_budget': 285, 'api_key': 'fixture-secret'},
+                     '{env:ALPHA}', 'Primary {file:private.txt}'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid display name'):
+                generate(self.profiles, [dict(routes[0], name=name)], environ=self.env)
 
     def test_preflight_rejects_invalid_configuration(self):
         cases = []
