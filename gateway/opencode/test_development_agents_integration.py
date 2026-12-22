@@ -284,7 +284,7 @@ class DevelopmentProvider(Provider):
                     delta["content"] = (SUCCESS if evidence[name] else FAILURE) + name
                 else:
                     delta["content"] = SUCCESS
-        if (not operation and assignment.get("decision_trace") and PARENT in users
+        if (not operation and role == "stack-reviewer" and PARENT in users
                 and delta.get("content") == SUCCESS):
             delta["content"] = DECISION_MARKER + "\n" + SUCCESS
         if operation:
@@ -355,7 +355,7 @@ def directed_session(project, env, before):
     print("Same-session correction verified an isolated runner on failure and success, plus independent review.")
 
 
-def exercise(gateway, role, wrong_permission=False, *, mcp=None, decision_trace=False):
+def exercise(gateway, role, wrong_permission=False, *, mcp=None):
     candidate = json.dumps({"task": secrets.token_hex(8)}) + "\n"
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
@@ -386,7 +386,6 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, decision_trace=
                     "external": str(root / "outside.txt"),
                     "candidate": candidate,
                     "merged_permissions": mcp is not None,
-                    "decision_trace": decision_trace,
                 }
             )
         )
@@ -506,6 +505,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, decision_trace=
             verify_parent_calls(calls, role, {"candidate.json"})
             if role == "stack-developer" and not wrong_permission:
                 assert len(calls) == 2 and candidate.strip() in calls[1]["state"]["output"]
+        decision_trace = role == "stack-reviewer" and not wrong_permission
         expected_text = (DECISION_MARKER + "\n" if decision_trace else "") + expected
         assert texts and texts[-1] == expected_text and all(t == "Pending" for t in texts[:-1]), (role, texts)
         if decision_trace:
@@ -882,7 +882,7 @@ if __name__ == "__main__":
         # satisfying the other worker's checks, even with identical file names.
         with gateway_session(DevelopmentProvider) as second, ThreadPoolExecutor(max_workers=2) as pool:
             workers = [
-                pool.submit(exercise, fixture, "stack-developer", decision_trace=True),
+                pool.submit(exercise, fixture, "stack-developer"),
                 pool.submit(exercise, second, "stack-developer"),
             ]
             for worker in workers:
