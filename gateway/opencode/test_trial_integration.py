@@ -122,6 +122,8 @@ def exercise(home, binary, original, trial, ordinary):
     for category in ("cache", "data"):
         yarn = path / category / "yarn"
         yarn.mkdir(exist_ok=True)
+    (path / "cache/yarn/v6/.tmp").mkdir(parents=True, exist_ok=True)
+    (path / "data/yarn/global").mkdir(parents=True, exist_ok=True)
     discard = prefix + ["--discard"]
     discard_env = {"HOME": str(home), "OPENCODE_TRIAL_GATEWAY_URL": trial["OPENCODE_FIXTURE_GATEWAY"]}
 

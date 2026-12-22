@@ -195,6 +195,8 @@ class TrialTest(unittest.TestCase):
         for category in ("cache", "data"):
             yarn = self.path / category / "yarn"
             yarn.mkdir()
+        (self.path / "cache/yarn/v6/.tmp").mkdir(parents=True)
+        (self.path / "data/yarn/global").mkdir()
         result = self.call("--discard", answer="discard\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         for category in ("cache", "data"):
@@ -220,6 +222,19 @@ class TrialTest(unittest.TestCase):
             yarn.rmdir()
         self.assertEqual(target.read_text(), "untouched")
         self.assertFalse(self.path.with_name("trial.discarded").exists())
+
+    def test_discard_refuses_unknown_yarn_descendants(self):
+        self.assertEqual(self.call().returncode, 0)
+        for folder in ("cache/yarn/v6/.tmp", "data/yarn/global"):
+            directory = self.path / folder
+            directory.mkdir(parents=True)
+            marker = directory / "unexpected"
+            marker.write_text("preserve")
+            result = self.call("--discard", answer="discard\n")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(f"unknown trial contents (under {folder})", result.stderr)
+            self.assertEqual(marker.read_text(), "preserve")
+            marker.unlink()
 
     def test_discard_retains_opentui_data(self):
         self.assertEqual(self.call().returncode, 0)
