@@ -35,6 +35,9 @@ FAILURE = "development-agent-failure"
 
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
+ROLE_MARKERS = {
+    name: f"Role: {name}." for name in ("stack-orchestrator", *WORKFLOW)
+}
 MCP_SERVER = "role_fixture"
 MCP_WIRE_TOOL = "status"
 MCP_TOOL = f"{MCP_SERVER}_{MCP_WIRE_TOOL}"
@@ -125,6 +128,9 @@ class DevelopmentProvider(Provider):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = data["messages"]
         users = [user_text(m["content"]) for m in messages if m["role"] == "user"]
+        systems = [user_text(m["content"]) for m in messages if m["role"] in ("system", "developer")]
+        instruction_role = next((name for name, marker in ROLE_MARKERS.items()
+                                 if any(marker in text for text in systems)), None)
         tools = {t["function"]["name"] for t in data.get("tools", [])}
         calls = [c for m in messages for c in m.get("tool_calls", [])]
         delta = {"role": "assistant", "content": "Pending"}
@@ -296,6 +302,7 @@ class DevelopmentProvider(Provider):
                     "nested": nested,
                     "tools": sorted(tools),
                     "results": results,
+                    "instruction_role": instruction_role,
                 }) + "\n"
             )
         self.send_response(200)
@@ -496,6 +503,13 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             [*git, "status", "--porcelain", "--untracked-files=all"], text=True
         ).splitlines()
         records = [json.loads(line) for line in log.read_text().splitlines()]
+        if role != "directed":
+            assert records and all(
+                record["instruction_role"] == (
+                    "stack-orchestrator" if record["parent"] else record["child_role"]
+                )
+                for record in records if record["parent"] or record["child_role"]
+            ), [(r["parent"], r["child_role"], r["instruction_role"]) for r in records]
         children = [r for r in records if not r["parent"]]
         if mcp is not None:
             assert "tools/call" not in mcp.methods[mcp_start:], mcp.methods[mcp_start:]

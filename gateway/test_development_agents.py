@@ -52,6 +52,35 @@ class DevelopmentAgentsTest(unittest.TestCase):
             )
         )
 
+    def test_role_instructions_define_scoped_delivery_and_result_handling(self):
+        roles = build_agents(["app.py"], ["tests/test_app.py"], [])
+        for name, agent in roles.items():
+            self.assertTrue(agent["system"].startswith(f"Role: {name}."))
+        orchestrator = roles["stack-orchestrator"]["system"]
+        for phrase in (
+            "compact brief",
+            "parent/assignment IDs",
+            "direct delivery for routine work",
+            "Omit sessionID on fresh assignments",
+            "original worker sessionID for a scoped follow-up",
+            "preserve settled decisions",
+            "reconsider only the open question",
+            "read-only review",
+            "verified acceptance",
+            "stale or duplicate results",
+            "blocked from failed",
+            "automatic repeats",
+        ):
+            self.assertIn(phrase, orchestrator)
+        self.assertIn("delivery owner", roles["stack-developer"]["system"])
+        self.assertIn("read-only review", roles["stack-reviewer"]["system"])
+        self.assertIn("delivery owner", roles["stack-reviewer"]["system"])
+        self.assertIn("acceptance evidence", roles["stack-tester"]["system"])
+        for agent in roles.values():
+            instructions = agent["system"].lower()
+            for forbidden in ("tier", "raw history", "keyword threshold"):
+                self.assertNotIn(forbidden, instructions)
+
     def test_diff_checks_ignore_inherited_git_config_and_check_the_right_diff(self):
         roles = build_agents([], [], list(DIFF_CHECKS))
         tester = roles["stack-tester"]
