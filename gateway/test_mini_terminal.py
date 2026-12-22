@@ -187,6 +187,57 @@ class MiniTerminalTests(unittest.TestCase):
 
 
 class DecisionReviewDiagnosticsTest(unittest.TestCase):
+    def test_review_waits_for_recording_session_after_usage_is_logged(self):
+        from opencode import test_decision_review_integration as review
+
+        ref = "/api/session/ses_recording"
+        history = ref + "/message"
+        api = Mock(side_effect=[
+            [],
+            [{"parts": [{"type": "text", "text": "Record a read."}]}],
+            [{"parts": [{"type": "text", "text": "Fixture complete."}]}],
+            None,
+            {"pending": [{"id": "frm_fixture"}]},
+            None,
+        ])
+        with patch.object(review.time, "monotonic", return_value=0), \
+                patch.object(review.time, "sleep"), patch("builtins.print"):
+            review.submit_review(api, Mock(), Mock(), ref, "route", "reject", record_deadline=25)
+        self.assertEqual([request.args for request in api.call_args_list], [
+            (history,), (history,), (history,),
+            (ref + "/prompt", {"text": "Review the preceding route decision."}),
+            (ref + "/form",),
+            (ref + "/form/frm_fixture/reply", {"answer": {"decision": "reject"}}),
+        ])
+
+    def test_review_does_not_submit_when_recording_budget_expires(self):
+        from opencode import test_decision_review_integration as review
+
+        ref = "/api/session/ses_recording"
+        api = Mock(return_value=[])
+        process = Mock()
+        process.poll.return_value = None
+        provider = SimpleNamespace(events=[])
+        with patch.object(review.time, "monotonic", side_effect=[23, 24, 25, 25]), \
+                patch.object(review.time, "sleep"), patch("builtins.print"):
+            with self.assertRaisesRegex(AssertionError, "route/record-ready"):
+                review.submit_review(api, process, provider, ref, "route", "reject", record_deadline=25)
+        api.assert_called_once_with(ref + "/message")
+
+    def test_review_does_not_submit_when_recording_budget_expires(self):
+        from opencode import test_decision_review_integration as review
+
+        api = Mock(return_value=[])
+        process = Mock()
+        process.poll.return_value = None
+        provider = SimpleNamespace(events=[])
+        with patch.object(review.time, "monotonic", side_effect=[23, 24, 25, 25]), \
+                patch.object(review.time, "sleep"), patch("builtins.print"):
+            with self.assertRaisesRegex(AssertionError, "route/record-ready"):
+                review.submit_review(api, process, provider, "/api/session/ses_recording", "route", "reject",
+                                     record_deadline=25)
+        api.assert_called_once_with("/api/session/ses_recording/message")
+
     def test_form_prefixes_are_checked_on_the_same_snapshot(self):
         from opencode import test_decision_review_integration as review
 

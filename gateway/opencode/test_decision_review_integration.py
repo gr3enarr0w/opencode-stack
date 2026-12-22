@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 SOURCE = Path(__file__).resolve().parent
 BINARY = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
+POLL_SECONDS = 25
 
 
 def find(value, prefix):
@@ -46,8 +47,9 @@ class PollTimeout(AssertionError):
         self.last_sample = last_sample
 
 
-def poll(read, seconds=25):
-    deadline = time.monotonic() + seconds
+def poll(read, seconds=POLL_SECONDS, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + seconds
     last_sample = "not sampled"
     while time.monotonic() < deadline:
         try:
@@ -81,6 +83,18 @@ def stage(process, provider, case, step):
     else:
         print("REVIEW_STAGE " + json.dumps(dict(case=case, stage=step, result="ok",
                                                elapsed_ms=int((time.monotonic() - start) * 1000))), flush=True)
+
+
+def submit_review(api, process, provider, ref, kind, decision, *, record_deadline):
+    # The usage outcome may be written before the scripted reply appears in history.
+    with stage(process, provider, kind, "record-ready"):
+        poll(lambda: 'Fixture complete.' in json.dumps(api(ref + '/message')), deadline=record_deadline)
+    with stage(process, provider, kind, "review-prompt"):
+        api(ref + "/prompt", {"text": f"Review the preceding {kind} decision."})
+    with stage(process, provider, kind, "form"):
+        form = poll(lambda: pending_form(api, ref))
+    with stage(process, provider, kind, "form-reply"):
+        api(ref + "/form/" + form + "/reply", {"answer": {"decision": decision}})
 
 
 class Model(BaseHTTPRequestHandler):
@@ -171,7 +185,7 @@ def main():
                               {"Content-Type": "application/json", "Authorization": auth})
             with urlopen(request, timeout=10) as response:
                 raw = response.read()
-                return json.loads(raw) if raw else {}
+                return json.loads(raw) if raw else None
 
         provider.sent = set()
         provider.observations = {}
@@ -189,18 +203,11 @@ def main():
                     with stage(process, provider, kind, "record-prompt"):
                         position = usage.stat().st_size if usage.exists() else 0
                         api(ref + "/prompt", {"text": prompt})
-                    # A usage outcome is evidence of execution, not of session idleness.
+                    # Usage and native readiness share the existing recording poll budget.
+                    deadline = time.monotonic() + POLL_SECONDS
                     with stage(process, provider, kind, "usage-outcome"):
-                        poll(lambda: '"execution":"succeeded"' in usage.read_text()[position:])
-                    return ref
-
-                def review(ref, kind, decision):
-                    with stage(process, provider, kind, "review-prompt"):
-                        api(ref + "/prompt", {"text": f"Review the preceding {kind} decision."})
-                    with stage(process, provider, kind, "form"):
-                        form = poll(lambda: pending_form(api, ref))
-                    with stage(process, provider, kind, "form-reply"):
-                        api(ref + "/form/" + form + "/reply", {"answer": {"decision": decision}})
+                        poll(lambda: '"execution":"succeeded"' in usage.read_text()[position:], deadline=deadline)
+                    return ref, deadline
 
                 def rows():
                     if not db_path.exists():
@@ -209,31 +216,31 @@ def main():
                         return db.execute("SELECT context, review FROM decisions ORDER BY rowid").fetchall()
 
                 db_path = root / "home/.engram/opencode-policy/decisions.sqlite3"
-                ref = start_session("tool", "Record a read of the synthetic file.")
+                ref, deadline = start_session("tool", "Record a read of the synthetic file.")
                 with stage(process, provider, "tool", "no-passive-label"):
                     assert not db_path.exists(), "Passive tool use must not produce a reviewed label"
-                review(ref, "tool", "approve")
+                submit_review(api, process, provider, ref, "tool", "approve", record_deadline=deadline)
                 with stage(process, provider, "tool", "review-row"):
                     result = poll(rows)
                     assert len(result) == 1 and result[0][1] == "approve"
                     assert json.loads(result[0][0])["choice"] == "read"
                     assert "fixture.txt" not in result[0][0]
 
-                ref = start_session("route", "Record a read for the routing fixture.")
+                ref, deadline = start_session("route", "Record a read for the routing fixture.")
                 with stage(process, provider, "route", "write-meter"):
                     meter = root / "gateway/runtime/work-task-usage.jsonl"
                     meter.parent.mkdir()
                     meter.write_text(json.dumps({"task": provider.observations["route"], "kind": "primary",
                                                  "status": "succeeded", "deployment": "gemini-4-neon",
                                                  "classified_tier": "REASONING", "reasoning_effort": "xhigh"}) + "\n")
-                review(ref, "route", "reject")
+                submit_review(api, process, provider, ref, "route", "reject", record_deadline=deadline)
                 with stage(process, provider, "route", "review-row"):
                     poll(lambda: len(rows()) == 2)
                     result = rows()
                     assert json.loads(result[-1][0])["choice"] == "gemini-4-neon" and result[-1][1] == "reject"
 
-                ref = start_session("skill", "Record a skill loading action.")
-                review(ref, "skill", "defer")
+                ref, deadline = start_session("skill", "Record a skill loading action.")
+                submit_review(api, process, provider, ref, "skill", "defer", record_deadline=deadline)
                 with stage(process, provider, "skill", "review-row"):
                     poll(lambda: len(rows()) == 3)
                     result = rows()
