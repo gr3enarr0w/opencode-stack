@@ -1,6 +1,68 @@
 # Reconcile the GitHub tracker against main
 
-## Catch up before assigning work and after every PR merge
+## Opt in to post-merge audits for this OpenCode workflow
+
+Nothing starts automatically when you open the project. A user can start the
+repo-scoped watcher in a separate terminal, from a trusted copy of this repo.
+Use a dedicated, empty mode-0700 state directory outside the checkout and the
+exact GitHub `OWNER/REPO` for this project. The first run initializes a
+disposable bare Git repository there. It does not install hooks, change
+OpenCode permissions, or check out or execute the fetched project code.
+
+```sh
+python3 -I -B -c 'import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(mode=0o700)' /absolute/private/project-tracker
+python3 -E -B gateway/review_after_merge.py watch --repo OWNER/REPO \
+  --state-dir /absolute/private/project-tracker
+```
+
+Use Python 3.9+, Git 2.31+, and authenticated `gh` with read-only access and
+`gh api --paginate --slurp` support. Use trusted executables on `PATH`. Git
+must also be able to read the repo over HTTPS without prompting; the watcher
+ignores system and global Git configuration and does not install credential
+helpers. The target's default branch must be `main`; other branches are
+rejected rather than substituted. Stop the watcher with Ctrl-C.
+
+The watcher polls GitHub (every 60 seconds by default, configurable with
+`--interval`). Detection is not instantaneous, and it does not depend on who
+merged the PR or whether OpenCode was running. Each PR gets its own audit at
+GitHub's recorded merge SHA after ancestry is verified against the fetched
+`main`. The first run audits all
+reachable merged PRs, oldest first. After downtime, use the same command with
+`catch-up` instead of `watch` for a one-shot run. Each completed report is
+published immediately, even if a later merge in the same poll fails. The
+watcher retries read or fetch failures on its next poll; `catch-up` exits
+nonzero on failure. Repeated observations do not re-audit a saved PR, and the
+watcher checks again even when the branch tip hasn't moved, in case GitHub's
+PR inventory lagged behind the ref. Investigate a rewritten `main` rather
+than resetting or reusing the old state for a different repo.
+
+**In the user-led OpenCode session:** after each merge and before another
+assignment, inspect the latest `status.json` and any unreviewed `pr-N.json`
+reports under `/absolute/private/project-tracker/owner+repo`, using OpenCode's
+read tool with user approval if needed. The user can also run the same command
+with `summary` instead of `watch`. It reads local files only, lists saved
+reports, and reports the timestamp and result of the last recorded attempt;
+it is not a liveness check. If a merge is absent, wait for the next poll or
+ask the user to run catch-up and verify the merge directly. Do not treat an
+empty poll, concurrent-run error, or failed audit as tracker clearance. For
+a fresh inventory or proposed-title lookup between merges, use the manual
+merge queue below with its own state file.
+
+Use the report as a starting point, not as completion evidence. Its
+`main_sha` is the PR's audit target; `observed_main_sha` is the default branch
+tip used to verify ancestry. Take up each merge separately: read #19, the
+open tracker and relevant closed issues and PRs, inspect the implementation
+at the recorded SHA, and review direct and indirect overlaps, including
+overlaps with the next proposed assignment.
+Tell the user what is verified, what remains and what planned work overlaps.
+Record paths and observed results, distinguishing live, simulated, failed,
+skipped and missing checks. Reuse evidence only where it still applies; do
+not count drafts or a related merge alone as proof. The issue inventory is
+live even in catch-up, not historical. No issue checkboxes, closures, or
+roadmap edits are automatic. Keep partial or uncertain items open and bring
+proposed edits or conflicts to the user rather than overwriting the tracker.
+
+## Run the merge queue manually
 
 In a user-directed OpenCode session, run `check_merge_queue.py` locally before
 making any assignment and again after each PR merge, before assigning more
@@ -166,12 +228,15 @@ the issue before retrying. API and validation errors exit nonzero.
 ## Verify locally and know the limits
 
 ```sh
+python3 -B gateway/test_review_after_merge.py
 python3 -B -m unittest discover -s gateway -p 'test_check_merge_queue.py'
 python3 -B -m unittest discover -s gateway -p 'test_reconcile_tracker.py'
 ```
 
-Both regression suites use real disposable Git checkouts and a scripted `gh`
-on `PATH`; they do not need GitHub credentials, network or an OpenCode session.
+These regressions use real disposable Git repositories and a scripted `gh`
+on `PATH`. The post-merge suite launches the watcher CLI and redirects the
+GitHub fetch to a local fixture; it does not need GitHub credentials, network
+or an OpenCode session.
 Live API interoperability and the target repo's check availability need
 separate verification. This first version does not handle cross-repo links,
 semantic duplicate search, CI providers that don't publish GitHub check runs,
