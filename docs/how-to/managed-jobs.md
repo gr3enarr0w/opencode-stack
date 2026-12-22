@@ -24,7 +24,63 @@ create `Library` and `Library/LaunchAgents`; rollback leaves directories in
 place. The CLI does not call `launchctl`, start or stop jobs, or manage runtime
 files. It does not control what macOS or other software does with the files.
 
-## Backup and recovery
+## Opt-in macOS job lifecycle
+
+After provisioning and reviewing the plists, use `gateway/service_lifecycle.py`
+from the owning account's logged-in macOS GUI session. Unlike the file-only CLI,
+this command uses `/bin/launchctl` in that account's `gui/<uid>` domain. It uses
+the account's real home, not `--home`; use the isolated fake-subprocess tests
+for a dry exercise. Every action previews by default. Preview validates files
+and queries launchd with `print`, but does not write or change registrations.
+
+| Preview | Confirmed action |
+| --- | --- |
+| `python3 gateway/service_lifecycle.py activate` | Add `--apply` to bootstrap the managed batch. |
+| `python3 gateway/service_lifecycle.py rollback` | Add `--apply` to boot out the batch, leaving provisioned plists. |
+| `python3 gateway/service_lifecycle.py recover` | Add `--apply` to restore the registrations from before an interrupted runtime operation. |
+| `python3 gateway/service_lifecycle.py uninstall` | Add `--apply` to boot out the batch and remove only its verified live plists. |
+
+Only the retained `managed_jobs.py` batch is eligible. The lifecycle validates
+its inode anchors, byte snapshots, modes, and live paths; it also checks runtime
+presence against its journal and verifies the source path of loaded jobs. It
+never adopts a pre-existing registration, even when launchd reports the same
+label and source path. Unknown `launchctl print` results are errors, not proof
+of absence. Jobs auto-loaded by macOS at login or changed by another tool can
+therefore require manual inspection. Do not use `managed_jobs.py --rollback`
+after opting into lifecycle management; use `service_lifecycle.py uninstall` so
+launchd is checked before plist removal.
+
+On command failure the lifecycle attempts to restore the prior registrations.
+If that fails or the operation is interrupted, preview `recover` and then run
+`recover --apply`. If removal of the plists was interrupted after bootout,
+preview and rerun `uninstall --apply` instead. The private lifecycle journal
+beside the backup records the prior registration state and in-flight jobs.
+An interrupted journal write can leave a private `.tmp` file beside it; recovery
+uses only the journal, not the scratch file. Do not delete the journal to bypass drift. If a job or file cannot be verified, the GUI
+session changed, or launchctl cannot report or restore a job, inspect the
+registrations and retained files manually before retrying. A timeout may leave
+launchd work in flight; reconcile any drift before issuing more commands.
+
+Uninstall retains the backup and any lifecycle journal, along with settings,
+credentials, grants, memory, other profiles, executables and shared dependencies.
+For a new batch after confirmed uninstall, archive the `.opencode-stack-managed-jobs/`
+backup and `.opencode-stack-service-lifecycle.json` journal (if present) together
+before provisioning again. The managed baseline is absent; an older unrelated
+setup is not backed up, removed, or reloaded by this tool. To return to it, undo
+the new batch, then use the old setup's own installer or backup after verifying
+its files and service ownership. `gateway/install_inventory.py` can help locate
+possible leftovers, but does not establish ownership or authorize cleanup.
+
+Registration rollback does not restore process IDs, live state, or side effects
+from launched programs. Launchd reports a source path, not a file inode or a
+registration generation; the tool cannot distinguish an external reload from
+that same path. Do not run other service-management tools on this batch during
+lifecycle operations.
+
+Run `python3 -m unittest discover -s gateway -p test_service_lifecycle.py` for
+the isolated regression tests. They invoke a fake subprocess, not `/bin/launchctl`.
+
+## File backup and recovery
 
 - The CLI handles one batch at a time. Every staged destination must be absent
   on first apply, even if an existing file is byte-for-byte identical. It does
