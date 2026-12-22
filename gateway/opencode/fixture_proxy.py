@@ -17,7 +17,8 @@ from provider_profiles import generate
 
 
 @contextmanager
-def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None):
+def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None,
+          classifier_endpoint=None, classifier_model="strands_decider/strands-decider:2b-nvfp4"):
     root = Path(root)
     url = urlparse(upstream_url)
     if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/v1"
@@ -25,7 +26,12 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
         raise ValueError("Expected only the isolated loopback fixture upstream")
     root.mkdir(parents=True, exist_ok=True)
     (root / "home").mkdir(exist_ok=True)
-    classifier_url = upstream_url.removesuffix("/v1")
+    classifier_url = classifier_endpoint or upstream_url.removesuffix("/v1")
+    classifier = urlparse(classifier_url)
+    if (classifier.scheme != "http" or classifier.hostname != "127.0.0.1" or not classifier.port
+            or classifier.path not in ("", "/") or classifier.username or classifier.password
+            or classifier.query or classifier.fragment):
+        raise ValueError("Expected only an isolated loopback classifier")
     config, client_config = generate(
         [{"id": "fixture", "operator": "fixture", "account": "fixture", "connected": True,
           "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"},
@@ -36,7 +42,7 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
         [{"profile": "fixture", "alias": "light", "model": "openai/fixture-light",
           "fallbacks": ["deep"] if recovery_key else []},
          {"profile": "backup" if recovery_key else "fixture", "alias": "deep", "model": "openai/fixture-deep"},
-         {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"}],
+         {"profile": "local", "alias": "decider", "model": classifier_model}],
         environ={"FIXTURE_UPSTREAM_KEY": upstream_key, "FIXTURE_BACKUP_KEY": recovery_key},
         allow_paid=False, recovery=bool(recovery_key),
         routing={"classifier": "decider", "default": "light",

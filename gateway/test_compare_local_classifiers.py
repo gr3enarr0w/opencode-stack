@@ -251,6 +251,61 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("loopback", run.stderr)
 
+    def test_select_classifier_on_another_local_server_and_restore(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as root:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                profile = Path(root) / "profile.json"
+                previous = {
+                    "profiles": [
+                        {"id": "local", "connected": True, "endpoint": "http://127.0.0.1:1"},
+                        {"id": "chat", "connected": True, "endpoint": "http://127.0.0.1:12345/v1"},
+                    ],
+                    "routes": [
+                        {"alias": "classifier", "profile": "local", "model": "strands_decider/old"},
+                        {"alias": "light", "profile": "chat", "model": "openai/fake"},
+                    ],
+                    "routing": {"classifier": "classifier"},
+                }
+                original = json.dumps(previous, indent=4).encode()
+                profile.write_bytes(original)
+                loopback = f"http://127.0.0.1:{server.server_port}"
+                argv = [sys.executable, "-B", str(SCRIPT.with_name("select_classifier.py")), str(profile)]
+                result = subprocess.run([*argv, "--select", "Winnow-12B", "--endpoint", loopback],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                previous["profiles"][0]["endpoint"] = loopback
+                previous["routes"][0]["model"] = "strands_decider/Winnow-12B"
+                self.assertEqual(json.loads(profile.read_bytes()), previous)
+                result = subprocess.run([*argv, "--rollback"], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(profile.read_bytes(), original)
+                self.assertEqual(list(profile.parent.iterdir()), [profile])
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_alternate_endpoint_rejects_remote_malformed_and_shared_profiles(self):
+        base = {"profiles": [{"id": "local", "connected": True, "endpoint": "http://127.0.0.1:11434"}],
+                "routes": [{"alias": "classifier", "profile": "local", "model": "strands_decider/old"}],
+                "routing": {"classifier": "classifier"}}
+        valid = "http://127.0.0.1:4417"
+        with patch.object(select_classifier, "compare") as compare:
+            for target in ("https://127.0.0.1:4417", "http://example.com:4417",
+                           valid + "/v1", valid + "?q=1", valid + "#frag",
+                           "http://user@127.0.0.1:4417", "http://127.0.0.1:70000",
+                           "http://127.0.0.1", valid + "\n"):
+                with self.subTest(target=target), self.assertRaises((ValueError, select_classifier.argparse.ArgumentTypeError)):
+                    select_classifier.selection(json.dumps(base), "Winnow-12B", target)
+            for profile in (
+                {**base, "routes": [*base["routes"], {"alias": "light", "profile": "local"}]},
+                {**base, "profiles": [{**base["profiles"][0], "api_key_env": "FIXTURE_KEY"}]},
+            ):
+                with self.assertRaisesRegex(ValueError, "dedicated classifier profile"):
+                    select_classifier.selection(json.dumps(profile), "Winnow-12B", valid)
+            compare.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,8 @@ Use a top-level `routing` object when generating a new profile. Define concrete 
 
 Use your actual deployment names. Each request gets a new classification. The default handles classifier outages. Put provider recovery routes in the existing deployment fallback lists. Check each provider's authorization, cost, tool support and API compatibility independently.
 
+For a separately served local decision model, see [Use Winnow 12B for LiteLLM Auto](winnow-classifier.md).
+
 ## Migrate an installed profile
 
 Inspect the actual service launch arguments to find the active YAML and the JSON files read by each client. On macOS, check the LaunchAgent and its startup script. A checkout can differ from the active profile. Use the gateway Python environment with PyYAML installed.
