@@ -5,21 +5,25 @@ register it as a LiteLLM callback. Nothing in this module enables a route. Each
 policy is operator-verified: `units` bounds the *entire* charge for any request
 within max_bytes and max_tokens, including all provider fees. For metered
 accounts units are integer currency subunits; included accounts use their own
-provider units. Group entries list equivalent included deployment IDs. Holds are
-deliberately never auto-released: reconcile actual charges after confirmation.
+provider units. An explicit additional_meters list adds overlapping balances to
+the same attempt. Group entries list equivalent included deployment IDs. Holds
+are never auto-released: reconcile actual charges after confirmation.
 """
 import asyncio
 from collections.abc import Mapping
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import sqlite3
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from litellm import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 
-from account_allowance import AllowanceDenied, AllowanceLedger
+from account_allowance import NONPAID, TERMS, AllowanceDenied, AllowanceLedger
 
 
 def _deny():
@@ -35,20 +39,71 @@ def _internal(row):
              urlparse(params.get('api_base', '')).hostname in {'localhost', '127.0.0.1', '::1'}))
 
 
+def _nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _meter_spec(entry):
+    account, terms = entry.get('account'), entry.get('terms')
+    units, age = entry.get('units'), entry.get('max_age_seconds')
+    if (not _nonempty(account) or not isinstance(terms, str) or terms not in TERMS
+            or type(units) is not int or not 0 < units <= 2**63 - 1
+            or type(age) is not int or not 0 < age <= 2**63 - 1):
+        raise ValueError('invalid allowance meter')
+    return account, (units, terms, age)
+
+
+def _validate_policies(policies, *, paid_guard=False):
+    meters, multi, paid = {}, set(), set()
+    for ident, policy in policies.items():
+        if (not _nonempty(ident) or not isinstance(policy, Mapping)
+                or not all(_nonempty(policy.get(k)) for k in ('alias', 'evidence'))
+                or not all(type(policy.get(k)) is int and policy[k] > 0 for k in ('max_bytes', 'max_tokens'))):
+            raise ValueError('invalid allowance policy')
+        account, spec = _meter_spec(policy)
+        route = meters[ident] = {account: spec}
+        extra = policy.get('additional_meters', [])
+        if not isinstance(extra, list):
+            raise ValueError('additional_meters must be a list')
+        if extra:
+            if paid_guard:
+                raise ValueError('the paid fallback guard does not support additional_meters')
+            multi.add(ident)
+        for entry in extra:
+            if (not isinstance(entry, Mapping)
+                    or set(entry) - {'account', 'terms', 'units', 'max_age_seconds', 'evidence'}
+                    or ('evidence' in entry and not _nonempty(entry['evidence']))):
+                raise ValueError('invalid additional meter')
+            account, spec = _meter_spec(entry)
+            if account in route:
+                raise ValueError('duplicate allowance meter account')
+            route[account] = spec
+        if any(terms == 'metered' for _, terms, _ in route.values()):
+            paid.add(ident)
+
+    for ident, policy in policies.items():
+        peers = policy.get('included', ())
+        if not isinstance(peers, (list, tuple)):
+            raise ValueError('included routes must be deployment IDs')
+        for peer in peers:
+            if (not isinstance(peer, str) or peer not in meters
+                    or any(terms not in NONPAID for _, terms, _ in meters[peer].values())):
+                raise ValueError('invalid included route')
+            if ident in paid and (ident in multi) != (peer in multi):
+                raise ValueError('paid fallback cannot mix legacy and multi-meter routes')
+    return meters, multi, paid
+
+
+def _paid_guard_enabled():
+    return os.environ.get('OPENCODE_PAID_FALLBACK') == '1'
+
+
 class AllowanceAdmission(CustomLogger):
     def __init__(self, ledger, policies, deployment_lookup):
         super().__init__()
-        self.ledger, self.policies, self.lookup = ledger, dict(policies), deployment_lookup
-        for ident, policy in self.policies.items():
-            if (not isinstance(ident, str) or policy['terms'] not in {'free', 'included', 'unlimited', 'metered'}
-                    or not all(type(policy[k]) is int and policy[k] > 0 for k in ('units', 'max_bytes', 'max_tokens', 'max_age_seconds'))
-                    or not isinstance(policy.get('evidence'), str) or not policy['evidence']
-                    or not isinstance(policy.get('account'), str) or not policy['account']
-                    or not isinstance(policy.get('alias'), str) or not policy['alias']):
-                raise ValueError('invalid allowance policy')
-            for peer in policy.get('included', ()):
-                if peer not in self.policies or self.policies[peer]['terms'] not in {'free', 'included', 'unlimited'}:
-                    raise ValueError('invalid included route')
+        self.ledger, self.policies, self.lookup = ledger, deepcopy(dict(policies)), deployment_lookup
+        self._meters, self._multi, self._paid = _validate_policies(
+            self.policies, paid_guard=_paid_guard_enabled())
 
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         ident = (kwargs.get('model_info') or {}).get('id')
@@ -56,8 +111,11 @@ class AllowanceAdmission(CustomLogger):
         alias = deployment.get('model_name') if isinstance(deployment, Mapping) else None
         if isinstance(deployment, Mapping) and _internal(deployment):
             return None
-        p = self.policies.get(ident)
+        p = self.policies.get(ident) if isinstance(ident, str) else None
         if p is None or alias != p['alias'] or getattr(call_type, 'value', None) != 'acompletion':
+            _deny()
+        if ident in self._multi and 'stack_allowance' in (deployment.get('model_info') or {}):
+            # The paid guard's deployment binding covers only the primary meter.
             _deny()
         params = deployment.get('litellm_params') or {}
         model = params.get('model')
@@ -87,14 +145,32 @@ class AllowanceAdmission(CustomLogger):
         if size > p['max_bytes']:
             _deny()
         try:
-            if p['terms'] == 'metered':
+            if ident in self._multi:
+                peers = None
+                if ident in self._paid:
+                    candidates = p.get('included', ())
+                    # A narrow key must not turn a funded peer into an exhausted one.
+                    if any(self.policies[peer]['alias'] not in auth.models for peer in candidates):
+                        _deny()
+                    peers = []
+                    for peer in candidates:
+                        q = self.policies[peer]
+                        if size > q['max_bytes'] or tokens > q['max_tokens']:
+                            continue
+                        row = self.lookup(peer)
+                        if not isinstance(row, Mapping) or row.get('model_name') != q['alias']:
+                            _deny()
+                        peers.append(self._meters[peer])
+                await asyncio.to_thread(self.ledger.reserve_many, self._meters[ident],
+                                        attempt_id=uuid4().hex, included=peers)
+            elif p['terms'] == 'metered':
                 peers = [(q['account'], q['units'], q['max_age_seconds']) for peer in p.get('included', ())
                          if (q := self.policies[peer])['alias'] in (auth.models or ())
                          and size <= q['max_bytes'] and tokens <= q['max_tokens']]
                 await asyncio.to_thread(self.ledger.reserve_after_included, p['account'], p['units'], peers, max_age=p['max_age_seconds'])
             else:
                 await asyncio.to_thread(self.ledger.reserve, p['account'], p['units'], expected_terms=p['terms'], max_age=p['max_age_seconds'])
-        except (AllowanceDenied, OSError, ValueError):
+        except (AllowanceDenied, OSError, ValueError, sqlite3.Error):
             _deny()
         # Provider SDK retries occur inside a single deployment hook invocation.
         # A retry must instead return to LiteLLM routing for a fresh reservation.
@@ -115,6 +191,10 @@ def load_policy(path):
 def profile_config(config, policies):
     """Fail startup if policy IDs or aliases do not describe the exact roster."""
     rows = config['model_list']
+    callbacks = config.get('litellm_settings', {}).get('callbacks') or ()
+    _validate_policies(policies, paid_guard=(
+        _paid_guard_enabled() or 'paid_fallback.fallback_only' in callbacks
+        or any('stack_allowance' in (row.get('model_info') or {}) for row in rows)))
     for row in rows:
         # Fixed profiles produce shallow copies for work and auto.
         row['model_info'] = dict(row.get('model_info') or {})
