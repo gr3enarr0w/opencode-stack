@@ -1,11 +1,16 @@
 import asyncio
 import json
+import os
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
@@ -34,6 +39,140 @@ class AllowanceProfileTests(unittest.TestCase):
             path.write_text(json.dumps({'ledger': str(Path(directory) / 'ledger'), 'deployments': {}}))
             with self.assertRaises(ValueError):
                 load_policy(path)
+
+
+def route(alias, account, **overrides):
+    return dict(alias=alias, account=account, terms='included', units=2,
+                max_bytes=1024, max_tokens=20, max_age_seconds=60, evidence='fixture') | overrides
+
+
+def meter(account, **overrides):
+    return dict(account=account, terms='included', units=3, max_age_seconds=60) | overrides
+
+
+class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ledger = AllowanceLedger(Path(tmp.name) / 'ledger.sqlite')
+        self.start = time.time() - 100
+        self.end = self.start + 3600
+        self.base = 'http://127.0.0.1:1/v1'
+        self.enterContext(patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '0'}))
+
+    def configure(self, account, terms='included'):
+        self.ledger.configure(account, terms, limit_units=10, source='fixture', observed_at=time.time(),
+                              reset_at=self.end, remaining_kind='observed')
+
+    def snapshot(self, account, used=0, kind='observed'):
+        observed = time.time()
+        self.ledger.reconcile(account, period_start=self.start, reset_at=self.end, cutoff=observed,
+                              observed_at=observed, source='fixture', limit_units=10, used=used,
+                              held=0, remaining_kind=kind)
+
+    def deployment(self, ident):
+        return dict(model_name=ident, litellm_params=dict(model='openai/' + ident, api_base=self.base))
+
+    def guard(self, policies):
+        return AllowanceAdmission(self.ledger, policies, self.deployment)
+
+    async def attempt(self, guard, ident, models, *, tokens=10, api_base=None):
+        kwargs = dict(model_info={'id': ident}, model=ident, api_base=api_base or self.base,
+                      messages=[{'role': 'user', 'content': 'hello'}], max_tokens=tokens,
+                      metadata={'user_api_key_auth': UserAPIKeyAuth(token='fixture', models=models)})
+        return await guard.async_pre_call_deployment_hook(kwargs, SimpleNamespace(value='acompletion'))
+
+    def rows(self):
+        with closing(sqlite3.connect(self.ledger.path)) as db:
+            return db.execute('SELECT attempt, account, amount FROM reservations ORDER BY account').fetchall()
+
+    def test_rejects_malformed_and_duplicate_meters(self):
+        for extra in (None, {}, [None], [meter('')], [meter('a')], [meter('b'), meter('b')],
+                      [meter('b', units=True)], [meter('b', units=2**63)], [meter('b', max_age_seconds=0)],
+                      [meter('b', terms='unknown')], [meter('b', max_tokens=20)]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.guard({'chat': route('chat', 'a', additional_meters=extra)})
+
+    def test_rejects_mixed_paid_routes_and_paid_peers(self):
+        first = route('included', 'a')
+        paid = route('paid', 'cash', terms='metered', included=['included'])
+        for peer, fallback in ((first | {'additional_meters': [meter('quota')]}, paid),
+                               (first, paid | {'additional_meters': [meter('quota')]}),
+                               (first, route('paid', 'c', included=['included'],
+                                             additional_meters=[meter('cash', terms='metered')]))):
+            with self.subTest(peer=peer, fallback=fallback), self.assertRaisesRegex(ValueError, 'cannot mix'):
+                self.guard({'included': peer, 'paid': fallback})
+        with self.assertRaisesRegex(ValueError, 'invalid included route'):
+            self.guard({'included': first | {'additional_meters': [meter('quota', terms='metered')]},
+                        'paid': paid | {'additional_meters': [meter('other')]}})
+
+    def test_rejects_multi_meter_with_unsupported_paid_guard(self):
+        policies = {'chat': route('chat', 'a', additional_meters=[meter('b')])}
+        config = {'model_list': [self.deployment('chat')], 'litellm_settings': {
+            'callbacks': ['paid_fallback.fallback_only']}}
+        with self.assertRaisesRegex(ValueError, 'does not support'):
+            profile_config(config, policies)
+        with patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '1'}):
+            with self.assertRaisesRegex(ValueError, 'does not support'):
+                self.guard(policies)
+
+    async def test_empty_list_retains_legacy_manual_observation(self):
+        self.configure('a')
+        guard = self.guard({'chat': route('chat', 'a', additional_meters=[])})
+        await self.attempt(guard, 'chat', ['chat'])
+        self.assertEqual(self.rows(), [(None, 'a', 2)])
+
+    async def test_runtime_rejects_primary_only_paid_binding(self):
+        for account in ('a', 'b'):
+            self.configure(account)
+            self.snapshot(account)
+        policies = {'chat': route('chat', 'a', additional_meters=[meter('b')])}
+        guard = AllowanceAdmission(self.ledger, policies, lambda ident: dict(
+            self.deployment(ident), model_info={'stack_allowance': {'account': 'a'}}))
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(guard, 'chat', ['chat'])
+        self.assertEqual(self.rows(), [])
+
+    async def test_requires_bounded_snapshots_and_preserves_scope(self):
+        accounts = ('a', 'b', 'c')
+        for account in accounts:
+            self.configure(account)
+        guard = self.guard({'chat': route('chat', 'a', additional_meters=[meter('b'), meter('c', units=4)])})
+        for account in accounts:
+            with self.assertRaises(litellm.BudgetExceededError):
+                await self.attempt(guard, 'chat', ['chat'])
+            self.assertEqual(self.rows(), [])
+            self.snapshot(account)
+        for models, base in ((['other'], self.base), (['chat'], 'http://127.0.0.1:2/v1')):
+            with self.assertRaises(litellm.BudgetExceededError):
+                await self.attempt(guard, 'chat', models, api_base=base)
+        self.assertEqual(self.rows(), [])
+        result = await self.attempt(guard, 'chat', ['chat'])
+        self.assertEqual(result['max_retries'], 0)
+        rows = self.rows()
+        self.assertTrue(rows[0][0])
+        self.assertEqual(rows, [(rows[0][0], 'a', 2), (rows[0][0], 'b', 3), (rows[0][0], 'c', 4)])
+
+    async def test_paid_additional_meter_checks_entire_included_route(self):
+        for account in ('a', 'b', 'c', 'cash'):
+            self.configure(account, terms='metered' if account == 'cash' else 'included')
+            self.snapshot(account)
+        guard = self.guard({'included': route('included', 'a', additional_meters=[meter('b')]),
+                            'paid': route('paid', 'c', included=['included'],
+                                          additional_meters=[meter('cash', terms='metered')])})
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(guard, 'paid', ['included', 'paid'])  # All included meters fit.
+        self.snapshot('b', used=9, kind='estimated')
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(guard, 'paid', ['included', 'paid'])  # Estimates are not exhaustion.
+        self.snapshot('b', used=9)
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(guard, 'paid', ['paid'])
+        self.assertEqual(self.rows(), [])
+        await self.attempt(guard, 'paid', ['included', 'paid'])
+        rows = self.rows()
+        self.assertTrue(rows[0][0])
+        self.assertEqual(rows, [(rows[0][0], 'c', 2), (rows[0][0], 'cash', 3)])
 
 
 class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
