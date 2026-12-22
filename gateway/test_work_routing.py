@@ -125,6 +125,112 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ledger.path.exists())
         self.assertEqual(await self.choose([NEON, SOL]), [])
 
+    async def test_classifier_capture(self):
+        from provider_profiles import configure_auto
+
+        observed = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/v1/systemone":
+                    observed.append(body)
+                    data = {"answers": {"tier": {"type": "choice", "choice": "SIMPLE",
+                                                 "probabilities": {"SIMPLE": 1.0}, "confidence": 1.0}}}
+                else:
+                    data = {"id": "chatcmpl-test", "object": "chat.completion", "model": body["model"],
+                            "choices": [{"index": 0, "finish_reason": "stop",
+                                         "message": {"role": "assistant", "content": "private response"}}]}
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        models = [{"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_base": base + "/v1",
+                                                           "api_key": "fixture-key"}} for name in ("light", "deep")]
+        models.append({"model_name": "decider", "litellm_params": {
+            "model": "strands_decider/strands-decider:2b-nvfp4", "api_base": base}})
+        configure_auto({"model_list": models}, {"SIMPLE": ["light"], "MEDIUM": ["light"],
+                                                "COMPLEX": ["deep"], "REASONING": ["deep"]}, "decider", "light")
+        router = litellm.Router(model_list=models, num_retries=0)
+        usage = self.path / "usage.jsonl"
+        capture = self.path / "classifier.jsonl"
+        meter = TaskMeter(usage, router.registry().deployment_dict, capture_dir=self.path)
+        self.addCleanup(setattr, litellm, "callbacks", litellm.callbacks)
+        litellm.callbacks = [meter]
+        small = {"role": "user", "content": "Fix typo in private README"}
+        multi = {"role": "user", "content": "Change private parser, CLI and tests together"}
+        cases = [[small], [multi], [multi, {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "t", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t", "content": "private result"}],
+            [small, {"role": "assistant", "content": "Traceback\n" + "error line\n" * 5000},
+             {"role": "user", "content": "Fix that typo too"}]]
+        for index, messages in enumerate(cases):
+            metadata = context([]).metadata
+            metadata["user_api_key_alias"] = "opencode-native-auto"
+            metadata["headers"]["authorization"] = "Bearer private-credential"
+            await router.acompletion(model="auto", messages=[{"role": "system", "content": "private system"},
+                                                           *messages], metadata=metadata,
+                                     litellm_trace_id=f"{index+1:032x}")
+            for _ in range(100):
+                if capture.exists() and len(capture.read_text().splitlines()) >= 2 * (index + 1):
+                    break
+                await asyncio.sleep(.02)
+        self.assertEqual(len(observed), 4)
+        self.assertNotIn("private", usage.read_text())
+        self.assertEqual(capture.stat().st_mode & 0o777, 0o600)
+        for secret in ("fixture-key", "authorization", "private-credential", "private response"):
+            self.assertNotIn(secret, capture.read_text())
+        events = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual(len(events), 8)
+        rows = [json.loads(line) for line in usage.read_text().splitlines()]
+        for i, received in enumerate(observed, 1):
+            trace = f"{i:032x}"
+            sent, result = sorted((event for event in events if event["trace_id"] == trace),
+                                  key=lambda event: event["event"])
+            self.assertEqual(sent["task"], result["task"])
+            self.assertEqual(sent["request_id"], result["request_id"])
+            self.assertEqual(sent["state"], received["state"])
+            self.assertEqual(sent["questions"], received["questions"])
+            self.assertEqual((result["tier"], result["deployment"]), ("SIMPLE", "light"))
+            source, outcome = sorted((row for row in rows if row["trace_id"] == trace),
+                                     key=lambda row: row["kind"])
+            self.assertEqual(source["state_bytes"], len(received["state"].encode()))
+            self.assertIn("ask", source["section_bytes"])
+            self.assertEqual(outcome["conversation_continuing"], i > 2)
+
+    async def test_classifier_capture_is_private_and_opt_in(self):
+        usage = self.path / "usage.jsonl"
+        capture = self.path / "classifier.jsonl"
+        metadata = context([]).metadata
+        metadata["user_api_key_alias"] = "opencode-native-auto"
+        tier = {"type": "choice", "instructions": "private rubric",
+                "criteria": dict.fromkeys(("SIMPLE", "MEDIUM", "COMPLEX", "REASONING"), "private")}
+        payload = {"state": "private", "questions": {"tier": tier}}
+        kwargs = {"litellm_params": {"metadata": metadata}, "input": payload,
+                  "standard_logging_object": {"model_group": "auto", "trace_id": "a" * 32,
+                                              "call_type": "adecisions"}}
+        await TaskMeter(usage).async_log_success_event(kwargs, {}, None, None)
+        self.assertFalse(capture.exists())
+        meter = TaskMeter(usage, capture_dir=self.path)
+        for invalid in ({"prompt": "private"}, "private\ud800"):
+            kwargs["input"] = dict(payload, state=invalid)
+            await meter.async_log_success_event(kwargs, {}, None, None)
+        self.assertFalse(capture.exists())
+        kwargs["input"] = payload
+        capture.symlink_to(usage)
+        await meter.async_log_success_event(kwargs, {}, None, None)
+        self.assertEqual(len(usage.read_text().splitlines()), 4)
+        self.assertNotIn("private", usage.read_text())
+
     async def test_meter_emits_only_usage_and_route_metadata(self):
         meter_path = self.path / "events.jsonl"
         meter = TaskMeter(meter_path, lambda deployment_id: {
