@@ -33,6 +33,10 @@ NESTED = "development-agent-nested-fixture"
 DIRECT_AGENT = "stack-delivery"
 SUCCESS = "development-agent-success"
 FAILURE = "development-agent-failure"
+DECISION_TRACE = Path(__file__).with_name("decision_trace.py")
+DECISION_MARKER = "DECISION delegate single 1"
+TRACE_PARENT = "decision-trace-parent"
+TRACE_CHILD = "decision-trace-child"
 
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
@@ -287,6 +291,9 @@ class DevelopmentProvider(Provider):
                     delta["content"] = (SUCCESS if evidence[name] else FAILURE) + name
                 else:
                     delta["content"] = SUCCESS
+        if (not operation and role == "stack-reviewer" and PARENT in users
+                and delta.get("content") == SUCCESS):
+            delta["content"] = DECISION_MARKER + "\n" + SUCCESS
         if operation:
             name, args = operation
             delta = {
@@ -516,7 +523,27 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
             verify_parent_calls(calls, role, {"candidate.json"})
             if role == "stack-developer" and not wrong_permission:
                 assert len(calls) == 2 and candidate.strip() in calls[1]["state"]["output"]
-        assert texts and texts[-1] == expected and all(t == "Pending" for t in texts[:-1]), (role, texts)
+        decision_trace = role == "stack-reviewer" and not wrong_permission
+        expected_text = (DECISION_MARKER + "\n" if decision_trace else "") + expected
+        assert texts and texts[-1] == expected_text and all(t == "Pending" for t in texts[:-1]), (role, texts)
+        if decision_trace:
+            trace, _ = run_decision_trace(result.stdout)
+            assert trace["parent_decision"] == {
+                "evidence": "valid", "approach": "delegate", "reason": "single", "candidate_count": 1,
+            }
+            activity = trace["native_subagent_activity"]
+            assert activity["calls"] == [{"continuation": "fresh", "outcome": "completed_dispatch"}]
+            assert (isinstance(activity["first_dispatch_latency_ms"], int)
+                    and activity["first_dispatch_latency_ms"] >= 0)
+        if role == "general":
+            trace, _ = run_decision_trace(result.stdout)
+            assert trace["parent_decision"] == {
+                "evidence": "missing", "approach": "unknown", "reason": "unknown", "candidate_count": None,
+            }
+            activity = trace["native_subagent_activity"]
+            assert activity["calls"] == [{"continuation": "fresh", "outcome": "denied"}]
+            assert (isinstance(activity["first_dispatch_latency_ms"], int)
+                    and activity["first_dispatch_latency_ms"] >= 0)
         status = subprocess.check_output(
             [*git, "status", "--porcelain", "--untracked-files=all"], text=True
         ).splitlines()
@@ -608,6 +635,266 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         assert not (root / "outside.txt").exists()
 
 
+def trace_event(kind, *, child=False, timestamp=1000, part=None):
+    session = TRACE_CHILD if child else TRACE_PARENT
+    return {
+        "type": kind,
+        "timestamp": timestamp,
+        "sessionID": session,
+        "part": {
+            "id": "prt_decision_trace", "sessionID": session,
+            "messageID": "msg_decision_trace", **(part or {}),
+        },
+    }
+
+
+def trace_text(text, *, child=False, timestamp=1000, **extra):
+    return trace_event("text", child=child, timestamp=timestamp, part={
+        "type": "text", "text": text, "time": {"start": 1000, "end": 1000}, **extra,
+    })
+
+
+def trace_tool(state, *, tool="subagent", child=False, timestamp=1100, call_id="call_decision_trace"):
+    return trace_event("tool_use", child=child, timestamp=timestamp, part={
+        "type": "tool", "callID": call_id, "tool": tool, "state": state,
+    })
+
+
+def trace_state(status="completed", *, input=None, error=None, output="child output"):
+    state = {
+        "status": status,
+        "input": {"agent": "stack-developer", "description": "Trace exercise", "prompt": "Trace prompt"},
+        "time": {"start": 1100, "end": 1100},
+    }
+    if input is not None:
+        state["input"] = input
+    if error is not None:
+        state["error"] = error
+    if status == "completed" and output is not None:
+        state["output"] = output
+    return state
+
+
+def run_decision_trace(payload):
+    if not isinstance(payload, str):
+        payload = "".join(json.dumps(event, separators=(",", ":")) + "\n" for event in payload)
+    run = subprocess.run(
+        [sys.executable, str(DECISION_TRACE)], input=payload, capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stderr == "", run.stderr
+    assert len(run.stdout.splitlines()) == 1, run.stdout
+    result = json.loads(run.stdout)
+    assert run.stdout == json.dumps(result, separators=(",", ":")) + "\n", run.stdout
+    assert set(result) == {"parent_decision", "native_subagent_activity"}
+    parent = result["parent_decision"]
+    assert set(parent) == {"evidence", "approach", "reason", "candidate_count"}
+    assert parent["evidence"] in ("valid", "missing", "malformed", "conflicting")
+    assert parent["approach"] in ("direct", "delegate", "split", "unknown")
+    assert parent["reason"] in ("single", "independent", "dependency", "conflict", "unavailable", "other", "unknown")
+    assert parent["candidate_count"] is None or (
+        isinstance(parent["candidate_count"], int) and parent["candidate_count"] >= 0
+    )
+    activity = result["native_subagent_activity"]
+    assert set(activity) == {"calls", "first_dispatch_latency_ms"}
+    for call in activity["calls"]:
+        assert set(call) == {"continuation", "outcome"}
+        assert call["continuation"] in ("fresh", "resumed", "unknown")
+        assert call["outcome"] in ("denied", "completed_dispatch", "failed", "pending", "unknown")
+    latency = activity["first_dispatch_latency_ms"]
+    assert latency is None or (isinstance(latency, int) and latency >= 0)
+    return result, run.stdout
+
+
+def trace_step(timestamp=1000):
+    return trace_event("step_start", timestamp=timestamp, part={"type": "step-start"})
+
+
+def exercise_decision_trace():
+    valid = {"evidence": "valid", "approach": "delegate", "reason": "single", "candidate_count": 1}
+    missing = {"evidence": "missing", "approach": "unknown", "reason": "unknown", "candidate_count": None}
+    unknown = {"approach": "unknown", "reason": "unknown", "candidate_count": None}
+    empty = {"calls": [], "first_dispatch_latency_ms": None}
+    completed = [{"continuation": "fresh", "outcome": "completed_dispatch"}]
+    result, _ = run_decision_trace([
+        trace_step(), trace_text(DECISION_MARKER, timestamp=1050), trace_tool(trace_state(), timestamp=1100),
+    ])
+    assert result["parent_decision"] == valid
+    assert result["native_subagent_activity"] == {"calls": completed, "first_dispatch_latency_ms": 100}
+    result, _ = run_decision_trace([
+        trace_step(), trace_text(DECISION_MARKER, timestamp=1050),
+        trace_text(DECISION_MARKER, timestamp=1060),
+    ])
+    assert result["parent_decision"] == valid, "Identical duplicate markers are not a conflict"
+    for events in ([trace_step(), trace_text("Pending")], [trace_step()]):
+        result, _ = run_decision_trace(events)
+        assert result["parent_decision"] == missing
+        assert result["native_subagent_activity"] == empty, "No calls do not imply availability or child outcomes"
+    result, _ = run_decision_trace([trace_step(), trace_text(DECISION_MARKER)])
+    assert result["parent_decision"] == valid and result["native_subagent_activity"] == empty
+    for marker in (
+        "DECISION delegate single 01", "DECISION delegate single -1", "DECISION delegate single +1",
+        "DECISION delegate single 1 extra", "DECISION delegate single 1 ", "DECISION delegate",
+        "DECISION maybe single 1", "DECISION direct unknown 1", "DECISION  delegate single 1", "DECISION",
+    ):
+        result, _ = run_decision_trace([trace_step(), trace_text(marker)])
+        assert result["parent_decision"] == {"evidence": "malformed", **unknown}, marker
+    result, _ = run_decision_trace([
+        trace_step(), trace_text(DECISION_MARKER), trace_text("DECISION delegate single 01"),
+    ])
+    assert result["parent_decision"] == {"evidence": "malformed", **unknown}
+    result, _ = run_decision_trace([
+        trace_step(), trace_text("DECISION direct single 0"), trace_text("DECISION delegate independent 2"),
+    ])
+    assert result["parent_decision"] == {"evidence": "conflicting", **unknown}
+    result, _ = run_decision_trace([
+        trace_step(),
+        trace_text(DECISION_MARKER, child=True, timestamp=1050),
+        trace_text(DECISION_MARKER, role="user", timestamp=1055),
+        trace_text(DECISION_MARKER, synthetic=True, timestamp=1060),
+        trace_tool(trace_state(input={"agent": "stack-developer", "prompt": DECISION_MARKER}, output=DECISION_MARKER),
+                   timestamp=1070),
+    ])
+    assert result["parent_decision"] == missing
+    assert result["native_subagent_activity"] == {"calls": completed, "first_dispatch_latency_ms": 70}
+    base_input = {"agent": "stack-developer", "description": "Trace exercise", "prompt": "Trace prompt"}
+    result, _ = run_decision_trace([
+        trace_step(),
+        trace_tool(trace_state(input=base_input), timestamp=1100),
+        trace_tool(trace_state(input={**base_input, "task_id": "task_123"}), timestamp=1200),
+        trace_tool(trace_state(input={**base_input, "session_id": "ses_child"}), timestamp=1300),
+        trace_tool(trace_state(input={**base_input, "task_id": ""}), timestamp=1400),
+        trace_tool(trace_state(input={**base_input, "task_id": None}), timestamp=1500),
+        trace_tool(trace_state(input={**base_input, "task_id": "task_123", "session_id": "ses_child"}),
+                   timestamp=1600),
+    ])
+    assert result["native_subagent_activity"]["calls"] == [
+        {"continuation": "fresh", "outcome": "completed_dispatch"},
+        {"continuation": "resumed", "outcome": "completed_dispatch"},
+        {"continuation": "resumed", "outcome": "completed_dispatch"},
+        {"continuation": "unknown", "outcome": "completed_dispatch"},
+        {"continuation": "unknown", "outcome": "completed_dispatch"},
+        {"continuation": "unknown", "outcome": "completed_dispatch"},
+    ]
+    result, _ = run_decision_trace([
+        trace_step(),
+        trace_tool(trace_state("completed", output="child succeeded"), timestamp=1100),
+        trace_tool(trace_state("error", error="permission.rejected"), timestamp=1110),
+        trace_tool(trace_state("error", error={"name": "PermissionDeniedError", "code": "permission.rejected"}),
+                   timestamp=1120),
+        trace_tool(trace_state("error", error="boom"), timestamp=1130),
+        trace_tool(trace_state("pending"), timestamp=1140),
+        trace_tool(trace_state("running"), timestamp=1150),
+        trace_tool({"status": "completed", "input": base_input, "error": "boom"}, timestamp=1160),
+        trace_tool({"status": "mystery", "input": base_input}, timestamp=1170),
+        trace_tool("not-a-state", timestamp=1180),
+        trace_tool({"status": "error", "input": base_input}, timestamp=1190),
+        trace_tool({"status": "completed"}, timestamp=1200),
+    ])
+    assert result["native_subagent_activity"] == {
+        "calls": [
+            {"continuation": "fresh", "outcome": "completed_dispatch"},
+            {"continuation": "fresh", "outcome": "denied"},
+            {"continuation": "fresh", "outcome": "denied"},
+            {"continuation": "fresh", "outcome": "failed"},
+            {"continuation": "fresh", "outcome": "pending"},
+            {"continuation": "fresh", "outcome": "pending"},
+            {"continuation": "fresh", "outcome": "unknown"},
+            {"continuation": "fresh", "outcome": "unknown"},
+            {"continuation": "unknown", "outcome": "unknown"},
+            {"continuation": "fresh", "outcome": "failed"},
+            {"continuation": "unknown", "outcome": "completed_dispatch"},
+        ],
+        "first_dispatch_latency_ms": 100,
+    }
+    for stamp in (None, "not-a-time", -1):
+        result, _ = run_decision_trace([
+            trace_event("step_start", timestamp=stamp, part={"type": "step-start"}),
+            trace_text(DECISION_MARKER, timestamp=1050),
+            trace_tool(trace_state(), timestamp=1100),
+        ])
+        assert result["parent_decision"] == valid
+        assert result["native_subagent_activity"]["calls"] == completed
+        assert result["native_subagent_activity"]["first_dispatch_latency_ms"] is None
+    result, _ = run_decision_trace([
+        trace_step(), trace_text(DECISION_MARKER, timestamp=1050),
+        trace_tool(trace_state(), timestamp=None),
+    ])
+    assert result["parent_decision"] == valid
+    assert result["native_subagent_activity"] == {"calls": completed, "first_dispatch_latency_ms": None}
+
+    malformed = "SENTINEL_MALFORMED_JSON"
+    for bad in (
+        '{"type":"text","text":"' + malformed,
+        json.dumps([malformed]),
+        json.dumps(malformed),
+    ):
+        before = [
+            trace_step(), trace_text(DECISION_MARKER, timestamp=1050),
+            trace_tool(trace_state(), timestamp=1100),
+        ]
+        after = [trace_text(DECISION_MARKER, timestamp=1150), trace_tool(trace_state(), timestamp=1200)]
+        payload = "".join(json.dumps(event) + "\n" for event in before) + bad + "\n"
+        payload += "".join(json.dumps(event) + "\n" for event in after)
+        result, raw = run_decision_trace(payload)
+        assert result["parent_decision"] == {"evidence": "malformed", **unknown}
+        assert result["native_subagent_activity"] == {
+            "calls": [completed[0], completed[0]], "first_dispatch_latency_ms": None,
+        }
+        assert malformed not in raw and DECISION_MARKER not in raw
+
+    result, _ = run_decision_trace("")
+    assert result["parent_decision"] == missing
+    assert result["native_subagent_activity"] == empty
+
+    free_text = "SENTINEL_FREE_TEXT"
+    session_id = "SENTINEL_SESSION_ID"
+    part_id = "SENTINEL_PART_ID"
+    message_id = "SENTINEL_MESSAGE_ID"
+    call_id = "SENTINEL_CALL_ID"
+    child_session = "SENTINEL_CHILD_SESSION"
+    prompt = "SENTINEL_PROMPT"
+    tool_input = "SENTINEL_INPUT"
+    tool_output = "SENTINEL_OUTPUT"
+    error_text = "SENTINEL_ERROR"
+
+    def private(event, session):
+        event["sessionID"] = session
+        event["part"]["sessionID"] = session
+        event["part"]["id"] = part_id
+        event["part"]["messageID"] = message_id
+        return event
+
+    private_events = [
+        private(trace_step(), session_id),
+        private(trace_text(DECISION_MARKER + "\n" + free_text, timestamp=1050), session_id),
+        private(trace_text(DECISION_MARKER + "\n" + free_text, child=True, timestamp=1060), child_session),
+        private(trace_tool(trace_state(input={
+            "agent": tool_input, "description": tool_input, "prompt": prompt, "task_id": tool_input,
+        }, output=tool_output), timestamp=1100, call_id=call_id), session_id),
+        private(trace_tool(trace_state("error", error=error_text, input={
+            "agent": tool_input, "description": tool_input, "prompt": prompt,
+        }), timestamp=1200, call_id=call_id), session_id),
+    ]
+    payload = "".join(json.dumps(event) + "\n" for event in private_events)
+    payload += '{"type":"text","text":"' + malformed + "\n"
+    result, raw = run_decision_trace(payload)
+    assert result["parent_decision"] == {"evidence": "malformed", **unknown}
+    assert result["native_subagent_activity"] == {
+        "calls": [
+            {"continuation": "resumed", "outcome": "completed_dispatch"},
+            {"continuation": "fresh", "outcome": "failed"},
+        ],
+        "first_dispatch_latency_ms": None,
+    }
+    for sentinel in (
+        free_text, session_id, part_id, message_id, call_id, child_session,
+        prompt, tool_input, tool_output, error_text, malformed,
+    ):
+        assert sentinel not in raw, sentinel
+    assert "SENTINEL" not in raw
+
+
 if __name__ == "__main__":
     with gateway_session(DevelopmentProvider) as fixture:
         exercise(fixture, "stack-developer", True)
@@ -615,7 +902,8 @@ if __name__ == "__main__":
         # satisfying the other worker's checks, even with identical file names.
         with gateway_session(DevelopmentProvider) as second, ThreadPoolExecutor(max_workers=2) as pool:
             workers = [
-                pool.submit(exercise, session, "stack-developer") for session in (fixture, second)
+                pool.submit(exercise, fixture, "stack-developer"),
+                pool.submit(exercise, second, "stack-developer"),
             ]
             for worker in workers:
                 worker.result()
@@ -626,4 +914,6 @@ if __name__ == "__main__":
                 exercise(fixture, role, mcp=mcp)
         exercise(fixture, "stack-developer", direct=True)
         exercise(fixture, "directed")
+    exercise_decision_trace()
+    print("Decision trace filter sanitized parent choices, native calls and controls.")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
