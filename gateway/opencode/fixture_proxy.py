@@ -42,6 +42,11 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
         routing={"classifier": "decider", "default": "light",
                  "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]}},
     )
+    if config["router_settings"].get("model_group_alias", {}).get("work") != "auto":
+        raise ValueError("Legacy work must resolve to the canonical auto route")
+    if sum(row["model_name"] == "auto" for row in config["model_list"]) != 1 or any(
+            row["model_name"] == "work" for row in config["model_list"]):
+        raise ValueError("Expected exactly one auto deployment and no work deployment")
     config["general_settings"].pop("database_url", None)
     for route in config["model_list"]:
         params = route["litellm_params"]
@@ -102,7 +107,7 @@ def serve_proxy(root, path, upstream_key, recovery_key=None):
                     raise
             else:
                 raise AssertionError("LiteLLM accepted an invalid fixture key")
-            print("LiteLLM proxy ready: native auto and work routes, invalid key rejected", flush=True)
+            print("LiteLLM proxy ready: canonical auto and legacy work alias, invalid key rejected", flush=True)
             yield endpoint, token
         finally:
             if process.poll() is None:

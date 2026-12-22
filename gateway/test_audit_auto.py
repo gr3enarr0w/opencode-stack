@@ -146,38 +146,41 @@ class AuditAutoTest(unittest.TestCase):
         self.write_json(self.client, client)
         self.run_audit(status=1, diagnostic="scoped key environment variable")
 
-    def test_static_mixed_and_dynamic_policy_drift(self):
+    def test_static_and_dynamic_policy_drift(self):
         self.client.write_bytes(self.profile.read_bytes())
-        rows = {row["model_name"]: row for row in self.dynamic["model_list"]}
         self.write_settings(self.static)
+        self.run_audit(status=1, diagnostic="redirect work")
+        auto = next(row for row in self.dynamic["model_list"] if row["model_name"] == "auto")
+        auto["litellm_params"] = dict(self.static["model_list"][0]["litellm_params"])
+        self.write_settings(self.dynamic)
         self.run_audit(status=1, diagnostic="routing is static")
-        for alias, diagnostic in (("auto", "mixes static and dynamic"), ("work", "routing is static")):
-            rows[alias]["litellm_params"] = dict(self.static["model_list"][0]["litellm_params"])
-            self.write_settings(self.dynamic)
-            self.run_audit(status=1, diagnostic=diagnostic)
 
-    def test_dynamic_parameter_drift(self):
+    def test_duplicate_route_and_alias_drift(self):
         self.client.write_bytes(self.profile.read_bytes())
-        work = next(row for row in self.dynamic["model_list"] if row["model_name"] == "work")
-        work["litellm_params"] = {**work["litellm_params"], "audit_fixture_override": SECRET}
+        auto = next(row for row in self.dynamic["model_list"] if row["model_name"] == "auto")
+        self.dynamic["model_list"].append({**auto, "model_name": "work"})
         self.write_settings(self.dynamic)
-        self.run_audit(status=1, diagnostic="routing parameters differ")
+        self.run_audit(status=1, diagnostic="no work deployment")
+        self.dynamic["model_list"].pop()
+        self.dynamic["router_settings"]["model_group_alias"]["work"] = "fixture-base"
+        self.write_settings(self.dynamic)
+        self.run_audit(status=1, diagnostic="redirect work")
 
-    def test_alias_access_policy_drift(self):
+    def test_invalid_access_policy(self):
         self.client.write_bytes(self.profile.read_bytes())
-        work = next(row for row in self.dynamic["model_list"] if row["model_name"] == "work")
-        work["model_info"] = {**work.get("model_info", {}), "access_groups": [SECRET]}
+        auto = next(row for row in self.dynamic["model_list"] if row["model_name"] == "auto")
+        auto["model_info"] = {"access_groups": [False]}
         self.write_settings(self.dynamic)
-        self.run_audit(status=1, diagnostic="access groups differ")
+        self.run_audit(status=1, diagnostic="access groups")
 
     def test_fallback_policy_and_roster_drift(self):
         self.client.write_bytes(self.profile.read_bytes())
         self.write_json(self.roster, roster("auto", "fixture-base"))
         self.run_audit(status=1, diagnostic="Scoped model roster is missing")
         self.write_json(self.roster, roster("auto", "work", "fixture-base"))
-        self.dynamic["router_settings"]["context_window_fallbacks"] = [{"auto": ["fixture-base"]}]
+        self.dynamic["router_settings"]["context_window_fallbacks"] = [{"work": ["fixture-base"]}]
         self.write_settings(self.dynamic)
-        self.run_audit(status=1, diagnostic="fallback policies differ")
+        self.run_audit(status=1, diagnostic="fallback policy")
 
     def test_invalid_usage_does_not_echo_arguments(self):
         err = io.StringIO()

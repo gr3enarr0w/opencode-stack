@@ -85,9 +85,9 @@ it does not interpret wrapper scripts. The client must reference the scoped key
 by environment variable.
 
 Both `auto` and `work` must appear in the active profile and the scoped roster.
-Each must have one unblocked dynamic LiteLLM route. The audit distinguishes
-static and mixed routes and compares routing parameters, access groups and
-ordered fallback policies. The model selection need not be `local-gateway/auto`:
+LiteLLM must have one unblocked dynamic `auto` route and a `work` model-group
+alias pointing to it. The audit rejects duplicate deployments, invalid routing
+settings, access groups and fallback policies. The model selection need not be `local-gateway/auto`:
 a selected gateway model must be defined in the client and visible in the
 roster. Choices from other providers are not validated against that roster.
 

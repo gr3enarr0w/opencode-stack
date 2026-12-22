@@ -205,90 +205,54 @@ def check_generated_policy(route, targets_by_name, redirects):
 
 def check_routes(settings):
     rows = settings.get("model_list")
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or not isinstance(row.get("model_name"), str) for row in rows
-    ):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or
+            not isinstance(row.get("model_name"), str) for row in rows):
         raise AuditError("Invalid LiteLLM model list.")
-    expected, generated_router = generated_routes()
-    params = {}
-    access = {}
-    modes = []
-    for alias in sorted(ALIASES):
-        matches = [row for row in rows if row["model_name"] == alias]
-        if not matches:
-            continue
-        if len(matches) != 1:
-            raise AuditError("LiteLLM must define exactly one route for each of auto and work.")
-        route = matches[0].get("litellm_params")
-        info = matches[0].get("model_info", {})
-        if (not isinstance(route, dict) or not isinstance(route.get("model"), str) or not route["model"].strip()
-                or not isinstance(info, dict) or info.get("blocked")):
-            raise AuditError("Invalid or blocked LiteLLM alias route.")
-        backend = expected[alias]["model"]
-        namespace, separator, _ = backend.partition("/")
-        modes.append(route["model"] == backend or bool(separator and route["model"].startswith(namespace + "/")))
-        params[alias] = route
-        access[alias] = info.get("access_groups", [])
-    if not modes:
-        raise AuditError("LiteLLM must define exactly one route for each of auto and work.")
-    if not any(modes):
-        raise AuditError("LiteLLM alias routing is static; expected dynamic auto and work after migration.")
-    if params.keys() != ALIASES:
-        raise AuditError("LiteLLM is missing auto or work; expected both dynamic aliases.")
-    if not all(modes):
-        raise AuditError("LiteLLM mixes static and dynamic alias routes; expected both to be dynamic.")
-    if any(not isinstance(groups, list) or not all(isinstance(group, str) for group in groups)
-           for groups in access.values()) or set(access["auto"]) != set(access["work"]):
-        raise AuditError("LiteLLM auto/work access groups differ or are invalid.")
-    for alias in sorted(ALIASES):
-        if not expected[alias].keys() <= params[alias].keys():
-            raise AuditError("LiteLLM alias route is missing generated routing settings.")
-        if params[alias]["model"] != expected[alias]["model"]:
-            raise AuditError("LiteLLM alias route does not use its generated router reference.")
-    # Ignore only alias-specific values that match the generator's own identifiers.
-    identifiers = {key for key in expected["auto"].keys() & expected["work"].keys()
-                   if expected["auto"][key] != expected["work"][key]
-                   and all(params[alias][key] == expected[alias][key] for alias in ALIASES)}
-    if not same_policy(
-        {k: v for k, v in params["auto"].items() if k not in identifiers},
-        {k: v for k, v in params["work"].items() if k not in identifiers},
-    ):
-        raise AuditError("LiteLLM auto/work routing parameters differ.")
-
     router = settings.get("router_settings", {})
     if not isinstance(router, dict):
         raise AuditError("Invalid LiteLLM router settings.")
     redirects = router.get("model_group_alias", {})
-    if not isinstance(redirects, dict) or ALIASES & redirects.keys():
-        raise AuditError("LiteLLM router overrides an audited alias or has an invalid alias map.")
+    if not isinstance(redirects, dict) or redirects.get("work") != "auto" or "auto" in redirects:
+        raise AuditError("LiteLLM must redirect work to auto without overriding auto.")
+    matches = [row for row in rows if row["model_name"] == "auto"]
+    if len(matches) != 1 or any(row["model_name"] == "work" for row in rows):
+        raise AuditError("LiteLLM must define one auto route and no work deployment.")
+    route = matches[0].get("litellm_params")
+    info = matches[0].get("model_info", {})
+    if not isinstance(route, dict) or not isinstance(info, dict) or info.get("blocked"):
+        raise AuditError("Invalid or blocked LiteLLM auto route.")
+    expected, generated_router = generated_routes()
+    if route.get("model") != expected["auto"]["model"]:
+        raise AuditError("LiteLLM alias routing is static; expected dynamic auto after migration.")
+    if not expected["auto"].keys() <= route.keys():
+        raise AuditError("LiteLLM alias route is missing generated routing settings.")
+    groups = info.get("access_groups", [])
+    if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+        raise AuditError("Invalid LiteLLM auto access groups.")
     targets_by_name = {}
     for row in rows:
         targets_by_name.setdefault(row["model_name"], []).append(row)
-    classifier = check_generated_policy(params["auto"], targets_by_name, redirects)
+    classifier = check_generated_policy(route, targets_by_name, redirects)
     for field in FALLBACK_FIELDS:
-        required = {alias for entry in generated_router.get(field, []) for alias in ALIASES & entry.keys()}
         entries = router.get(field, [])
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
             raise AuditError("Invalid LiteLLM fallback settings.")
-        policies = {}
+        seen = False
         for entry in entries:
-            if "*" in entry:
-                raise AuditError("LiteLLM wildcard fallback prevents verifying alias policy.")
-            for alias in ALIASES & entry.keys():
-                targets = entry[alias]
-                if alias in policies or not isinstance(targets, list) or not all(
-                    isinstance(target, str) and target not in ALIASES | {"*", classifier}
-                    and target not in redirects and target in targets_by_name
-                    and all(isinstance(info, dict) and not info.get("blocked")
-                            for info in (row.get("model_info", {}) for row in targets_by_name[target]))
-                    for target in targets
-                ):
-                    raise AuditError("Invalid LiteLLM alias fallback targets.")
-                policies[alias] = targets
-        if policies.get("auto") != policies.get("work"):
-            raise AuditError("LiteLLM auto/work fallback policies differ.")
-        if any(not policies.get(alias) for alias in required):
-            raise AuditError("LiteLLM aliases are missing generated fallback policy.")
+            if "*" in entry or "work" in entry:
+                raise AuditError("Invalid LiteLLM alias fallback policy.")
+            if "auto" not in entry:
+                continue
+            targets = entry["auto"]
+            if seen or not isinstance(targets, list) or not all(
+                isinstance(target, str) and target not in ALIASES | {"*", classifier}
+                and target not in redirects and target in targets_by_name
+                and all(isinstance(info, dict) and not info.get("blocked")
+                        for info in (row.get("model_info", {}) for row in targets_by_name[target]))
+                for target in targets
+            ):
+                raise AuditError("Invalid LiteLLM alias fallback targets.")
+            seen = True
 
 
 def audit(plist, client, settings, roster, before_client=None, before_roster=None):
