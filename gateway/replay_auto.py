@@ -75,16 +75,16 @@ def variants(native):
     }
 
 
-def ask(opener, url, body):
+def ask(opener, url, body, *, timeout=10):
     req = Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with opener.open(req, timeout=10) as response:
+    with opener.open(req, timeout=timeout) as response:
         answer = json.loads(response.read(65536))["answers"]["tier"]
     if not isinstance(answer, dict) or any(type(answer.get(flag, False)) is not bool
                                            for flag in ("abstain", "low_confidence")):
         raise ValueError("invalid classifier response")
     if answer.get("abstain"):
         return None, answer.get("low_confidence")
-    if answer["choice"] not in CRITERIA:
+    if answer["choice"] not in body["questions"]["tier"]["criteria"]:
         raise ValueError("invalid classifier choice")
     return answer["choice"], answer.get("low_confidence")
 
