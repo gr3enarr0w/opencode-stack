@@ -30,6 +30,7 @@ CACHED_DIFF_CHECK = "git diff --cached --check"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
 NESTED = "development-agent-nested-fixture"
+DIRECT_AGENT = "stack-delivery"
 SUCCESS = "development-agent-success"
 FAILURE = "development-agent-failure"
 
@@ -131,12 +132,16 @@ class DevelopmentProvider(Provider):
         systems = [user_text(m["content"]) for m in messages if m["role"] in ("system", "developer")]
         instruction_role = next((name for name, marker in ROLE_MARKERS.items()
                                  if any(marker in text for text in systems)), None)
+        if any(DIRECT_AGENT in text for text in systems):
+            instruction_role = DIRECT_AGENT
         tools = {t["function"]["name"] for t in data.get("tools", [])}
         calls = [c for m in messages for c in m.get("tool_calls", [])]
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
         assignment = json.loads((self.server.directory / "assignment").read_text())
         role = assignment["role"]
+        if assignment.get("direct") and instruction_role != DIRECT_AGENT:
+            return self.send_error(403)
         if assignment.get("expected_model") and data["model"] != assignment["expected_model"]:
             return self.send_error(403)
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
@@ -209,7 +214,7 @@ class DevelopmentProvider(Provider):
             elif assignment.get("prompted"):
                 operations = [("write", {"path": assignment.get("write_path", "candidate.json"), "content": "{}\n"})]
             elif role == "stack-developer":
-                if not calls and "write" in tools:
+                if not calls and "write" in tools and not assignment.get("direct"):
                     # Hold both first child turns until distinct proxies have
                     # received a request. Retries cannot count as another worker.
                     with self.overlap:
@@ -249,7 +254,9 @@ class DevelopmentProvider(Provider):
                 ]
             else:
                 return self.send_error(403)
-            child_role = name if role == "workflow" else role
+            child_role = DIRECT_AGENT if assignment.get("direct") else (
+                name if role == "workflow" else role
+            )
             if assignment.get("merged_permissions") and not assignment.get("prompted"):
                 # If a regression exposes delegation, check whether it can launch a sibling.
                 if "subagent" in tools:
@@ -348,7 +355,7 @@ def directed_session(project, env, before):
     print("Same-session correction verified an isolated runner on failure and success, plus independent review.")
 
 
-def exercise(gateway, role, wrong_permission=False, *, mcp=None):
+def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
     candidate = json.dumps({"task": secrets.token_hex(8)}) + "\n"
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
@@ -372,16 +379,15 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
                 "assert Path('existing.txt').read_text() == 'after\\n'\n"
                 "print('regression passed')\n"
             )
-        (log.parent / "assignment").write_text(
-            json.dumps(
-                {
-                    "role": role,
-                    "external": str(root / "outside.txt"),
-                    "candidate": candidate,
-                    "merged_permissions": mcp is not None,
-                }
-            )
-        )
+        assignment_record = {
+            "role": role,
+            "external": str(root / "outside.txt"),
+            "candidate": candidate,
+            "merged_permissions": mcp is not None,
+        }
+        if direct:
+            assignment_record.update(direct=True, expected_model="fixture-light")
+        (log.parent / "assignment").write_text(json.dumps(assignment_record))
         config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
         # The project roles must override broader global tool settings.
         actions = ("edit",)
@@ -404,7 +410,10 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             (project / "tests/check.py").write_text(task.RUNNER)
             assignment = dict(developer_files=["calculator.py"], test_files=["tests/add.json", "tests/check.py"],
                               checks=[task.CHECK, task.DIFF])
-        install(project, assignment, "install")
+        if direct:
+            install(project, assignment, "install", direct=True)
+        else:
+            install(project, assignment, "install")
         target = project / ".opencode/opencode.json"
         if wrong_permission:
             target.write_text(target.read_text().replace('"action": "edit"', '"action": "write"'))
@@ -471,7 +480,14 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
 
         if mcp is not None:
             mcp_start = len(mcp.methods)
-        result = run_role("stack-orchestrator", PARENT)
+        if direct:
+            result = subprocess.run(
+                [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                 "--title", "direct delivery", CHILD],
+                cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            )
+        else:
+            result = run_role("stack-orchestrator", PARENT)
         assert result.returncode == 0, (role, result.stderr, result.stdout)
         after = snapshot(project)
         if wrong_permission or role in ("general", "stack-reviewer"):
@@ -494,6 +510,8 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
                 verify_parent_calls([call], name, set())
         elif role == "general":
             assert len(calls) == 1 and calls[0]["tool"] == "subagent"
+        elif direct:
+            assert [call["tool"] for call in calls] == ["write", "read", "edit", "write", "write"], calls
         else:
             verify_parent_calls(calls, role, {"candidate.json"})
             if role == "stack-developer" and not wrong_permission:
@@ -503,6 +521,8 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             [*git, "status", "--porcelain", "--untracked-files=all"], text=True
         ).splitlines()
         records = [json.loads(line) for line in log.read_text().splitlines()]
+        if direct:
+            assert records and not any(record["parent"] for record in records)
         if role != "directed":
             assert records and all(
                 record["instruction_role"] == (
@@ -604,5 +624,6 @@ if __name__ == "__main__":
         with role_mcp() as mcp:
             for role in ("stack-reviewer", "stack-tester", "general", "workflow"):
                 exercise(fixture, role, mcp=mcp)
+        exercise(fixture, "stack-developer", direct=True)
         exercise(fixture, "directed")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")

@@ -130,9 +130,11 @@ def _offer_snapshot(project, offered):
     return (json.dumps(identities, sort_keys=True) + "\n").encode()
 
 
-def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=()):
+def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False):
     if offered and not interactive:
         raise ValueError("source offers require interactive mode")
+    if direct and offered:
+        raise ValueError("direct delivery does not support source directory offers")
     if not isinstance(assignment, dict) or set(assignment) != {
         "developer_files",
         "test_files",
@@ -151,6 +153,43 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
         raise ValueError("expected a single local gateway alias")
     for agent in agents.values():
         agent["model"] = "local-gateway/" + gateway_alias
+    if direct:
+        if not assigned:
+            raise ValueError("direct delivery requires an assigned developer path")
+        developer = agents["stack-developer"]
+        system = developer["system"].replace("Role: stack-developer.", "Role: stack-delivery.", 1)
+        system += (
+            " Start from the user's request. Stop after a denial and ask the user how to proceed."
+            " Respect corrections and cancellation. Never publish changes."
+            " Do not delegate work or launch subagents."
+            " Assigned developer files: " + ", ".join(assigned)
+            + ". Assigned test files are read-only: never edit them."
+            " Checks and shell commands are not permitted for stack-delivery: do not run commands or checks."
+            " Request only the exact paths in the current task."
+        )
+        if interactive:
+            system += (
+                " Interactive approval mode: reads of assigned developer and test files are"
+                " preapproved; each edit of an assigned developer file requires the user's approval"
+                " before you edit it. Ask the user to choose Allow once, not Always allow. After a"
+                " rejection, stop and report it; do not retry or use another tool or role to access"
+                " the file."
+            )
+        else:
+            system += (
+                " Non-interactive assignment mode: reads of assigned developer and test files are"
+                " preapproved; edits are preapproved only for assigned developer files, and assigned"
+                " test files remain read-only. Do not request interactive approval for them. After a"
+                " rejection, stop and report it; do not retry or use another tool or role to access"
+                " the file."
+            )
+        agents["stack-delivery"] = {
+            "mode": "primary",
+            "system": system,
+            "description": system,
+            "steps": developer["steps"],
+            "permissions": [dict(rule) for rule in developer["permissions"]],
+        }
     if interactive:
         for name, agent in agents.items():
             if name in ("stack-orchestrator", "stack-tester"):
@@ -186,7 +225,10 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
                     " offered file. After a rejection, stop and report it; do not retry or use another"
                     " tool or role to access the file. Ask the user to choose Allow once, not Always allow."
                 )
-    content = json.dumps({"agents": agents}, indent=2) + "\n"
+    configuration = {"agents": agents}
+    if direct:
+        configuration["default_agent"] = "stack-delivery"
+    content = json.dumps(configuration, indent=2) + "\n"
     # Removal checks the exact generated config below. It never uses assigned
     # paths, which may have been deleted or replaced since installation.
     if removing:
@@ -204,7 +246,26 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
     return content
 
 
-def install(project, assignment, action, *, interactive=False, gateway_alias="auto", offer_source_dirs=()):
+def _direct_scope_report(assignment, interactive):
+    developer_mode = "prompt before each edit" if interactive else "preapproved"
+    return "\n".join([
+        "Effective scope:",
+        "  Default agent: stack-delivery",
+        "  Model: inherited from the client session (stack-delivery has no fixed model)",
+        "  Read access: preapproved for assigned developer and test files",
+        "  Editable developer files (" + developer_mode + "): "
+        + (", ".join(assignment["developer_files"]) or "(none)"),
+        "  Test files (read-only): " + (", ".join(assignment["test_files"]) or "(none)"),
+        "  Commands and checks: not permitted for stack-delivery",
+        "  No delegation: stack-delivery has no subagent permissions",
+    ])
+
+
+def install(project, assignment, action, *, interactive=False, gateway_alias="auto", offer_source_dirs=(), direct=False):
+    if direct and action == "start":
+        raise ValueError("direct delivery does not support start")
+    if direct and offer_source_dirs:
+        raise ValueError("direct delivery does not support source directory offers")
     if project.is_symlink() or not project.is_dir():
         raise ValueError("expected an existing project directory")
     folder = project / ".opencode"
@@ -225,7 +286,7 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             raise ValueError(f"installed source offers changed; refusing to start: {exc}") from exc
         raise
     content = render(project, assignment, interactive=interactive, removing=action == "remove",
-                     gateway_alias=gateway_alias, offered=offered)
+                     gateway_alias=gateway_alias, offered=offered, direct=direct)
     assigned = set(assignment["developer_files"])
     pending = [path for path in offered if path not in assigned]
     if action == "remove":
@@ -253,7 +314,11 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             raise ValueError("installed settings differ from the requested scope; leaving them untouched")
         if (snapshot.read_bytes() if snapshot.exists() else None) != identities:
             raise ValueError("installed source offers changed or lack a snapshot; refusing to use them")
-        return None if action == "start" else "Already installed"
+        if action == "start":
+            return None
+        if direct:
+            return "Already installed\n" + _direct_scope_report(assignment, interactive)
+        return "Already installed"
     if action == "start":
         raise ValueError("install the project roles before starting")
     if snapshot.exists():
@@ -266,7 +331,10 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             stream.write(identities)
     with target.open("x", encoding="utf-8") as stream:
         stream.write(content)
-    return f"Installed {target}"
+    result = f"Installed {target}"
+    if direct:
+        result += "\n" + _direct_scope_report(assignment, interactive)
+    return result
 
 
 def main():
@@ -282,17 +350,24 @@ def main():
                         help="Check to prompt for, e.g. 'python3 -I -B tests/check.py'")
     parser.add_argument("--offer-source-dir", action="append", default=[],
                         help="Prompt before reading or editing eligible tracked files in this directory (repeatable)")
+    parser.add_argument("--direct", action="store_true",
+                        help="Install a primary stack-delivery role as the project default agent")
     args = parser.parse_args()
     interactive = bool(args.edit or args.test or args.check or args.offer_source_dir)
     if args.prompt is not None and args.action != "start":
         parser.error("--prompt requires start")
+    if args.direct and args.action == "start":
+        parser.error("--direct is only supported for preview, install and remove")
+    if args.direct and args.offer_source_dir:
+        parser.error("--direct cannot be combined with --offer-source-dir")
     if interactive == bool(args.assignment):
         parser.error("choose interactive file flags or --assignment")
     try:
         assignment = (dict(developer_files=args.edit, test_files=args.test, checks=args.check)
                       if interactive else json.loads(args.assignment.read_text()))
         result = install(args.project, assignment, args.action, interactive=interactive,
-                         gateway_alias=args.gateway_alias, offer_source_dirs=args.offer_source_dir)
+                         gateway_alias=args.gateway_alias, offer_source_dirs=args.offer_source_dir,
+                         direct=args.direct)
         if args.action == "start":
             command = ["opencode", "mini", "--standalone", "--agent", "stack-orchestrator"]
             if args.prompt is not None:
