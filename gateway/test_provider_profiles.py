@@ -205,6 +205,13 @@ class ProviderProfilesTest(unittest.TestCase):
         from audit_auto import check_routes, AuditError
         opted, _ = generate([local], routes, environ={}, routing=dict(routing, assignment_routing=True))
         check_routes(opted)
+        original = model['litellm_params']['complexity_router_config']
+        self.assertEqual(original['classification_mode'], 'every_request')
+        self.assertNotIn('conversation_header', original)
+        policy = next(m for m in opted['model_list'] if m['model_name'] == 'auto')['litellm_params']['complexity_router_config']
+        self.assertEqual(policy['classification_mode'], 'user_turn')
+        self.assertEqual(policy['conversation_header'], 'x-stack-assignment')
+        self.assertFalse(policy['session_affinity'])
         self.assertEqual(opted['litellm_settings']['callbacks'], ['assignment_classifier.stamp'])
         opted['litellm_settings']['callbacks'].clear()
         with self.assertRaises(AuditError):

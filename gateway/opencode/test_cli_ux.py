@@ -21,6 +21,7 @@ import tempfile
 import termios
 import threading
 import time
+from urllib.request import ProxyHandler, Request, build_opener
 
 HERE = Path(__file__).resolve().parent
 MANAGED = Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode"
@@ -49,17 +50,21 @@ class Provider(BaseHTTPRequestHandler):
             state = json.dumps(data["state"])
             if getattr(self.server, "assignment_routing", False):
                 from assignment_rubric import question
-                if data["questions"] != {"tier": question()}:
+                if data["questions"] != {"tier": question(data["state"] != "beta-prior")}:
                     return self.send_error(400)
+                if data["state"] in ("alpha-isolation", "beta-isolation", "beta-prior", "resume-now"):
+                    self.server.isolation_votes.append(data["state"])
                 if re.fullmatch(r"(alpha|beta)-[a-f0-9]{8}", data["state"]):
-                    (self.server.directory / ("classified-" + data["state"].split("-")[0])).touch()
+                    self.server.votes.append(data["state"].split("-")[0])
             if "probe_" in state:
                 # Require native fallback to the configured default during classifier outage.
                 (self.server.directory / "classifier-outage").touch()
                 return self.send_error(503)
             tier = "COMPLEX" if "beta-" in state else "SIMPLE"
+            if data["state"] == "resume-now":
+                tier = "RESUME"
             answer = {"type": "choice", "choice": tier, "confidence": 1.0,
-                      "probabilities": {t: float(t == tier) for t in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}}
+                      "probabilities": {t: float(t == tier) for t in data["questions"]["tier"]["criteria"]}}
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -72,11 +77,14 @@ class Provider(BaseHTTPRequestHandler):
         first, second, alpha, beta = FIRST, SECOND, ALPHA, BETA
         streamed = False
         directory = getattr(self.server, "directory", None)
+        read_profile = False
         if directory:
             # Only the fixture knows the upstream credential. A direct connection
             # or a wrong model must never produce a passing response.
             if not authorized or data.get("model") not in ("fixture-light", "fixture-deep") or self.path != "/v1/chat/completions":
                 return self.send_error(403)
+            if prompt in ("alpha-isolation", "beta-isolation", "resume-now"):
+                self.server.isolation_models.append(data["model"])
             match = re.fullmatch(r"(?:alpha|beta)-[a-f0-9]{8}", prompt)
             if match:
                 expected = "fixture-light" if prompt.startswith("alpha-") else "fixture-deep"
@@ -86,16 +94,21 @@ class Provider(BaseHTTPRequestHandler):
                 if not descriptor.is_file():
                     return self.send_error(400)
                 first, second, alpha, beta, streamed = json.loads(descriptor.read_text())
+                if self.server.assignment_routing and prompt == alpha:
+                    read_profile = data["messages"][-1]["role"] != "tool"
+                    if not read_profile and alpha not in user_text(data["messages"][-1]["content"]):
+                        return self.send_error(400, "Expected the native read result")
             else:
                 alpha = beta = None
             with (directory / "requests").open("a") as record:
-                record.write((prompt if match else "background") + "\n")
+                if not read_profile:
+                    record.write((prompt if match else "background") + "\n")
         for marker, reply in ((alpha, first), (beta, second)):
             # Title generation embeds the first prompt in a longer instruction.
             # Never let the title display (or count as) the assistant reply.
-            if marker == prompt:
+            if marker == prompt and not read_profile:
                 history = [(m["role"], user_text(m.get("content"))) for m in data["messages"]
-                           if m["role"] in ("user", "assistant")]
+                           if m["role"] in ("user", "assistant") and not m.get("tool_calls")]
                 valid = marker == alpha or history[-3:] == [("user", alpha), ("assistant", first), ("user", beta)]
                 self.server.calls.append((data["model"], reply, valid, authorized))
                 if not valid and directory:
@@ -119,7 +132,13 @@ class Provider(BaseHTTPRequestHandler):
         visible = answer in (first, second)
         streamed = visible and streamed
         deltas = (({"role": "assistant", "content": answer}, None), ({}, "stop"))
-        if streamed:
+        if read_profile:
+            read = next(t["function"] for t in data["tools"] if t["function"]["name"] == "read")
+            key = "filePath" if "filePath" in read["parameters"]["properties"] else "path"
+            call = {"index": 0, "type": "function", "id": "call_profile",
+                    "function": {"name": "read", "arguments": json.dumps({key: "profile.txt"})}}
+            deltas = (({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls"))
+        elif streamed:
             deltas = (({"role": "assistant"}, None), ({"content": answer[:3]}, None),
                       ({"content": answer[3:]}, None), ({}, "stop"))
         for delta, finish in deltas:
@@ -272,6 +291,37 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                 child.wait()
 
 
+def check_pin_isolation(server, endpoint, token):
+    """A foreign or absent OpenCode ID must not replay the first session's deep pin."""
+    server.isolation_votes, server.isolation_models = [], []
+    client = build_opener(ProxyHandler({}))
+    tool = [{"role": "assistant", "tool_calls": [{"id": "t", "type": "function",
+             "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t", "content": "fixture"}]
+    # Interleave two assignments in ses_one. A returning tool must retain
+    # its own assignment even when the latest vote differs.
+    for session, prompt, suffix in (
+        ("ses_one", "beta-isolation", []), ("ses_two", "alpha-isolation", tool),
+        (None, "alpha-isolation", tool), ("ses_one", "alpha-isolation", []),
+        ("ses_one", "beta-isolation", tool), ("ses_three", "resume-now", []),
+    ):
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "x-session-id": "ses_one",
+                   "X-Stack-Assignment": "spoofed"}
+        if session:
+            headers["x-opencode-session-id"] = session
+        messages = [{"role": "user", "content": prompt}, *suffix]
+        if prompt == "resume-now":
+            messages[:0] = [{"role": "user", "content": "beta-prior"}, {"role": "assistant", "content": "Ready?"}]
+        body = json.dumps({"model": "auto", "stream": True, "messages": messages}).encode()
+        with client.open(Request(endpoint + "/chat/completions", body, headers), timeout=15) as response:
+            response.read()
+    if (server.isolation_votes != ["beta-isolation", "alpha-isolation", "alpha-isolation",
+                                  "alpha-isolation", "resume-now", "beta-prior"]
+            or server.isolation_models != ["fixture-deep", "fixture-light", "fixture-light",
+                                          "fixture-light", "fixture-deep", "fixture-deep"]):
+        raise AssertionError((server.isolation_votes, server.isolation_models))
+
+
 @contextmanager
 def gateway_session(provider=Provider, *, assignment_routing=False):
     if __package__:
@@ -288,14 +338,17 @@ def gateway_session(provider=Provider, *, assignment_routing=False):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             server.assignment_routing = assignment_routing
+            server.votes = []
             with proxy(root, upstream, KEY, assignment_routing=assignment_routing) as (endpoint, token):
                 (root / "identity").write_bytes(hashlib.sha256((endpoint + token).encode()).digest())
+                if assignment_routing:
+                    check_pin_isolation(server, endpoint, token)
                 yield {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": token,
+                       "OPENCODE_FIXTURE_READ": "1" if assignment_routing else "",
                        "OPENCODE_FIXTURE_DIR": str(root)}
                 if assignment_routing:
-                    for turn in ("alpha", "beta"):
-                        if not (root / f"classified-{turn}").is_file():
-                            raise AssertionError(f"Missing isolated classification for {turn}")
+                    if server.votes != ["alpha", "beta"]:
+                        raise AssertionError(f"Expected one decision per new assignment, got {server.votes}")
         finally:
             server.shutdown()
 
@@ -421,6 +474,8 @@ def run_client(binary, mode, generated, gateway):
             # OpenCode buffers assistant text until step completion with
             # tools hidden. Also exercise live deltas in the streamed case.
             env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps({"mini": {"tools": "show"}})
+        if gateway.get("OPENCODE_FIXTURE_READ"):
+            (root / "project/profile.txt").write_text(ALPHA)
         for prompt in (ALPHA, BETA):
             (directory / prompt).write_text(json.dumps([FIRST, SECOND, ALPHA, BETA, mode == "mini-stream"]))
         cmd = [str(binary)]

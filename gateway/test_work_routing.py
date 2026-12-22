@@ -207,6 +207,14 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ask", source["section_bytes"])
             self.assertEqual(outcome["conversation_continuing"], i > 2)
 
+    def test_resume_action_is_preserved_in_opt_in_question(self):
+        from assignment_rubric import question
+        from work_routing import classifier_input
+        payload = {"state": "OK", "questions": {"tier": question(True)}}
+        self.assertEqual(classifier_input({"input": payload}, {})["questions"], payload["questions"])
+        payload["questions"]["tier"]["criteria"]["other"] = "unknown"
+        self.assertIsNone(classifier_input({"input": payload}, {}))
+
     async def test_failed_classifier_uses_original_request_id(self):
         usage = self.path / "usage.jsonl"
         metadata = dict(context([]).metadata, auto_call_id="b" * 32)
