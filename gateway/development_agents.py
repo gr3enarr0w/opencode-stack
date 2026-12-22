@@ -6,11 +6,12 @@ import re
 REVIEW_DIFF = "git diff --no-ext-diff --no-textconv HEAD -- "
 RUN_TEST = "python3 -I -B "
 _CLEAN_ENV = "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C"
-REVIEW_DIFF_COMMAND = (
-    f"{_CLEAN_ENV} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/{REVIEW_DIFF}"
-)
+_GIT_COMMAND = f"{_CLEAN_ENV} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/"
+REVIEW_DIFF_COMMAND = _GIT_COMMAND + REVIEW_DIFF
 RUN_TEST_COMMAND = f"{_CLEAN_ENV} /usr/bin/{RUN_TEST}"
-_CHECKS = frozenset({"git diff --check", "git diff --cached --check"})
+DIFF_CHECK_COMMANDS = {
+    check: _GIT_COMMAND + check for check in ("git diff --check", "git diff --cached --check")
+}
 _COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\Z")
 _PROTECTED = frozenset({"agents.md", "opencode.json", "opencode.jsonc", "package.json", "tsconfig.json"})
 
@@ -44,7 +45,8 @@ def build_agents(developer_files, test_files, checks):
     all_files = developer_files + test_files
     review = {REVIEW_DIFF + path: REVIEW_DIFF_COMMAND + path for path in all_files}
     tests = {RUN_TEST + path: RUN_TEST_COMMAND + path for path in test_files if path.endswith(".py")}
-    permitted = _CHECKS.union(review, tests)
+    tester_checks = {**DIFF_CHECK_COMMANDS, **tests}
+    permitted = tester_checks.keys() | review.keys()
     if (
         not isinstance(checks, list)
         or any(not isinstance(c, str) or c not in permitted for c in checks)
@@ -63,7 +65,7 @@ def build_agents(developer_files, test_files, checks):
             permissions.extend(
                 {"action": action, "resource": resource, "effect": "allow"} for resource in resources
             )
-        if any(c.startswith((REVIEW_DIFF_COMMAND, RUN_TEST_COMMAND)) for c in commands):
+        if commands:
             system += " Use only these approved commands verbatim: " + ", ".join(commands)
         if any(c.startswith(REVIEW_DIFF_COMMAND) for c in commands):
             system += " Read assigned new files directly. An empty diff omits untracked files. Report missing HEAD or unavailable comparisons."
@@ -77,7 +79,7 @@ def build_agents(developer_files, test_files, checks):
         }
 
     reviewer_commands = [review[c] for c in checks if c in review]
-    tester_commands = [tests.get(c, c) for c in checks if c not in review]
+    tester_commands = [tester_checks[c] for c in checks if c in tester_checks]
     # A script granted execution must not also be editable by the tester.
     editable_tests = [path for path in test_files if RUN_TEST + path not in checks]
     return {

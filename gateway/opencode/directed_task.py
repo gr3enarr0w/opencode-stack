@@ -13,14 +13,15 @@ DIFF = REVIEW_DIFF + "calculator.py"
 CHECK_COMMAND = RUN_TEST_COMMAND + "tests/check.py"
 DIFF_COMMAND = REVIEW_DIFF_COMMAND + "calculator.py"
 ENV_VERIFIED = "runner environment verified"
-RUNNER = """import ast
-import json
-import operator
-import os
-from pathlib import Path
-if {'OPENCODE_GATEWAY_KEY', 'DEVELOPMENT_AGENT_FIXTURE_SECRET'} & os.environ.keys():
+VERIFY_ENV = """import os
+if {'OPENCODE_GATEWAY_KEY', 'DEVELOPMENT_AGENT_FIXTURE_SECRET', 'GIT_CONFIG_COUNT'} & os.environ.keys():
     raise SystemExit('runner inherited a forbidden environment variable')
 print('runner environment verified', flush=True)
+"""
+RUNNER = VERIFY_ENV + """import ast
+import json
+import operator
+from pathlib import Path
 a, b, expected = json.loads(Path('tests/add.json').read_text())
 assert [a, b, expected] == [7, 2, 9]
 # Evaluate only the two supported expressions. Never execute model-written code.
@@ -50,7 +51,7 @@ STEPS = [
     ("stack-reviewer", "review", [
         ("shell", {"command": DIFF_COMMAND}),
         ("read", {"path": "tests/add.json"}),
-    ], ("-    return a - b", "+    return a + b", CASE.strip())),
+    ], ("--- a/calculator.py", "+++ b/calculator.py", "-    return a - b", "+    return a + b", CASE.strip())),
 ]
 
 
