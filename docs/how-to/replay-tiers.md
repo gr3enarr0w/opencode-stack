@@ -63,8 +63,23 @@ The `relative-aa-v1` policy subtracts three penalties from each candidate's AA s
 
 There is no minimum AA cutoff or fixed gap for switching plans. A 10-point advantage can win with ample allowance and similar costs, but can lose at a higher task cost or under allowance pressure. More demanding tiers make smaller trade-offs against AA. To check sensitivity, change one input at a time (price, allowance, or the entire version-specific AA dataset) and compare rankings. Adding or removing the highest-priced eligible route can change the price normalization. Exact ties use ascending route ID; displayed components are rounded but ranking uses exact arithmetic.
 
+## Refresh local assignments automatically
+
+Use the same snapshot format and replay policy. Give the refresher a dedicated output file in an existing local directory; it does not generate LiteLLM or OpenCode configuration.
+
+```sh
+python3 gateway/refresh_tiers.py --snapshot account-roster.json --output tier-assignments.json --watch 5
+python3 gateway/refresh_tiers.py --snapshot account-roster.json --output tier-assignments.json --at 2026-12-21T12:00:00Z
+```
+
+`--watch` replays the snapshot at each poll using UTC now, so an exclusive balance window can close without a file edit. `--at` handles one deterministic delivery. Run only one writer per output file. The evidence producer should replace the entire snapshot atomically whenever a concrete release, AA evidence, price, availability, allowance, or budget changes. A new release needs its own measured score; do not copy a prior release's score. No balances are fetched, refilled, reserved, or decremented by refresh.
+
+Refresh is stricter than one-shot replay: every route must resolve to measured AA evidence and have a sourced task price, included routes must have a complete allowance reference and task estimate, and any paid route requires a sourced budget. An explicit outage, unknown availability, exhausted balance, or closed window is valid input but makes the route ineligible. `pool` and `excluded` distinguish a relative quality decision from an availability or budget exclusion.
+
+The CLI emits a JSON line with the outcome (`updated`, `unchanged`, or `rejected`), tier assignments, and concise reasons. One-shot rejection exits 2; watch mode continues and suppresses repeated identical rejections and unchanged results. The artifact is replaced atomically only when its content changes. It stores the accepted snapshot and mapping under `last_good`; read only the top-level `tiers` for the effective mapping. On rejection, the stored accepted mapping stays intact, but a previous target is exposed only if the current snapshot still verifies the same deployment and its eligibility, including access and budget. Unreadable or unverifiable access yields empty effective tiers, not a new fallback. A rejected initial delivery creates no artifact. Treat the file as sensitive account data, and do not rely on it once the refresher stops running.
+
 ## Scope and limits
 
 This is a one-task policy replay, not a cost forecast, benchmark, budget reservation, health check, or deployable router config. Repeated tier selections do not reserve or consume shared balance. The policy does not model retries, concurrency, task-specific capabilities, latency, secondary quota windows, or changing provider state after capture. A source label records provenance; the CLI cannot independently verify the account, entitlement, availability, price, or benchmark. Keep snapshots and reports local if account aliases, route IDs, or balances are sensitive; never include credentials or prompts.
 
-Regression checks: `python3 -m unittest gateway.test_replay_tiers`.
+Regression checks: `python3 -m unittest gateway.test_replay_tiers gateway.test_refresh_tiers`. The refresh tests use temporary local files, the existing synthetic roster, and a simulated poll clock. They cover update, no change, price sensitivity, a separately scored release reversal, outage, invalid delivery, budget checks, renewal, and atomic replace failure. No live dependencies are exercised. A production evidence feed and isolated OpenCode/LiteLLM prompt, outage, and spending verification are outside this offline refresh.
