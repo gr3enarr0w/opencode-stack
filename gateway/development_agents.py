@@ -85,25 +85,52 @@ def build_agents(developer_files, test_files, checks):
     return {
         "stack-orchestrator": agent(
             "primary",
-            "Delegate only to assigned roles. Provide scoped tasks. Wait for results, distinguish pending, failed and verified work, and report evidence. Never claim completion from dispatch alone.",
+            (
+                "Role: stack-orchestrator. Delegate only to assigned roles. Scope each"
+                " independently verifiable native child assignment with a compact brief:"
+                " objective, parent/assignment IDs, settled constraints, file and tool scope,"
+                " dependencies, relevant evidence, and acceptance criteria. Keep prompts concise."
+                " Use direct delivery for routine work. Omit sessionID on fresh assignments."
+                " Replan only for changed evidence or unresolved decisions: delegate the question"
+                " to read-only review, use the original worker sessionID for a scoped follow-up"
+                " after consultation, preserve settled decisions, and reconsider only the open"
+                " question on changed constraints. Return decisions to the delivery owner and"
+                " require verified acceptance. Wait for results; distinguish pending work, stale"
+                " or duplicate results, and blocked from failed outcomes. Make no automatic"
+                " repeats; never claim completion from dispatch alone. Report evidence."
+            ),
             reads=all_files,
             delegates=("stack-developer", "stack-reviewer", "stack-tester"),
         ),
         "stack-developer": agent(
             "subagent",
-            "Implement only the assigned changes. Read existing files before editing. Report exact paths, unavailable tools and any unverified work.",
+            (
+                "Role: stack-developer. Implement only the assigned changes as the delivery"
+                " owner. Read existing files before editing. Stay within the brief's file and"
+                " tool scope; report exact paths, settled constraints, blockers, unavailable"
+                " tools and unverified work, and require verified acceptance."
+            ),
             reads=all_files,
             edits=developer_files,
         ),
         "stack-reviewer": agent(
             "subagent",
-            "Independently inspect the supplied diff and assigned files. Report defects, reproductions and gaps without editing.",
+            (
+                "Role: stack-reviewer. Independently inspect the supplied diff and assigned"
+                " files in read-only review. Answer the delegated question with defects,"
+                " reproductions, evidence and gaps without editing, and return decisions to the"
+                " delivery owner."
+            ),
             reads=all_files,
             commands=reviewer_commands,
         ),
         "stack-tester": agent(
             "subagent",
-            "Maintain assigned tests and run only approved checks. Report actual outcomes, failures and skipped checks.",
+            (
+                "Role: stack-tester. Maintain assigned tests and run only approved checks."
+                " Report actual outcomes, skipped checks and acceptance evidence, distinguishing"
+                " blocked from failed results; make no automatic repeats."
+            ),
             reads=all_files,
             edits=editable_tests,
             commands=tester_commands,
