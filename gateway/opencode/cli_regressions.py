@@ -33,7 +33,7 @@ def run(binary, *, live=False):
     env.pop("PYTHONOPTIMIZE", None)
     with gateway_session() as gateway_env:
         cli_env = {**env, **gateway_env}
-        for mode in ("run", "mini", "mini-stream", "tui", "probe"):
+        for mode in ("run", "mini", "mini-stream", "tui"):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env=cli_env, timeout=120)
         print("Checking fresh and migrated OpenCode profiles", flush=True)
@@ -43,6 +43,10 @@ def run(binary, *, live=False):
                         "--mode", "tui", "--generated"], check=True, env=cli_env, timeout=120)
         parallel = [sys.executable, "-B", HERE / "test_parallel_cli.py", "--binary", binary]
         subprocess.run(parallel, check=True, env=cli_env, timeout=200)
+        # The outage probe opens the shared classifier circuit. Keep it last
+        # so migrated sessions cannot hit its fallback during the cooldown.
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", "probe"], check=True, env=cli_env, timeout=120)
     for name in ("routing", "recovery", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
