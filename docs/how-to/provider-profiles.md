@@ -24,13 +24,22 @@ Optional `helpers.text` and `helpers.image` arrays list enabled route aliases in
 
 Generation validates all enabled routes and references before writing either output. Use `--no-paid` to require `paid: false` on enabled remote profiles and reject profiles marked paid. A loopback profile can omit the field. Preflight relies on the configured account and capability information and runs without contacting providers.
 
+## Portable configuration boundary
+
+The generator builds both files from the private input; it does not merge the tracked configuration. The tracked provider roster, model restrictions, employer-specific callbacks, and budget constants are not portable defaults. Keep account identities, routing choices and environment variable names in the private input, and credentials in the environment or provider-managed auth. Do not put secrets in endpoints, model IDs or display labels; these fields are copied into the outputs as data, not scrubbed. Display labels must be plain strings without OpenCode environment or file substitutions.
+
+LiteLLM receives the enabled provider endpoints and declared credential references. OpenCode receives only the loopback gateway provider, route aliases and capabilities, and a separate gateway key reference. With recovery enabled, eligible gateway deployments receive derived account IDs, not raw operator or account names. A keyless loopback OpenAI-compatible deployment uses a non-secret `local-no-auth` value instead of an ambient OpenAI key. These are generation guarantees, not an audit of provider auth, permissions, or spending at runtime. A profile's `paid` flag is an operator declaration, not budget enforcement. Explicit launcher options such as `OPENCODE_ALLOWANCE_POLICY` are separate from the base generator.
+
 ## Disconnect a backup account
 
 Set the account's `connected` flag to `false`, disable its routes and remove
 references to them from fallbacks, helpers and routing tiers. In a dynamic
 profile, replace any removed tier target or routing default with an enabled
 route. A stale tier reference makes preflight reject the profile without
-writing either generated file.
+writing either generated file. To go local-only, disable all remote routes,
+remove their references and provider credentials from the service environment,
+and leave at least one enabled loopback chat route. `--no-paid` alone does not
+mean local-only: it still permits explicitly unpaid remote routes.
 
 Regenerate both files, restart LiteLLM with the new configuration, and reload
 OpenCode with the regenerated client configuration. This is not a hot reload:
@@ -62,7 +71,7 @@ Before restarting an existing LiteLLM service with the updated launcher, choose 
 - **Generated profile (recommended):** Unset `OPENCODE_STACK_LEGACY` and set `OPENCODE_STACK_PROFILE` to the absolute path of your private input JSON. The LiteLLM launcher regenerates both configurations at startup using the gateway virtual environment with no-paid preflight and recovery enabled. Use only verified included or local routes. The example above includes a paid account for offline generation and will fail this launch check. Provider-independent budget admission is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
 - **Tracked configuration (compatibility):** Unset `OPENCODE_STACK_PROFILE` and set `OPENCODE_STACK_LEGACY=1` only if you intend to keep using the tracked `gateway/litellm.json`. The existing policy check and credential requirements still apply. No other value enables legacy mode.
 
-In generated mode, the service reads `runtime/profile-litellm.json`. After backing up the active client configuration, merge in `runtime/profile-opencode.json`. Preserve the installed plugins and instructions. A dynamic profile uses the native LiteLLM complexity router. The employer-specific plugins for escalation, accounting and attachments remain confined to the tracked example.
+In generated mode, the service reads `runtime/profile-litellm.json`. After backing up the active client configuration, apply `runtime/profile-opencode.json`. Preserve portable installed plugins and instructions, but remove legacy provider entries and employer-specific plugins for escalation, accounting and attachments if migrating away from legacy. Generated files do not remove entries from an existing client configuration. A dynamic profile uses the native LiteLLM complexity router.
 
 A failed profile preflight stops startup without falling back to the tracked configuration. To roll back to the tracked configuration, unset `OPENCODE_STACK_PROFILE`, explicitly set `OPENCODE_STACK_LEGACY=1`, restore the matching client configuration and restart the service.
 

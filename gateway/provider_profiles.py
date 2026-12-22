@@ -107,6 +107,10 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         model = route['model']
         if not isinstance(model, str) or not model.strip() or PLACEHOLDER.search(model):
             raise ValueError(f'invalid model for {alias}')
+        name = route.get('name', alias)
+        # A label is literal text, not a nested config or an OpenCode substitution.
+        if not isinstance(name, str) or not name.strip() or '{env:' in name or '{file:' in name:
+            raise ValueError(f'invalid display name for {alias}')
         params = {'model': model, 'api_base': endpoint}
         key = profile.get('api_key_env')
         if key:
@@ -138,7 +142,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             accounts[alias] = account
         models.append(entry)
         active[alias] = (route, entry)
-        client_models[alias] = {'name': route.get('name', alias), 'capabilities': {'tools': capabilities.get('tools') is True, 'input': ['text'] + (['image'] if capabilities.get('image') is True else []), 'output': ['text']}}
+        client_models[alias] = {'name': name, 'capabilities': {'tools': capabilities.get('tools') is True, 'input': ['text'] + (['image'] if capabilities.get('image') is True else []), 'output': ['text']}}
     if not models:
         raise ValueError('no enabled routes')
     fallbacks = []
