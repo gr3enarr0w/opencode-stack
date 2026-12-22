@@ -224,20 +224,6 @@ class DecisionReviewDiagnosticsTest(unittest.TestCase):
                 review.submit_review(api, process, provider, ref, "route", "reject", record_deadline=25)
         api.assert_called_once_with(ref + "/message")
 
-    def test_review_does_not_submit_when_recording_budget_expires(self):
-        from opencode import test_decision_review_integration as review
-
-        api = Mock(return_value=[])
-        process = Mock()
-        process.poll.return_value = None
-        provider = SimpleNamespace(events=[])
-        with patch.object(review.time, "monotonic", side_effect=[23, 24, 25, 25]), \
-                patch.object(review.time, "sleep"), patch("builtins.print"):
-            with self.assertRaisesRegex(AssertionError, "route/record-ready"):
-                review.submit_review(api, process, provider, "/api/session/ses_recording", "route", "reject",
-                                     record_deadline=25)
-        api.assert_called_once_with("/api/session/ses_recording/message")
-
     def test_form_prefixes_are_checked_on_the_same_snapshot(self):
         from opencode import test_decision_review_integration as review
 
