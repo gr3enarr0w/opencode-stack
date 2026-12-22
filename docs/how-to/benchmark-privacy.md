@@ -1,4 +1,52 @@
-# Check a synthetic counterpart manifest locally
+# Describe workloads and check synthetic counterparts locally
+
+## Extract shared workload bands
+
+`gateway/workload_profile.py` is a separate analyzer for the coordinator's local, offline profiling environment. Give it an 8 KiB or smaller UTF-8 JSON array on stdin containing exactly two distinct, non-overlapping absolute repository root paths with no symlink components. Supply the paths privately; do not put them in command arguments, logs, reports, or benchmark inputs. Use authorized, stable, read-only snapshots on local storage with no nested mounts. Authorization and isolation are operator responsibilities, not checks performed by the analyzer.
+
+```sh
+python3 -I -B gateway/workload_profile.py < local-roots.json
+python3 -m unittest discover -s gateway -p test_workload_profile.py
+```
+
+The analyzer does not invoke project code, Git, build tools, or network clients, and does not write to either root. It skips symlinks, hard-linked files, special files, hidden entries (including `.git`), and common vendor and generated names. It reads at most the first 16 KiB of recognized source and build files to classify signals and check for common generated headers. These exclusions are heuristic for vendor and generated material: approve snapshots without unconventional vendor/generated trees or mounted content before scanning. More than 50,000 visited entries per root, excess traversal depth, or a read error reject the whole run. Exit 0 emits only the description; exit 1 emits a fixed rejection on stderr, and exit 2 indicates invalid arguments.
+
+The description has exactly `schema_version` (integer `1`) and `workload`. `workload` contains the bands below. There are no raw counts, per-root rows, paths, names from input, manifests, or cross-tabulations. A signal needs support from at least three files and 10% of recognized source-file count in **each** root. Missing, rare, and one-sided signals all become `generalized`; multiple shared categories become `mixed` without naming the combination. Size is emitted only when both roots fall in the same band.
+
+| Field | Bands other than `generalized` | Basis |
+| --- | --- | --- |
+| `size` | `small`, `medium`, `large` | 3-29, 30-299, or 300+ recognized source files |
+| `language_mix` | `python`, `javascript`, `typescript`, `go`, `rust`, `java`, `mixed` | File extensions |
+| `framework_mix` | `server`, `client`, `mixed` | Common import conventions |
+| `module_relationships` | `relative_imports` | Relative import syntax, not a graph |
+| `dependency_categories` | `data`, `testing`, `mixed` | Common import conventions, not resolved dependencies |
+| `interface_shapes` | `functions`, `types`, `mixed` | Declaration/export patterns, not signatures or schemas |
+| `build_pattern` | `build_metadata` | Recognized build filenames, not commands |
+| `test_pattern` | `test_sources` | Common test filenames and directories |
+
+The source signals are shallow Python and JavaScript/TypeScript heuristics, not parsers. Even shared bands can identify a project in combination; this is not a population rarity test or release approval. Review the combined description before transferring it to a clean environment with no source mounts, history, or credentials. Task kinds and patch-size bands cannot be inferred from a source snapshot; choose them separately from approved task scope using the existing gate vocabulary below. The extractor output is design input, not a gate manifest or verification evidence.
+
+## Describe each source separately (local only)
+
+Use `--local-only` when designing two synthetic counterparts, one per source, instead of designing from the intersection. The same private stdin input and scanning rules apply. Without the flag, the shared output is unchanged.
+
+```sh
+python3 -I -B gateway/workload_profile.py --local-only < local-roots.json
+```
+
+This mode returns exactly `schema_version` (integer `1`) and `workloads` (an array of two band objects). The array follows stdin order; position is the only source association. Each object retains the shared table's fields, computed independently for that root, and adds the three local-only fields below. Each object uses only band labels, with no source strings, identifiers, or exact counts. As in shared mode, signal categories need support from at least three files and 10% of recognized source files in that root. Missing or suppressed signals are `generalized`; multiple supported categories are `mixed`.
+
+| Local-only field | Bands other than `generalized` | Basis |
+| --- | --- | --- |
+| `test_share` | `low`, `medium`, `high` | Recognized test sources as a share of all recognized source files: 10% to under 25%, 25% to under 50%, or at least 50%. Suppressed unless at least three files are recognized as tests using the same conventions as `test_pattern`. |
+| `source_size` | `under_8`, `8_to_15`, `16_to_31`, `32_to_63`, and so on | Source-file count, suppressed below three. The first band pools 3-7; subsequent bands start at powers of two. |
+| `source_layout` | `root`, `nested`, `mixed` | Counts source files directly in the root versus anywhere below it. Each category needs at least three files and 10% support; `mixed` means both qualify. A single category does not imply the other is absent. |
+
+The bands reuse the same read-only scan and exclusions. Build metadata does not count toward them, and local mode does not open any additional files. Use each description to design its corresponding synthetic counterpart, not as a manifest or as verification evidence.
+
+Keep the ordered pair in the approved offline environment. Unlike the intersection, separate descriptions reveal one-sided traits and differences; those can fingerprint a source or be linked to it by anyone who knows the input order. Thresholds and fixed labels reduce detail but do not guarantee anonymity. The flag does not enforce isolation or prevent copying. Do not put the output in shared logs, reports, benchmark inputs, or training data.
+
+## Check a synthetic counterpart manifest locally
 
 The #63 gate checks a bounded JSON manifest, not a repository or benchmark artifact. Prepare the manifest from approved coarse workload bands and already-collected synthetic evidence. Do not put source, prompts, test code, paths, project or reviewer names, hashes, secrets, logs, or free text in it. The gate rejects extra fields; it does not redact or sanitize a manifest for reuse.
 
