@@ -58,6 +58,25 @@ node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixtu
 
 These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. Shortlist recall, selection precision and recall, and exact-set rate all compare against relevance labels. None measures whether a task succeeded.
 
+### Observed live localhost run: 2026-12-21
+
+The Node evaluator ran with `--held-out --skill-router` (no `--fixture`) against local services in an isolated MPS run. It reported the following results on its six inline synthetic cases, with zero Strands classifier failures:
+
+| Strategy | Exact-set matches | Precision | Recall |
+| --- | ---: | ---: | ---: |
+| Strands selector | 3/6 | 0.75 | 0.50 |
+| SkillRouter top-one | 1/6 | 0.50 | 0.50 |
+| Literal-trigger baseline | 1/6 | Not recorded | Not recorded |
+
+SkillRouter checkpoints recorded for this run:
+
+| Component | Hugging Face model | Revision | Weights SHA-256 |
+| --- | --- | --- | --- |
+| Embedding | `pipizhao/SkillRouter-Embedding-0.6B` | `c03c9bcee9fce92ab0262bb6dcf54d174a8ba558` | `cbab45b8a3c786b8c23aedb24fb22aff74d0e9b62a52369a3090c37f26b00360` |
+| Reranker | `pipizhao/SkillRouter-Reranker-0.6B` | `78986e1142d12857cfd85b8005e62902cd42d858` | `34064850b1b512168309481a9cebe4ecaf55d0821bf22608f657b40033ed36d7` |
+
+The checkpoint details are run provenance, not pins verified by the evaluator. These results measure skill selection against relevance labels, not task completion. They describe this run only and do not establish expected performance on other cases or catalogs. This live comparison used the Node evaluator, not the capture tool for offline replay. It did not produce exported-split predictions or capture receipts.
+
 ### Score independently checked task results
 
 1. Run the comparison and use `detail` to identify the exact `query` and the selected IDs (`chosen`, `previous`, or `ranker`).
@@ -69,6 +88,35 @@ These six synthetic, catalog-aligned cases are defined in the evaluator and are 
 node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixture --task-results /tmp/task-results.json
 ```
 
-Include `--skill-router` on both runs if scoring the pinned local top-one comparison. A duplicate query/selection record, unknown query, or selection that matches no active strategy for that query rejects the file. If selections change between runs, results for the old selections cannot be applied to the new ones.
+Include `--skill-router` on both runs if scoring the live local top-one comparison. This flag does not verify model pins. A duplicate query/selection record, unknown query, or selection that matches no active strategy for that query rejects the file. If selections change between runs, results for the old selections cannot be applied to the new ones.
 
 With a results file, `verified_task_success` reports succeeded, failed, and unknown counts per active strategy. `coverage` is the fraction of cases with a checked result; `success_rate` is the fraction of checked cases that passed, or `null` if none were checked. Missing results are unknown, not failures. Compare rates only alongside coverage and check which cases were measured. Without a file, `verified_task_success` remains `null`. The evaluator checks the match, not the authenticity of the evidence reference, and does not execute tasks or call any task provider.
+
+## Replay a pinned SkillRouter vs Strands comparison
+
+The offline comparison scores the **exported** held-out split, not the six inline evaluator cases. Capture both strategies using the same task text, stage, catalog, and approval/conflict policy. Use SkillRouter's `/rank` top result (or the empty result), and Strands' ordered final selection through the existing selector and classifier interface. Do not send expected labels to either strategy. Record outputs as they were returned, without dropping rejected IDs, sorting the selection, or deduplicating it. The existing Node evaluator does not produce these captures or pin the services; an oracle or aggregate report is not a live capture.
+
+```sh
+python3 gateway/compare_skill_selection.py --manifest /path/to/comparison.json
+python3 -m unittest discover -s gateway -p test_compare_skill_selection.py
+```
+
+Use a trusted JSON manifest with these version 1 fields. A file reference is `{"path": "relative/to/manifest", "sha256": "<64 lowercase hex characters>"}`; use the SHA-256 of the actual local file. For a multi-file checkpoint, implementation, or catalog, pin the exact archive used to provision it. Pin run configuration too (including selection settings, model loading configuration, and execution environment). A model name, mutable tag, or endpoint URL alone is not a checkpoint pin.
+
+| Manifest field | Contents |
+| --- | --- |
+| `version` | `1` |
+| `inputs.train`, `inputs.validation`, `inputs.held_out` | File references to the three exported JSONL splits. All three are checked for cross-split overlap. |
+| `inputs.catalog`, `inputs.policy` | File references to the actual shared catalog and a JSON snapshot of the effective rule set: `eligible_skills` is an array of allowed IDs; `conflicts` lists unordered pairs of IDs that must not be selected together. Exclude hidden and unapproved IDs from the allowlist. |
+| `runs.skill_router`, `runs.strands` | Each has `mode: "live"`, `predictions` and `receipt` file references, and an `artifacts` object of file references. SkillRouter requires `implementation`, `config`, `embedding`, and `reranker`; Strands requires `implementation`, `config`, and `classifier`. |
+| `inputs.task_results`, `inputs.task_protocol` | Optional file references, supplied together, to observed outcomes and the common task fixture/acceptance protocol. |
+
+Retain a JSON receipt from each capture: `strategy` is `skill_router` or `strands`, `mode` is `live`, `inputs` maps `held_out`, `catalog`, and `policy` to the digests used during capture, `artifacts` maps the strategy's artifact names to their digests, and `predictions` is the digest of the captured JSONL. The CLI checks the receipt against the manifest and the pins against bytes on disk. This establishes consistency with the trusted capture records, not remote model identity, absence of overlap with model pretraining, or proof that a service actually loaded the pinned artifacts.
+
+Prediction lines use the offline scorer's `id` and `predicted_skills` fields, with exactly one line per held-out ID. Use `[]` for an observed abstention and `null` when selection is unavailable (for example, on a classifier error with no selection); do not silently convert errors into abstentions. Optionally record `latency_ms` as observed elapsed time for the whole selection attempt and `prompt_bytes` as total UTF-8 model prompt size over the attempt, before any selected skill is injected into the task agent. Use the same timing boundary and prompt accounting for both strategies; do not substitute request payload size, selected skill body size, or token counts. Omit a value or use `null` when it cannot be observed on that basis. Use zero only when observed.
+
+Task results use a JSON array of `id`, `selected`, `success` (boolean), and `evidence` (a nonempty reference to saved check output). Execute the actual held-out task with the exact ordered selection, using the same pinned starting fixture and acceptance check as for the other strategy. A case and ordered selection can have one result shared by both strategies; duplicates or results for uncaptured selections are errors. Do not reuse results from other cases, protocols, or selection orders. The CLI checks joins, not evidence authenticity, and does not execute tasks.
+
+Read relevance and compatibility on the common subset with two observed selections. Duplicates are scored once for relevance and separately count against compatibility, as do unapproved IDs and declared conflicts. The empty set is compatible. Observations and task outcomes each have their own coverage; paired latency and prompt deltas are Strands minus SkillRouter on cases with both observations, and paired task outcomes count only cases checked for both. Missing data stays unknown, not zero or failure.
+
+The live localhost results above are not inputs to this offline replay. Replaying the exported split requires local pinned artifacts, capture receipts, and predictions from both services. Measuring task completion also requires independently checked task outcomes. The small reviewed split is a regression set, not a performance estimate.
