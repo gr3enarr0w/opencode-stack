@@ -6,6 +6,17 @@ import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
 import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, TASK_FIELD } from "./task-signals.ts"
 
+function taskSignalsOptions(options: unknown) {
+  const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
+  const selected: Record<string, unknown> = {}
+  if (source.trustedAssignments !== undefined) selected.trustedAssignments = source.trustedAssignments
+  for (const key of ["approvedScopeRevisions", "scopeRevision", "criteria", "dependencies",
+    "trustedScopeRevision", "trustedCriteria", "trustedDependencies"]) {
+    if (source[key] !== undefined) selected[key] = source[key]
+  }
+  return selected as unknown as Parameters<typeof createTaskSignals>[0]
+}
+
 function sprintCheckpointPath(sessionID: string) {
   if (!/^ses_[A-Za-z0-9]{1,128}$/.test(sessionID)) return undefined
   const stateDirectory = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
@@ -63,14 +74,40 @@ export default Plugin.define({
   id: "local-routing",
   async setup(ctx) {
     const consecutiveFailures = new Map<string, number>()
-    const routingSignals = ctx.options?.routingSignals === true
-    const signals = createTaskSignals()
+    const sessionParents = new Map<string, string>()
+    const options = ctx.options && typeof ctx.options === "object"
+      ? ctx.options as unknown as Record<string, unknown> : {}
+    const routingSignals = options.routingSignals === true
+    const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
+    const signals = createTaskSignals(taskSignalsOptions(options))
     const budgetFallback = keepFreeAtBudgetCap()
     const subscription = new AbortController()
 
+    const rememberSessionParent = (session: string, parent: string) => {
+      if (!sessionParents.has(session) && sessionParents.size >= 256) {
+        const oldest = sessionParents.keys().next().value
+        if (oldest !== undefined) sessionParents.delete(oldest)
+      }
+      sessionParents.set(session, parent)
+    }
+
     if (routingSignals) {
       await ctx.session.hook("prompt", (event) => {
-        event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
+        if (!trustedDispatch) {
+          event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
+          return
+        }
+        const details = event as unknown as { messageID?: unknown }
+        const parentSession = sessionParents.get(event.sessionID)
+        const parentAssignment = parentSession ? signals.assignmentFor(parentSession)?.taskID ?? null : null
+        const dispatched = signals.dispatchAssignment({
+          ownerSession: event.sessionID,
+          messageID: typeof details.messageID === "string" ? details.messageID : undefined,
+          parentAssignment,
+        })
+        if (dispatched.assignment && dispatched.taskID) {
+          event.metadata = { ...event.metadata, [TASK_FIELD]: dispatched.taskID }
+        }
       })
       await ctx.session.hook("experimental.model.resolve", (event) => {
         if (event.agent === FREE_REPO_AGENT) {
@@ -89,21 +126,30 @@ export default Plugin.define({
         const state = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
         const directory = join(state, "opencode", "routing")
         for await (const event of ctx.event.subscribe({
-          types: ["session.created", "session.deleted", "session.execution.succeeded",
-            "session.execution.failed", "session.execution.interrupted"],
+          types: ["session.created", "session.deleted", "session.execution.started",
+            "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
           signal: subscription.signal,
         })) {
           if (event.type === "session.created") {
-            if (event.data.parentID) signals.attachHelper(event.data.sessionID, event.data.parentID)
+            if (event.data.parentID) {
+              rememberSessionParent(event.data.sessionID, event.data.parentID)
+              signals.attachHelper(event.data.sessionID, event.data.parentID)
+            }
             continue
           }
           if (event.type === "session.deleted") {
             signals.remove(event.data.sessionID)
+            sessionParents.delete(event.data.sessionID)
+            continue
+          }
+          if (event.type === "session.execution.started") {
+            signals.startExecution(event.data.sessionID, event as unknown as { id: string; created: number })
             continue
           }
           const execution = event.type === "session.execution.succeeded" ? "succeeded" :
             event.type === "session.execution.failed" ? "failed" : "interrupted"
-          const outcome = signals.finished(event.data.sessionID, execution)
+          const outcome = signals.finished(event.data.sessionID, execution,
+            event as unknown as { id: string; created: number })
           if (!outcome) continue
           try {
             await mkdir(directory, { mode: 0o700, recursive: true })

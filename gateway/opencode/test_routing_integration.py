@@ -70,84 +70,101 @@ def sid(data):
             if found: return found
     return None
 
-with tempfile.TemporaryDirectory(prefix="opencode-routing-fixture-") as tmp, ThreadingHTTPServer(("127.0.0.1",0),Model) as provider:
-    root = Path(tmp)
-    for name in ("home","config/opencode","project","data","cache","state","plugin"):
-        (root/name).mkdir(parents=True,exist_ok=True)
-    (root/"plugin/free-budget-fallback.ts").write_text((source/"plugins/local-routing/free-budget-fallback.ts").read_text())
-    (root/"plugin/index.ts").write_text((source/"plugins/local-routing/index.ts").read_text())
-    (root/"plugin/task-signals.ts").write_text((source/"plugins/local-routing/task-signals.ts").read_text().replace("http://127.0.0.1:4412",f"http://127.0.0.1:{provider.server_port}"))
-    config = json.loads((source/"opencode.json").read_text())
-    config["plugins"]=[{"package":str(root/"plugin"),"options":{"routingSignals":True}}]
-    config["instructions"]=[]
-    config["permissions"]=[{"action":"*","resource":"*","effect":"allow"}]
-    config["providers"]["local-gateway"]["settings"]={"baseURL":f"http://127.0.0.1:{provider.server_port}/v1","apiKey":"fixture-only"}
-    (root/"config/opencode/opencode.json").write_text(json.dumps(config))
-    (root/"project/fixture.test.js").write_text("const test=require('node:test'); const assert=require('node:assert/strict'); test('fixture',()=>assert.equal(1, 3));\n")
-    password=secrets.token_urlsafe(24)
-    env={"PATH":os.environ["PATH"],"HOME":str(root/"home"),"OPENCODE_PASSWORD":password}
-    env.update({f"XDG_{name.upper()}_HOME":str(root/name) for name in ("config","data","cache","state")})
-    auth="Basic "+base64.b64encode(("opencode:"+password).encode()).decode()
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1",0))
-        port=sock.getsockname()[1]
-    opener=build_opener(ProxyHandler({}))
-    def api(path,data=None):
-        request=Request(f"http://127.0.0.1:{port}"+path,None if data is None else json.dumps(data).encode(),
-            {"Content-Type":"application/json","Authorization":auth})
-        with opener.open(request,timeout=10) as response:
-            raw=response.read()
-            return json.loads(raw) if raw else {}
-    def poll(fn,secs):
-        deadline=time.monotonic()+secs
-        while time.monotonic()<deadline:
+def run_scenario(provider, trusted):
+    requests.clear()
+    preview_sizes.clear()
+    with tempfile.TemporaryDirectory(prefix="opencode-routing-fixture-") as tmp:
+        root = Path(tmp)
+        for name in ("home","config/opencode","project","data","cache","state","plugin"):
+            (root/name).mkdir(parents=True,exist_ok=True)
+        (root/"plugin/free-budget-fallback.ts").write_text((source/"plugins/local-routing/free-budget-fallback.ts").read_text())
+        (root/"plugin/index.ts").write_text((source/"plugins/local-routing/index.ts").read_text())
+        (root/"plugin/task-signals.ts").write_text((source/"plugins/local-routing/task-signals.ts").read_text().replace("http://127.0.0.1:4412",f"http://127.0.0.1:{provider.server_port}"))
+        config = json.loads((source/"opencode.json").read_text())
+        plugin_options = {"routingSignals":True}
+        if trusted:
+            plugin_options["trustedAssignments"] = {
+                "approvedScopeRevisions":["fixture-scope-v1"],
+                "scopeRevision":"fixture-scope-v1",
+                "criteria":["fixture-check"],
+            }
+        config["plugins"]=[{"package":str(root/"plugin"),"options":plugin_options}]
+        config["instructions"]=[]
+        config["permissions"]=[{"action":"*","resource":"*","effect":"allow"}]
+        config["providers"]["local-gateway"]["settings"]={"baseURL":f"http://127.0.0.1:{provider.server_port}/v1","apiKey":"fixture-only"}
+        (root/"config/opencode/opencode.json").write_text(json.dumps(config))
+        (root/"project/fixture.test.js").write_text("const test=require('node:test'); const assert=require('node:assert/strict'); test('fixture',()=>assert.equal(1, 3));\n")
+        password=secrets.token_urlsafe(24)
+        env={"PATH":os.environ["PATH"],"HOME":str(root/"home"),"OPENCODE_PASSWORD":password}
+        env.update({f"XDG_{name.upper()}_HOME":str(root/name) for name in ("config","data","cache","state")})
+        auth="Basic "+base64.b64encode(("opencode:"+password).encode()).decode()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0))
+            port=sock.getsockname()[1]
+        opener=build_opener(ProxyHandler({}))
+        def api(path,data=None):
+            request=Request(f"http://127.0.0.1:{port}"+path,None if data is None else json.dumps(data).encode(),
+                {"Content-Type":"application/json","Authorization":auth})
+            with opener.open(request,timeout=10) as response:
+                raw=response.read()
+                return json.loads(raw) if raw else {}
+        def poll(fn,secs):
+            deadline=time.monotonic()+secs
+            while time.monotonic()<deadline:
+                try:
+                    result=fn()
+                    if result: return result
+                except URLError:
+                    pass
+                time.sleep(.2)
+            return None
+        with (root/"server.log").open("w+") as log:
+            process=subprocess.Popen([str(opencode),"serve","--hostname","127.0.0.1","--port",str(port)],cwd=root/"project",env=env,stdout=log,stderr=subprocess.STDOUT)
             try:
-                result=fn()
-                if result: return result
-            except URLError:
-                pass
-            time.sleep(.2)
-        return None
+                session = poll(lambda:sid(api("/api/session",{"title":"Synthetic routing fixture"})),12)
+                assert session, "The isolated V2 fixture server did not start"
+                ref = "/api/session/"+session
+                api(ref+"/prompt",{"text":"Apply the synthetic fixture steps and inspect the result."})
+                path = root/"state/opencode/routing/outcomes.jsonl"
+                assert poll(lambda:path.exists() and '"observed_check":"failed"' in path.read_text()
+                    and '"execution":"succeeded"' in path.read_text(),20), ("No failing-check telemetry", requests, path.read_text() if path.exists() else "")
+                primary=[r for r in requests if r["kind"]=="primary"]
+                assert len(primary)>=4, ("Insufficient primary turns",requests)
+                assert all(re.fullmatch("[0-9a-f-]{36}",r["task"] or "") for r in primary), primary
+                assert len({r["task"] for r in primary}) == 1,primary
+                signaled = [r for r in primary if r["outcome"]]
+                assert [r["outcome"] for r in signaled] == ["check_failed_after_repair"] * 2, requests
+                assert signaled[0]["outcome_id"] == signaled[1]["outcome_id"] and signaled[0]["outcome_id"], requests
+                assert primary[-1]["outcome"] is None, requests
+                helper=[r for r in requests if r["model"]==helper_alias]
+                assert helper and all(r["kind"]=="helper" and r["task"]==primary[0]["task"] for r in helper), requests
+                assert all(r["tools"] and set(r["tools"]) <= {"read","grep","glob"} for r in helper),helper
+                assert preview_sizes and max(preview_sizes) <= 32768, preview_sizes
+                rows=[json.loads(line) for line in path.read_text().splitlines()]
+                assert any(r["task"]==primary[0]["task"] and r["execution"]=="succeeded"
+                    and r["observed_check"]=="failed" for r in rows),rows
+                assert all(set(r)=={"task","observed_check","execution","elapsed_ms","at"} for r in rows),rows
+                cap_session = sid(api("/api/session", {"title": "Synthetic budget cap"}))
+                cap_ref = "/api/session/" + cap_session
+                api(cap_ref + "/prompt", {"text": cap_prompt})
+                assert poll(lambda: "Fixture complete." in json.dumps(api(cap_ref+"/message")), 15), requests
+                cap_calls = [r for r in requests if r["cap_test"]]
+                assert [(r["model"], r["fallback"]) for r in cap_calls] == [("auto", None), (helper_alias, "budget")], cap_calls
+                assert len({r["task"] for r in cap_calls}) == 1, cap_calls
+                mode = "trusted" if trusted else "legacy"
+                print(f"[{mode}] The same scoped credential completed streaming on the pinned free route after one native budget denial.")
+                print(f"[{mode}] OpenCode V2 sent live-origin typed metadata for a failing check after repair, called the pinned read-only helper, bounded shell output, and saved metadata-only task outcomes.")
+            except BaseException:
+                log.seek(0)
+                print("\n".join(log.read().splitlines()[-16:]),flush=True)
+                raise
+            finally:
+                process.terminate()
+                try: process.wait(timeout=5)
+                except subprocess.TimeoutExpired: process.kill();process.wait()
+
+with ThreadingHTTPServer(("127.0.0.1",0),Model) as provider:
     threading.Thread(target=provider.serve_forever,daemon=True).start()
-    with (root/"server.log").open("w+") as log:
-        process=subprocess.Popen([str(opencode),"serve","--hostname","127.0.0.1","--port",str(port)],cwd=root/"project",env=env,stdout=log,stderr=subprocess.STDOUT)
-        try:
-            session = poll(lambda:sid(api("/api/session",{"title":"Synthetic routing fixture"})),12)
-            assert session, "The isolated V2 fixture server did not start"
-            ref = "/api/session/"+session
-            api(ref+"/prompt",{"text":"Apply the synthetic fixture steps and inspect the result."})
-            path = root/"state/opencode/routing/outcomes.jsonl"
-            assert poll(lambda:path.exists() and '"observed_check":"failed"' in path.read_text(),20), ("No failing-check telemetry", requests, path.read_text() if path.exists() else "")
-            primary=[r for r in requests if r["kind"]=="primary"]
-            assert len(primary)>=4, ("Insufficient primary turns",requests)
-            assert all(re.fullmatch("[0-9a-f-]{36}",r["task"] or "") for r in primary), primary
-            assert len({r["task"] for r in primary}) == 1,primary
-            signaled = [r for r in primary if r["outcome"]]
-            assert [r["outcome"] for r in signaled] == ["check_failed_after_repair"] * 2, requests
-            assert signaled[0]["outcome_id"] == signaled[1]["outcome_id"] and signaled[0]["outcome_id"], requests
-            assert primary[-1]["outcome"] is None, requests
-            helper=[r for r in requests if r["model"]==helper_alias]
-            assert helper and all(r["kind"]=="helper" and r["task"]==primary[0]["task"] for r in helper), requests
-            assert all(r["tools"] and set(r["tools"]) <= {"read","grep","glob"} for r in helper),helper
-            assert preview_sizes and max(preview_sizes) <= 32768, preview_sizes
-            rows=[json.loads(line) for line in path.read_text().splitlines()]
-            assert any(r["task"]==primary[0]["task"] and r["observed_check"]=="failed" for r in rows),rows
-            assert all(set(r)=={"task","observed_check","execution","elapsed_ms","at"} for r in rows),rows
-            cap_session = sid(api("/api/session", {"title": "Synthetic budget cap"}))
-            cap_ref = "/api/session/" + cap_session
-            api(cap_ref + "/prompt", {"text": cap_prompt})
-            assert poll(lambda: "Fixture complete." in json.dumps(api(cap_ref+"/message")), 15), requests
-            cap_calls = [r for r in requests if r["cap_test"]]
-            assert [(r["model"], r["fallback"]) for r in cap_calls] == [("auto", None), (helper_alias, "budget")], cap_calls
-            assert len({r["task"] for r in cap_calls}) == 1, cap_calls
-            print("The same scoped credential completed streaming on the pinned free route after one native budget denial.")
-            print("OpenCode V2 sent live-origin typed metadata for a failing check after repair, called the pinned read-only helper, bounded shell output, and saved metadata-only task outcomes.")
-        except BaseException:
-            log.seek(0)
-            print("\n".join(log.read().splitlines()[-16:]),flush=True)
-            raise
-        finally:
-            process.terminate()
-            try: process.wait(timeout=5)
-            except subprocess.TimeoutExpired: process.kill();process.wait()
-            provider.shutdown()
+    run_scenario(provider, False)
+    run_scenario(provider, True)
+    provider.shutdown()
