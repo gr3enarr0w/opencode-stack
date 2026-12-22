@@ -1,0 +1,175 @@
+"""Offline regressions for snapshot delivery and assignment publication."""
+
+from contextlib import redirect_stdout
+from datetime import datetime
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import refresh_tiers
+    from .test_replay_tiers import CAPTURED, RENEWAL, TIERS, route, snapshot
+else:
+    import refresh_tiers
+    from test_replay_tiers import CAPTURED, RENEWAL, TIERS, route, snapshot
+
+
+class RefreshTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.snapshot = Path(directory.name) / "snapshot.json"
+        self.output = Path(directory.name) / "assignments.json"
+        self.data = snapshot()
+
+    def deliver(self, at=CAPTURED, rejected=False):
+        self.snapshot.write_text(json.dumps(self.data), encoding="utf-8")
+        return self.cli(at, rejected)
+
+    def cli(self, at, rejected=False):
+        argv = ["refresh_tiers.py", "--snapshot", str(self.snapshot), "--output", str(self.output), "--at", at]
+        with patch("sys.argv", argv), redirect_stdout(StringIO()) as stdout:
+            if rejected:
+                with self.assertRaises(SystemExit) as raised:
+                    refresh_tiers.main()
+                self.assertEqual(raised.exception.code, 2)
+            else:
+                refresh_tiers.main()
+        result = json.loads(stdout.getvalue())
+        if self.output.exists():
+            self.assertEqual(self.artifact()["tiers"], result["tiers"])
+        return result
+
+    def artifact(self):
+        return json.loads(self.output.read_text(encoding="utf-8"))
+
+    def assert_targets(self, result, target):
+        self.assertEqual(result["tiers"], {tier: [target] if target else [] for tier in TIERS})
+
+    def test_cli_release_price_and_no_change(self):
+        self.data["aa"]["scores"]["model-b-2"] = 60
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "included")
+
+        with patch.object(refresh_tiers, "publish") as publish:
+            self.assertEqual(self.deliver()["status"], "unchanged")
+            publish.assert_not_called()
+
+        self.data["roster"][1]["price"]["usd_per_task"] = 0.10
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(result["tiers"]["SIMPLE"], ["unlimited"])
+        self.assertEqual(result["tiers"]["REASONING"], ["included"])
+
+        self.data["roster"][1]["price"]["usd_per_task"] = 0
+        self.assert_targets(self.deliver(), "included")
+        self.data["roster"].append(route("new-unlimited", "model-a-2", "unlimited", 0))
+        self.data["aa"]["scores"]["model-a-2"] = 70
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "new-unlimited")
+        scores = json.loads(self.artifact()["last_good"]["snapshot_json"])["aa"]["scores"]
+        self.assertEqual(scores["model-a-1"], 50)
+
+        self.data["aa"]["version"] = "v2"
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "new-unlimited")
+        self.assertEqual(self.deliver()["status"], "unchanged")
+
+    def test_cli_outage_balance_and_verified_renewal(self):
+        self.data["aa"]["scores"]["model-b-2"] = 60
+        self.assert_targets(self.deliver(), "included")
+        self.data["roster"][0]["status"] = "outage"
+        pool = self.data["allowances"]["shared"]
+        pool["remaining_units"] = 0
+        result = self.deliver()
+        self.assert_targets(result, "paid")
+        self.assertEqual(result["pool"], "paid_fallback")
+        self.assertEqual(result["excluded"], {"unlimited": ["outage"],
+                                              "included": ["allowance_exhausted_for_task"]})
+        budget = self.data["paid_budget"]
+        budget["remaining_usd"] = 0.24
+        self.assert_targets(self.deliver(), None)
+        expired = self.cli(RENEWAL)  # No new delivery is needed for a window to close.
+        self.assert_targets(expired, None)
+        self.assertEqual(expired["excluded"]["included"], ["allowance_window_closed_needs_new_snapshot"])
+        self.data["captured_at"] = RENEWAL
+        pool.update(remaining_units=100, valid_until="2026-12-21T22:00:00Z")
+        budget["valid_until"] = pool["valid_until"]
+        self.assert_targets(self.deliver(RENEWAL), "included")
+
+    def test_rejected_evidence_keeps_last_good_but_checks_current_access(self):
+        for row in self.data["roster"][:2]:
+            row["status"] = "outage"
+        self.assert_targets(self.deliver(), "paid")
+        last_good = self.artifact()["last_good"]
+        del self.data["aa"]["scores"]["model-c-3"]
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assertIn("Incomplete evidence for paid", result["error"])
+        self.assert_targets(result, "paid")
+        self.assertEqual(result["reasons"]["SIMPLE"], "last_good_route_still_eligible")
+        self.data["paid_budget"]["remaining_usd"] = 0.24
+        result = self.deliver(rejected=True)
+        self.assert_targets(result, None)
+        self.assertEqual(result["reasons"]["SIMPLE"], "over_paid_budget")
+        self.data["paid_budget"]["remaining_usd"] = 0.25
+        self.data["roster"][2]["status"] = "outage"
+        result = self.deliver(rejected=True)
+        self.assert_targets(result, None)
+        self.assertEqual(result["reasons"]["SIMPLE"], "outage")
+        self.snapshot.write_text('{"aa":{},"aa":{}}', encoding="utf-8")
+        self.assert_targets(self.cli(CAPTURED, rejected=True), None)
+        self.assertEqual(self.artifact()["last_good"], last_good)
+        self.data = snapshot()
+        self.assert_targets(self.deliver(), "unlimited")
+
+    def test_incomplete_first_delivery_does_not_publish(self):
+        del self.data["roster"][0]["price"]
+        self.assert_targets(self.deliver(rejected=True), None)
+        self.assertFalse(self.output.exists())
+
+    def test_watch_refreshes_local_deliveries_and_skips_unchanged_logs(self):
+        def write_snapshot():
+            self.snapshot.write_text(json.dumps(self.data), encoding="utf-8")
+
+        def next_poll(_):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.data["roster"][0]["status"] = "outage"
+                write_snapshot()
+            elif polls == 3:
+                raise KeyboardInterrupt
+
+        polls = 0
+        write_snapshot()
+        argv = ["refresh_tiers.py", "--snapshot", str(self.snapshot), "--output", str(self.output), "--watch", "1"]
+        with patch("sys.argv", argv), patch.object(refresh_tiers, "sleep", side_effect=next_poll), \
+                patch.object(refresh_tiers, "datetime") as clock, redirect_stdout(StringIO()) as stdout:
+            clock.now.return_value = datetime.fromisoformat(CAPTURED.replace("Z", "+00:00"))
+            refresh_tiers.main()
+        initial, outage = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assert_targets(initial, "unlimited")
+        self.assert_targets(outage, "included")
+        self.assertEqual(outage["excluded"]["unlimited"], ["outage"])
+
+    def test_atomic_replace_failure_leaves_prior_artifact(self):
+        self.deliver()
+        before = self.output.read_bytes()
+        self.data["roster"][0]["status"] = "outage"
+        self.snapshot.write_text(json.dumps(self.data), encoding="utf-8")
+        with patch.object(refresh_tiers.os, "replace", side_effect=OSError("fixture failure")):
+            with self.assertRaisesRegex(OSError, "fixture failure"):
+                refresh_tiers.refresh(self.snapshot, self.output, CAPTURED)
+        self.assertEqual(self.output.read_bytes(), before)
+        self.assertEqual(set(self.output.parent.iterdir()), {self.snapshot, self.output})
+
+
+if __name__ == "__main__":
+    unittest.main()
