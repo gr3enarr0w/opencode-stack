@@ -190,6 +190,37 @@ class TrialTest(unittest.TestCase):
         self.assertTrue(self.path.is_dir())
         self.assertEqual(retained.read_bytes(), b"trial session")
 
+    def test_discard_retains_yarn_state(self):
+        self.assertEqual(self.call().returncode, 0)
+        for category in ("cache", "data"):
+            yarn = self.path / category / "yarn"
+            yarn.mkdir()
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for category in ("cache", "data"):
+            self.assertTrue((self.path.with_name("trial.discarded") / "trial" / category / "yarn").is_dir())
+
+    def test_discard_refuses_yarn_links_and_impostors(self):
+        self.assertEqual(self.call().returncode, 0)
+        target = self.home / "ordinary-state"
+        target.write_text("untouched")
+        for category in ("cache", "data"):
+            yarn = self.path / category / "yarn"
+            for create in (lambda: yarn.write_text("impostor"), lambda: yarn.symlink_to(target)):
+                create()
+                self.assertEqual(self.call("--discard", answer="discard\n").returncode, 2)
+                yarn.unlink()
+            yarn.mkdir()
+            (yarn / "link").symlink_to(target)
+            self.assertEqual(self.call("--discard", answer="discard\n").returncode, 2)
+            (yarn / "link").unlink()
+            (yarn / "unexpected").write_text("untouched")
+            self.assertEqual(self.call("--discard", answer="discard\n").returncode, 2)
+            (yarn / "unexpected").unlink()
+            yarn.rmdir()
+        self.assertEqual(target.read_text(), "untouched")
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
+
     def test_discard_retains_opentui_data(self):
         self.assertEqual(self.call().returncode, 0)
         storage = self.path / "data/opentui"

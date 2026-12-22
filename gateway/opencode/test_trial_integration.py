@@ -118,11 +118,24 @@ def exercise(home, binary, original, trial, ordinary):
     path = home / ".local/share/opencode-stack/trial"
     assert not os.path.lexists(path / ".npm"), "Trial used npm's HOME-relative default cache"
     quarantine = path.with_name("trial.discarded")
+    # npm-packaged launchers create Yarn state; emulate it for standalone binaries too.
+    for category in ("cache", "data"):
+        yarn = path / category / "yarn"
+        yarn.mkdir(exist_ok=True)
     discard = prefix + ["--discard"]
     discard_env = {"HOME": str(home), "OPENCODE_TRIAL_GATEWAY_URL": trial["OPENCODE_FIXTURE_GATEWAY"]}
 
     assert "Discard cancelled" in run(discard, discard_env)
     assert path.is_dir() and not quarantine.exists()
+
+    for category in ("cache", "data"):
+        unexpected = path / category / "yarn/unrelated"
+        unexpected.write_text("preserve")
+        assert f"unknown trial contents (under {category}/yarn)" in run(
+            discard, discard_env, success=False, answer="discard\n"
+        )
+        assert unexpected.read_text() == "preserve" and not quarantine.exists()
+        unexpected.unlink()
 
     for parent, category in ((path, "trial root"), (path / "data", "data")):
         unrelated = parent / "unrelated-user-file"
@@ -169,6 +182,8 @@ def exercise(home, binary, original, trial, ordinary):
     assert (quarantine / "trial/config/opencode/opencode.json").read_bytes() == original_config
     assert (quarantine / "trial/data/opencode").is_dir()
     assert (quarantine / "trial/data/opentui").is_dir()
+    for category in ("cache", "data"):
+        assert (quarantine / "trial" / category / "yarn").is_dir()
     assert "no trial to discard" in run(discard, discard_env, success=False, answer="discard\n")
     assert not path.exists()
     assert snapshot() == before_discard, "Discard modified the adopted profile or ordinary session state"

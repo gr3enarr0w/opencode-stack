@@ -31,9 +31,11 @@ NPM_CACHE = "npm"
 DISCARD_LAYOUT = {
     (): TRIAL_ENTRIES,
     ("config",): {"opencode"},
-    ("cache",): {"opencode", NPM_CACHE},
-    ("data",): {"opencode", "opentui"},
+    ("cache",): {"opencode", NPM_CACHE, "yarn"},
+    ("data",): {"opencode", "opentui", "yarn"},
     ("state",): {"opencode"},
+    ("cache", "yarn"): set(),
+    ("data", "yarn"): set(),
 }
 QUARANTINE = "trial.discarded"
 ORDINARY_URL = "http://127.0.0.1:4412/v1"
