@@ -22,6 +22,19 @@ Use fixture results to verify behavior and live checks to verify your installati
 
 Record the requested alias, policy revision, observed tier or default, attempts and reasons, and final deployment, marking unavailable facts as unknown. Keep prompts, personal settings and credentials out of shared reports. Recheck after model, endpoint, capability, pricing, account, fallback, key scope or classifier changes. Regenerate and restart for profile changes; editing the input alone does not update the running policy.
 
+## Replay Auto tier decisions
+
+Use the pinned LiteLLM 1.113.4 Python environment and a local SystemOne service with an installed tag.
+
+```sh
+python3 -B gateway/replay_auto.py --model strands-decider:2b-nvfp4
+python3 -B gateway/replay_auto.py --model strands-decider:2b-nvfp4 --omit-parent
+```
+
+The [eight synthetic assignments](../../gateway/auto_holdout.py) stay separate from the historical benchmark. The replay captures the native question before inference, then varies instructions and criteria independently. Each run sends 32 loopback requests per installed tag. Repeat `--model` to compare tags with identical inputs. Use `--unavailable TAG` for missing tags to record them without a request. Missing tags and request errors produce exit 1 with a report. Tier disagreements remain visible without a pass quota.
+
+Compare raw grades by responsibility first. The simulated policy maps explicit abstentions or low-confidence flags to Medium, leaves failures on the untiered default and shows one continuation separately. Absent flags are unknown. Only the scripted header correction runs in a temporary directory. Final deployed tiers and model task completion remain unmeasured.
+
 ## Verification inventory
 
 | Command | Coverage |
