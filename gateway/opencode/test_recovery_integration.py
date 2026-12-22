@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from fixture_proxy import proxy, serve_proxy
 from hosted_probe import OneShotGateway, deployment_verified, invoke, verified
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from account_recovery import Accounts as State
+from account_recovery import Accounts as State, NO_ROUTE
 from provider_profiles import generate
 from recover_account import probe
 from test_cli_ux import Provider
@@ -52,6 +52,12 @@ class Accounts(Provider):
         self.server.attempts.append(model)
         if hasattr(self.server, "messages"):
             self.server.messages.append((model, data["messages"]))
+        if model in getattr(self.server, "bad_request", ()):
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"code":"invalid_request_error","message":"synthetic invalid input"}}')
+            return
         if model in getattr(self.server, "transient", ()):
             return self.send_error(503)
         if (model == "fixture-light" and not self.server.healthy) or model in getattr(self.server, "auth_failed", ()):
@@ -113,8 +119,26 @@ def check(provider, endpoint, key, healthy, state, expected):
     assert deployment_verified(gate, state.aliases[expected[-1].removeprefix("fixture-")])
 
 
-def cli_turn(root, client, endpoint, key, alias, marker, *, suffix=""):
-    with HTTPServer(("127.0.0.1", 0), OneShotGateway) as gate:
+class RecoveryCliGateway(OneShotGateway):
+    """Expose the synthetic LiteLLM error to the CLI without rewriting it."""
+
+    def forward_error(self, response):
+        url = self.server.url
+        if url.scheme != "http" or url.hostname != "127.0.0.1":
+            return super().forward_error(response)
+        body = response.read()
+        self.send_response(response.status)
+        if content_type := response.getheader("Content-Type"):
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def cli_turn(root, client, endpoint, key, alias, marker, *, suffix="", recovery=False):
+    # Only exhaustion needs the raw recovery explanation; a raw 503 makes the CLI retry.
+    handler = RecoveryCliGateway if recovery else OneShotGateway
+    with HTTPServer(("127.0.0.1", 0), handler) as gate:
         gate.token = secrets.token_urlsafe(24)
         gate.key, gate.url, gate.model, gate.marker = key, urlsplit(endpoint), alias, marker
         gate.posts, gate.completed = 0, False
@@ -140,7 +164,9 @@ def cli_turn(root, client, endpoint, key, alias, marker, *, suffix=""):
 
 
 def cli_error(result):
-    assert any(json.loads(line)["type"] == "error" for line in result.stdout.splitlines()), result.stdout
+    errors = [event for line in result.stdout.splitlines() if (event := json.loads(line))["type"] == "error"]
+    assert errors, result.stdout
+    return errors
 
 
 def profile_turn(root, client, endpoint, key, alias, servers, connected, *, dynamic, complex_turn=False):
@@ -337,9 +363,10 @@ def exhausted_recovery():
                     for name in ("primary", "backup", "local")]
         profiles[0]["api_key_env"] = "FIXTURE_UPSTREAM_KEY"
         profiles[1]["api_key_env"] = "FIXTURE_BACKUP_KEY"
+        profiles.append(dict(profiles[0], id="shared"))
         routes = [dict(alias=name, profile=account, model="openai/fixture-" + name,
                        capabilities={"tools": True})
-                  for name, account in (("light", "primary"), ("sibling", "primary"), ("deep", "backup"),
+                  for name, account in (("light", "primary"), ("sibling", "shared"), ("deep", "backup"),
                                         ("last", "local"), ("retained", "backup"))]
         routes[0]["fallbacks"] = ["deep", "last"]
         routes[-1]["fallbacks"] = ["last"]
@@ -353,20 +380,57 @@ def exhausted_recovery():
         try:
             with serve_proxy(root, path, primary, backup) as gateway:
                 state = State(root)
+                owner = {alias: state.accounts[deployment] for alias, deployment in state.aliases.items()}
+                assert owner["auto"] == owner["light"] == owner["sibling"]
+                assert owner["deep"] == owner["retained"] != owner["auto"]
 
-                def turn(alias, *expected, success=False, suffix=""):
+                def turn(alias, *expected, success=False, explain=False, suffix=""):
                     marker = reset_turn(server)
-                    result, gate = cli_turn(root, client, *gateway, alias, marker, suffix=suffix)
+                    result, gate = cli_turn(root, client, *gateway, alias, marker, suffix=suffix, recovery=True)
                     expect_posts(server, *expected)
                     assert gate.posts == 1 and gate.completed == success, (alias, result.stdout[-500:])
+                    errors = []
                     if success:
                         assert result.returncode == 0 and verified(result.stdout, marker), result.stdout[-500:]
                     else:
-                        cli_error(result)
+                        errors = cli_error(result)
+                        assert not verified(result.stdout, marker), result.stdout[-1000:]
+                    if explain:
+                        assert any(NO_ROUTE in json.dumps(event) for event in errors), result.stdout[-1000:]
+                        for private in (*server.keys.values(), *state.accounts.values(), upstream,
+                                        'synthetic authentication failure'):
+                            assert private not in result.stdout, 'Recovery explanation exposed route details'
+                    else:
+                        assert NO_ROUTE not in result.stdout, result.stdout[-1000:]
 
-                turn("auto", "fixture-light", "fixture-deep", "fixture-last")
-                turn("auto", "fixture-deep", "fixture-last", suffix="-quarantined")
-                turn("sibling")
+                marker = reset_turn(server)
+                invalid_key = 'sk-' + secrets.token_hex(24)
+                try:
+                    with completion(gateway[0], invalid_key, 'sibling', [{'role': 'user', 'content': marker}]):
+                        raise AssertionError('Gateway accepted an invalid client key')
+                except HTTPError as error:
+                    with error:
+                        assert error.code in (401, 403) and NO_ROUTE not in error.read().decode()
+                expect_posts(server)
+                assert state.allowed(state.aliases['sibling'], [])
+
+                server.bad_request = {'fixture-sibling'}
+                turn('sibling', 'fixture-sibling', suffix='-bad-request')
+                assert state.allowed(state.aliases['light'], [])
+                server.bad_request.clear()
+
+                turn("auto", "fixture-light", "fixture-deep", "fixture-last", explain=True)
+                turn("auto", "fixture-deep", "fixture-last", explain=True, suffix="-quarantined")
+                turn("sibling", explain=True)
+                marker = reset_turn(server)
+                try:
+                    with completion(gateway[0], gateway[1], 'sibling', [{'role': 'user', 'content': marker}]):
+                        raise AssertionError('Gateway accepted a quarantined sibling route')
+                except HTTPError as error:
+                    with error:
+                        assert error.code == 424
+                        assert json.load(error)['error']['message'] == NO_ROUTE
+                expect_posts(server)
                 assert not state.allowed(state.aliases["light"], [])
                 assert state.allowed(state.aliases["deep"], [])
                 server.transient.clear()
@@ -378,9 +442,24 @@ def exhausted_recovery():
                 server.transient.clear()
                 check_output_not_replayed(server, *gateway)
                 check_tool_history_not_replayed(server, *gateway)
+
+            # Rotate the synthetic credential used by both profiles on a gateway restart.
+            # Rotation alone is not evidence that the provider login now works.
+            rotated = secrets.token_hex(16)
+            server.keys.update({"fixture-light": rotated, "fixture-sibling": rotated})
+            server.healthy = True
+            with serve_proxy(root, path, rotated, backup) as gateway:
+                state = State(root)
+                turn("auto", "fixture-last", success=True, suffix="-rotated-unchecked")
+                assert not state.allowed(state.aliases["sibling"], [])
+                server.marker, server.attempts, server.posts = "recovery_", [], 0
+                assert probe(state, "auto", gateway[1], os.environ["OPENCODE_TEST_BINARY"], gateway[0])
+                expect_posts(server, "fixture-light")
+                turn("sibling", "fixture-sibling", success=True, suffix="-rotated-verified")
+                assert not state.allowed(state.aliases["deep"], [])
         finally:
             server.shutdown()
-    print("Exhausted both alternatives without duplicate calls; isolated the failed account and checked replay boundaries.")
+    print("Checked exhaustion, replay boundaries, and recovery after rotation of a shared credential.")
 
 
 if __name__ == "__main__":
