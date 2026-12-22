@@ -2,6 +2,7 @@
 """Launch an isolated, persistent OpenCode trial."""
 
 import argparse
+import base64
 from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
@@ -9,15 +10,17 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import sys
 import tempfile
 
 if __package__:
-    from .install_inventory import open_home
+    from .install_inventory import open_home, validate_backup
 else:
-    from install_inventory import open_home
+    sys.dont_write_bytecode = True
+    from install_inventory import open_home, validate_backup
 
 CONFIG = "config/opencode/opencode.json"
 LOCK = ".trial.lock"
@@ -33,6 +36,10 @@ DISCARD_LAYOUT = {
     ("state",): {"opencode"},
 }
 QUARANTINE = "trial.discarded"
+ORDINARY_URL = "http://127.0.0.1:4412/v1"
+ADOPTION_BACKUP = ".opencode-stack-adoption.json"
+PROFILE = "opencode.json"
+PROFILE_LIMIT = 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -61,9 +68,13 @@ def client_config(url):
     }
 
 
-def validate_url(url):
+def loopback_port(url):
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", url)
-    if not match or not 1 <= int(match[1]) <= 65535 or int(match[1]) == 4412:
+    return int(match[1]) if match and int(match[1]) <= 65535 else None
+
+
+def validate_url(url):
+    if loopback_port(url) in (None, 4412):
         raise ValueError(
             "set OPENCODE_TRIAL_GATEWAY_URL to a dedicated http://127.0.0.1:PORT/v1 (not port 4412)"
         )
@@ -290,6 +301,195 @@ def discard_trial(home):
         print(f"Trial quarantined at {str(destination)!r}.")
 
 
+@contextmanager
+def ordinary_directory(home):
+    path = home / ".config" / "opencode"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    overrides = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT")
+    if (xdg and Path(xdg) != path.parent) or any(os.environ.get(name) for name in overrides):
+        raise ValueError("adoption requires the ordinary default config location without overrides")
+    with ExitStack() as stack:
+        fd = open_home(home)
+        stack.callback(os.close, fd)
+        check_owned(os.fstat(fd))
+        for part in (".config", "opencode"):
+            fd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            stack.callback(os.close, fd)
+            check_owned(os.fstat(fd))
+        if entry_info(fd, "opencode.jsonc") is not None:
+            raise ValueError("review the competing ordinary JSONC config before adoption or rollback")
+        yield fd, path
+
+
+def profile_file(parent, name, limit, *, private=False):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check_owned(info)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (private and stat.S_IMODE(info.st_mode) != 0o600)):
+            raise ValueError(f"unsafe ordinary profile file: {name}")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"oversized ordinary profile file: {name}")
+        current = entry_info(parent, name)
+        token = file_token(info)
+        if current is None or file_token(current) != token:
+            raise ValueError(f"ordinary profile file changed during inspection: {name}")
+        return raw, token
+
+
+def file_token(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def pending_profile(parent, data, mode):
+    name = ".adoption-" + secrets.token_hex(12)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        yield name
+    finally:
+        if entry_info(parent, name) is not None:
+            os.unlink(name, dir_fd=parent)
+
+
+def confirm(action):
+    try:
+        return input(f"Type {action} to confirm: ") == action
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def adoption_profile(before, url):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON keys in ordinary profile")
+        return result
+
+    current = json.loads(before, object_pairs_hook=unique)
+    if not isinstance(current, dict) or not isinstance(current.get("providers", {}), dict):
+        raise ValueError("expected an ordinary JSON profile with a providers object")
+    for field in ("enabled_providers", "disabled_providers"):
+        if field in current:
+            names = current[field]
+            if (not isinstance(names, list) or not all(isinstance(name, str) for name in names)
+                    or ("local-gateway" in names) != (field == "enabled_providers")):
+                raise ValueError(f"resolve existing {field} restrictions before adoption")
+    generated = client_config(url)
+    current["model"] = generated["model"]
+    providers = current.setdefault("providers", {})
+    existing = providers.get("local-gateway", {})
+    if not isinstance(existing, dict) or not isinstance(existing.get("models", {}), dict):
+        raise ValueError("resolve invalid ordinary local-gateway provider before adoption")
+    provider = generated["providers"]["local-gateway"]
+    providers["local-gateway"] = {
+        **existing, **provider,
+        "models": {**existing.get("models", {}), **provider["models"]},
+    }
+    return (json.dumps(current, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+
+
+def adopt_profile(home, ordinary_url):
+    trial_url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
+    if loopback_port(ordinary_url) is None or ordinary_url == trial_url:
+        raise ValueError("ordinary gateway must be a distinct http://127.0.0.1:PORT/v1 endpoint")
+    with ExitStack() as stack:
+        parent = stack.enter_context(trial_parent(home, create=False))
+        if os.fstat(parent).st_mode & 0o077:
+            raise ValueError("trial parent is not private")
+        lock = stack.enter_context(trial_lock(parent, create=False))
+        trial_before = discard_snapshot(parent, trial_url)
+        directory, path = stack.enter_context(ordinary_directory(home))
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if entry_info(directory, ADOPTION_BACKUP) is not None:
+            raise ValueError("adoption backup already exists; roll back before adopting again")
+        original = profile_file(directory, PROFILE, PROFILE_LIMIT)
+        before, token = original
+        after = adoption_profile(before, ordinary_url)
+        if len(after) > PROFILE_LIMIT:
+            raise ValueError("oversized adopted profile")
+        if before == after:
+            print("Ordinary profile already matches; nothing to adopt.")
+            return
+        mode = stat.S_IMODE(token[2])
+        if mode & 0o7000:
+            raise ValueError("unsupported ordinary profile permissions")
+        print(f"Adoption preview: update {str(path / PROFILE)!r}.")
+        print("Set model to local-gateway/auto and update the local-gateway adapter and auto model.")
+        print(f"Replace local-gateway connection settings with {ordinary_url} and the ordinary "
+              "OPENCODE_GATEWAY_KEY reference; do not import trial data or keys.")
+        print(f"Back up the current file to {str(path / ADOPTION_BACKUP)!r} (private).")
+        if not confirm("adopt"):
+            print("Adoption cancelled; ordinary profile unchanged.")
+            return
+        current_parent = stack.enter_context(trial_parent(home, create=False))
+        current_lock = entry_info(current_parent, LOCK)
+        if (not os.path.samestat(os.fstat(current_parent), os.fstat(parent))
+                or current_lock is None or not os.path.samestat(current_lock, lock)
+                or current_lock.st_nlink != 1 or discard_snapshot(parent, trial_url) != trial_before):
+            raise ValueError("trial changed after preview")
+        check_owned(current_lock)
+        check_ordinary(home, directory, original)
+        record = {"profile": hashlib.sha256(after).hexdigest(), "existed": True,
+                  "before": base64.b64encode(before).decode("ascii"),
+                  "after": base64.b64encode(after).decode("ascii")}
+        backup = json.dumps({"mode": mode, "migration": record}).encode()
+        with pending_profile(directory, backup, 0o600) as name:
+            os.link(name, ADOPTION_BACKUP, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        with pending_profile(directory, after, mode) as name:
+            check_ordinary(home, directory, original)
+            os.replace(name, PROFILE, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        print("Ordinary profile adopted. Use --rollback-adoption to restore the backup.")
+
+
+def check_ordinary(home, directory, original):
+    with ordinary_directory(home) as (current, _):
+        if (not os.path.samestat(os.fstat(current), os.fstat(directory))
+                or profile_file(current, PROFILE, PROFILE_LIMIT) != original):
+            raise ValueError("ordinary profile changed after preview")
+
+
+def rollback_adoption(home):
+    with ordinary_directory(home) as (directory, path):
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        backup = profile_file(directory, ADOPTION_BACKUP, 3 * PROFILE_LIMIT, private=True)
+        record = json.loads(backup[0])
+        if (not isinstance(record, dict) or type(record.get("mode")) is not int
+                or record["mode"] & ~0o755 or record["mode"] & 0o022):
+            raise ValueError("invalid adoption backup")
+        before, after = validate_backup(record.get("migration"))
+        if before is None or max(len(before), len(after)) > PROFILE_LIMIT:
+            raise ValueError("invalid adoption backup")
+        original = profile_file(directory, PROFILE, PROFILE_LIMIT)
+        if original[0] not in (before, after) or stat.S_IMODE(original[1][2]) != record["mode"]:
+            raise ValueError("ordinary profile changed since adoption; refusing rollback")
+        print(f"Rollback preview: restore the original {str(path / PROFILE)!r} and remove the private backup.")
+        if not confirm("rollback"):
+            print("Rollback cancelled; ordinary profile and backup unchanged.")
+            return
+        with pending_profile(directory, before, record["mode"]) as name:
+            check_ordinary(home, directory, original)
+            if profile_file(directory, ADOPTION_BACKUP, 3 * PROFILE_LIMIT, private=True) != backup:
+                raise ValueError("adoption backup changed after preview")
+            if original[0] != before:
+                os.replace(name, PROFILE, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            os.unlink(ADOPTION_BACKUP, dir_fd=directory)
+            os.fsync(directory)
+        print("Ordinary profile restored.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", default=str(Path.home()))
@@ -298,16 +498,30 @@ def main(argv=None):
         "--continue", dest="resume", action="store_true", help="resume the latest trial session"
     )
     parser.add_argument("--prompt", help="run a single prompt instead of opening the terminal interface")
-    parser.add_argument("--discard", action="store_true", help="preview and quarantine the trial")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--discard", action="store_true", help="preview and quarantine the trial")
+    actions.add_argument("--adopt", action="store_true", help="preview and confirm ordinary profile adoption")
+    actions.add_argument("--rollback-adoption", action="store_true", help="restore the pre-adoption profile")
+    parser.add_argument("--ordinary-gateway-url", help=f"ordinary loopback gateway for --adopt (default: {ORDINARY_URL})")
     args = parser.parse_args(argv)
-    if args.discard and (args.resume or args.prompt is not None or args.binary is not None):
-        parser.error("--discard cannot be combined with --continue, --prompt or --binary")
+    if (args.discard or args.adopt or args.rollback_adoption) and (
+        args.resume or args.prompt is not None or args.binary is not None
+    ):
+        parser.error("discard, adoption and rollback cannot be combined with --continue, --prompt or --binary")
+    if args.ordinary_gateway_url is not None and not args.adopt:
+        parser.error("--ordinary-gateway-url requires --adopt")
     try:
         home = Path(args.home)
         if not home.is_absolute() or home.is_symlink() or not home.is_dir():
             raise ValueError("home must be an absolute existing directory")
         if args.discard:
             discard_trial(home)
+            return 0
+        if args.adopt:
+            adopt_profile(home, args.ordinary_gateway_url if args.ordinary_gateway_url is not None else ORDINARY_URL)
+            return 0
+        if args.rollback_adoption:
+            rollback_adoption(home)
             return 0
         url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
         key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
@@ -345,7 +559,7 @@ def main(argv=None):
             if name in os.environ:
                 env[name] = os.environ[name]
         os.execve(str(binary), [str(binary), *extra], env)
-    except (ValueError, OSError, RecursionError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
         print(f"trial: {exc}", file=sys.stderr)
         return 2
 

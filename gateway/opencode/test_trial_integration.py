@@ -13,7 +13,7 @@ from test_cli_ux import gateway_session, terminal
 TRIAL = Path(__file__).resolve().parents[1] / "trial.py"
 
 
-def exercise(home, binary, original, trial):
+def exercise(home, binary, original, trial, ordinary):
     project = home / "project"
     project.mkdir()
     config = json.loads((Path(__file__).parent / "opencode.json").read_text())
@@ -28,10 +28,15 @@ def exercise(home, binary, original, trial):
         "providers": {"local-gateway": provider},
         "policies": config.get("policies", []),
     }
-    config_path = home / "existing.json"
+    config["model"] = "local-gateway/work"
+    provider["models"].pop("auto", None)
+    config_path = home / ".config/opencode/opencode.json"
+    config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(config))
-    # The ordinary project selects the original client's compatibility alias.
+    # The trial must ignore project configuration even when the ordinary client uses it.
     (project / "opencode.json").write_text(json.dumps({"model": "local-gateway/work"}))
+    adopted_project = home / "adopted-project"
+    adopted_project.mkdir()
     (home / "bin").mkdir()
     (home / "bin/opencode").symlink_to(binary)
     env = {
@@ -40,10 +45,9 @@ def exercise(home, binary, original, trial):
         "TERM": "xterm-256color",
         "LANG": "en_US.UTF-8",
         "XDG_DATA_HOME": str(home / "data"),
-        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_CACHE_HOME": str(home / "cache"),
         "XDG_STATE_HOME": str(home / "state"),
-        "OPENCODE_CONFIG": str(config_path),
         "OPENCODE_GATEWAY_KEY": original["OPENCODE_FIXTURE_KEY"],
         "OPENCODE_DISABLE_FREE_MODELS": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
@@ -51,21 +55,22 @@ def exercise(home, binary, original, trial):
     marker = home / "data" / "distinctive-state"
     marker.parent.mkdir(parents=True)
     marker.write_text("existing installation")
-    prompts = [["alpha-" + secrets.token_hex(4), "beta-" + secrets.token_hex(4)] for _ in range(2)]
+    prompts = [["alpha-" + secrets.token_hex(4), "beta-" + secrets.token_hex(4)] for _ in range(3)]
     replies = [
         ["ORCHID" + secrets.token_hex(4), "COBALT" + secrets.token_hex(4)],
         ["AMBER" + secrets.token_hex(4), "VIOLET" + secrets.token_hex(4)],
+        ["JADE" + secrets.token_hex(4), "INDIGO" + secrets.token_hex(4)],
     ]
-    for gateway, pair, answers in zip((original, trial), prompts, replies):
+    for gateway, pair, answers in zip((original, trial, ordinary), prompts, replies):
         for prompt in pair:
             (Path(gateway["OPENCODE_FIXTURE_DIR"]) / prompt).write_text(
                 json.dumps([*answers, *pair, False])
             )
 
-    def run(command, variables, success=True, answer=None):
+    def run(command, variables, success=True, answer=None, cwd=project):
         result = subprocess.run(
             command,
-            cwd=project,
+            cwd=cwd,
             env=variables,
             capture_output=True,
             text=True,
@@ -79,14 +84,14 @@ def exercise(home, binary, original, trial):
     assert replies[0][0] in run(["opencode", "run", "--standalone", prompts[0][0]], env)
 
     def snapshot():
-        roots = [home / name for name in ("data", "config", "state", "cache", ".npm")]
+        roots = [home / name for name in ("data", ".config", "state", "cache", ".npm")]
         return {
             str(p.relative_to(home)): p.read_bytes()
             for root in (*roots, project)
             if root.exists()
             for p in root.rglob("*")
             if p.is_file()
-        } | {"existing.json": config_path.read_bytes()}
+        }
 
     ordinary_npm = home / ".npm"
     ordinary_npm.mkdir(exist_ok=True)
@@ -141,6 +146,24 @@ def exercise(home, binary, original, trial):
     assert config.read_bytes() == b"{}" and not quarantine.exists()
     config.write_bytes(original_config)
 
+    adopt = prefix + ["--adopt", "--ordinary-gateway-url", ordinary["OPENCODE_FIXTURE_GATEWAY"]]
+    backup = config_path.with_name(".opencode-stack-adoption.json")
+    assert "Adoption cancelled" in run(adopt, discard_env)
+    assert snapshot() == before and not backup.exists()
+    assert "Ordinary profile adopted" in run(adopt, discard_env, answer="adopt\n")
+    adopted = snapshot()
+    changed = {name for name in adopted if adopted[name] != before.get(name)}
+    assert changed == {str(p.relative_to(home)) for p in (backup, config_path)}
+    assert before.keys() <= adopted.keys()
+    assert config.read_bytes() == original_config
+    for file in (backup, config_path):
+        assert trial["OPENCODE_FIXTURE_KEY"].encode() not in file.read_bytes()
+        assert trial["OPENCODE_FIXTURE_GATEWAY"].encode() not in file.read_bytes()
+
+    adopted_env = {**env, "OPENCODE_GATEWAY_KEY": ordinary["OPENCODE_FIXTURE_KEY"]}
+    ordinary_command = ["opencode", "run", "--standalone"]
+    assert replies[2][0] in run(ordinary_command + [prompts[2][0]], adopted_env, cwd=adopted_project)
+    before_discard = snapshot()
     assert "Trial quarantined" in run(discard, discard_env, answer="discard\n")
     assert not path.exists()
     assert (quarantine / "trial/config/opencode/opencode.json").read_bytes() == original_config
@@ -148,14 +171,22 @@ def exercise(home, binary, original, trial):
     assert (quarantine / "trial/data/opentui").is_dir()
     assert "no trial to discard" in run(discard, discard_env, success=False, answer="discard\n")
     assert not path.exists()
-    assert snapshot() == before, "Discard modified existing configuration or session state"
-    assert replies[0][1] in run(["opencode", "run", "--standalone", "--continue", prompts[0][1]], env)
-    for gateway, expected in zip((original, trial), prompts):
+    assert snapshot() == before_discard, "Discard modified the adopted profile or ordinary session state"
+    assert replies[2][1] in run(ordinary_command + ["--continue", prompts[2][1]],
+                                adopted_env, cwd=adopted_project)
+
+    rollback = prefix + ["--rollback-adoption"]
+    assert "Ordinary profile restored" in run(rollback, {"HOME": str(home)}, answer="rollback\n")
+    assert not backup.exists() and config_path.read_bytes() == before[str(config_path.relative_to(home))]
+    assert replies[0][1] in run(ordinary_command + ["--continue", prompts[0][1]], env)
+    for gateway, expected in zip((original, trial, ordinary), prompts):
         sent = (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests").read_text().splitlines()
         assert [p for p in sent if p != "background"] == expected
-    print("Trial discard retained trial state; the ordinary session resumed unchanged.")
+    print("The ordinary binary used the adopted endpoint after discard, then resumed its original session after rollback.")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp, gateway_session() as first, gateway_session() as second:
-        exercise(Path(tmp), str(Path(os.environ["OPENCODE_TEST_BINARY"]).resolve()), first, second)
+    with (tempfile.TemporaryDirectory() as tmp, gateway_session() as first,
+          gateway_session() as second, gateway_session() as third):
+        binary = str(Path(os.environ["OPENCODE_TEST_BINARY"]).resolve())
+        exercise(Path(tmp), binary, first, second, third)

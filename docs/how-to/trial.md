@@ -35,4 +35,18 @@ Review the source and destination in the preview. Type `discard` to confirm, or 
 
 Starting the trial again creates a fresh trial. To restore the retained trial manually, close all trial clients and move the retained `trial` directory back to its original location only if that location is absent. After restoring, you can remove the empty `trial.discarded` directory to make room for a future discard.
 
-Discard does not replace the ordinary installation, start or stop services, or import user data.
+Discard does not replace the ordinary installation, start or stop services, or import user data. If you already adopted the ordinary profile, discarding the trial does not undo that choice.
+
+## Adopt or roll back the ordinary profile
+
+Close the trial and ordinary clients before changing configuration. With the verified trial still present and its original `OPENCODE_TRIAL_GATEWAY_URL` set, run:
+
+```sh
+python3 gateway/trial.py --adopt
+```
+
+The preview shows the file, model, ordinary endpoint, and backup location. Type `adopt` to apply, or press Enter to cancel without writing anything. Exiting or resuming the trial never counts as approval.
+
+Adoption requires an existing `~/.config/opencode/opencode.json` without a competing JSONC file or environment config override. It sets the default model to `local-gateway/auto` and configures the `local-gateway` provider for `http://127.0.0.1:4412/v1`, preserving unrelated profile settings. Existing project overrides and access policies still apply. If your ordinary gateway uses another loopback port, use `--ordinary-gateway-url` with that endpoint; it must be different from the trial endpoint. Make sure the ordinary gateway already serves `auto` and that the ordinary client has its own `OPENCODE_GATEWAY_KEY`. Adoption does not provision services or transfer trial credentials, sessions, grants, plugins, or memory.
+
+The launcher writes a private `.opencode-stack-adoption.json` backup beside the ordinary profile before updating it. Treat this backup as sensitive: it contains the original ordinary config. To restore the exact original file contents and permissions, run `python3 gateway/trial.py --rollback-adoption` and type `rollback`. This works even after discarding the trial. The launcher refuses to overwrite a changed profile; if that happens, review the live config and backup before making manual changes.

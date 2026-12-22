@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -31,20 +32,134 @@ class TrialTest(unittest.TestCase):
         )
         self.path = self.home / ".local/share/opencode-stack/trial"
 
+    def command(self, *args):
+        maintenance = {"--discard", "--adopt", "--rollback-adoption"}.intersection(args)
+        binary = [] if maintenance else ["--binary", str(self.binary)]
+        env = self.env if not maintenance else {
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]
+        }
+        return [sys.executable, "-B", str(SCRIPT), "--home", str(self.home), *binary, *args], env
+
     def call(self, *args, answer=""):
-        discard = "--discard" in args
-        binary = [] if discard else ["--binary", str(self.binary)]
-        env = self.env
-        if discard:
-            env = {"OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]}
+        command, env = self.command(*args)
         return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--home", str(self.home), *binary, *args],
+            command,
             env=env,
             capture_output=True,
             text=True,
             input=answer,
             timeout=10,
         )
+
+    def ordinary_profile(self):
+        target = self.home / ".config/opencode/opencode.json"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'{"model":"old/model","custom":"ordinary-secret","providers":{"old":{}}}\n')
+        target.chmod(0o640)
+        return target
+
+    def test_adoption_requires_trial_consent_and_separate_endpoint(self):
+        target = self.ordinary_profile()
+        before = target.read_bytes()
+        backup = target.with_name(".opencode-stack-adoption.json")
+        self.assertEqual(self.call("--adopt", answer="adopt\n").returncode, 2)
+        self.assertEqual(self.call().returncode, 0)
+        self.assertEqual(self.call("--continue").returncode, 0)
+        self.assertEqual(target.read_bytes(), before)
+        storage = self.path / "data/opencode"
+        storage.mkdir()
+        session = storage / "session"
+        session.write_bytes(b"private trial session and credential")
+        self.assertEqual(self.call("--adopt", "--ordinary-gateway-url",
+                                   self.env["OPENCODE_TRIAL_GATEWAY_URL"], answer="adopt\n").returncode, 2)
+        for answer in ("", "no\n"):
+            result = self.call("--adopt", answer=answer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Adoption preview:", result.stdout)
+            self.assertIn("http://127.0.0.1:4412/v1", result.stdout)
+            self.assertIn("cancelled", result.stdout)
+            self.assertNotIn("ordinary-secret", result.stdout + result.stderr)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse(backup.exists())
+        result = self.call("--adopt", answer="adopt\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        adopted = target.read_bytes()
+        config = json.loads(adopted)
+        self.assertEqual(config["model"], "local-gateway/auto")
+        self.assertEqual(config["providers"]["local-gateway"]["settings"], {
+            "baseURL": "http://127.0.0.1:4412/v1", "apiKey": "{env:OPENCODE_GATEWAY_KEY}"
+        })
+        self.assertEqual(config["providers"]["old"], {})
+        self.assertEqual(config["custom"], "ordinary-secret")
+        record = json.loads(backup.read_bytes())["migration"]
+        self.assertEqual(base64.b64decode(record["before"]), before)
+        self.assertEqual(base64.b64decode(record["after"]), adopted)
+        for secret in (b"trial-key", b"private trial session", b"127.0.0.1:4001"):
+            self.assertNotIn(secret, adopted)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.call("--adopt", answer="adopt\n").returncode, 2)
+        self.assertIn("Rollback cancelled", self.call("--rollback-adoption").stdout)
+        self.assertEqual(target.read_bytes(), adopted)
+        self.assertTrue(backup.is_file())
+        self.assertEqual(self.call("--discard", answer="discard\n").returncode, 0)
+        self.assertEqual(target.read_bytes(), adopted)
+        self.assertEqual((self.path.with_name("trial.discarded") / "trial/data/opencode/session").read_bytes(),
+                         b"private trial session and credential")
+        result = self.call("--rollback-adoption", answer="rollback\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(backup.exists())
+
+    def test_adoption_and_rollback_refuse_post_preview_drift(self):
+        target = self.ordinary_profile()
+        before = target.read_bytes()
+        backup = target.with_name(".opencode-stack-adoption.json")
+        self.assertEqual(self.call().returncode, 0)
+
+        def confirm_after_change(action, answer, change):
+            command, env = self.command(action)
+            with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertIn("preview:", process.stdout.readline())
+                    change()
+                    _, stderr = process.communicate(answer + "\n", timeout=10)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                self.assertEqual(process.returncode, 2)
+                self.assertIn("changed after preview", stderr)
+
+        confirm_after_change("--adopt", "adopt", lambda: target.write_bytes(b"{}"))
+        self.assertEqual(target.read_bytes(), b"{}")
+        self.assertFalse(backup.exists())
+        target.write_bytes(before)
+        trial_state = self.path / "state/opencode"
+        confirm_after_change("--adopt", "adopt", trial_state.mkdir)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(backup.exists())
+        result = self.call("--adopt", answer="adopt\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        confirm_after_change("--rollback-adoption", "rollback", lambda: target.write_bytes(b"{}"))
+        self.assertEqual(target.read_bytes(), b"{}")
+        self.assertTrue(backup.exists())
+        self.assertIn("changed since adoption", self.call("--rollback-adoption", answer="rollback\n").stderr)
+
+    def test_adoption_refuses_config_conflicts(self):
+        target = self.ordinary_profile()
+        before = target.read_bytes()
+        self.assertEqual(self.call().returncode, 0)
+        competing = target.with_suffix(".jsonc")
+        competing.symlink_to(self.home / "missing")
+        self.assertIn("competing ordinary JSONC", self.call("--adopt", answer="adopt\n").stderr)
+        competing.unlink()
+        other = self.home / "unrelated.json"
+        target.rename(other)
+        target.symlink_to(other)
+        self.assertEqual(self.call("--adopt", answer="adopt\n").returncode, 2)
+        self.assertEqual(other.read_bytes(), before)
+        self.assertFalse(target.with_name(".opencode-stack-adoption.json").exists())
 
     def test_discard_previews_then_quarantines_without_launching(self):
         self.assertEqual(self.call().returncode, 0)
