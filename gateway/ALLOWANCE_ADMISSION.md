@@ -92,21 +92,12 @@ where the operator got the ceiling; it cannot establish that the price is true
 or that the upstream honors the requested output cap.
 
 The provider's nominal plan limit or original funding is not a fresh balance.
-Account for use outside this ledger before refreshing the observation. In the
-same reset window, the ledger already subtracts its `used` tally (including
-unsettled holds). If the provider reports 100 units for the window and 20 units
-were consumed outside the ledger, a conservative ceiling before local usage is
-at most 80, not 100. If starting from a provider-reported *remaining* amount
-that already reflects confirmed local charges, add back only the local charges
-you can verify are already deducted in that report. For example, if the
-provider reports 70 remaining after 10 confirmed local units and the ledger
-also holds another 5 unresolved units, use at most 80 as the ceiling: the
-ledger subtracts all 15 and leaves at most 65. Never add back an unresolved
-hold or assume a provider dashboard includes pending usage. If you cannot
-reconcile provider and ledger figures, stop the paid session until the balance
-is trustworthy.
-Guard all deployments sharing the account and avoid untracked concurrent use;
-SQLite reservations cannot prevent external charges.
+For the current manual workflow, `configure(..., used=...)` replaces the total
+with the provider's account-wide usage, including verified local charges and
+external use. Include provider-side holds in that tally if applicable. Do not
+add local charges again. `configure` requires all ledger holds to be settled
+first. If the total cannot be verified, stop automated spending. Guard all
+sharing deployments; SQLite cannot prevent external charges.
 
 The bounded text guard checks the authenticated key's alias scope and reserves
 before each guarded deployment attempt. A metered attempt requires a covered
@@ -118,6 +109,87 @@ or cancellation. Use `settle` for a verified charge or `cancel` only when
 verified that no charge occurred. Reconcile holds before refreshing a reset
 window. Stale or unknown observations can block admission, and a crash can
 leave a hold indefinitely.
+
+## Ledger API for the next integration (not wired)
+
+Use one stable ledger account ID per `(pool, scope, unit)` from `account_usage`.
+All local clients drawing on that meter must use the same ID and SQLite file.
+Do not combine currency, subscription units or request counters. `configure`
+seeds verified terms; after the first `reconcile` on a bounded account, only
+`reconcile` can refresh its balance and only `reserve_many` can admit an
+attempt against it. Stop old writers before upgrading the DB. For databases
+with pre-upgrade settlements, do one verified manual refresh after resolving
+outstanding holds before switching those meters to snapshots.
+
+```python
+ledger.reconcile(account, period_start=start, reset_at=end, cutoff=cutoff,
+                 observed_at=received_at, source=source, limit_units=limit,
+                 used=provider_used, held=provider_held, remaining_kind="observed",
+                 covered={attempt_id: verified_charge}, prior={})
+ledger.reserve_many({account: (bound, expected_terms, max_age_seconds), ...},
+                    attempt_id=attempt_id, included=None)
+ledger.settle_many(attempt_id, {account: actual, ...})
+ledger.invalidate(affected_accounts, at=quota_denial_time)
+```
+
+- `reconcile` takes raw account-wide counters, **not** the report's remaining
+  or available columns. Use Unix seconds for window, cutoff and receipt times.
+  `cutoff` is the provider's data time, not the poll time. Pass `None` for each
+  missing counter (including a missing provider hold counter); it blocks
+  admission. Send `estimated` or `unknown` when evidence is not observed.
+  A zero counter must be known. New windows must not overlap. Each valid write
+  atomically replaces one meter's provider totals and preserves unreflected
+  local charges. It returns `True` if applied, `False` for a delayed or duplicate
+  snapshot. Conflicting content at the current cutoff also returns `False` and
+  blocks the meter until a strictly newer cutoff. Receipt time does not make
+  an old snapshot fresh. A rejected refresh must not be treated as new evidence.
+- `covered` maps attempt IDs (or legacy reservation IDs) to final per-meter
+  charges verified in that snapshot's `used`. It settles those items, including
+  unresolved holds, without charging them a second time. Neither aggregate
+  attribution nor timestamps alone prove that a particular charge is included.
+  Provider holds do not prove final charges; conservatively count ambiguous
+  overlap with local holds twice. Once a charge is acknowledged, successive
+  snapshots must be authoritative cumulative totals for their windows (net of
+  verified refunds). Unacknowledged holds and charges carry forward at reset.
+  Use `prior` only to verify a final charge belongs exclusively to an earlier
+  window, not to discard an unresolved charge or one posted in the new window.
+- `reserve_many` takes the complete meter map for **one upstream attempt**. It
+  requires positive whole-attempt bounds, exact verified terms and a finite
+  positive max age. Each bounded meter needs a complete observed snapshot. If
+  any meter is `metered`, pass `included` as an iterable of complete maps for
+  the authenticated, request-eligible nonpaid routes. No peers, incomplete
+  evidence for a peer, a peer that fits on every meter, or any target meter
+  that cannot fit denies paid admission. Keep all existing scope, shape and
+  paid opt-in checks outside the ledger. Never dispatch on `AllowanceDenied`,
+  bad input or a DB error. A successful ID is one grant, not a redispatch token:
+  reuse of an admitted ID is denied even after settlement. Actual upstream
+  retries or fallbacks get new IDs and rerun every check.
+- `settle_many` requires actuals for exactly the reserved meters, including
+  zero for verified no-charge cancellations. Exact replays are no-ops;
+  conflicting actuals reject the entire settlement. Keep holds for ambiguous
+  outcomes. An actual above its bound becomes debt. Legacy `settle` and
+  `cancel` retain their signatures and also accept identical replays for
+  settlements recorded by this version.
+- `invalidate` atomically marks affected meters after a provider quota denial.
+  Invalidate before releasing any holds for the denied attempt, and reuse the
+  original denial timestamp on retries. Only a cutoff strictly newer than the
+  denial can clear the block. Refresh affected meters before another attempt;
+  a denial is not proof that an included route is exhausted. If a refresh
+  cannot yield trustworthy evidence, do not dispatch from the old balance.
+
+### Regression evidence and gaps
+
+[`test_account_allowance.py`](test_account_allowance.py) races independent
+connections against the same file-backed SQLite database for multi-meter
+admission and settlement. It also exercises synthetic provider snapshots with
+external use, missing counters, delayed delivery, quota denial and reset. No
+provider service, gateway or credentials are involved in these cases.
+The next integration needs trusted snapshot ingestion and per-attempt charge
+attribution, stable IDs on lifecycle hooks, and a concurrent gateway regression
+with a controlled local provider that verifies upstream call counts, denial,
+reset and recovery. Live provider freshness, attribution and behavior remain
+unverified; SQLite cannot make an external balance check and upstream dispatch
+atomic. Do not mix the snapshot-managed workflow with the current paid launch.
 
 ## Stage and verify
 
