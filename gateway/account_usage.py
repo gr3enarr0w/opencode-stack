@@ -6,8 +6,9 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-IDENTITY = ('pool', 'scope', 'unit', 'period_start', 'period_end')
-ACCOUNT = ('limit', 'used', 'held')
+COUNTER = ('pool', 'scope', 'unit')
+IDENTITY = COUNTER + ('period_start', 'period_end')
+ACCOUNT = ('limit', 'used', 'held', 'confirmed_external_used')
 LOCAL = ('attributed_used', 'unreflected_held')
 TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:[0-5]\d)', re.ASCII)
 
@@ -36,12 +37,35 @@ def count(value, field):
     return value
 
 
-def amounts(snapshot, section, fields):
-    values = snapshot.get(section)
+def name(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{field} must be a nonempty string')
+    return value
+
+
+def counter(row):
+    return tuple(name(row[key], key) for key in COUNTER)
+
+
+def amounts(values, section, fields):
     if values is None:
         return (None,) * len(fields)
     check_keys(values, (), fields)
     return tuple(None if values.get(key) is None else count(values[key], f'{section}.{key}') for key in fields)
+
+
+def local_amounts(local):
+    if not isinstance(local, dict) or 'by_harness' not in local:
+        return amounts(local, 'local', LOCAL)
+    check_keys(local, ('by_harness',))
+    harnesses = local['by_harness']
+    if not isinstance(harnesses, dict) or not harnesses:
+        raise ValueError('local.by_harness must be a nonempty object')
+    rows = []
+    for harness, values in harnesses.items():
+        name(harness, 'harness')
+        rows.append(amounts(values, f'local.by_harness.{harness}', LOCAL))
+    return tuple(None if None in parts else sum(parts) for parts in zip(*rows))
 
 
 def too_old(cutoff, as_of, max_age):
@@ -56,7 +80,8 @@ def reconcile_meter(identity, snapshots, as_of, max_age):
     row = dict(pool=pool, scope=scope, unit=unit, period_start=stamp(start), period_end=stamp(end),
                cutoff=stamp(cutoff) if cutoff is not None else None,
                account_limit=None, account_used=None, account_held=None, attributed_used=None,
-               external_used=None, unreflected_local_held=None, account_remaining=None,
+               external_used=None, confirmed_external_used=None, unattributed_used=None,
+               unreflected_local_held=None, account_remaining=None,
                available_after_local_holds=None, issues=issues)
     if not start <= as_of < end:
         issues.append('inactive_period')
@@ -69,7 +94,7 @@ def reconcile_meter(identity, snapshots, as_of, max_age):
     if issues:
         return row
 
-    ((limit, used, held, attributed, local_held),) = snapshots[cutoff]
+    ((limit, used, held, external, attributed, local_held),) = snapshots[cutoff]
     row.update(account_limit=limit, account_used=used, account_held=held,
                attributed_used=attributed, unreflected_local_held=local_held)
     if None in (limit, used, held):
@@ -85,13 +110,53 @@ def reconcile_meter(identity, snapshots, as_of, max_age):
         issues.append('attribution_exceeds_account_usage')
     else:
         row['external_used'] = used - attributed
+    residual = row['external_used']  # Legacy residual, not evidence of external usage.
+    if external is not None and used is not None and (
+            external > used or residual is not None and external > residual):
+        issues.append('external_attribution_exceeds_account_usage')
+    else:
+        row['confirmed_external_used'] = external
+        if residual is not None:
+            row['unattributed_used'] = residual if external is None else residual - external
     if local_held is None:
         issues.append('local_holds_unknown')
     return row
 
 
+def applicable_meters(targets, active):
+    if not isinstance(targets, list):
+        raise ValueError('targets must be an array')
+    seen = set()
+    result = []
+    for target in targets:
+        check_keys(target, ('harness', 'model', 'meters'))
+        key = tuple(name(target[field], field) for field in ('harness', 'model'))
+        if key in seen:
+            raise ValueError('Duplicate harness/model target')
+        seen.add(key)
+        refs = target['meters']
+        if not isinstance(refs, list) or not refs:
+            raise ValueError('Target meters must be a nonempty array')
+        counters = set()
+        rows = []
+        for ref in refs:
+            check_keys(ref, COUNTER)
+            names = counter(ref)
+            if names in counters:
+                raise ValueError('Duplicate counter in target meters')
+            counters.add(names)
+            row = active.get(names)
+            rows.append(dict(ref, period_start=row['period_start'] if row else None,
+                             period_end=row['period_end'] if row else None,
+                             cutoff=row['cutoff'] if row else None,
+                             available_after_local_holds=row['available_after_local_holds'] if row else None,
+                             issues=row['issues'] if row else ['no_active_period']))
+        result.append(dict(harness=key[0], model=key[1], meters=rows))
+    return result
+
+
 def report(data):
-    check_keys(data, ('as_of', 'max_age_seconds', 'snapshots'))
+    check_keys(data, ('as_of', 'max_age_seconds', 'snapshots'), ('targets',))
     as_of = instant(data['as_of'], 'as_of')
     max_age = count(data['max_age_seconds'], 'max_age_seconds')
     if not isinstance(data['snapshots'], list):
@@ -100,15 +165,13 @@ def report(data):
     periods = defaultdict(set)
     for snapshot in data['snapshots']:
         check_keys(snapshot, IDENTITY + ('cutoff', 'observed_at'), ('account', 'local'))
-        names = tuple(snapshot[key] for key in IDENTITY[:3])
-        if any(not isinstance(name, str) or not name.strip() for name in names):
-            raise ValueError('pool, scope and unit must be nonempty strings')
+        names = counter(snapshot)
         start, end = (instant(snapshot[key], key) for key in IDENTITY[3:])
         cutoff = instant(snapshot['cutoff'], 'cutoff')
         observed = instant(snapshot['observed_at'], 'observed_at')
         if not (start <= cutoff < end and cutoff <= observed):
             raise ValueError('Expected period_start <= cutoff < period_end and cutoff <= observed_at')
-        values = amounts(snapshot, 'account', ACCOUNT) + amounts(snapshot, 'local', LOCAL)
+        values = amounts(snapshot.get('account'), 'account', ACCOUNT) + local_amounts(snapshot.get('local'))
         periods[names].add((start, end))
         snapshots = meters[names + (start, end)]
         if observed <= as_of:
@@ -118,8 +181,13 @@ def report(data):
         ordered = sorted(intervals)
         if any(end > next_start for (_, end), (next_start, _) in zip(ordered, ordered[1:])):
             raise ValueError('Periods for one pool, scope and unit must not overlap')
-    return {'as_of': stamp(as_of), 'max_age_seconds': max_age,
-            'meters': [reconcile_meter(key, snapshots, as_of, max_age) for key, snapshots in sorted(meters.items())]}
+    rows = [reconcile_meter(key, snapshots, as_of, max_age) for key, snapshots in sorted(meters.items())]
+    result = {'as_of': stamp(as_of), 'max_age_seconds': max_age, 'meters': rows}
+    if 'targets' in data:
+        active = {tuple(row[field] for field in COUNTER): row for row in rows
+                  if 'inactive_period' not in row['issues']}
+        result['targets'] = applicable_meters(data['targets'], active)
+    return result
 
 
 def unique_object(pairs):
