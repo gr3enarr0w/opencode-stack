@@ -35,6 +35,12 @@ The [eight synthetic assignments](../../gateway/auto_holdout.py) stay separate f
 
 Compare raw grades by responsibility first. The simulated policy maps explicit abstentions or low-confidence flags to Medium, leaves failures on the untiered default and shows one continuation separately. Absent flags are unknown. Only the scripted header correction runs in a temporary directory. Final deployed tiers and model task completion remain unmeasured.
 
+### Assignment and confirmation replay
+
+Run `python3 -B gateway/replay_assignments.py --model strands-decider:2b-nvfp4` against the installed local classifier. The replay sends only the current synthetic assignment and a [fixed choice question](../../gateway/assignment_rubric.py). It compares four choices with the same four plus an optional Resume action. Resume reclassifies the linked assignment once with four choices. Missing assignments and abstentions stay unknown. Request failures produce a report and exit 1.
+
+The [original 52 rows](../../gateway/assignment_cases.py) include 24 initial requests, 12 scope changes and 16 confirmations. Twelve fresh rows are scored separately. Identical requests share a per-run result, so repeated confirmations do not provide independent votes. The report scores resolved tiers. Inspect raw actions separately because a correct tier can still follow an incorrect Resume. Assignment links are supplied by the fixtures. The replay does not validate live session tracking or task completion.
+
 ## Verification inventory
 
 | Command | Coverage |
