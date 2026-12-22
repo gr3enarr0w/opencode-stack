@@ -11,6 +11,7 @@ import pwd
 from secrets import token_hex
 import subprocess
 import sys
+import time
 
 from managed_jobs import (BACKUP, RECORD_LIMIT, absolute_directory, directory, file_at,
                           identity, inspect_job, mark, private_file, read_backup,
@@ -133,7 +134,16 @@ def manage(home, launchctl, action='activate', apply=False):
         def change(name, loaded):
             require(verify(name), f'missing managed file: {name}')
             launchctl.change(directory_path / name, loaded)
-            expect(name, loaded)
+            if loaded:
+                expect(name, True)
+                return
+            # bootout can return before the service disappears from launchctl
+            # print. Recheck ownership on each poll and never repeat bootout.
+            deadline = time.monotonic() + 15
+            while probe(name):
+                if time.monotonic() >= deadline:
+                    raise LaunchctlTimeout(f'waiting for bootout of {name} timed out')
+                time.sleep(0.1)
 
         def check_registrations():
             for name in names:

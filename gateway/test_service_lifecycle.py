@@ -137,6 +137,36 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.assertIn('already uninstalled', manage(self.home, self.launchctl, 'uninstall', True))
         self.assertEqual(before, self.mutations())
 
+    def test_unconfirmed_bootout_keeps_recovery_journal(self):
+        managed_jobs.manage(self.home, self.stage, 'apply')
+        manage(self.home, self.launchctl, apply=True)
+        with patch.object(self.launchctl, 'loaded', return_value=True), \
+                patch('service_lifecycle.time', **{'monotonic.side_effect': [0, 16]}):
+            with self.assertRaisesRegex(ValueError, 'bootout.*timed out'):
+                manage(self.home, self.launchctl, 'uninstall', True)
+        self.assertEqual(json.loads((self.target / STATE).read_text())['pending'], self.names[:1])
+        self.assertTrue(all((self.target / n).exists() for n in self.names))
+        manage(self.home, self.launchctl, 'recover', True)
+        self.assertEqual(len(self.loaded()), 2)
+
+    def test_delayed_bootout_does_not_repeat_mutation(self):
+        managed_jobs.manage(self.home, self.stage, 'apply')
+        manage(self.home, self.launchctl, apply=True)
+        original = self.launchctl.loaded
+        delayed = set()
+
+        def observe(path):
+            if not original(path) and path not in delayed:
+                delayed.add(path)
+                return True
+            return original(path)
+
+        with patch.object(self.launchctl, 'loaded', side_effect=observe):
+            manage(self.home, self.launchctl, 'rollback', True)
+        self.assertEqual(len(delayed), 2)
+        self.assertEqual([c[0] for c in self.mutations()], ['bootstrap'] * 2 + ['bootout'] * 2)
+        self.assertEqual(self.loaded(), {})
+
     def test_failure_after_bootstrap_restores_prior_state(self):
         managed_jobs.manage(self.home, self.stage, 'apply')
         self.failures({'bootstrap:' + self.labels[1]: 'after'})
