@@ -12,7 +12,9 @@ For ordinary project work, open OpenCode in the intended checkout and select
 which source and test paths it may change, and which checks it may run. Keep
 other files out of scope. Review proposed changes and give corrections in the
 same session. If the task needs more files or checks, approve the new scope
-first; for the scoped roles below, replace the settings and start a new session.
+first. With the scoped roles below, you can add an installed source offer in the
+same session. Anything outside the installed scope needs new settings and a new
+session.
 
 OpenCode through LiteLLM Auto makes the source and test changes. External
 tools may coordinate, review, verify, or publish only when you direct them.
@@ -38,7 +40,7 @@ This example needs no assignment file.
 ```sh
 python3 gateway/install_development_agents.py preview --project "$project" --edit src/calculator.py --test tests/test_calculator.py
 python3 gateway/install_development_agents.py install --project "$project" --edit src/calculator.py --test tests/test_calculator.py
-(cd "$project" && opencode mini --standalone --agent stack-orchestrator)
+python3 gateway/install_development_agents.py start --project "$project" --edit src/calculator.py --test tests/test_calculator.py
 ```
 
 Describe the desired behavior in the session. For example, ask to fix negative
@@ -63,12 +65,22 @@ config, settings, conftest, setup, fixture (`fixtures`), or mock (`mocks`)
 name markers are excluded. Untracked files and unresolved index entries are
 not offered.
 
-Mini prompts before reading an offered file or letting the developer edit it.
-Inspect the requested action and path, then choose **Allow once** or **Reject**.
-Offering a directory does not grant shell access to its files. You can approve
-other files in the installed offer set without restarting. Files outside the
-installed scope remain unavailable: to add them, close the session, remove the
-old settings, preview and install the new scope, then start a fresh session.
+Launch Mini with `start` using the same flags as `install`. For example:
+
+```sh
+python3 gateway/install_development_agents.py start --project "$project" --offer-source-dir src
+```
+
+`start` checks the installed settings and offered file identities before
+launching Mini in the checkout root. If the orchestrator needs an offered file,
+it should ask you to add the exact path and wait. Reply in the same session with
+the path you want to add. This updates the task, not the tool permissions:
+Mini still prompts separately for reads and edits. Inspect the action and path,
+then choose **Allow once** or **Reject**. On rejection, the role should stop and
+report it. Offering a directory does not grant shell access to its files.
+Files outside the installed scope remain unavailable: to add them, close the
+session, remove the old settings, preview and install the new scope, then start
+a fresh session.
 
 For removal, reuse the installation flags, including every `--offer-source-dir`
 and any `--gateway-alias`. For example, if you installed with only
@@ -78,12 +90,12 @@ and any `--gateway-alias`. For example, if you installed with only
 python3 gateway/install_development_agents.py remove --project "$project" --offer-source-dir src
 ```
 
-Removal rechecks the offered set and deletes only `.opencode/opencode.json`,
-and only if it exactly matches the regenerated settings. Remove before making
-changes that affect eligibility, such as staging new source paths or deleting
-an offered file. If the set or settings have changed, review the differences
-before manually removing the generated settings; the installer leaves them
-untouched.
+Removal rechecks the offered set and removes the generated
+`.opencode/opencode.json` and its `.opencode/development-source-offers.json`
+snapshot only if they match. An edit to a pending file can invalidate its
+snapshot, even when the path is still eligible. If a checked launch or
+removal refuses changed offers, review the settings and snapshot before
+manually removing and reinstalling them.
 
 ## Choose a project gateway alias
 
@@ -167,10 +179,11 @@ session ID, fix the source, pass the test and inspect the tracked diff
 and untracked test. Both runs verify that the runner sees neither the disposable
 fixture gateway key nor an unrelated dummy secret. Snapshots check both turns
 for any other file changes. Scripted upstream replies test the workflow.
-Hosted model behavior requires separate evidence. In Mini, choosing another
-file from the installed offer set does not require a restart. Adding a file
-outside the installed scope requires regenerating the settings and starting a
-new session.
+The separate Mini regression checks that the session asks for the exact
+source path, accepts a scope update in the same conversation, and still
+prompts for a read and an edit. It exercises both **Allow once** and
+**Reject** and checks the target and decoy files on disk. These scripted
+checks do not establish hosted model behavior.
 
 The reviewer can run the listed diff for that exact assigned file. Git needs
 a commit for this comparison. Read untracked files directly and report any

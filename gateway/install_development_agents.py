@@ -1,4 +1,4 @@
-"""Preview or install the four development roles in one project."""
+"""Preview, install, or start the four development roles in one project."""
 
 import argparse
 import json
@@ -110,45 +110,88 @@ def offered_sources(project, directories):
     return sorted(_paths(offered))
 
 
+def _offer_snapshot(project, offered):
+    children = {}
+    identities = {}
+    for name in offered:
+        path = Path(name)
+        for part in (*reversed(path.parents), path):
+            if part == Path(".") or part.as_posix() in identities:
+                continue
+            info = _source_stat(project, part.as_posix(), children)
+            leaf = part == path
+            if info is None or (leaf and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)) or (
+                not leaf and not stat.S_ISDIR(info.st_mode)
+            ):
+                raise ValueError(f"offered source path changed: {name!r}")
+            identities[part.as_posix()] = (
+                [info.st_dev, info.st_ino, info.st_ctime_ns] if leaf else [info.st_dev, info.st_ino]
+            )
+    return (json.dumps(identities, sort_keys=True) + "\n").encode()
+
+
 def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=()):
+    if offered and not interactive:
+        raise ValueError("source offers require interactive mode")
     if not isinstance(assignment, dict) or set(assignment) != {
         "developer_files",
         "test_files",
         "checks",
     }:
         raise ValueError("expected developer_files, test_files and checks")
-    if offered:
-        if any(REVIEW_DIFF + path in assignment["checks"] for path in offered):
-            raise ValueError("shell checks cannot target offered source files")
-        assignment = {**assignment, "developer_files": assignment["developer_files"] + list(offered)}
-    agents = build_agents(**assignment)
-    offered = set(offered)
+    assigned = _paths(assignment["developer_files"])
+    assigned_set = set(assigned)
+    pending = [path for path in offered if path not in assigned_set]
+    # Keep initial assignments distinct from paths that need a new decision.
+    agents = build_agents(**{**assignment, "developer_files": assigned + pending})
+    if any(REVIEW_DIFF + path in assignment["checks"] for path in offered):
+        raise ValueError("shell checks cannot target offered source files")
+    pending_set = set(pending)
     if not isinstance(gateway_alias, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", gateway_alias):
         raise ValueError("expected a single local gateway alias")
     for agent in agents.values():
         agent["model"] = "local-gateway/" + gateway_alias
     if interactive:
         for name, agent in agents.items():
+            if name in ("stack-orchestrator", "stack-tester"):
+                agent["permissions"] = [
+                    rule for rule in agent["permissions"]
+                    if not (rule["action"] == "read" and rule["resource"] in pending_set)
+                ]
             for rule in agent["permissions"]:
                 if rule["effect"] == "allow" and (
                     rule["action"] in ("edit", "shell")
-                    or (rule["action"] == "read" and rule["resource"] in offered)
+                    or (rule["action"] == "read" and rule["resource"] in pending_set)
                 ):
                     rule["effect"] = "ask"
             if name == "stack-orchestrator":
                 agent["system"] += (
                     " Start from the user's request. Coordinate implementation, testing and independent review."
                     " Stop after a denial and ask the user how to proceed. Respect corrections and cancellation."
-                    " Never publish changes. Assigned developer files: " + ", ".join(assignment["developer_files"])
+                    " Never publish changes. Assigned developer files: " + ", ".join(assigned)
                     + ". Test files: " + ", ".join(assignment["test_files"])
                     + ". Checks: " + ", ".join(assignment["checks"])
+                )
+            if pending and name == "stack-orchestrator":
+                agent["system"] += (
+                    " Offered source files (not assigned): " + ", ".join(pending)
+                    + ". If an offered file is needed, tell the user the exact path and why, then wait"
+                    " for a follow-up in this session explicitly adding that path. Do not read it or delegate"
+                    " work on it before then. Include the newly assigned exact path in the delegated task."
+                )
+            if pending:
+                agent["system"] += (
+                    " An updated assignment is not permission approval. Request only the exact paths in"
+                    " the current task. Wait for the user's decision on each requested read or edit of an"
+                    " offered file. After a rejection, stop and report it; do not retry or use another"
+                    " tool or role to access the file. Ask the user to choose Allow once, not Always allow."
                 )
     content = json.dumps({"agents": agents}, indent=2) + "\n"
     # Removal checks the exact generated config below. It never uses assigned
     # paths, which may have been deleted or replaced since installation.
     if removing:
         return content
-    for name in assignment["developer_files"] + assignment["test_files"]:
+    for name in assigned + pending + assignment["test_files"]:
         path = project
         for part in name.split("/"):
             path /= part
@@ -172,13 +215,27 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
         raise ValueError("refusing linked or non-file settings")
     if offer_source_dirs and not interactive:
         raise ValueError("source directory offers require interactive mode")
-    offered = offered_sources(project, list(offer_source_dirs)) if offer_source_dirs else ()
+    snapshot = folder / "development-source-offers.json"
+    if snapshot.is_symlink() or (snapshot.exists() and not snapshot.is_file()):
+        raise ValueError("refusing linked or non-file source offer snapshot")
+    try:
+        offered = offered_sources(project, list(offer_source_dirs)) if offer_source_dirs else ()
+    except ValueError as exc:
+        if action == "start":
+            raise ValueError(f"installed source offers changed; refusing to start: {exc}") from exc
+        raise
     content = render(project, assignment, interactive=interactive, removing=action == "remove",
                      gateway_alias=gateway_alias, offered=offered)
+    assigned = set(assignment["developer_files"])
+    pending = [path for path in offered if path not in assigned]
     if action == "remove":
         if target.read_bytes() != content.encode():
             raise ValueError("settings differ from the generated roles, leaving them untouched")
+        if snapshot.exists() and (not pending or snapshot.read_bytes() != _offer_snapshot(project, pending)):
+            raise ValueError("source offer snapshot differs; leaving settings untouched")
         target.unlink()
+        if pending:
+            snapshot.unlink(missing_ok=True)
         return f"Removed {target}"
     if action == "preview":
         return content
@@ -190,11 +247,23 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
     ):
         if path.exists() or path.is_symlink():
             raise ValueError(f"review existing project configuration before installing: {path}")
+    identities = _offer_snapshot(project, pending) if pending else None
     if target.exists():
-        if target.read_bytes() == content.encode():
-            return "Already installed"
-        raise ValueError("existing .opencode/opencode.json preserved")
+        if target.read_bytes() != content.encode():
+            raise ValueError("installed settings differ from the requested scope; leaving them untouched")
+        if (snapshot.read_bytes() if snapshot.exists() else None) != identities:
+            raise ValueError("installed source offers changed or lack a snapshot; refusing to use them")
+        return None if action == "start" else "Already installed"
+    if action == "start":
+        raise ValueError("install the project roles before starting")
+    if snapshot.exists():
+        raise ValueError("existing source offer snapshot preserved")
     folder.mkdir(mode=0o700, exist_ok=True)
+    # Write the snapshot first so an interrupted install cannot leave usable
+    # settings without the identities needed by the checked launch.
+    if identities is not None:
+        with snapshot.open("xb") as stream:
+            stream.write(identities)
     with target.open("x", encoding="utf-8") as stream:
         stream.write(content)
     return f"Installed {target}"
@@ -202,9 +271,10 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preview", "install", "remove"))
+    parser.add_argument("action", choices=("preview", "install", "remove", "start"))
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--assignment", type=Path, help="Preapproved JSON assignment")
+    parser.add_argument("--prompt", help="Initial user message for start")
     parser.add_argument("--gateway-alias", default="auto", help="Existing LiteLLM alias for all project roles")
     parser.add_argument("--edit", action="append", default=[], help="Prompt before editing this developer file")
     parser.add_argument("--test", action="append", default=[], help="Assign a test path in interactive mode")
@@ -214,16 +284,25 @@ def main():
                         help="Prompt before reading or editing eligible tracked files in this directory (repeatable)")
     args = parser.parse_args()
     interactive = bool(args.edit or args.test or args.check or args.offer_source_dir)
+    if args.prompt is not None and args.action != "start":
+        parser.error("--prompt requires start")
     if interactive == bool(args.assignment):
         parser.error("choose interactive file flags or --assignment")
     try:
         assignment = (dict(developer_files=args.edit, test_files=args.test, checks=args.check)
                       if interactive else json.loads(args.assignment.read_text()))
-        print(install(args.project, assignment, args.action, interactive=interactive,
-                      gateway_alias=args.gateway_alias, offer_source_dirs=args.offer_source_dir))
+        result = install(args.project, assignment, args.action, interactive=interactive,
+                         gateway_alias=args.gateway_alias, offer_source_dirs=args.offer_source_dir)
+        if args.action == "start":
+            command = ["opencode", "mini", "--standalone", "--agent", "stack-orchestrator"]
+            if args.prompt is not None:
+                command.extend(["--prompt", args.prompt])
+            os.chdir(args.project)
+            os.execvp(command[0], command)
+        print(result)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
