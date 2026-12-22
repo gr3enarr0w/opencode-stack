@@ -28,12 +28,17 @@ class PrepareLocalTest(unittest.TestCase):
         (self.root / 'resolve-python.sh').write_text('echo "$TEST_PYTHON"\n')
         (self.root / 'resolve-postgres.sh').write_text('echo "$HOME"\n')
         (self.root / 'update_opencode.py').write_text(
-            'from pathlib import Path\nPath("updates").open("a").write("x")\n')
+            'import os\nfrom pathlib import Path\nassert os.environ.get("TEST_RUNTIME_PYTHON") == "litellm-venv"\nPath("updates").open("a").write("x")\n')
         for name, body in {
             'initdb': 'mkdir "$2" && touch "$2/PG_VERSION"',
             'uv': '''if [ "$1" = venv ]; then
     mkdir -p "$4/bin"
-    ln -s /usr/bin/true "$4/bin/python"
+    cat > "$4/bin/python" <<'EOF'
+#!/bin/sh
+if [ "$1" = -I ]; then exit 0; fi
+TEST_RUNTIME_PYTHON=$(basename "$(dirname "$(dirname "$0")")") exec "$TEST_PYTHON" "$@"
+EOF
+chmod +x "$4/bin/python"
 fi
 test -z "$FAIL_INSTALL"''',
         }.items():
@@ -49,6 +54,7 @@ test -z "$FAIL_INSTALL"''',
 
     def test_prepare_retries_and_refuses_stage_drift_before_update(self):
         self.assertNotEqual(self.prepare('yes').returncode, 0)
+        self.assertFalse((self.root / 'updates').exists())
         self.assertFalse(self.stage.exists())
         result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stderr)

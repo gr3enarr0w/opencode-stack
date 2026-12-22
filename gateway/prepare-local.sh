@@ -21,8 +21,6 @@ stage_services() {
 }
 stage_services --check
 
-"$python" -B "$root/update_opencode.py"
-
 install_python_service() {
     venv="$runtime/$1-venv"
     if [ ! -x "$venv/bin/python" ]; then
@@ -31,6 +29,7 @@ install_python_service() {
     uv pip install --python "$venv/bin/python" "$(pin "$2")"
 }
 install_python_service litellm litellm_requirement
+"$runtime/litellm-venv/bin/python" -B "$root/update_opencode.py"
 install_python_service laya laya_requirement
 
 # Fetch only public model weights. The running classifier uses the same cache offline.
