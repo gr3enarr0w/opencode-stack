@@ -207,6 +207,15 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ask", source["section_bytes"])
             self.assertEqual(outcome["conversation_continuing"], i > 2)
 
+    async def test_failed_classifier_uses_original_request_id(self):
+        usage = self.path / "usage.jsonl"
+        metadata = dict(context([]).metadata, auto_call_id="b" * 32)
+        kwargs = {"litellm_params": {"metadata": metadata},
+                  "standard_logging_object": {"model_group": "auto", "trace_id": "a" * 32,
+                                              "call_type": "adecisions"}}
+        await TaskMeter(usage).async_post_call_failure_deployment_hook(kwargs, Exception(), "adecisions")
+        self.assertEqual(json.loads(usage.read_text())["request_id"], "b" * 32)
+
     async def test_classifier_capture_is_private_and_opt_in(self):
         usage = self.path / "usage.jsonl"
         capture = self.path / "classifier.jsonl"

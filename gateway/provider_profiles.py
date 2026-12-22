@@ -16,7 +16,7 @@ IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
 
 
-def configure_auto(config, tiers, classifier, default):
+def configure_auto(config, tiers, classifier, default, *, assignment_routing=False):
     """Install one dynamic Auto route and a compatibility alias."""
     models = config['model_list']
     names = {row['model_name'] for row in models}
@@ -53,7 +53,17 @@ def configure_auto(config, tiers, classifier, default):
                   'classification_mode': 'every_request', 'session_affinity': False,
                   'deployment_affinity': True, 'stall_escalation_enabled': False,
                   'max_tokens_from_tier_model': 'clamp'}}
-    models.append({'model_name': 'auto', 'litellm_params': params})
+    if type(assignment_routing) is not bool:
+        raise ValueError('assignment_routing must be a boolean')
+    auto = {'model_name': 'auto', 'litellm_params': params}
+    if assignment_routing:
+        policy = params['complexity_router_config']
+        del policy['opensource_classifier_config']
+        policy.update(classifier_type='custom', classifier_plugin='assignment_classifier.classifier',
+                      classifier_plugin_timeout_ms=10000)
+        auto['model_info'] = {'assignment_classifier': classifier}
+        config.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('assignment_classifier.stamp')
+    models.append(auto)
     config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 
 
@@ -202,13 +212,14 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         if targets:
             fallbacks.append({'work': targets})
     router_settings = {'fallbacks': fallbacks}
+    gateway = {'model_list': models, 'router_settings': router_settings}
     if routing is not None:
         classifier = routing['classifier']
         if any(classifier in targets for targets in helpers.values()) or any(
                 classifier == alias or classifier in route.get('fallbacks', [])
                 for alias, (route, _) in active.items() if route.get('fallbacks')):
             raise ValueError('classifier cannot be a helper or fallback')
-        configure_auto({'model_list': models, 'router_settings': router_settings}, **routing)
+        configure_auto(gateway, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
         caps = [active[target][0].get('capabilities', {}) for target in targets]
@@ -243,15 +254,11 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     }
     if agents:
         opencode['agents'] = agents
-    gateway = {
-        'model_list': models,
-        'router_settings': router_settings,
-        'general_settings': {
-            'master_key': 'os.environ/LITELLM_MASTER_KEY',
-            'database_url': 'os.environ/DATABASE_URL',
-            'store_model_in_db': False,
-            'store_prompts_in_spend_logs': False,
-        },
+    gateway['general_settings'] = {
+        'master_key': 'os.environ/LITELLM_MASTER_KEY',
+        'database_url': 'os.environ/DATABASE_URL',
+        'store_model_in_db': False,
+        'store_prompts_in_spend_logs': False,
     }
     if any(accounts.values()):
         for row in models:
@@ -260,7 +267,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
                 alias = row['model_name']
                 row['model_info'] = dict(row['model_info'], id=f"stack.{account}.{alias}")
         gateway['router_settings']['num_retries'] = 0
-        gateway['litellm_settings'] = {'callbacks': ['account_recovery.guard']}
+        gateway.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('account_recovery.guard')
     configure_mcp(gateway, opencode, [] if connectors is None else connectors)
     return gateway, opencode
 

@@ -96,6 +96,12 @@ Use a top-level `routing` object when generating a new profile. Define concrete 
 
 Use your actual deployment names. The generator creates one `auto` router and redirects legacy `work` requests to it. Each request gets a new classification. The default handles classifier outages. Put provider recovery routes in the existing deployment fallback lists. Check each provider's authorization, cost, tool support and API compatibility independently.
 
+### Opt in to assignment routing
+
+Set `"assignment_routing": true` inside `routing` on a generated profile. Use the gateway launcher or add the checkout’s `gateway` directory to the proxy’s `PYTHONPATH` so LiteLLM can load the classifier. Omit the flag and regenerate to restore the built-in classifier.
+
+The plugin sends the latest user text to the configured local Strands deployment. It keeps the start and end of assignments longer than 2,400 characters. The worker still receives the conversation. The [rubric](../../gateway/assignment_rubric.py) asks Strands to prefer Medium when unsure. An unavailable classifier, invalid answer or missing user text uses the configured default. The plugin does not infer a previous task from a confirmation in this version.
+
 ## Migrate an installed profile
 
 Inspect the actual service launch arguments to find the active YAML and the JSON files read by each client. On macOS, check the LaunchAgent and its startup script. A checkout can differ from the active profile. Use the gateway Python environment with PyYAML installed.

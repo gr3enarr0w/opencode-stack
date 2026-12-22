@@ -47,6 +47,10 @@ def run(binary, *, live=False):
         # so migrated sessions cannot hit its fallback during the cooldown.
         subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                         "--mode", "probe"], check=True, env=cli_env, timeout=120)
+    with gateway_session(assignment_routing=True) as gateway_env:
+        for mode in ("run", "probe"):
+            subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                            "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "decision_review", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]

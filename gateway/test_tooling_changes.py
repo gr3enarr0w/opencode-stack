@@ -18,7 +18,8 @@ class ToolingChangeTests(unittest.TestCase):
                 self.assertTrue(affects_cli(path))
 
     def test_classifier_changes_select_cli_regressions(self):
-        for path in ("gateway/select_classifier.py", "gateway/compare_local_classifiers.py"):
+        for path in ("gateway/assignment_classifier.py", "gateway/assignment_rubric.py",
+                     "gateway/select_classifier.py", "gateway/compare_local_classifiers.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
@@ -81,7 +82,10 @@ class CandidateChecks(unittest.TestCase):
         # The forced outage trips the shared proxy's circuit breaker. No
         # later routing assertion may depend on its wall-clock cooldown.
         fixture = [args for args in commands if args[2].name in ("test_cli_ux.py", "test_parallel_cli.py")]
-        self.assertEqual(sum("probe" in args for args in fixture), 1)
+        # The opt-in classifier has a separate proxy and its own outage probe.
+        self.assertEqual(sum("probe" in args for args in fixture), 2)
+        self.assertIn("probe", fixture[-3])
+        self.assertIn("run", fixture[-2])
         self.assertIn("probe", fixture[-1])
         scenarios = [args[2].name for args in commands]
         self.assertIn("test_mcp_integration.py", scenarios)

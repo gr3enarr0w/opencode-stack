@@ -488,6 +488,9 @@ class TaskMeter(CustomLogger):
             proxy = mapping(mapping(kwargs.get("litellm_params")).get("proxy_server_request"))
             parent = mapping(proxy.get("originating_request_masked" if classifier_call else "body"))
             request_id = parent.get("litellm_call_id")
+            if classifier_call and not request_id:
+                # Failed plugin decisions can omit the masked parent body.
+                request_id = metadata.get("auto_call_id")
             if not isinstance(request_id, str) or not TASK_ID.fullmatch(request_id):
                 request_id = trace
             row.update(trace_id=trace, request_id=request_id)

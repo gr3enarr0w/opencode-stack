@@ -202,7 +202,14 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertEqual(model['litellm_params']['model'], 'auto_router/complexity_router')
         self.assertFalse(any(m['model_name'] == 'work' for m in gateway['model_list']))
         self.assertEqual(gateway['router_settings']['model_group_alias']['work'], 'auto')
-        for invalid in (dict(routing, classifier='missing'), dict(routing, default='missing'),
+        from audit_auto import check_routes, AuditError
+        opted, _ = generate([local], routes, environ={}, routing=dict(routing, assignment_routing=True))
+        check_routes(opted)
+        self.assertEqual(opted['litellm_settings']['callbacks'], ['assignment_classifier.stamp'])
+        opted['litellm_settings']['callbacks'].clear()
+        with self.assertRaises(AuditError):
+            check_routes(opted)
+        for invalid in (dict(routing, assignment_routing='true'), dict(routing, classifier='missing'), dict(routing, default='missing'),
                         dict(routing, tiers={'SIMPLE': ['backend']})):
             with self.assertRaises(ValueError):
                 generate([local], routes, environ={}, routing=invalid)
