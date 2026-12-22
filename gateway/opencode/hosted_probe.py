@@ -34,6 +34,9 @@ class OneShotGateway(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(10)
 
+    def forward_error(self, response):
+        return self.send_error(403)
+
     def do_POST(self):
         gate = self.server
         mini = getattr(gate, 'mini_prompt', None)
@@ -82,7 +85,7 @@ class OneShotGateway(BaseHTTPRequestHandler):
             response = upstream.getresponse()
             if response.status != 200:
                 print(f'Gateway rejected probe (HTTP {response.status})')
-                return self.send_error(403)
+                return self.forward_error(response)
             self.send_response(200)
             self.send_header('Content-Type', response.getheader('Content-Type', 'text/event-stream'))
             self.end_headers()
