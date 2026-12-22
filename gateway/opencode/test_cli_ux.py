@@ -71,7 +71,9 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"answers": {"tier": answer}}).encode())
             return
         users = [user_text(m["content"]) for m in data["messages"] if m["role"] == "user"]
-        prompt = users[-1] if users else ""
+        # Background-result wrappers carry child output, not a fresh parent assignment.
+        prompt = next((text for text in reversed(users)
+                       if not re.match(r'\s*<background-result\b', text)), "")
         authorized = self.headers.get("Authorization") == "Bearer " + KEY
         answer = "Fixture title"
         first, second, alpha, beta = FIRST, SECOND, ALPHA, BETA
@@ -298,12 +300,22 @@ def check_pin_isolation(server, endpoint, token):
     tool = [{"role": "assistant", "tool_calls": [{"id": "t", "type": "function",
              "function": {"name": "read", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "t", "content": "fixture"}]
+    subagent = [
+        {"role": "assistant", "tool_calls": [{"id": "t2", "type": "function",
+         "function": {"name": "subagent", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t2",
+         "content": "The subagent is working in the background (sessionID: ses_ABC)."},
+        {"role": "user", "content": '<background-result kind="subagent" sessionID="ses_ABC" '
+         'state="completed" description="Check">\nalpha-isolation\n</background-result>'},
+    ]
     # Interleave two assignments in ses_one. A returning tool must retain
     # its own assignment even when the latest vote differs.
     for session, prompt, suffix in (
         ("ses_one", "beta-isolation", []), ("ses_two", "alpha-isolation", tool),
         (None, "alpha-isolation", tool), ("ses_one", "alpha-isolation", []),
         ("ses_one", "beta-isolation", tool), ("ses_three", "resume-now", []),
+        # A correlated background result must not replace the parent's assignment.
+        ("ses_four", "beta-isolation", subagent), ("ses_four", "alpha-isolation", []),
     ):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "x-session-id": "ses_one",
                    "X-Stack-Assignment": "spoofed"}
@@ -316,9 +328,11 @@ def check_pin_isolation(server, endpoint, token):
         with client.open(Request(endpoint + "/chat/completions", body, headers), timeout=15) as response:
             response.read()
     if (server.isolation_votes != ["beta-isolation", "alpha-isolation", "alpha-isolation",
-                                  "alpha-isolation", "resume-now", "beta-prior"]
+                                  "alpha-isolation", "resume-now", "beta-prior",
+                                  "beta-isolation", "alpha-isolation"]
             or server.isolation_models != ["fixture-deep", "fixture-light", "fixture-light",
-                                          "fixture-light", "fixture-deep", "fixture-deep"]):
+                                          "fixture-light", "fixture-deep", "fixture-deep",
+                                          "fixture-deep", "fixture-light"]):
         raise AssertionError((server.isolation_votes, server.isolation_models))
 
 

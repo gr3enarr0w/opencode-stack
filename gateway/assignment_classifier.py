@@ -1,7 +1,9 @@
 """LiteLLM assignment classifier for the generated Auto route."""
 from hashlib import sha256
 import json
+import re
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
@@ -10,6 +12,122 @@ from litellm.router_strategy.complexity_router.jev_classifier import (
 )
 
 from assignment_rubric import CRITERIA, question
+
+
+_TAG = "background-result"
+_OPEN = "<" + _TAG
+_CLOSE = "</" + _TAG + ">"
+_TOOL_PREFIX = "The subagent is working in the background (sessionID: "
+_SESSION_ID = re.compile(r"ses_[A-Za-z0-9_-]+")
+_SPACE = " \t\r\n"
+
+
+def message_text(message):
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                            and part.get("type") in ("text", "input_text")
+                            and isinstance(part.get("text"), str))
+    return content if isinstance(content, str) else None
+
+
+def native_session(value):
+    return isinstance(value, str) and _SESSION_ID.fullmatch(value) is not None
+
+
+def background_tool_session(text):
+    if not isinstance(text, str) or not text.startswith(_TOOL_PREFIX):
+        return None
+    rest = text[len(_TOOL_PREFIX):]
+    end = rest.find(").")
+    if end < 0:
+        return None
+    session = rest[:end]
+    return session if native_session(session) else None
+
+
+def wrapper_text(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or not content:
+        return None
+    texts = []
+    for part in content:
+        if (not isinstance(part, dict) or part.get("type") not in ("text", "input_text")
+                or not isinstance(part.get("text"), str)):
+            return None
+        texts.append(part["text"])
+    return "\n".join(texts)
+
+
+def wrapper_session(message):
+    text = wrapper_text(message)
+    if text is None:
+        return None
+    text = text.strip()
+    if not text.startswith(_OPEN) or not text.endswith(_CLOSE):
+        return None
+    after = text[len(_OPEN):]
+    if not after or after[0] not in _SPACE + ">":
+        return None
+    tag_end = text.find(">")
+    if tag_end < len(_OPEN) or text[:tag_end + 1].endswith("/>"):
+        return None
+    opening = text[:tag_end + 1]
+    try:
+        root = ElementTree.fromstring(opening + _CLOSE)
+    except ElementTree.ParseError:
+        return None
+    if root.tag != _TAG:
+        return None
+    body = text[tag_end + 1:-len(_CLOSE)]
+    if _OPEN in body or _CLOSE in body:
+        return None
+    if root.attrib.get("kind") != "subagent" or root.attrib.get("state") != "completed":
+        return None
+    session = root.attrib.get("sessionID")
+    return session if native_session(session) else None
+
+
+def assignment_messages(messages):
+    """Return user assignments, omitting only consumed native subagent results."""
+    if not isinstance(messages, list):
+        return []
+    pending, outstanding, assigned = set(), {}, []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "assistant":
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                name = function.get("name") if isinstance(function, dict) else call.get("name")
+                call_id = call.get("id")
+                if name == "subagent" and isinstance(call_id, str) and call_id:
+                    pending.add(call_id)
+        elif role == "tool":
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in pending:
+                continue
+            session = background_tool_session(message_text(message))
+            if session:
+                pending.discard(call_id)
+                outstanding[session] = outstanding.get(session, 0) + 1
+        elif role == "user":
+            session = wrapper_session(message)
+            if session and outstanding.get(session, 0) > 0:
+                outstanding[session] -= 1
+                if not outstanding[session]:
+                    del outstanding[session]
+                continue
+            assigned.append(message)
+    return assigned
 
 
 def scope_pin(data):
@@ -24,7 +142,7 @@ def scope_pin(data):
     messages = data.get("messages")
     if not isinstance(session, str) or not session.strip() or not isinstance(messages, list):
         return
-    users = [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+    users = [m.get("content") for m in assignment_messages(messages)]
     if users:
         identity = json.dumps([session, users], sort_keys=True, separators=(",", ":"))
         headers[header] = sha256(identity.encode()).hexdigest()
@@ -62,11 +180,7 @@ def local_deployment(router):
 
 
 def assignment(message):
-    content = message.get("content")
-    if isinstance(content, list):
-        content = "\n".join(part["text"] for part in content if isinstance(part, dict)
-                            and part.get("type") in ("text", "input_text")
-                            and isinstance(part.get("text"), str))
+    content = message_text(message)
     if not isinstance(content, str) or not content.strip():
         return None
     # Retain instructions on either side of pasted output.
@@ -77,7 +191,7 @@ class AssignmentClassifier:
     async def classify(self, context):
         from litellm.proxy.proxy_server import llm_router
 
-        turns = (m for m in reversed(context.raw_messages) if m.get("role") == "user")
+        turns = (m for m in reversed(assignment_messages(context.raw_messages)))
         current = assignment(next(turns, {}))
         if not current or llm_router is None:
             return None
