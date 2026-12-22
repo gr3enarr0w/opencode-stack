@@ -66,3 +66,65 @@ configuration) and missing, reordered, or modified replay rows. Use the same
 fixed-cap setting for all three runs, even though only `fixed` uses that cap.
 Request fingerprints bind cost observations to a specific policy and replayed
 request; they are not signatures or proof of a live measurement.
+
+## Exercise OpenCode compaction and resume on loopback
+
+This separate regression uses the installed OpenCode binary and the existing
+LiteLLM fixture proxy. From the repository root, substitute the binary path:
+
+```sh
+python3 -m unittest discover -s gateway -p test_context_session.py
+python3 gateway/opencode/test_context_session.py --binary /path/to/opencode
+```
+
+The unit tests do not start either service by default. Set
+`OPENCODE_CONTEXT_TEST_BINARY` to the installed binary path to include the
+same local integration check in unittest discovery. The second command requires the
+LiteLLM executable next to the invoking Python or in the managed
+`~/.config/rex/gateway/runtime/litellm-venv/bin/` directory. It uses isolated
+homes and project directories, real local OpenCode session storage, and a
+real LiteLLM proxy pointed only at a scripted HTTP/SSE provider. It does not
+use hosted credentials or send paid requests. The proxy's generated
+`opencode.json` lives in a sibling directory outside the project config search
+path. Each CLI run sets the title to `Context trial` and reads no stdin, so
+only the scripted prompt is submitted.
+
+All cases start with the same repository task: use OpenCode's native `read`
+tool to load a dispatch limit from a file, preserve the insertion-order rule
+from the initial prompt, and finish in a fresh OpenCode process using the
+original session ID. The same checkpoint reports high fixture token usage in
+all cases. The matched baseline disables native auto-compaction; the positive
+case enables it. Both disable tool-output pruning. The experiment requires the
+compacted resume to contain the handoff in the native summary template rather
+than the original prompt and tool result. It reads the order and limit proofs
+from the `Requirements` section of the replayed user-role summary. The fixture
+checks for the original order proof, tool result, and archived-notes marker
+separately, then runs the returned settings on local examples.
+Two negative controls omit the order rule from the scripted summary or reject
+the untrimmed resume with a fixture budget error. The latter checks error
+propagation, not native overflow recovery.
+
+The harness matches every upstream model call by stage and CLI turn. All cases
+begin with `read` and `read-result` during the read turn, then `checkpoint`
+during the checkpoint turn. With compaction enabled (including the lost-order
+control), a `summary` call follows in the checkpoint turn, then another
+`summary` and a `background` continuation run in the settle turn. Without
+compaction, the settle turn makes one `settle` call. Every case makes exactly
+one `resume` call in the resume turn; the overflow control must receive HTTP
+400 and surface the fixture budget error without an answer or resume usage.
+Extra calls, including duplicate continuations and overflow retries, fail the
+sequence check.
+
+For issue #8 evidence, attach the command's JSON report to the PR. The command
+exits nonzero on a failed assertion. The report separates harness pass/fail
+from executable success (`null` when no answer was returned). It includes
+retention at the provider boundary, CLI-observed usage, fixture-emitted usage,
+serialized message and tool-schema sizes, any explicit output-token cap, and
+local turn/endpoint timings. `matched_resume` gives the message and tool
+schema byte deltas only when both positive cases pass. The token counts are
+scripted, bytes are not tokens, and there is no measured provider cost.
+
+Do not compare these counts with the synthetic `baseline-dcp` replay or treat
+passing results as model quality, route capacity, or token savings. This
+experiment does not test a real DCP policy, fallback fit, varying task sizes
+or evidence positions, or paid deployments.
