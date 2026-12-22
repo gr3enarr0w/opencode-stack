@@ -1,6 +1,66 @@
 # Audit an Auto migration
 
-Run the offline audit from the repository root with Python and PyYAML available.
+## Preview, apply, verify, and roll back
+
+Run from the repository root with Python and PyYAML available. Confirm which
+launchd job and OpenCode profile are active, then supply their files explicitly.
+If you pass multiple client profiles, put the active one first. Capture the
+original `/v1/models` response with the existing **scoped** client key; save just
+the JSON response, not headers, command transcripts, or the key. Store artifacts
+in a private directory. The commands do not discover active processes or read
+keys from your environment.
+
+```sh
+python3 -B gateway/migrate_auto.py /path/to/litellm.yaml /path/to/spec.json /path/to/opencode.json \
+  --plist /path/to/gateway.plist --before-roster /path/to/prior-scoped-models.json \
+  --evidence /private/path/to/preview.json
+```
+
+The spec uses `allowed`, `tiers`, `classifier_row`, `default`, and optional
+`replace_static`. Optionally add `--launcher /private/path/to/launcher` to every
+invocation. The launcher must be an owner-only regular file; migration records
+its fingerprint, not its contents, and never interprets or runs it. If the job
+runs a wrapper, confirm separately that the running process uses the supplied
+settings and profile. The service's config and explicit port must still pass
+the plist checks below.
+
+- **Preview:** Validates the proposed routing and profile against the supplied
+  baseline, using the original roster plus `auto` and `work` as projected grants.
+  Creates a mode-0600 evidence record with only version and fingerprints of
+  artifact paths and bytes. It does not write configs or backups. A dry run
+  without audit flags does not produce evidence and cannot authorize apply.
+- **Apply:** Repeat the same command with `--apply`. It refuses changes to the
+  reviewed inputs or result and creates exclusive mode-0600 `.bak` files. These
+  contain the original bytes, including any existing secrets; do not publish
+  them. Pause other config writers during apply and rollback. Restart the job
+  separately and capture a fresh scoped `/v1/models` response with the same key.
+- **Verify:** Repeat with `--verify --roster /path/to/scoped-models.json`. It
+  checks the applied files against the preview, the retained model selection and
+  profile restrictions, the two aliases' shared dynamic policy, and the exact
+  set of concrete scoped grants. Existing gateway accounting settings are left
+  in place. Verify does not change files or grants.
+- **Rollback:** Repeat with `--rollback` (no `--roster`). It checks the same
+  preview and backups, refuses if any applied file has drifted, and restores
+  original bytes. Restart separately. Keep the evidence and private backups until
+  recovery is confirmed; remove them deliberately before a new migration. This
+  does not undo external changes to scoped grants or the running job. If a
+  process is interrupted partway through a multi-file write and rollback refuses
+  the resulting mixed state, recover manually from the private backups.
+
+Offline checks do not prove live session or accounting behavior. On an authorized
+local or test installation, resume the same OpenCode session after the restart
+and confirm the prior conversation and selection are intact. Use equivalent
+requests to `auto` and `work`, then compare the gateway's observed route and
+scoped accounting records: both aliases should follow the shared policy and the
+requests should be attributed to the intended account. Keep only the necessary
+non-secret observations, not prompts, raw logs, or credentials. After rollback,
+check the resumed session, original route, and original scoped roster again. If
+the running client, gateway, or accounting records are unavailable, report those
+checks as unverified rather than inferring them from the preview or roster.
+
+## Audit existing artifacts
+
+Run the standalone offline audit from the repository root with Python and PyYAML available.
 Supply the launchd job plist, the active OpenCode JSON config, the LiteLLM YAML
 settings referenced by the job, and a saved `/v1/models` JSON response for the
 OpenCode **scoped** key (not a master-key roster).
@@ -25,9 +85,9 @@ it does not interpret wrapper scripts. The client must reference the scoped key
 by environment variable.
 
 Both `auto` and `work` must appear in the active profile and the scoped roster.
-Each must have one unblocked dynamic LiteLLM route. The audit distinguishes
-static and mixed routes and compares routing parameters, access groups and
-ordered fallback policies. The model selection need not be `local-gateway/auto`:
+LiteLLM must have one unblocked dynamic `auto` route and a `work` model-group
+alias pointing to it. The audit rejects duplicate deployments, invalid routing
+settings, access groups and fallback policies. The model selection need not be `local-gateway/auto`:
 a selected gateway model must be defined in the client and visible in the
 roster. Choices from other providers are not validated against that roster.
 
@@ -47,5 +107,6 @@ routing and inference. It never rewrites configs or grants.
 Run the disposable regression tests with:
 
 ```sh
+python3 -B -m unittest discover -s gateway -p test_migrate_auto.py
 python3 -B -m unittest discover -s gateway -p test_audit_auto.py
 ```

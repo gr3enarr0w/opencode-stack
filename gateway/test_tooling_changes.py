@@ -78,6 +78,11 @@ class CandidateChecks(unittest.TestCase):
         self.assertIn("test_development_agents_integration.py", [args[2].name for args in commands])
         self.assertIn("test_delegation_integration.py", [args[2].name for args in commands])
         self.assertIn("test_trial_integration.py", [args[2].name for args in commands])
+        # The forced outage trips the shared proxy's circuit breaker. No
+        # later routing assertion may depend on its wall-clock cooldown.
+        fixture = [args for args in commands if args[2].name in ("test_cli_ux.py", "test_parallel_cli.py")]
+        self.assertEqual(sum("probe" in args for args in fixture), 1)
+        self.assertIn("probe", fixture[-1])
         scenarios = [args[2].name for args in commands]
         self.assertIn("test_mcp_integration.py", scenarios)
         start = scenarios.index("test_mcp_integration.py")

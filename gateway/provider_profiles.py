@@ -17,7 +17,7 @@ PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[
 
 
 def configure_auto(config, tiers, classifier, default):
-    """Install equivalent dynamic auto and work routes using existing deployments."""
+    """Install one dynamic Auto route and a compatibility alias."""
     models = config['model_list']
     names = {row['model_name'] for row in models}
     if len(names) != len(models):
@@ -53,8 +53,8 @@ def configure_auto(config, tiers, classifier, default):
                   'classification_mode': 'every_request', 'session_affinity': False,
                   'deployment_affinity': True, 'stall_escalation_enabled': False,
                   'max_tokens_from_tier_model': 'clamp'}}
-    for alias in ('auto', 'work'):
-        models.append({'model_name': alias, 'litellm_params': params.copy()})
+    models.append({'model_name': 'auto', 'litellm_params': params})
+    config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 
 
 def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False):
@@ -201,13 +201,14 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         targets = active[first][0].get('fallbacks', [])
         if targets:
             fallbacks.append({'work': targets})
+    router_settings = {'fallbacks': fallbacks}
     if routing is not None:
         classifier = routing['classifier']
         if any(classifier in targets for targets in helpers.values()) or any(
                 classifier == alias or classifier in route.get('fallbacks', [])
                 for alias, (route, _) in active.items() if route.get('fallbacks')):
             raise ValueError('classifier cannot be a helper or fallback')
-        configure_auto({'model_list': models, 'router_settings': {'fallbacks': fallbacks}}, **routing)
+        configure_auto({'model_list': models, 'router_settings': router_settings}, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
         caps = [active[target][0].get('capabilities', {}) for target in targets]
@@ -244,7 +245,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         opencode['agents'] = agents
     gateway = {
         'model_list': models,
-        'router_settings': {'fallbacks': fallbacks},
+        'router_settings': router_settings,
         'general_settings': {
             'master_key': 'os.environ/LITELLM_MASTER_KEY',
             'database_url': 'os.environ/DATABASE_URL',

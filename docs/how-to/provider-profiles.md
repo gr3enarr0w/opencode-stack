@@ -94,13 +94,13 @@ Use a top-level `routing` object when generating a new profile. Define concrete 
 }
 ```
 
-Use your actual deployment names. Each request gets a new classification. The default handles classifier outages. Put provider recovery routes in the existing deployment fallback lists. Check each provider's authorization, cost, tool support and API compatibility independently.
+Use your actual deployment names. The generator creates one `auto` router and redirects legacy `work` requests to it. Each request gets a new classification. The default handles classifier outages. Put provider recovery routes in the existing deployment fallback lists. Check each provider's authorization, cost, tool support and API compatibility independently.
 
 ## Migrate an installed profile
 
 Inspect the actual service launch arguments to find the active YAML and the JSON files read by each client. On macOS, check the LaunchAgent and its startup script. A checkout can differ from the active profile. Use the gateway Python environment with PyYAML installed.
 
-Prepare a private JSON file using the existing deployment names. Include every reachable fallback in `allowed`. This list expresses the operator's approved routing policy and does not grant access on a LiteLLM key. Specify `replace_static` only if existing static aliases exactly match the named deployment.
+Prepare a private JSON file using the existing deployment names. Include every reachable fallback in `allowed`. This list expresses the operator's approved routing policy and does not grant access on a LiteLLM key. Specify `replace_static` only if existing static aliases exactly match the named deployment. To consolidate an existing matching pair of generated dynamic routers, set `consolidate_dynamic` to `true` instead of `replace_static`.
 
 ```json
 {

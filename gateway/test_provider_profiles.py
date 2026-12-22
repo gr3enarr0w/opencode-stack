@@ -198,10 +198,10 @@ class ProviderProfilesTest(unittest.TestCase):
         routing = {'tiers': tiers, 'classifier': 'classifier', 'default': 'backend'}
         gateway, client = generate([local], routes, environ={}, routing=routing)
         self.assertEqual(client['model'], 'local-gateway/auto')
-        for alias in ('auto', 'work'):
-            model = next(m for m in gateway['model_list'] if m['model_name'] == alias)
-            self.assertEqual(model['litellm_params']['model'], 'auto_router/complexity_router')
-            self.assertNotIn({alias: ['backend']}, gateway['router_settings']['fallbacks'])
+        model = next(m for m in gateway['model_list'] if m['model_name'] == 'auto')
+        self.assertEqual(model['litellm_params']['model'], 'auto_router/complexity_router')
+        self.assertFalse(any(m['model_name'] == 'work' for m in gateway['model_list']))
+        self.assertEqual(gateway['router_settings']['model_group_alias']['work'], 'auto')
         for invalid in (dict(routing, classifier='missing'), dict(routing, default='missing'),
                         dict(routing, tiers={'SIMPLE': ['backend']})):
             with self.assertRaises(ValueError):
