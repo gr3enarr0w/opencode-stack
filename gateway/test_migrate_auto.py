@@ -26,7 +26,14 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.config, original)
         self.assertEqual(result['general_settings'], original['general_settings'])
         self.assertEqual(clients[0]['model'], 'local-gateway/auto')
-        self.assertEqual({r['model_name'] for r in result['model_list']}, {'safe', 'second', 'classifier', 'auto', 'work'})
+        self.assertEqual({r['model_name'] for r in result['model_list']}, {'safe', 'second', 'classifier', 'auto'})
+        self.assertEqual(result['router_settings']['model_group_alias'], {'work': 'auto'})
+
+    def test_redirect_collision(self):
+        for name in ('auto', 'work'):
+            self.config['router_settings'] = {'model_group_alias': {name: 'second'}}
+            with self.assertRaisesRegex(ValueError, 'collision'):
+                plan(self.config, self.clients, **self.args)
 
     def test_rejects_unauthorized_and_collision(self):
         with self.assertRaisesRegex(ValueError, 'authorized'):
@@ -177,6 +184,37 @@ class AuditedMigrationCLI(unittest.TestCase):
         self.assertEqual(self.original, self.snapshot())
         self.assertEqual(self.session.read_bytes(), self.session_bytes)
 
+    def test_consolidate_existing_dynamic_pair(self):
+        spec = json.loads(self.spec.read_bytes())
+        config, clients = plan(yaml.safe_load(self.config.read_bytes()),
+                               [json.loads(self.client.read_bytes())], **spec)
+        auto = next(r for r in config['model_list'] if r['model_name'] == 'auto')
+        config['router_settings'].pop('model_group_alias')
+        work = copy.deepcopy(auto)
+        work['model_name'] = 'work'
+        config['model_list'].append(work)
+        spec.pop('replace_static')
+        spec['consolidate_dynamic'] = True
+        self.write_json(self.spec, spec)
+        self.write_json(self.client, clients[0])
+        self.before_roster.write_bytes(self.roster.read_bytes())
+        work['litellm_params']['complexity_router_default_model'] = 'second'
+        self.config.write_text(yaml.safe_dump(config))
+        self.cli(status=1, message='Migration failed')
+        self.assertFalse(self.evidence.exists())
+        work['litellm_params'] = copy.deepcopy(auto['litellm_params'])
+        self.config.write_text(yaml.safe_dump(config))
+        original = self.snapshot()
+        self.cli(message='Preview passed')
+        self.assertEqual(original, self.snapshot())
+        self.cli('--apply', message='Applied reviewed migration')
+        actual = yaml.safe_load(self.config.read_bytes())
+        self.assertEqual(actual['model_list'], config['model_list'][:-1])
+        self.assertEqual(actual['router_settings']['model_group_alias'], {'work': 'auto'})
+        self.cli('--verify', '--roster', self.roster, message='Audit passed')
+        self.cli('--rollback', message='Rollback verified')
+        self.assertEqual(original, self.snapshot())
+
     def test_refuses_preview_endpoint_mismatch_and_launcher_permissions(self):
         self.launcher.chmod(0o644)
         self.cli(status=1, message='non-private')
@@ -213,8 +251,7 @@ class AuditedMigrationCLI(unittest.TestCase):
         self.write_json(self.roster, self.models('auto', 'work', 'safe'))
         applied = self.config.read_bytes()
         config = yaml.safe_load(applied)
-        work = next(row for row in config['model_list'] if row['model_name'] == 'work')
-        work['litellm_params'] = {**work['litellm_params'], 'api_base': 'http://127.0.0.1:3/v1'}
+        config['router_settings']['model_group_alias']['work'] = 'second'
         self.config.write_text(yaml.safe_dump(config))
         self.cli('--verify', '--roster', self.roster, status=1, message='files changed', launcher=False)
         self.config.write_bytes(applied)

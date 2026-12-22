@@ -22,7 +22,9 @@ except ImportError:
 
 
 def plan(config, clients, allowed, tiers, classifier_row, default, replace_static=None,
-         *, preserve_selection=False):
+         *, preserve_selection=False, consolidate_dynamic=False):
+    if not isinstance(consolidate_dynamic, bool):
+        raise ValueError('consolidate_dynamic must be a boolean')
     config, clients = copy.deepcopy(config), copy.deepcopy(clients)
     rows = config['model_list']
     allowed = set(allowed)
@@ -46,6 +48,8 @@ def plan(config, clients, allowed, tiers, classifier_row, default, replace_stati
                     raise ValueError('wildcard fallback cannot be authorized')
                 graph.setdefault(source, []).extend(destinations)
     redirects = settings.get('model_group_alias', {})
+    if {'work', 'auto'} & redirects.keys():
+        raise ValueError('existing alias redirect collision')
     pending, visited = list(targets), set()
     while pending:
         source = pending.pop()
@@ -64,17 +68,43 @@ def plan(config, clients, allowed, tiers, classifier_row, default, replace_stati
         raise ValueError('replacement reference must be a concrete model')
     reference = [r for r in rows if r['model_name'] == replace_static] if replace_static else []
     collisions = [r for r in rows if r['model_name'] in ('auto', 'work')]
-    if collisions and (len(reference) != 1 or any(r['litellm_params'] != reference[0]['litellm_params'] for r in collisions)):
+    classifier = classifier_row['model_name']
+    if consolidate_dynamic:
+        # Only collapse an exact pair produced by the previous generator. Never
+        # discard custom policy, scoped access, or an unrelated user alias.
+        if (replace_static is not None or len(collisions) != 2
+                or {r['model_name'] for r in collisions} != {'work', 'auto'}
+                or {'auto', 'work'} & graph.keys()):
+            raise ValueError('expected two generated dynamic routes without alias fallbacks')
+        existing = [r for r in rows if r['model_name'] == classifier]
+        if len(existing) != 1:
+            raise ValueError('missing or ambiguous existing classifier')
+        original_classifier = existing[0]
+        rows[rows.index(original_classifier)] = copy.deepcopy(classifier_row)
+    elif collisions and (len(reference) != 1 or any(
+            r['litellm_params'] != reference[0]['litellm_params'] for r in collisions)):
         raise ValueError('auto or work collision does not match replacement backend')
     rows[:] = [r for r in rows if r['model_name'] not in ('auto', 'work')]
-    classifier = classifier_row['model_name']
-    if classifier in {r['model_name'] for r in rows} or classifier in ('auto', 'work') or classifier in allowed:
+    if classifier in ('auto', 'work') or classifier in allowed:
         raise ValueError('classifier alias collision')
-    rows.append(copy.deepcopy(classifier_row))
+    if not consolidate_dynamic:
+        if classifier in names:
+            raise ValueError('classifier alias collision')
+        rows.append(copy.deepcopy(classifier_row))
     fallbacks = config.setdefault('router_settings', {}).setdefault('fallbacks', [])
     fallbacks[:] = [{name: values for name, values in entry.items() if name not in ('auto', 'work')}
                     for entry in fallbacks if set(entry) - {'auto', 'work'}]
     configure_auto(config, tiers, classifier, default)
+    if consolidate_dynamic:
+        auto = next(r for r in rows if r['model_name'] == 'auto')
+        generated_classifier = next(r for r in rows if r['model_name'] == classifier)
+        # Compare serialized values so booleans cannot pass as integer limits.
+        def matches(left, right):
+            return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+        if (not matches(original_classifier, generated_classifier)
+                or any(not matches(r, {**auto, 'model_name': r['model_name']}) for r in collisions)):
+            raise ValueError('existing dynamic policy differs from the specified generated policy')
     for client in clients:
         provider = client['providers']['local-gateway']
         models = provider['models']
@@ -242,7 +272,7 @@ def audited(args):
             info = row.get('model_info', {})
             groups = info.get('access_groups', [])
             if (info.get('blocked') or not isinstance(groups, list)
-                    or (groups and set(groups) != set(policy[row['model_name']]))):
+                    or (groups and set(groups) != set(policy['auto']))):
                 raise DriftError('Migration would change existing alias access restrictions.')
     for old, client in zip(clients, updated):
         selection = old.get('model')
