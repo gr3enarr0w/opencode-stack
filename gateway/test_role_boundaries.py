@@ -8,8 +8,8 @@ from development_agents import build_agents
 class RoleBoundaries(unittest.TestCase):
     def test_roles_deny_inherited_permissions_except_for_exact_grants(self):
         review = "git diff --no-ext-diff --no-textconv HEAD -- src/main.py"
-        check = "git diff --check"
-        roles = build_agents(["src/main.py"], ["tests/case.json"], [review, check])
+        checks = [review, "git diff --check", "git diff --cached --check"]
+        roles = build_agents(["src/main.py"], ["tests/case.json"], checks)
         reads = [("read", "src/main.py", "allow"), ("read", "tests/case.json", "allow")]
         scopes = {
             "stack-orchestrator": ("primary", [
@@ -25,7 +25,12 @@ class RoleBoundaries(unittest.TestCase):
             ]),
             "stack-tester": ("subagent", [
                 ("edit", "tests/case.json", "allow"),
-                ("shell", check, "allow"),
+                ("shell", "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
+                 "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+                 "/usr/bin/git diff --check", "allow"),
+                ("shell", "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
+                 "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+                 "/usr/bin/git diff --cached --check", "allow"),
             ]),
         }
         self.assertEqual(set(roles), set(scopes))

@@ -1,6 +1,16 @@
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from development_agents import build_agents
+
+
+DIFF_CHECKS = ("git diff --check", "git diff --cached --check")
+CLEAN_GIT = (
+    "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
+    "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/"
+)
 
 
 class DevelopmentAgentsTest(unittest.TestCase):
@@ -19,9 +29,9 @@ class DevelopmentAgentsTest(unittest.TestCase):
             {"action": "edit", "resource": "src/app.py", "effect": "allow"},
             agents["stack-developer"]["permissions"],
         )
-        self.assertIn(
-            {"action": "shell", "resource": "git diff --check", "effect": "allow"},
-            agents["stack-tester"]["permissions"],
+        self.assertEqual(
+            [p for p in agents["stack-tester"]["permissions"] if p["action"] == "shell"],
+            [{"action": "shell", "resource": CLEAN_GIT + DIFF_CHECKS[0], "effect": "allow"}],
         )
         self.assertIn(
             {"action": "read", "resource": "src/app.py", "effect": "allow"},
@@ -41,6 +51,54 @@ class DevelopmentAgentsTest(unittest.TestCase):
                 for p in agents["stack-reviewer"]["permissions"]
             )
         )
+
+    def test_diff_checks_ignore_inherited_git_config_and_check_the_right_diff(self):
+        roles = build_agents([], [], list(DIFF_CHECKS))
+        tester = roles["stack-tester"]
+        commands = [p["resource"] for p in tester["permissions"] if p["action"] == "shell"]
+        self.assertEqual(commands, [CLEAN_GIT + check for check in DIFF_CHECKS])
+        self.assertIn("verbatim: " + ", ".join(commands), tester["system"])
+        for command in commands:
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                build_agents([], [], [command])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            config = root / ".gitconfig"
+            config.write_text("[core]\n\twhitespace = -blank-at-eol\n")
+            env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(root),
+                   "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def run(command, process_env=env, *, check=False):
+                return subprocess.run(command.split(), cwd=repo, env=process_env, text=True,
+                                      capture_output=True, timeout=8, check=check)
+
+            run("/usr/bin/git init -q", check=True)
+            path = repo / "tracked.txt"
+            path.write_text("staged sentinel \n")
+            run("/usr/bin/git add -f -- tracked.txt", check=True)
+            path.write_text("worktree sentinel \n")
+            injected = dict(env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_COUNT="1",
+                            GIT_CONFIG_KEY_0="core.whitespace", GIT_CONFIG_VALUE_0="-blank-at-eol")
+            trace = root / "git-trace"
+            for check, command, marker in zip(DIFF_CHECKS, commands, ("worktree", "staged")):
+                for process_env in (env, injected):
+                    with self.subTest(check=check, config=process_env["GIT_CONFIG_GLOBAL"]):
+                        process_env = dict(process_env, GIT_TRACE=str(trace))
+                        control = run("/usr/bin/" + check, process_env)
+                        self.assertEqual((control.returncode, control.stdout, control.stderr), (0, "", ""))
+                        self.assertTrue(trace.is_file())
+                        trace.unlink()
+                        result = run(command, process_env)
+                        self.assertFalse(trace.exists())
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stderr, "")
+                        self.assertIn("tracked.txt:1: trailing whitespace.", result.stdout)
+                        self.assertIn(f"+{marker} sentinel ", result.stdout)
+                        other = "staged" if marker == "worktree" else "worktree"
+                        self.assertNotIn(f"+{other} sentinel ", result.stdout)
 
     def test_rejects_unsafe_inputs(self):
         for path in [

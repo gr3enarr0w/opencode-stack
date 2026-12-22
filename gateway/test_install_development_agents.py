@@ -209,7 +209,12 @@ class ProjectRoles(unittest.TestCase):
                 if name == "stack-developer":
                     expected |= {("edit", path, "ask") for path in offered | {"manual.py"}}
                 if name == "stack-tester":
-                    expected |= {("edit", "test_app.py", "ask"), ("shell", "git diff --check", "ask")}
+                    expected |= {
+                        ("edit", "test_app.py", "ask"),
+                        ("shell", "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
+                         "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+                         "/usr/bin/git diff --check", "ask"),
+                    }
                 self.assertEqual(rules, expected)
                 self.assertEqual(
                     [p for p in agent["permissions"] if p["resource"] not in offered],

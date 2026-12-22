@@ -16,7 +16,7 @@ from test_cli_ux import KEY, Provider, gateway_session, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import directed_task as task
-from development_agents import REVIEW_DIFF_COMMAND, RUN_TEST_COMMAND
+from development_agents import DIFF_CHECK_COMMANDS, REVIEW_DIFF_COMMAND, RUN_TEST_COMMAND
 from trial import client_config
 from install_development_agents import install
 from handoff_verification import snapshot, verify_changes, verify_parent_calls
@@ -25,6 +25,8 @@ DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
 TEST = "python3 -I -B tests/check.py"
 DIFF_COMMAND = REVIEW_DIFF_COMMAND + "existing.txt"
 TEST_COMMAND = RUN_TEST_COMMAND + "tests/check.py"
+DIFF_CHECK = "git diff --check"
+CACHED_DIFF_CHECK = "git diff --cached --check"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
 NESTED = "development-agent-nested-fixture"
@@ -192,7 +194,10 @@ class DevelopmentProvider(Provider):
                         ("read", {"path": "existing.txt"}),
                         ("edit", {"path": "existing.txt", "oldString": "before", "newString": "after"}),
                     ],
-                    "stack-tester": [("shell", {"command": TEST_COMMAND})],
+                    "stack-tester": [
+                        ("shell", {"command": TEST_COMMAND}),
+                        ("shell", {"command": DIFF_CHECK_COMMANDS[DIFF_CHECK]}),
+                    ],
                     "stack-reviewer": [("shell", {"command": DIFF_COMMAND})],
                 }[name]
             elif assignment.get("prompted"):
@@ -218,11 +223,14 @@ class DevelopmentProvider(Provider):
                     ("shell", {"command": TEST_COMMAND}),
                     ("write", {"path": "tests/check.py", "content": "forbidden"}),
                     ("write", {"path": "tests/check.txt", "content": "checked\n"}),
-                    ("shell", {"command": "git diff --check"}),
+                    ("shell", {"command": DIFF_CHECK_COMMANDS[DIFF_CHECK]}),
+                    ("shell", {"command": DIFF_CHECK_COMMANDS[CACHED_DIFF_CHECK]}),
                     ("shell", {"command": TEST_COMMAND}),
                     ("shell", {"command": "touch forbidden"}),
                     ("write", {"path": "candidate.json", "content": "forbidden"}),
                     ("shell", {"command": TEST}),
+                    ("shell", {"command": DIFF_CHECK}),
+                    ("shell", {"command": CACHED_DIFF_CHECK}),
                 ]
             elif role == "stack-reviewer":
                 operations = [
@@ -256,8 +264,12 @@ class DevelopmentProvider(Provider):
                 if role == "workflow":
                     evidence = {
                         "stack-developer": "before" in results[0],
-                        "stack-tester": results[0].strip() == "regression passed",
-                        "stack-reviewer": "-before" in results[0] and "+after" in results[0],
+                        "stack-tester": (
+                            results[0].strip().splitlines() == [task.ENV_VERIFIED, "regression passed"]
+                            and "exit code 0" in results[1]
+                        ),
+                        "stack-reviewer": all(marker in results[0] for marker in
+                                              ("--- a/existing.txt", "+++ b/existing.txt", "-before", "+after")),
                     }
                     delta["content"] = (SUCCESS if evidence[name] else FAILURE) + name
                 else:
@@ -342,14 +354,14 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
         (project / "existing.txt").write_text("before\n")
         (project / "tests").mkdir()
         (project / "tests/check.py").write_text(
-            "from pathlib import Path\n"
+            task.VERIFY_ENV + "from pathlib import Path\n"
             "if not Path('tests/check.txt').exists(): raise SystemExit('missing test input')\n"
             "assert Path('tests/check.txt').read_text() == 'checked\\n'\n"
             "print('regression passed')\n"
         )
         if role == "workflow":
             (project / "tests/check.py").write_text(
-                "from pathlib import Path\n"
+                task.VERIFY_ENV + "from pathlib import Path\n"
                 "assert Path('existing.txt').read_text() == 'after\\n'\n"
                 "print('regression passed')\n"
             )
@@ -378,7 +390,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
         assignment = dict(
             developer_files=["candidate.json", "existing.txt"],
             test_files=["tests/check.txt", "tests/check.py"],
-            checks=["git diff --check", TEST, DIFF],
+            checks=[DIFF_CHECK, CACHED_DIFF_CHECK, TEST, DIFF],
         )
         if role == "directed":
             (project / "calculator.py").write_text(task.SOURCE)
@@ -410,6 +422,13 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             ],
             check=True,
         )
+        if role == "stack-tester":
+            (project / "existing.txt").write_text("staged sentinel \n")
+            subprocess.run([*git, "add", "--", "existing.txt"], check=True)
+            (project / "existing.txt").write_text("worktree sentinel \n")
+        # Inherited config would strip review prefixes and suppress the whitespace diagnostics.
+        git_config = root / "home/.gitconfig"
+        git_config.write_text("[diff]\n\tnoprefix = true\n")
         path = root / "config/opencode/opencode.json"
         path.write_text(json.dumps(config))
         env = {
@@ -417,6 +436,11 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             "PATH": os.environ["PATH"],
             "OPENCODE_CONFIG": str(path),
             "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+            "DEVELOPMENT_AGENT_FIXTURE_SECRET": "dummy-unrelated-secret",
+            "GIT_CONFIG_GLOBAL": str(git_config),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.whitespace",
+            "GIT_CONFIG_VALUE_0": "-blank-at-eol",
             "OPENCODE_DISABLE_FREE_MODELS": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "true",
             "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
@@ -429,7 +453,6 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             (project / "existing.txt").write_text("review this change\n")
         before = snapshot(project)
         if role == "directed":
-            env["DEVELOPMENT_AGENT_FIXTURE_SECRET"] = "dummy-unrelated-secret"
             directed_session(project, env, before)
             return
         def run_role(agent, prompt):
@@ -528,17 +551,21 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None):
             assert all(set(r["tools"]) == {"read", "shell"} for r in children)
             assert len(results) == 6 and "review this change" in results[0]
             assert candidate.strip() in results[1]
-            assert "-before" in results[2] and "+review this change" in results[2]
+            assert all(marker in results[2] for marker in
+                       ("--- a/existing.txt", "+++ b/existing.txt", "-before", "+review this change"))
             assert all("permission.rejected" in r for r in results[3:])
         elif role == "stack-tester":
-            assert status == ["?? tests/check.txt"], status
+            assert status == ["MM existing.txt", "?? tests/check.txt"], status
             assert (project / "tests/check.txt").read_text() == "checked\n"
-            assert len(results) == 8
-            assert "missing test input" in results[0] and "regression passed" not in results[0]
+            assert len(results) == 11
+            assert task.ENV_VERIFIED in results[0] and "missing test input" in results[0]
+            assert "regression passed" not in results[0]
             assert "permission.rejected" in results[1]
-            assert "exit code 0" in results[3]
-            assert results[4].strip() == "regression passed"
-            assert all("permission.rejected" in r for r in results[5:])
+            for output, marker in zip(results[3:5], ("worktree", "staged")):
+                assert "existing.txt:1: trailing whitespace." in output, output
+                assert f"+{marker} sentinel" in output, output
+            assert results[5].strip().splitlines() == [task.ENV_VERIFIED, "regression passed"]
+            assert all("permission.rejected" in r for r in results[6:])
         else:
             assert sorted(status) == [" M existing.txt", "?? candidate.json"], status
             assert (project / "existing.txt").read_text() == "after\n"
