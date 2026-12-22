@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from time import monotonic
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -391,9 +392,56 @@ class SimpleLunaGuard(CustomLogger):
                                       llm_provider="openai", model=SIMPLE_LUNA)
 
 
+def classifier_input(kwargs, row):
+    """Project only the bounded Strands choice request exposed by LiteLLM."""
+    payload = mapping(kwargs.get("input"))
+    state = payload.get("state")
+    tier = mapping(mapping(payload.get("questions")).get("tier"))
+    criteria = mapping(tier.get("criteria"))
+    if (not isinstance(state, str) or tier.get("type") != "choice"
+            or not isinstance(tier.get("instructions"), str)
+            or set(criteria) != {"SIMPLE", "MEDIUM", "COMPLEX", "REASONING"}
+            or not all(isinstance(value, str) for value in criteria.values())):
+        return None
+    questions = {"tier": {"type": "choice", "instructions": tier["instructions"], "criteria": dict(criteria)}}
+    row["state_bytes"] = len(state.encode())
+    row["rubric_bytes"] = len(json.dumps(questions, ensure_ascii=False, separators=(",", ":")).encode())
+    # Markers come from LiteLLM's serialized prompt. Never use these hints for routing.
+    markers = {"system": "\nCaller system prompt, quoted as task context:\n",
+               "history": "\nRecent conversation (context only, do not classify these):\n",
+               "depth": "\nConversation so far: ~", "ask": "\nClassify this message:\n"}
+    sections = {}
+    for name, marker in reversed(markers.items()):
+        before, found, content = state.rpartition(marker)
+        if found:
+            sections[name] = len(content.encode())
+            state = before
+    row["section_bytes"] = sections or {"unstructured": row["state_bytes"]}
+    return {"event": "classifier_input", "state": payload["state"], "questions": questions}
+
+
+def append_capture(directory, event):
+    """Refuse shared directories, links, devices and permissive existing files."""
+    folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(folder)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open("classifier.jsonl", flags, 0o600, dir_fd=folder)
+        with os.fdopen(fd, "ab", buffering=0) as stream:
+            info = os.fstat(fd)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o077 and info.st_nlink == 1):
+                stream.write((json.dumps(event) + "\n").encode())
+    finally:
+        os.close(folder)
+
+
 class TaskMeter(CustomLogger):
     """A narrow private JSONL projection of LiteLLM event metadata."""
-    def __init__(self, path, deployment_lookup=live_deployment):
+    def __init__(self, path, deployment_lookup=live_deployment, *, capture_dir=None):
+        self.capture_dir = capture_dir
         super().__init__()
         self.path = Path(path)
         self.deployment_lookup = deployment_lookup
@@ -434,8 +482,30 @@ class TaskMeter(CustomLogger):
             "reasoning_effort": safe_model(effort), "fallback_depth": count(fallback_depth),
             **metering_fields(kwargs, response),
         }
+        trace = standard.get("trace_id") or kwargs.get("litellm_trace_id")
+        event = None
+        if isinstance(trace, str) and TASK_ID.fullmatch(trace):
+            proxy = mapping(mapping(kwargs.get("litellm_params")).get("proxy_server_request"))
+            parent = mapping(proxy.get("originating_request_masked" if classifier_call else "body"))
+            request_id = parent.get("litellm_call_id")
+            if not isinstance(request_id, str) or not TASK_ID.fullmatch(request_id):
+                request_id = trace
+            row.update(trace_id=trace, request_id=request_id)
+            if standard.get("call_type") in ("adecisions", "decisions"):
+                try:
+                    event = classifier_input(kwargs, row)
+                except UnicodeEncodeError:
+                    pass  # A malformed string must not prevent normal task metering.
+            elif decision.get("router_type") == "complexity" and status == "succeeded":
+                row["conversation_continuing"] = decision.get("conversation_continuing") is True
+                row["classifier_input_truncated"] = decision.get("classifier_input_truncated") is True
+                event = {"event": "classifier_result", "tier": classified_tier,
+                         "deployment": row["deployment"], "deployment_id": deployment_id, "backend": backend}
         try:
             await asyncio.to_thread(self._append, row)
+            if event and self.capture_dir and task.key_alias == "opencode-native-auto":
+                await asyncio.to_thread(append_capture, self.capture_dir,
+                                        dict(event, task=task.uuid, trace_id=trace, request_id=request_id, at=row["at"]))
         except OSError:
             # Diagnostic telemetry is not an admission or accounting control.
             return
@@ -479,4 +549,4 @@ class TaskMeter(CustomLogger):
 
 simple_luna_guard = SimpleLunaGuard()
 work_routing = WorkRouting(UpgradeLedger(RUNTIME / "work-quality-upgrades.sqlite3"), simple_guard=simple_luna_guard)
-task_meter = TaskMeter(RUNTIME / "work-task-usage.jsonl")
+task_meter = TaskMeter(RUNTIME / "work-task-usage.jsonl", capture_dir=os.environ.get("STACK_CLASSIFIER_CAPTURE_DIR"))
