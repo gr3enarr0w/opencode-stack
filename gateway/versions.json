@@ -2,6 +2,7 @@
   "opencode_npm": "@opencode/cli@latest",
   "dcp_npm": "@tarquinen/opencode-dcp@3.2.2",
   "litellm_requirement": "litellm[proxy]==1.113.4",
+  "prisma_requirement": "prisma==0.15.0",
   "laya_requirement": "laya[serve]==0.6.0",
   "postgres_local": "18.3"
 }

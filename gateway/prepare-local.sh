@@ -21,16 +21,21 @@ stage_services() {
 }
 stage_services --check
 
-"$python" -B "$root/update_opencode.py"
-
 install_python_service() {
     venv="$runtime/$1-venv"
     if [ ! -x "$venv/bin/python" ]; then
         uv venv --python "$python" "$venv"
     fi
-    uv pip install --python "$venv/bin/python" "$(pin "$2")"
+    requirement=$(pin "$2")
+    shift 2
+    uv pip install --python "$venv/bin/python" "$requirement" "$@"
 }
-install_python_service litellm litellm_requirement
+install_python_service litellm litellm_requirement "$(pin prisma_requirement)"
+# The proxy extra omits the Python database client used by the isolated CLI checks.
+lite="$runtime/litellm-venv/bin"
+schema=$("$lite/python" -c 'from importlib.metadata import distribution; print(distribution("litellm").locate_file("litellm/proxy/schema.prisma"))')
+PATH="$lite:$PATH" CHECKPOINT_DISABLE=1 "$lite/python" -m prisma generate --schema "$schema"
+OPENCODE_TEST_PG_BIN="$pg" "$lite/python" -B "$root/update_opencode.py"
 install_python_service laya laya_requirement
 
 # Fetch only public model weights. The running classifier uses the same cache offline.

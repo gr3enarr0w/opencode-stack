@@ -1,37 +1,51 @@
-# Preview and prepare macOS setup
+# Stage macOS setup and provision managed job files
 
-Run from the repository checkout with Python 3. Setup previews known installation paths and can prepare an inactive bundle for review. It does not install dependencies, edit existing configuration, or start services.
+Run from the checkout with Python 3. Setup separates inventory, staging, and explicit provisioning. It does not install runtime dependencies, migrate user configuration, or load, unload, or start any jobs. Provisioned files in `~/Library/LaunchAgents` may be picked up at a later login; use an isolated stage if you do not want files placed there.
 
-## Preview first
+## Preview and check prerequisites
 
 ```sh
 python3 gateway/setup_mac.py
+python3 gateway/setup_mac.py --prerequisites
 ```
 
-Preview inventories the current home by default. Use `--home /absolute/path/to/home` for a disposable home. The JSON report distinguishes a fresh home from one with known installation resources, including paths whose ownership cannot be verified. This is not a search of `PATH` or a check for running services.
+Preview inventories known paths in the current home. `--home /absolute/path/to/home` selects a disposable home. The report shows known installation files, possible duplicate configs, and names of active client environment overrides without printing their values. Inspect those overrides locally before deciding which config OpenCode uses; inventory does not resolve all effective settings (for example, project config).
 
-On an existing installation, choose among these paths:
+`--prerequisites` adds the existing host preflight: tool and runtime availability and IPv4 loopback port checks. A missing prerequisite returns nonzero; an occupied port is a warning, not proof of which process owns it. This is a check for runtime use, not a gate on preparing or provisioning inactive files. It does not start or stop services.
 
-- **Upgrade:** Review the existing OpenCode configuration and use `gateway/migrate_profile.py preview` with a generated `opencode.json` before deciding what to keep. This CLI does not migrate it.
-- **Cleanup:** Review candidates with `gateway/install_inventory.py`. A path's presence does not establish ownership or make it safe to remove. This CLI does not remove installed resources.
-- **Trial:** Use `--trial` with `--prepare` to acknowledge the existing installation and write a separate, inactive stage. A blocked preflight still warns against acting on the existing setup; it does not prevent an isolated trial.
+On an existing installation, use `gateway/migrate_profile.py preview` separately to review how to retain your settings before any migration, and use `gateway/install_inventory.py` to review cleanup candidates. File presence is not proof of ownership. Setup never imports another user's configuration, credentials, grants, or memories.
 
-To validate provider generation without writing files, add `--profile /absolute/path/to/providers.json`. Use the same provider input as `gateway/provider_profiles.py`: `profiles` and `routes`, with optional `helpers`, `routing`, and `connectors`. Supply required provider credentials by environment variable, not as literal values in the profile. `--no-paid` rejects paid routes; `--recovery` requires `--no-paid`. The report shows whether `auto` and `work` use a fixed deployment or dynamic routing. Preview does not validate LaunchAgent templates or call any services.
-
-## Prepare an inactive stage
+## Prepare and provision
 
 ```sh
-python3 gateway/setup_mac.py \
-  --profile /absolute/path/to/providers.json \
-  --prepare "$HOME/opencode-stack-stage"
+python3 gateway/setup_mac.py --profile /absolute/path/to/providers.json --prepare "$HOME/opencode-stack-stage"
+python3 gateway/setup_mac.py --stage "$HOME/opencode-stack-stage" --profile /absolute/path/to/providers.json
+python3 gateway/setup_mac.py --apply --stage "$HOME/opencode-stack-stage" --profile /absolute/path/to/providers.json
 ```
 
-On an existing installation, add `--trial`. Choose an absolute destination that does not exist, outside known live paths, with an existing parent owned by you and not writable by other users. Symlink traversal is refused. Templates come from the checkout's `gateway` directory by default; `--gateway` can point to a different absolute template directory.
+Add `--trial` to the prepare command on an existing installation. Choose a new absolute path outside known installation paths and client config overrides, with an existing parent owned by you and not writable by other users. Symlink traversal is refused. Templates come from the checkout's `gateway` directory by default; `--gateway` selects a different absolute template directory. Stage only from trusted templates and review their commands before applying.
 
-A successful prepare writes `litellm.json`, `opencode.json`, and rendered plists under `LaunchAgents/`. The new directories and files are owner-only; generated credentials use environment references. The plists render the supplied gateway directory into the templates; they are not wired to use the staged JSON automatically. Keep the stage private. A failed prepare rolls back its new files; if rollback cannot finish, the CLI reports that the requested stage needs inspection. A rerun at an existing destination refuses to reuse or replace it. Choose a new destination or inspect and remove your own inactive stage separately.
+The provider input is the same as for `gateway/provider_profiles.py`: `profiles` and `routes`, with optional `helpers`, `routing`, and `connectors`. Supply required credentials by environment variable. `--no-paid` rejects paid routes; `--recovery` requires `--no-paid`. The report identifies fixed or dynamic `auto` and `work` routing.
 
-## Scope
+Preparing writes owner-only `opencode.json`, `litellm.json`, `LaunchAgents/`, and `LaunchAgents.ownership.json`. It never reuses or overwrites a stage. The manifest verifies staged job files; it does not authorize execution or track the generated JSON. The plists use the gateway directory embedded in the templates, not the staged JSON automatically. The second command validates and previews the exact job batch without changing the home. Only `--apply` provisions the job files; it refuses existing unmanaged destinations, even when their bytes match. OpenCode settings, provider grants, and user state remain untouched.
 
-Ready: read-only inventory, provider validation and generation, and fresh LaunchAgent rendering in one CLI. The CLI does not adopt an installation, record ownership, activate jobs, run migration or cleanup, or check a running gateway. Once a separate activation flow is available and the gateway is running, `gateway/check_install.py` can verify the loopback model roster without inference.
+## Repeat, recover, and check drift
 
-The disposable CLI regression suite is `python3 -m unittest discover -s gateway -p test_setup_mac.py`. It uses fixture profiles and templates, not live providers or launchd.
+- Repeat `--apply --stage BUNDLE` with the same bundle, or use `--apply` without a stage to use the retained managed batch. A completed, unchanged batch is not rewritten. The initial apply requires a stage.
+- Preview with `--stage BUNDLE` to check stage and installed job drift. Add `--profile` with the original generation flags to compare both staged JSON files against freshly generated output. Plain preview also inspects the retained batch if present. These checks do not verify that OpenCode loaded the config or plugins.
+- For an interrupted apply with a ready backup, preview the retained batch and rerun `--apply` to finish, or choose `--rollback`. For interrupted rollback, rerun `--rollback`, not apply. An incomplete backup with no `ready` marker or a drifted batch needs manual inspection; do not delete or overwrite unexpected files to force recovery.
+- Use `python3 gateway/setup_mac.py --rollback` to remove only still-matching managed job files. This does not unload jobs or delete unrelated files, parent directories, or staging data. The private `Library/LaunchAgents/.opencode-stack-managed-jobs` record retains the expected files and rollback state. A rolled-back batch cannot be applied again while that record remains; review and archive it separately before provisioning a new batch.
+
+## Nonbillable health
+
+Against an already running, trusted loopback gateway:
+
+```sh
+python3 gateway/setup_mac.py --health --stage "$HOME/opencode-stack-stage"
+```
+
+Set `OPENCODE_GATEWAY_KEY` to the scoped key for that service. The check validates the staged `local-gateway/auto` alias and exact loopback endpoint, then uses only `GET /v1/models` to confirm `auto` and `work` are exposed; it sends no inference, follows no redirects, and fails if the service or roster is unavailable. Use `--port` only if the staged endpoint matches that port. Add `--profile` to also check generated-config drift.
+
+This is not runtime installation or activation. Wiring the generated JSON into the effective OpenCode and LiteLLM configuration, setting up or verifying Strands, Engram, DCP and skill plugins, and confirming loaded plugins and effective routing in a live OpenCode session remain separate work.
+
+The regression suite is `python3 -m unittest discover -s gateway -p test_setup_mac.py`. It runs the setup CLI as a subprocess against disposable homes, real managed file transactions, and a test-only loopback HTTP endpoint; it does not use launchd or billable providers.

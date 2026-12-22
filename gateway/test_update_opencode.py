@@ -40,6 +40,7 @@ class UpdateTests(unittest.TestCase):
             link.parent.mkdir(parents=True)
             link.symlink_to("../@opencode/cli/bin/opencode.exe")
         else:
+            self.assertEqual(command[0], sys.executable)
             self.assertEqual(command[-2], "--binary")
             self.assertEqual(command[-1].read_text(), "new")
             self.checks.append(command[2].name)

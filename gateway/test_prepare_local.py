@@ -28,12 +28,27 @@ class PrepareLocalTest(unittest.TestCase):
         (self.root / 'resolve-python.sh').write_text('echo "$TEST_PYTHON"\n')
         (self.root / 'resolve-postgres.sh').write_text('echo "$HOME"\n')
         (self.root / 'update_opencode.py').write_text(
-            'from pathlib import Path\nPath("updates").open("a").write("x")\n')
+            'import os\nfrom pathlib import Path\nassert Path("generated").is_file()\nassert os.environ.get("OPENCODE_TEST_PG_BIN") == os.environ["HOME"]\nassert os.environ.get("TEST_RUNTIME_PYTHON") == "litellm-venv"\nPath("updates").open("a").write("x")\n')
         for name, body in {
             'initdb': 'mkdir "$2" && touch "$2/PG_VERSION"',
             'uv': '''if [ "$1" = venv ]; then
     mkdir -p "$4/bin"
-    ln -s /usr/bin/true "$4/bin/python"
+    cat > "$4/bin/python" <<'EOF'
+#!/bin/sh
+if [ "$1" = -I ]; then exit 0; fi
+if [ "$1" = -c ]; then touch fixture.prisma; echo fixture.prisma; exit 0; fi
+if [ "$1" = -m ] && [ "$2" = prisma ]; then
+  test "$3" = generate && test "$4" = --schema && test -f "$5" || exit 1
+  test -f "$HOME/prisma-installed" || exit 1
+  test -z "$FAIL_GENERATE" || exit 1
+  touch generated
+  exit 0
+fi
+TEST_RUNTIME_PYTHON=$(basename "$(dirname "$(dirname "$0")")") exec "$TEST_PYTHON" "$@"
+EOF
+chmod +x "$4/bin/python"
+elif [ "$1" = pip ]; then
+    case "$*" in *prisma==*) touch "$HOME/prisma-installed";; esac
 fi
 test -z "$FAIL_INSTALL"''',
         }.items():
@@ -41,14 +56,15 @@ test -z "$FAIL_INSTALL"''',
             tool.write_text('#!/bin/sh\nset -e\n' + body + '\n')
             tool.chmod(0o700)
 
-    def prepare(self, fail=''):
+    def prepare(self, fail='', generate_failure=''):
         return subprocess.run(['/bin/sh', 'prepare-local.sh'], cwd=self.root, capture_output=True,
                               env=dict(PATH=str(self.home) + ':/usr/bin:/bin', HOME=str(self.home),
-                                       TEST_PYTHON=sys.executable, FAIL_INSTALL=fail),
+                                       TEST_PYTHON=sys.executable, FAIL_INSTALL=fail, FAIL_GENERATE=generate_failure),
                               text=True, timeout=30)
 
     def test_prepare_retries_and_refuses_stage_drift_before_update(self):
         self.assertNotEqual(self.prepare('yes').returncode, 0)
+        self.assertFalse((self.root / 'updates').exists())
         self.assertFalse(self.stage.exists())
         result = self.prepare()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -64,6 +80,11 @@ test -z "$FAIL_INSTALL"''',
         self.assertEqual(files[0].read_bytes(), b'local edits')
         self.assertEqual((self.root / 'updates').read_bytes(), updates)
         self.assertEqual(self.sentinel.read_bytes(), b'previous job')
+
+    def test_failed_client_generation_prevents_candidate_activation(self):
+        self.assertNotEqual(self.prepare(generate_failure='yes').returncode, 0)
+        self.assertFalse((self.root / 'updates').exists())
+        self.assertFalse(self.stage.exists())
 
     def test_existing_runtime_link_is_not_followed(self):
         (self.root / 'runtime').symlink_to(self.home)
