@@ -130,6 +130,45 @@ class MiniTerminalTests(unittest.TestCase):
         frame["reads"] = "private-value"
         self.assertIsNone(evidence(b"MINI_FRAME " + json.dumps(frame).encode())["frame"])
 
+    def test_both_mini_modes_require_two_visible_replies_and_two_summaries(self):
+        summary = " Work · 14ms".encode()
+        for mode in ("mini", "mini-stream"):
+            for missing in (None, "reply", "summary"):
+                with self.subTest(mode=mode, missing=missing), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    path = root / "data/opencode/log/direct/events.jsonl"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps({"type": "ui.commit", "data": {
+                        "kind": "assistant", "text": ux.SECOND}}) + "\n")
+                    chunks = []
+                    for marker in (ux.FIRST, ux.SECOND):
+                        if marker == ux.SECOND and missing == "reply":
+                            chunks.append(summary)
+                            continue
+                        reply = marker.encode()
+                        parts = [reply] if mode == "mini" else [reply[:3], reply[3:]]
+                        if marker == ux.SECOND and missing == "summary":
+                            chunks.extend(parts)
+                        elif mode == "mini":
+                            chunks.append(reply + summary)
+                        else:
+                            chunks.extend([*parts, summary])
+                    with patch.object(ux.subprocess, "Popen") as launch, \
+                            patch.object(ux.select, "select", return_value=([1], [], [])), \
+                            patch.object(ux.os, "read", side_effect=[*chunks, b""]) as read, \
+                            patch.object(ux.os, "write") as write, patch.object(ux.time, "sleep"), \
+                            patch("builtins.print"):
+                        launch.return_value.poll.return_value = 0
+                        command = ["cli", *ux.terminal_flags(mode)]
+                        if missing:
+                            with self.assertRaisesRegex(AssertionError, f"Missing .*{missing}") as error:
+                                ux.terminal(command, root, {}, [])
+                            self.assertIn("assistant UI commit=True", str(error.exception))
+                        else:
+                            ux.terminal(command, root, {}, [])
+                        self.assertEqual(read.call_count, len(chunks) + bool(missing))
+                        self.assertEqual([call.args[1] for call in write.call_args_list], [ux.BETA.encode(), b"\r"])
+
     def test_trace_distinguishes_receipt_from_assistant_rendering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -147,7 +186,79 @@ class MiniTerminalTests(unittest.TestCase):
             self.assertEqual(ux.mini_diagnostics(root, ux.SECOND), "mini text received=False, assistant UI commit=False")
 
 
+class DecisionReviewDiagnosticsTest(unittest.TestCase):
+    def test_form_prefixes_are_checked_on_the_same_snapshot(self):
+        from opencode import test_decision_review_integration as review
+
+        for form in ("form_fixture", "frm_fixture"):
+            with self.subTest(form=form):
+                api = Mock(side_effect=[{"pending": [{"id": form}]}, {}])
+                self.assertEqual(review.pending_form(api, "/api/session/ses_fixture"), form)
+                api.assert_called_once_with("/api/session/ses_fixture/form")
+
+    def test_form_failure_is_stage_specific_and_redacted(self):
+        from collections import deque
+        from contextlib import redirect_stdout
+        from opencode import test_decision_review_integration as review
+
+        output = io.StringIO()
+        provider = SimpleNamespace(events=deque([{"request": "review", "review_tool_selected": True}]))
+        process = Mock()
+        process.poll.return_value = None
+        with redirect_stdout(output), self.assertRaisesRegex(AssertionError, "route/form"):
+            with review.stage(process, provider, "route", "form"):
+                error = review.HTTPError("http://127.0.0.1/private", 503, "secret", None, None)
+                with patch.object(review.time, "monotonic", side_effect=[0, 0, 25]), \
+                        patch.object(review.time, "sleep"):
+                    review.poll(Mock(side_effect=error))
+        row = json.loads(output.getvalue().removeprefix("REVIEW_STAGE "))
+        self.assertEqual((row["case"], row["stage"], row["last_sample"]), ("route", "form", "HTTP 503"))
+        self.assertIsNone(row["server_exit"])
+        self.assertTrue(row["provider"][0]["review_tool_selected"])
+        self.assertNotIn("private", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+
+
 class MiniDiagnosticsTest(unittest.TestCase):
+    def test_parallel_runner_reports_capture_and_worker_failures_separately(self):
+        from contextlib import redirect_stdout
+        from opencode import diagnose_mini as driver, test_parallel_cli as runner
+
+        frame = dict(started_ms=1, elapsed_ms=20, reads=1, eof=1, raw_bytes=120,
+                     stripped_bytes=100, raw_hits=0, stripped_hits=1, prior_summaries=0,
+                     later_summaries=0, rows=36, columns=120, turn=2)
+        captured = (b"MINI_FRAME " + json.dumps(frame).encode()
+                    + b"\nAssertionError: Missing turn summary after b'private'; exit=3; calls=[]\n")
+        passed = b"PASS: LiteLLM light and deep tiers\n"
+
+        def run(command, **kwargs):
+            self.assertEqual(kwargs["timeout"], 180)
+            if command[-1] == "mini-stream":
+                raise subprocess.TimeoutExpired(command, 180, output=b"private")
+            if command[-1] == "mini":
+                return SimpleNamespace(returncode=1, stdout=captured)
+            return SimpleNamespace(returncode=0, stdout=passed)
+
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["test_parallel_cli.py", "--binary", "/fixture/opencode"]), \
+                patch.dict(os.environ, {"OPENCODE_FIXTURE_GATEWAY": "fixture"}), \
+                patch.object(runner.subprocess, "run", side_effect=run) as workers, redirect_stdout(output):
+            with self.assertRaises(SystemExit) as status:
+                runner.main()
+        self.assertEqual(status.exception.code, 1)
+        self.assertEqual(workers.call_count, 6)
+        text = output.getvalue()
+        self.assertNotIn("private", text)
+        reports = [json.loads(line.removeprefix("CLI_WORKER "))
+                   for line in text.splitlines() if line.startswith("CLI_WORKER ")]
+        rows = {row["mode"]: row for row in reports}
+        self.assertEqual((rows["mini"]["failure"], rows["mini"]["opencode_exit"]), ("incomplete-turn-summary", 3))
+        self.assertEqual((rows["mini-stream"]["failure"], rows["mini-stream"]["worker"]), ("no-capture", "timeout"))
+        parsed = driver.suite_evidence(text.encode())
+        self.assertTrue(parsed["worker_timeout"])
+        self.assertEqual({row["session"]: row["exit"] for row in parsed["sessions"]},
+                         {1: 0, 2: 0, 3: 0, 4: 0, 5: 1, 6: 124})
+
     def test_internal_commit_is_not_visible_and_diagnostic_is_redacted(self):
         from opencode.diagnose_mini import evidence
         data = evidence(b"opencode v2.6.6 mini\nMissing visible reply: fake-secret "
