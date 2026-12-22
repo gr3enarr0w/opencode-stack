@@ -400,7 +400,7 @@ def classifier_input(kwargs, row):
     criteria = mapping(tier.get("criteria"))
     if (not isinstance(state, str) or tier.get("type") != "choice"
             or not isinstance(tier.get("instructions"), str)
-            or set(criteria) != {"SIMPLE", "MEDIUM", "COMPLEX", "REASONING"}
+            or set(criteria) - {"RESUME"} != {"SIMPLE", "MEDIUM", "COMPLEX", "REASONING"}
             or not all(isinstance(value, str) for value in criteria.values())):
         return None
     questions = {"tier": {"type": "choice", "instructions": tier["instructions"], "criteria": dict(criteria)}}

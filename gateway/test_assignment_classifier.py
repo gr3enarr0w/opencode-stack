@@ -35,7 +35,7 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         self.client.assert_called_once_with(self.router, "chosen")
         call = self.evaluate.await_args
         self.assertEqual(call.args[0].model_dump(mode="json"), {
-            "state": "Implement this\nand test it", "model": "chosen", "questions": {"tier": question()}})
+            "state": "Implement this\nand test it", "model": "chosen", "questions": {"tier": question(True)}})
         kwargs = call.kwargs["request_kwargs"]
         self.assertEqual(kwargs["litellm_trace_id"], "trace")
         self.assertEqual(kwargs["proxy_server_request"]["body"]["litellm_call_id"], "call")
@@ -58,11 +58,56 @@ class AssignmentTests(IsolatedAsyncioTestCase):
 
     async def test_bounded_state_and_unknown_choice(self):
         self.context.raw_messages = [{"role": "user", "content": "start" + "x" * 9000 + "end"}]
-        self.answer.choice = "RESUME"
+        self.answer.choice = "unexpected"
         self.assertIsNone(await classifier.classify(self.context))
         state = self.evaluate.await_args.args[0].state
         self.assertLessEqual(len(state), 2400)
         self.assertTrue(state.startswith("start") and state.endswith("end"))
+
+    async def test_confirmation_resolves_once_using_only_the_supplied_assignment(self):
+        def response(choice):
+            return SimpleNamespace(answers={"tier": SimpleNamespace(choice=choice)})
+
+        self.context.raw_messages = [
+            {"role": "user", "content": "Choose replication semantics"},
+            {"role": "assistant", "content": "Would you like me to proceed?"},
+            {"role": "user", "content": "Yes please"}]
+        self.evaluate.side_effect = [response("RESUME"), response("REASONING")]
+        self.assertEqual(await classifier.classify(self.context), "REASONING")
+        first, second = (call.args[0].model_dump(mode="json") for call in self.evaluate.await_args_list)
+        self.assertEqual(first["state"], "Yes please")
+        self.assertEqual(first["questions"]["tier"], question(True))
+        self.assertEqual(second["state"], "Choose replication semantics")
+        self.assertEqual(second["questions"]["tier"], question(False))
+
+    async def test_ambiguous_confirmation_does_not_borrow_a_tier(self):
+        self.answer.choice = "RESUME"
+        for prompts in (["OK"], ["", "OK"], ["First task", "Second task", "OK"]):
+            self.context.raw_messages = [{"role": "user", "content": p} for p in prompts]
+            self.evaluate.reset_mock()
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.evaluate.assert_awaited_once()
+
+    async def test_pin_is_scoped_to_session_and_user_history(self):
+        async def key(session, *messages):
+            headers = {"X-Stack-Assignment": "caller"}
+            if session:
+                headers["X-OpenCode-Session-ID"] = session
+            data = {"model": "auto", "proxy_server_request": {"headers": headers}, "messages": list(messages)}
+            await stamp.async_pre_call_hook(None, None, data, "completion")
+            headers = data["proxy_server_request"]["headers"]
+            self.assertNotIn("X-Stack-Assignment", headers)
+            return headers.get("x-stack-assignment")
+
+        ask = {"role": "user", "content": "private edit"}
+        tool = {"role": "tool", "content": "output"}
+        initial = await key("ses_1", ask)
+        self.assertRegex(initial, r"^[a-f0-9]{64}$")
+        self.assertEqual(initial, await key("ses_1", ask, tool))
+        self.assertNotEqual(initial, await key("ses_1", ask, tool, ask))
+        self.assertNotEqual(initial, await key("ses_2", ask))
+        self.assertIsNone(await key(None, ask))
+        self.assertIsNone(await key("ses_1", tool))
 
     async def test_stamp_overrides_supplied_id(self):
         data = {"model": "auto", "litellm_call_id": "actual", "metadata": {"auto_call_id": "spoof"}}

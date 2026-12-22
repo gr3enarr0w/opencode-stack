@@ -1,4 +1,6 @@
 """LiteLLM assignment classifier for the generated Auto route."""
+from hashlib import sha256
+import json
 from urllib.parse import urlsplit
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -7,12 +9,31 @@ from litellm.router_strategy.complexity_router.jev_classifier import (
     RouterJevClassifierClient, build_jev_request,
 )
 
-from assignment_rubric import CRITERIA, INSTRUCTIONS
+from assignment_rubric import CRITERIA, question
+
+
+def scope_pin(data):
+    """Separate overlapping assignments while preserving a turn across tool results."""
+    request = data.get("proxy_server_request")
+    if not isinstance(request, dict) or not isinstance(request.get("headers"), dict):
+        return
+    header = "x-stack-assignment"
+    headers = {k: v for k, v in request["headers"].items() if k.lower() != header}
+    request["headers"] = headers
+    session = next((v for k, v in headers.items() if k.lower() == "x-opencode-session-id"), None)
+    messages = data.get("messages")
+    if not isinstance(session, str) or not session.strip() or not isinstance(messages, list):
+        return
+    users = [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+    if users:
+        identity = json.dumps([session, users], sort_keys=True, separators=(",", ":"))
+        headers[header] = sha256(identity.encode()).hexdigest()
 
 
 class Stamp(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if data.get("model") in ("auto", "work"):
+            scope_pin(data)
             field = get_metadata_variable_name_from_kwargs(data)
             data.setdefault(field, {})["auto_call_id"] = data.get("litellm_call_id")
         return data
@@ -68,9 +89,20 @@ class AssignmentClassifier:
         kwargs = {"metadata": metadata, "litellm_trace_id": metadata.get("trace_id"),
                   "proxy_server_request": {"body": {"litellm_call_id": metadata.get("auto_call_id")}}}
 
-        request = build_jev_request(current, None, name, INSTRUCTIONS, CRITERIA)
-        response = await client.evaluate(request, timeout_s=10, request_kwargs=kwargs)
-        choice = response.answers["tier"].choice
+        async def choose(state, *, resume):
+            rubric = question(resume)
+            request = build_jev_request(state, None, name, rubric["instructions"], rubric["criteria"])
+            response = await client.evaluate(request, timeout_s=10, request_kwargs=kwargs)
+            return response.answers["tier"].choice
+
+        choice = await choose(current, resume=True)
+        if choice == "RESUME":
+            # The supplied transcript is the only source of prior work. Never
+            # guess between multiple assignments or recursively follow a chain.
+            previous = assignment(next(turns, {}))
+            if not previous or next(turns, None) is not None:
+                return "MEDIUM"
+            choice = await choose(previous, resume=False)
         return choice if choice in CRITERIA else None
 
 

@@ -60,7 +60,8 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
         policy = params['complexity_router_config']
         del policy['opensource_classifier_config']
         policy.update(classifier_type='custom', classifier_plugin='assignment_classifier.classifier',
-                      classifier_plugin_timeout_ms=10000)
+                      classifier_plugin_timeout_ms=10000, classification_mode='user_turn',
+                      conversation_header='x-stack-assignment')
         auto['model_info'] = {'assignment_classifier': classifier}
         config.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('assignment_classifier.stamp')
     models.append(auto)
