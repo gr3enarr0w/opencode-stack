@@ -62,6 +62,17 @@ def poll(read, seconds=POLL_SECONDS, *, deadline=None):
     raise PollTimeout(last_sample)
 
 
+def completed_recording(usage, observations, session):
+    # A previous session can finish its review after the next prompt starts.
+    task = observations.get(session)
+    if task:
+        # Ignore a final line until the writer appends its newline.
+        for line in usage.read_bytes().split(b"\n")[:-1]:
+            row = json.loads(line)
+            if row.get("task") == task and row.get("execution") == "succeeded":
+                return task
+
+
 def pending_form(api, ref):
     snapshot = api(ref + "/form")
     return find(snapshot, "form_") or find(snapshot, "frm_")
@@ -113,12 +124,13 @@ class Model(BaseHTTPRequestHandler):
         if new_task:
             if "Record a read" in latest:
                 tool, arguments = "read", {"path": "fixture.txt"}
-                self.server.observations["route"] = task
             elif "Record a skill" in latest:
                 tool, arguments = "skill", {"name": "docker-expert"}
             else:
                 kind = "route" if "route decision" in latest else "skill" if "skill decision" in latest else "tool"
                 tool, arguments = "local_decision_review", {"kind": kind, "task_class": "debug"}
+            if tool in ("read", "skill"):
+                self.server.observations[self.headers["x-local-session"]] = task
             if tool in names:
                 self.server.sent.add(task)
                 delta = {"role": "assistant", "tool_calls": [{
@@ -201,13 +213,13 @@ def main():
                     ref = "/api/session/" + session
                     usage = root / "state/opencode/routing/outcomes.jsonl"
                     with stage(process, provider, kind, "record-prompt"):
-                        position = usage.stat().st_size if usage.exists() else 0
                         api(ref + "/prompt", {"text": prompt})
                     # Usage and native readiness share the existing recording poll budget.
                     deadline = time.monotonic() + POLL_SECONDS
                     with stage(process, provider, kind, "usage-outcome"):
-                        poll(lambda: '"execution":"succeeded"' in usage.read_text()[position:], deadline=deadline)
-                    return ref, deadline
+                        task = poll(lambda: completed_recording(usage, provider.observations, session),
+                                    deadline=deadline)
+                    return ref, deadline, task
 
                 def rows():
                     if not db_path.exists():
@@ -216,7 +228,7 @@ def main():
                         return db.execute("SELECT context, review FROM decisions ORDER BY rowid").fetchall()
 
                 db_path = root / "home/.engram/opencode-policy/decisions.sqlite3"
-                ref, deadline = start_session("tool", "Record a read of the synthetic file.")
+                ref, deadline, _ = start_session("tool", "Record a read of the synthetic file.")
                 with stage(process, provider, "tool", "no-passive-label"):
                     assert not db_path.exists(), "Passive tool use must not produce a reviewed label"
                 submit_review(api, process, provider, ref, "tool", "approve", record_deadline=deadline)
@@ -226,11 +238,11 @@ def main():
                     assert json.loads(result[0][0])["choice"] == "read"
                     assert "fixture.txt" not in result[0][0]
 
-                ref, deadline = start_session("route", "Record a read for the routing fixture.")
+                ref, deadline, task = start_session("route", "Record a read for the routing fixture.")
                 with stage(process, provider, "route", "write-meter"):
                     meter = root / "gateway/runtime/work-task-usage.jsonl"
                     meter.parent.mkdir()
-                    meter.write_text(json.dumps({"task": provider.observations["route"], "kind": "primary",
+                    meter.write_text(json.dumps({"task": task, "kind": "primary",
                                                  "status": "succeeded", "deployment": "gemini-4-neon",
                                                  "classified_tier": "REASONING", "reasoning_effort": "xhigh"}) + "\n")
                 submit_review(api, process, provider, ref, "route", "reject", record_deadline=deadline)
@@ -239,7 +251,7 @@ def main():
                     result = rows()
                     assert json.loads(result[-1][0])["choice"] == "gemini-4-neon" and result[-1][1] == "reject"
 
-                ref, deadline = start_session("skill", "Record a skill loading action.")
+                ref, deadline, _ = start_session("skill", "Record a skill loading action.")
                 submit_review(api, process, provider, ref, "skill", "defer", record_deadline=deadline)
                 with stage(process, provider, "skill", "review-row"):
                     poll(lambda: len(rows()) == 3)

@@ -187,6 +187,20 @@ class MiniTerminalTests(unittest.TestCase):
 
 
 class DecisionReviewDiagnosticsTest(unittest.TestCase):
+    def test_recording_ignores_late_success_from_previous_session(self):
+        from opencode.test_decision_review_integration import completed_recording
+
+        observations = {"ses_previous": "old"}
+        usage = Mock()
+        usage.read_bytes.return_value = b'{"task":"old","execution":"succeeded"}\n'
+        self.assertIsNone(completed_recording(usage, observations, "ses_route"))
+        observations["ses_route"] = "current"
+        self.assertIsNone(completed_recording(usage, observations, "ses_route"))
+        usage.read_bytes.return_value += b'{"task":"current",'
+        self.assertIsNone(completed_recording(usage, observations, "ses_route"))
+        usage.read_bytes.return_value += b'"execution":"succeeded"}\n'
+        self.assertEqual(completed_recording(usage, observations, "ses_route"), "current")
+
     def test_review_waits_for_recording_session_after_usage_is_logged(self):
         from opencode import test_decision_review_integration as review
 
