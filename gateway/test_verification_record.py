@@ -48,7 +48,7 @@ if name == "python" and args[:2] == ["-B", "-c"]:
     raise SystemExit(0)
 
 stage = {"cli_regressions.py": "cli", "test_engram_form_integration.py": "live",
-         "hosted_probe.py": "hosted"}[Path(args[1]).name] if name == "python" else "offline"
+         "diagnose_mini.py": "overlap", "hosted_probe.py": "hosted"}[Path(args[1]).name] if name == "python" else "offline"
 if stage == "offline":
     assert name == "test.sh" and not args
 if stage != "offline":
@@ -64,6 +64,35 @@ with Path("calls").open("a") as log:
     log.write(json.dumps(stage) + "\n")
 print(key, endpoint, model, "private child output")
 print(key, endpoint, model, "private error output", file=sys.stderr)
+if stage == "overlap":
+    assert args[2:] == ["--overlap-suites", "--binary", os.environ["OPENCODE_TEST_BINARY"]]
+    case = os.getenv("FAKE_OVERLAP")
+    for suite in (1, 2):
+        if suite == 1 and case == "missing":
+            continue
+        sessions = [dict(session=i, mode=mode, exit=0, visible_turns_verified=True, output=key)
+                    for i, mode in enumerate(["interactive"] * 4 + ["mini", "mini-stream"], 1)]
+        code = 0
+        if suite == 1:
+            if case == "duplicate":
+                sessions[-1] = sessions[-2]
+            if case == "unverified":
+                sessions[-1]["visible_turns_verified"] = False
+            if case == "skipped":
+                sessions[-1]["exit"] = "skipped"
+            if case == "timeout":
+                code = "timeout"
+                sessions = sessions[:2]
+            if case == "failure":
+                code = 17
+                frame = dict.fromkeys(("started_ms", "elapsed_ms", "reads", "eof", "raw_bytes",
+                                       "stripped_bytes", "raw_hits", "stripped_hits", "prior_summaries",
+                                       "later_summaries", "rows", "columns", "turn"), 1)
+                frame["private"] = "private frame text"
+                sessions[-1].update(exit=17, visible_turns_verified=False, missing_summary=True, frame=frame)
+        print(json.dumps(dict(group="overlap-suites", suite=suite, exit=code, sessions=sessions,
+                              elapsed_s=1.25, private_path=os.getcwd())))
+    print(json.dumps(dict(group="overlap-suites", summary=True)))
 if stage == os.getenv("FAKE_MUTATE"):
     Path("changed").touch()
 if stage == os.getenv("FAKE_FAIL"):
@@ -182,6 +211,108 @@ class VerificationRecordTest(unittest.TestCase):
         self.assertEqual(report["first_failure"], "offline")
         self.assertEqual(report["exit_code"], result.returncode)
         self.assertEqual(self.calls(), ["offline"])
+
+    def test_overlap_opt_in_records_both_suites_without_hosted_settings(self):
+        script = self.root / "gateway/verification_record.py"
+        shutil.copyfile(verification_record.__file__, script)
+        result = subprocess.run(
+            [sys.executable, "-B", script, "--overlap-suites"], env=self.env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        self.assertEqual(self.calls(), ["overlap"])
+        self.assertEqual(report["stages"]["hosted"]["reason"], "not_requested")
+        self.assertIsNone(report["first_failure"])
+        runs = report["stages"]["cli_overlap"]["runs"]
+        self.assertEqual([(r["suite"], r["status"], r["elapsed_ms"]) for r in runs],
+                         [(1, "passed", 1250), (2, "passed", 1250)])
+        for run in runs:
+            self.assertEqual([s["session"] for s in run["sessions"]], list(range(1, 7)))
+            self.assertTrue(all(s["visible_turns_verified"] for s in run["sessions"]))
+        for private in (str(self.root), self.env["OPENCODE_TEST_KEY"], "private child output"):
+            self.assertNotIn(private, result.stdout)
+
+    def test_overlap_rejects_missing_duplicate_or_skipped_evidence_even_on_zero_exit(self):
+        for case, reason in (("missing", "missing_suite_evidence"), ("duplicate", "incomplete_session_evidence"),
+                             ("unverified", "session_not_verified"), ("skipped", "session_not_verified"),
+                             ("timeout", "suite_timeout")):
+            with self.subTest(case=case):
+                (self.root / "calls").unlink(missing_ok=True)
+                report = record(self.root, {**self.env, "FAKE_OVERLAP": case}, overlap_suites=True)
+                self.assertEqual(self.calls(), ["overlap"])
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["first_failure"], "cli_overlap")
+                stage = report["stages"]["cli_overlap"]
+                self.assertEqual(stage["reason"], "overlap_evidence_failed")
+                self.assertEqual(stage["runs"][0]["reason"], reason)
+                self.assertEqual(stage["runs"][1]["status"], "passed")
+
+    def test_overlap_keeps_native_failure_and_peer_after_failed_tree_check(self):
+        report = record(self.root, {**self.env, "FAKE_OVERLAP": "failure", "FAKE_FAIL": "overlap",
+                                   "FAKE_MUTATE": "overlap"}, overlap_suites=True)
+        self.assertEqual(self.calls(), ["overlap"])
+        self.assertEqual(report["first_failure"], "cli_overlap")
+        self.assertEqual(report["exit_code"], 17)
+        self.assertEqual(report["stages"]["tree_check"]["reason"], "tree_state_changed")
+        stage = report["stages"]["cli_overlap"]
+        self.assertEqual(stage["first_failed_suite"], 1)
+        first, peer = stage["runs"]
+        self.assertEqual(first["exit_code"], 17)
+        self.assertTrue(first["sessions"][-1]["missing_summary"])
+        self.assertEqual(first["sessions"][-1]["frame"]["turn"], 1)
+        self.assertNotIn("private frame text", json.dumps(report))
+        self.assertEqual(peer["status"], "passed")
+
+    def test_native_overlap_interface_isolates_and_overlaps_suite_workers(self):
+        # Use the actual diagnostic orchestrator with a stand-in for the native suite.
+        source = Path(verification_record.__file__).with_name("opencode") / "diagnose_mini.py"
+        driver = self.root / source.name
+        shutil.copyfile(source, driver)
+        ready_dir = self.root / "suite-readiness"
+        ready_dir.mkdir()
+        self.addCleanup(shutil.rmtree, ready_dir)
+        (self.root / "test_cli_ux.py").write_text("def gateway_session(): pass\n")
+        (self.root / "test_parallel_cli.py").write_text('''
+import os
+from pathlib import Path
+import time
+
+root = Path.cwd()
+assert Path(os.environ["TMPDIR"]) == root
+for key in "HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME".split():
+    assert Path(os.environ[key]) == root / key.lower()
+    assert not list(Path(os.environ[key]).iterdir())
+assert "OPENCODE_FIXTURE_GATEWAY" not in os.environ
+assert "OPENCODE_TEST_KEY" not in os.environ
+# Neither worker can pass until both distinct working directories have arrived.
+ready = Path(__file__).parent / "suite-readiness"
+(ready / (root.name + ".ready")).touch()
+for _ in range(250):
+    if len(list(ready.glob("*.ready"))) == 2:
+        break
+    time.sleep(0.02)
+else:
+    raise SystemExit("suite workers did not overlap")
+for index in range(1, 7):
+    print(f"Session {index}: exit 0\\nPASS: LiteLLM light and deep tiers")
+''')
+        result = subprocess.run(
+            [sys.executable, "-B", driver, "--overlap-suites", "--binary", self.root / "bin/opencode"],
+            env={**self.env, "TMPDIR": str(self.root), "OPENCODE_FIXTURE_GATEWAY": "inherited"},
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([run["status"] for run in verification_record.overlap_runs(result.stdout)],
+                         ["passed", "passed"])
+        self.assertEqual(len(list(ready_dir.glob("opencode-suite-*.ready"))), 2)
+        self.assertEqual(list(self.root.glob("opencode-suite-*")), [])
+
+    def test_overlap_and_hosted_are_mutually_exclusive(self):
+        with self.assertRaises(ValueError):
+            record(self.root, self.env, hosted=True, overlap_suites=True)
+        self.assertEqual(self.calls(), [])
 
     def test_hosted_failure_is_not_retried(self):
         report = record(self.root, {**self.env, "FAKE_FAIL": "hosted"}, hosted=True)

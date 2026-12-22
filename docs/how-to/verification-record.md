@@ -25,6 +25,32 @@ appear before submitting the first prompt. Both use the configured profile
 model rather than `--model`, which OpenCode 2.6.6 rejects in the TUI. Both
 require two visible replies and retained conversation context.
 
+## Record an overlap run for issue #27
+
+```sh
+python3 -B gateway/verification_record.py --overlap-suites > /path/outside/repo/overlap.json
+```
+
+This local-only mode runs the existing `diagnose_mini.py --overlap-suites`
+command once against the selected OpenCode binary. It starts two parallel CLI
+suites together, with a separate temporary working directory, home, XDG state,
+and loopback gateway for each suite. Each suite runs four interactive TUI
+sessions and two Mini sessions. This is not a comprehensive verification run:
+there is no offline or live Engram/Strands stage, and `--hosted` cannot be
+combined with `--overlap-suites`. Use the pinned LiteLLM test Python and an
+OpenCode binary that can run with the isolated environment.
+
+The `cli_overlap` stage retains both suite outcomes, including the peer if one
+suite fails, with elapsed time, exit codes, and per-session evidence. It requires
+all six distinct session results from each suite, with zero exits and the
+existing fixture's successful verification of both visible replies and retained
+context. Missing, duplicate, skipped, or unverified results fail the stage even
+if the diagnostic exits zero. Mini frame counts and missing-reply or
+missing-summary flags help distinguish terminal failures without retaining any
+terminal text. `first_failed_suite` identifies the first failed suite in suite
+number order, not completion order. There is no automatic retry or serial
+fallback. The final Git check cannot replace a recorded overlap failure.
+
 ## Authorize the hosted stage separately
 
 Only with spending approval, export `OPENCODE_TEST_GATEWAY` (base URL including
@@ -66,7 +92,9 @@ gateway retries, route attribution, and billing are outside the recorder's scope
   hosted failure. A hosted pass applies only to the selected route and does
   not prove deployment attribution or hosted concurrency.
 
-The recorder regression tests use only disposable fake commands:
+The recorder regression tests use disposable commands and a stand-in suite to
+check the diagnostic's worker isolation and overlap. They do not run a native
+OpenCode binary or contact hosted services:
 
 ```sh
 python3 -B -m unittest discover -s gateway -p 'test_verification_record.py'

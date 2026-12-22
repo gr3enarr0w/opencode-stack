@@ -17,6 +17,9 @@ try:
 except PackageNotFoundError:
     raise SystemExit(3)
 """
+SUITE_MODES = ("interactive",) * 4 + ("mini", "mini-stream")
+FRAME_FIELDS = ("started_ms", "elapsed_ms", "reads", "eof", "raw_bytes", "stripped_bytes",
+                "raw_hits", "stripped_hits", "prior_summaries", "later_summaries", "rows", "columns", "turn")
 VERSION = re.compile(
     r"(?:(?:Python|opencode|engram)(?: version)?\s+)?v?(\d{1,6}(?:\.\d{1,6}){1,3}"
     r"(?:(?:a|b|rc|\.post|\.dev|-alpha\.?|-beta\.?|-rc\.?)\d{1,6})?)",
@@ -52,7 +55,78 @@ def finished(result, reason="command_failed"):
     return outcome("passed", code=0)
 
 
-def record(root, environ, *, hosted=False):
+def overlap_runs(output):
+    """Project diagnose_mini JSON lines onto fixed, public evidence fields."""
+    suites = {}
+    for line in output.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(row, dict) and row.get("group") == "overlap-suites"
+                and type(row.get("suite")) is int):
+            suites.setdefault(row["suite"], []).append(row)
+
+    runs = []
+    for number in (1, 2):
+        rows = suites.get(number, [])
+        if len(rows) != 1:
+            reason = "duplicate_suite_evidence" if rows else "missing_suite_evidence"
+            runs.append(dict(outcome("failed", reason=reason), suite=number, sessions=[], elapsed_ms=None))
+            continue
+        row = rows[0]
+        sessions = []
+        reported = row.get("sessions")
+        if not isinstance(reported, list):
+            reported = []
+        for session in reported:
+            if not isinstance(session, dict):
+                continue
+            index = session.get("session")
+            if type(index) is not int or not 1 <= index <= len(SUITE_MODES):
+                continue
+            mode = SUITE_MODES[index - 1]
+            if session.get("mode") != mode:
+                continue
+            code = session.get("exit")
+            frame = session.get("frame")
+            if isinstance(frame, dict) and all(type(frame.get(k)) is int for k in FRAME_FIELDS):
+                frame = {k: frame[k] for k in FRAME_FIELDS}
+            else:
+                frame = None
+            sessions.append({
+                "session": index, "mode": mode, "exit_code": code if type(code) is int else None,
+                **{field: session.get(field) is True for field in (
+                    "visible_turns_verified", "missing_reply", "missing_summary", "received", "committed",
+                )},
+                "frame": frame,
+            })
+        code = row.get("exit")
+        worker_timeout = row.get("worker_timeout") is True
+        if code in ("timeout", "launch-error"):
+            result = outcome("failed", reason="suite_timeout" if code == "timeout" else "suite_launch_failed")
+        elif type(code) is not int:
+            result = outcome("failed", reason="missing_suite_exit")
+        elif code or worker_timeout:
+            result = outcome("failed", code=code, reason="worker_timeout" if worker_timeout else "suite_failed")
+        elif (len(sessions) != len(reported) or
+              sorted(s["session"] for s in sessions) != list(range(1, len(SUITE_MODES) + 1))):
+            result = outcome("failed", code=code, reason="incomplete_session_evidence")
+        elif not all(s["exit_code"] == 0 and s["visible_turns_verified"]
+                     and not (s["missing_reply"] or s["missing_summary"]) for s in sessions):
+            result = outcome("failed", code=code, reason="session_not_verified")
+        else:
+            result = outcome("passed", code=0)
+        elapsed = row.get("elapsed_s")
+        runs.append(dict(result, suite=number, sessions=sessions, elapsed_ms=(
+            round(elapsed * 1000) if type(elapsed) in (int, float) and 0 <= elapsed <= 3600 else None
+        )))
+    return runs
+
+
+def record(root, environ, *, hosted=False, overlap_suites=False):
+    if hosted and overlap_suites:
+        raise ValueError("overlap suites are local only")
     env = dict(environ)
     hosted_env = {name: env.pop(name, "") for name in HOSTED_SETTINGS}
     env.update(LITELLM_LOCAL_MODEL_COST_MAP="True", LITELLM_LOG="CRITICAL")
@@ -62,11 +136,11 @@ def record(root, environ, *, hosted=False):
     first_failure = None
     test_python = None
 
-    def command(args, *, capture=False, extra=None):
+    def command(args, *, capture=False, extra=None, timeout=10):
         return subprocess.run(
             args, cwd=root, env={**env, **(extra or {})}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=10 if capture else None,
+            stderr=subprocess.DEVNULL, timeout=timeout if capture else None,
         )
 
     def public(value):
@@ -104,14 +178,14 @@ def record(root, environ, *, hosted=False):
             return outcome("failed", reason="tree_state_changed")
         return outcome("passed", code=0)
 
-    def offline():
+    def python_prerequisite():
         nonlocal test_python
         home = Path(env.get("HOME") or Path.home())
-        test_python = env.get("OPENCODE_STACK_TEST_PYTHON") or next((
+        selected = env.get("OPENCODE_STACK_TEST_PYTHON") or next((
             path for path in (".venv/bin/python", home / ".config/rex/gateway/runtime/litellm-venv/bin/python")
             if executable(root, env, path)
         ), "python3")
-        test_python = executable(root, env, test_python)
+        test_python = executable(root, env, selected)
         if not test_python:
             return unavailable("test_python")
         version("python", [test_python, "--version"])
@@ -125,6 +199,12 @@ def record(root, environ, *, hosted=False):
             versions["litellm"] = installed
         if installed != LITELLM:
             return unavailable("pinned_litellm")
+        return None
+
+    def offline():
+        problem = python_prerequisite()
+        if problem:
+            return problem
         node = executable(root, env, "node")
         if not node:
             return unavailable("node")
@@ -132,7 +212,7 @@ def record(root, environ, *, hosted=False):
         env["OPENCODE_STACK_TEST_PYTHON"] = test_python
         return finished(command(["./test.sh"]))
 
-    def cli():
+    def cli(*, overlap=False):
         result = command([test_python, "-B", "-c", SELECT_BINARY], capture=True)
         if result.returncode:
             return finished(result, "opencode_selection_failed")
@@ -147,7 +227,25 @@ def record(root, environ, *, hosted=False):
             return unavailable(*missing)
         env["OPENCODE_TEST_BINARY"] = binary
         version("opencode", [binary, "--version"])
-        return finished(command([test_python, "-B", "gateway/opencode/cli_regressions.py"]))
+        if not overlap:
+            return finished(command([test_python, "-B", "gateway/opencode/cli_regressions.py"]))
+
+        result = command([
+            test_python, "-B", "gateway/opencode/diagnose_mini.py", "--overlap-suites", "--binary", binary,
+        ], capture=True, timeout=None)  # The diagnostic owns its suite deadlines and process-group cleanup.
+        runs = overlap_runs(result.stdout)
+        failed = next((run["suite"] for run in runs if run["status"] != "passed"), None)
+        if result.returncode:
+            status = finished(result, "overlap_command_failed")
+        elif failed is not None:
+            status = outcome("failed", code=0, reason="overlap_evidence_failed")
+        else:
+            status = outcome("passed", code=0)
+        return dict(status, runs=runs, first_failed_suite=failed)
+
+    def overlap_check():
+        problem = python_prerequisite()
+        return problem if problem else cli(overlap=True)
 
     def live():
         home = Path(env.get("HOME") or Path.home())
@@ -190,8 +288,10 @@ def record(root, environ, *, hosted=False):
             first_failure = name
 
     stage("tree", lambda: snapshot("before"))
-    for name, check in (("offline", offline), ("cli_concurrent", cli), ("live_engram_strands", live),
-                        ("hosted", hosted_probe)):
+    checks = (("cli_overlap", overlap_check), ("hosted", hosted_probe)) if overlap_suites else (
+        ("offline", offline), ("cli_concurrent", cli), ("live_engram_strands", live), ("hosted", hosted_probe),
+    )
+    for name, check in checks:
         skip = "not_requested" if name == "hosted" and not hosted else None
         stage(name, check, skip=skip or ("blocked_by_earlier_stage" if first_failure else None))
     stage("tree_check", lambda: snapshot("after"), skip=None if "before" in tree else "no_baseline")
@@ -211,9 +311,12 @@ def record(root, environ, *, hosted=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hosted", action="store_true", help="authorize the potentially billable hosted probe")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hosted", action="store_true", help="authorize the potentially billable hosted probe")
+    mode.add_argument("--overlap-suites", action="store_true",
+                      help="record only two isolated native CLI suites running in parallel")
     args = parser.parse_args()
-    report = record(ROOT, os.environ, hosted=args.hosted)
+    report = record(ROOT, os.environ, hosted=args.hosted, overlap_suites=args.overlap_suites)
     print(json.dumps(report, indent=2))
     return report["exit_code"]
 

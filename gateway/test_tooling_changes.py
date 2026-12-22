@@ -22,6 +22,14 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_operational_tool_changes_select_cli_regressions(self):
+        for path in ("gateway/service_lifecycle.py", "gateway/setup_mac.py",
+                     "gateway/managed_jobs.py", "gateway/refresh_tiers.py",
+                     "gateway/review_after_merge.py", "gateway/verification_record.py",
+                     "gateway/check_merge_queue.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_unrelated_changes_do_not_launch_opencode(self):
         for path in ["docs/how-to/update-opencode.md", "README.md", "gateway/skill_dataset.py",
                      "gateway/score_personal_usage.py", "gateway/README.md"]:
