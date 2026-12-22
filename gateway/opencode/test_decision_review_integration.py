@@ -1,6 +1,8 @@
 """Verify actual OpenCode decision forms with a synthetic loopback provider."""
 
 import base64
+from collections import deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,12 +16,13 @@ import sys
 import tempfile
 from threading import Thread
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
 SOURCE = Path(__file__).resolve().parent
 BINARY = Path(os.environ.get("OPENCODE_TEST_BINARY", Path.home() / ".local/bin/opencode"))
+POLL_SECONDS = 25
 
 
 def find(value, prefix):
@@ -34,23 +37,67 @@ def find(value, prefix):
     return next((result for item in values if (result := find(item, prefix))), None)
 
 
-def poll(read, seconds=25):
-    deadline = time.monotonic() + seconds
+def error_kind(error):
+    return f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+
+
+class PollTimeout(AssertionError):
+    def __init__(self, last_sample):
+        super().__init__("Timed out waiting for the OpenCode fixture")
+        self.last_sample = last_sample
+
+
+def poll(read, seconds=POLL_SECONDS, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + seconds
+    last_sample = "not sampled"
     while time.monotonic() < deadline:
         try:
             if result := read():
                 return result
-        except (URLError, FileNotFoundError, sqlite3.OperationalError):
-            pass
+            last_sample = "not ready"
+        except (URLError, FileNotFoundError, sqlite3.OperationalError) as error:
+            last_sample = error_kind(error)
         time.sleep(.2)
-    raise AssertionError("Timed out waiting for the OpenCode fixture")
+    raise PollTimeout(last_sample)
+
+
+def pending_form(api, ref):
+    snapshot = api(ref + "/form")
+    return find(snapshot, "form_") or find(snapshot, "frm_")
+
+
+@contextmanager
+def stage(process, provider, case, step):
+    start = time.monotonic()
+    try:
+        yield
+    except Exception as error:
+        details = {"error": error_kind(error), "server_exit": process.poll(),
+                   "elapsed_ms": int((time.monotonic() - start) * 1000),
+                   "provider": list(provider.events.copy())}
+        if isinstance(error, PollTimeout):
+            details["last_sample"] = error.last_sample
+        print("REVIEW_STAGE " + json.dumps(dict(details, case=case, stage=step, result="failed")), flush=True)
+        raise AssertionError(f"Decision review failed at {case}/{step}") from None
+    else:
+        print("REVIEW_STAGE " + json.dumps(dict(case=case, stage=step, result="ok",
+                                               elapsed_ms=int((time.monotonic() - start) * 1000))), flush=True)
+
+
+def submit_review(api, process, provider, ref, kind, decision, *, record_deadline):
+    # The usage outcome may be written before the scripted reply appears in history.
+    with stage(process, provider, kind, "record-ready"):
+        poll(lambda: 'Fixture complete.' in json.dumps(api(ref + '/message')), deadline=record_deadline)
+    with stage(process, provider, kind, "review-prompt"):
+        api(ref + "/prompt", {"text": f"Review the preceding {kind} decision."})
+    with stage(process, provider, kind, "form"):
+        form = poll(lambda: pending_form(api, ref))
+    with stage(process, provider, kind, "form-reply"):
+        api(ref + "/form/" + form + "/reply", {"answer": {"decision": decision}})
 
 
 class Model(BaseHTTPRequestHandler):
-    sent = set()
-    debug = []
-    observations = {}
-
     def log_message(self, *args):
         pass
 
@@ -59,24 +106,32 @@ class Model(BaseHTTPRequestHandler):
         names = {tool.get("function", {}).get("name") for tool in data.get("tools", [])}
         latest = str(next((m.get("content") for m in reversed(data["messages"]) if m["role"] == "user"), ""))
         task = self.headers.get("x-local-task")
-        self.debug.append((latest, task, [(m.get("role"), str(m.get("content"))[:300]) for m in data["messages"][-6:]], sorted(names)))
+        primary = self.headers.get("x-local-kind") == "primary" and bool(task)
+        review_request = "Review the preceding " in latest
         delta, finish = {"role": "assistant", "content": "Fixture complete."}, "stop"
-        if self.headers.get("x-local-kind") == "primary" and task and task not in self.sent:
+        new_task = primary and task not in self.server.sent
+        if new_task:
             if "Record a read" in latest:
                 tool, arguments = "read", {"path": "fixture.txt"}
-                self.observations["route"] = task
+                self.server.observations["route"] = task
             elif "Record a skill" in latest:
                 tool, arguments = "skill", {"name": "docker-expert"}
             else:
                 kind = "route" if "route decision" in latest else "skill" if "skill decision" in latest else "tool"
                 tool, arguments = "local_decision_review", {"kind": kind, "task_class": "debug"}
             if tool in names:
-                self.sent.add(task)
+                self.server.sent.add(task)
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": "fixture_" + task, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(arguments)},
                 }]}
                 finish = "tool_calls"
+        if primary or review_request:
+            self.server.events.append({"request": "review" if review_request else "record",
+                                       "primary": primary, "new_task": new_task,
+                                       "review_tool_offered": "local_decision_review" in names,
+                                       "review_tool_selected": review_request and finish == "tool_calls",
+                                       "finish": finish})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -130,26 +185,29 @@ def main():
                               {"Content-Type": "application/json", "Authorization": auth})
             with urlopen(request, timeout=10) as response:
                 raw = response.read()
-                return json.loads(raw) if raw else {}
+                return json.loads(raw) if raw else None
 
+        provider.sent = set()
+        provider.observations = {}
+        provider.events = deque(maxlen=8)
         Thread(target=provider.serve_forever, daemon=True).start()
-        with (root / "server.log").open("w+") as log:
+        with (root / "server.log").open("w") as log:
             process = subprocess.Popen([str(BINARY), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
                                        cwd=root / "project", env=env, stdout=log, stderr=subprocess.STDOUT)
             try:
-                def start_session(prompt):
-                    session = poll(lambda: find(api("/api/session", {"title": "Isolated decision review"}), "ses_"))
+                def start_session(kind, prompt):
+                    with stage(process, provider, kind, "create-session"):
+                        session = poll(lambda: find(api("/api/session", {"title": "Isolated decision review"}), "ses_"))
                     ref = "/api/session/" + session
                     usage = root / "state/opencode/routing/outcomes.jsonl"
-                    position = usage.stat().st_size if usage.exists() else 0
-                    api(ref + "/prompt", {"text": prompt})
-                    poll(lambda: '"execution":"succeeded"' in usage.read_text()[position:])
-                    return ref
-
-                def review(ref, kind, review):
-                    api(ref + "/prompt", {"text": f"Review the preceding {kind} decision."})
-                    form = poll(lambda: find(api(ref + "/form"), "form_") or find(api(ref + "/form"), "frm_"))
-                    api(ref + "/form/" + form + "/reply", {"answer": {"decision": review}})
+                    with stage(process, provider, kind, "record-prompt"):
+                        position = usage.stat().st_size if usage.exists() else 0
+                        api(ref + "/prompt", {"text": prompt})
+                    # Usage and native readiness share the existing recording poll budget.
+                    deadline = time.monotonic() + POLL_SECONDS
+                    with stage(process, provider, kind, "usage-outcome"):
+                        poll(lambda: '"execution":"succeeded"' in usage.read_text()[position:], deadline=deadline)
+                    return ref, deadline
 
                 def rows():
                     if not db_path.exists():
@@ -158,37 +216,35 @@ def main():
                         return db.execute("SELECT context, review FROM decisions ORDER BY rowid").fetchall()
 
                 db_path = root / "home/.engram/opencode-policy/decisions.sqlite3"
-                ref = start_session("Record a read of the synthetic file.")
-                assert not db_path.exists(), "Passive tool use must not produce a reviewed label"
-                review(ref, "tool", "approve")
-                result = poll(rows)
-                assert len(result) == 1 and result[0][1] == "approve", result
-                assert json.loads(result[0][0])["choice"] == "read", result
-                assert "fixture.txt" not in result[0][0]
+                ref, deadline = start_session("tool", "Record a read of the synthetic file.")
+                with stage(process, provider, "tool", "no-passive-label"):
+                    assert not db_path.exists(), "Passive tool use must not produce a reviewed label"
+                submit_review(api, process, provider, ref, "tool", "approve", record_deadline=deadline)
+                with stage(process, provider, "tool", "review-row"):
+                    result = poll(rows)
+                    assert len(result) == 1 and result[0][1] == "approve"
+                    assert json.loads(result[0][0])["choice"] == "read"
+                    assert "fixture.txt" not in result[0][0]
 
-                ref = start_session("Record a read for the routing fixture.")
-                meter = root / "gateway/runtime/work-task-usage.jsonl"
-                meter.parent.mkdir()
-                meter.write_text(json.dumps({"task": Model.observations["route"], "kind": "primary",
-                                             "status": "succeeded", "deployment": "gemini-4-neon",
-                                             "classified_tier": "REASONING", "reasoning_effort": "xhigh"}) + "\n")
-                review(ref, "route", "reject")
-                poll(lambda: len(rows()) == 2)
-                result = rows()
-                assert json.loads(result[-1][0])["choice"] == "gemini-4-neon" and result[-1][1] == "reject", result
+                ref, deadline = start_session("route", "Record a read for the routing fixture.")
+                with stage(process, provider, "route", "write-meter"):
+                    meter = root / "gateway/runtime/work-task-usage.jsonl"
+                    meter.parent.mkdir()
+                    meter.write_text(json.dumps({"task": provider.observations["route"], "kind": "primary",
+                                                 "status": "succeeded", "deployment": "gemini-4-neon",
+                                                 "classified_tier": "REASONING", "reasoning_effort": "xhigh"}) + "\n")
+                submit_review(api, process, provider, ref, "route", "reject", record_deadline=deadline)
+                with stage(process, provider, "route", "review-row"):
+                    poll(lambda: len(rows()) == 2)
+                    result = rows()
+                    assert json.loads(result[-1][0])["choice"] == "gemini-4-neon" and result[-1][1] == "reject"
 
-                ref = start_session("Record a skill loading action.")
-                review(ref, "skill", "defer")
-                poll(lambda: len(rows()) == 3)
-                result = rows()
-                assert json.loads(result[-1][0])["choice"] == "docker-expert" and result[-1][1] == "defer", result
-            except Exception:
-                log.seek(0)
-                print(log.read()[-3500:])
-                print(Model.debug[-8:])
-                if "ref" in locals():
-                    print(api(ref + "/form"))
-                raise
+                ref, deadline = start_session("skill", "Record a skill loading action.")
+                submit_review(api, process, provider, ref, "skill", "defer", record_deadline=deadline)
+                with stage(process, provider, "skill", "review-row"):
+                    poll(lambda: len(rows()) == 3)
+                    result = rows()
+                    assert json.loads(result[-1][0])["choice"] == "docker-expert" and result[-1][1] == "defer"
             finally:
                 process.terminate()
                 process.wait(timeout=10)
