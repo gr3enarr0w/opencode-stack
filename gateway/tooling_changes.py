@@ -12,7 +12,7 @@ GATEWAY_FILES = {
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
     "run-service.sh", "prepare-local.sh", "stage_launchagents.py", "resolve-postgres.sh", "skill-router-local.py", "codex-mcp.toml",
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
-    "select_classifier.py", "compare_local_classifiers.py",
+    "assignment_classifier.py", "assignment_rubric.py", "select_classifier.py", "compare_local_classifiers.py",
     "service_lifecycle.py", "setup_mac.py", "managed_jobs.py", "refresh_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py",
 }

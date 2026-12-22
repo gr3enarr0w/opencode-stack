@@ -47,6 +47,12 @@ class Provider(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if getattr(self, "path", "") == "/v1/systemone":
             state = json.dumps(data["state"])
+            if getattr(self.server, "assignment_routing", False):
+                from assignment_rubric import question
+                if data["questions"] != {"tier": question()}:
+                    return self.send_error(400)
+                if re.fullmatch(r"(alpha|beta)-[a-f0-9]{8}", data["state"]):
+                    (self.server.directory / ("classified-" + data["state"].split("-")[0])).touch()
             if "probe_" in state:
                 # Require native fallback to the configured default during classifier outage.
                 (self.server.directory / "classifier-outage").touch()
@@ -267,7 +273,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
 
 
 @contextmanager
-def gateway_session(provider=Provider):
+def gateway_session(provider=Provider, *, assignment_routing=False):
     if __package__:
         from .fixture_proxy import proxy
     else:
@@ -281,10 +287,15 @@ def gateway_session(provider=Provider):
         upstream = f"http://127.0.0.1:{server.server_port}/v1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with proxy(root, upstream, KEY) as (endpoint, token):
+            server.assignment_routing = assignment_routing
+            with proxy(root, upstream, KEY, assignment_routing=assignment_routing) as (endpoint, token):
                 (root / "identity").write_bytes(hashlib.sha256((endpoint + token).encode()).digest())
                 yield {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": token,
                        "OPENCODE_FIXTURE_DIR": str(root)}
+                if assignment_routing:
+                    for turn in ("alpha", "beta"):
+                        if not (root / f"classified-{turn}").is_file():
+                            raise AssertionError(f"Missing isolated classification for {turn}")
         finally:
             server.shutdown()
 

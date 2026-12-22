@@ -167,10 +167,17 @@ def same_policy(actual, expected):
     return actual == expected
 
 
-def check_generated_policy(route, targets_by_name, redirects):
+def check_generated_policy(route, targets_by_name, redirects, info, settings):
     invalid = "Invalid LiteLLM classifier, default, or tier routing settings."
     policy = route["complexity_router_config"]
     classifier_config = policy.get("opensource_classifier_config") if isinstance(policy, dict) else None
+    assignment = isinstance(policy, dict) and policy.get("classifier_type") == "custom"
+    if assignment:
+        classifier_config = {"deployment_name": info.get("assignment_classifier")}
+        callbacks = settings.get("litellm_settings", {})
+        callbacks = callbacks.get("callbacks") if isinstance(callbacks, dict) else None
+        if not isinstance(callbacks, list) or callbacks.count("assignment_classifier.stamp") != 1:
+            raise AuditError(invalid)
     tiers = policy.get("tiers") if isinstance(policy, dict) else None
     if not isinstance(classifier_config, dict) or not isinstance(tiers, dict) or any(
         not isinstance(targets, list) for targets in tiers.values()
@@ -194,7 +201,7 @@ def check_generated_policy(route, targets_by_name, redirects):
             raise AuditError(invalid)
         rows.append(row.copy())
     try:
-        configure_auto({"model_list": rows}, tiers, classifier, default)
+        configure_auto({"model_list": rows}, tiers, classifier, default, assignment_routing=assignment)
     except ValueError:
         raise AuditError(invalid) from None
     generated = next(row["litellm_params"] for row in rows if row["model_name"] == "auto")
@@ -232,7 +239,7 @@ def check_routes(settings):
     targets_by_name = {}
     for row in rows:
         targets_by_name.setdefault(row["model_name"], []).append(row)
-    classifier = check_generated_policy(route, targets_by_name, redirects)
+    classifier = check_generated_policy(route, targets_by_name, redirects, info, settings)
     for field in FALLBACK_FIELDS:
         entries = router.get(field, [])
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
