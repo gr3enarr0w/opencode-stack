@@ -47,7 +47,7 @@ REPEATED_DENIAL = "development-agent-repeated-denial"
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
 ROLE_MARKERS = {
     name: f"Role: {name}." for name in ("stack-orchestrator", "stack-auto", *WORKFLOW)
-}
+} | {"build-auto": "Auto delivery:"}
 MCP_SERVER = "role_fixture"
 MCP_WIRE_TOOL = "status"
 MCP_TOOL = f"{MCP_SERVER}_{MCP_WIRE_TOOL}"
@@ -228,7 +228,9 @@ class DevelopmentProvider(Provider):
         operation = None
         child_role = None
         nested = any(NESTED in text.splitlines() for text in users)
-        if role == "directed":
+        if role == "default-auto":
+            delta["content"] = SUCCESS
+        elif role == "directed":
             operation = task.decide(users, tools, calls, results, delta)
         elif nested:
             delta["content"] = FAILURE
@@ -966,6 +968,98 @@ def exercise_repeated_denial(gateway, *, adaptive=False, implicit=False):
     print("Repeated forbidden write left the tester-only file unchanged after one denied write.")
 
 
+def exercise_default_auto(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
+    (log.parent / "assignment").write_text(json.dumps({"role": "default-auto"}))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+            (root / name).mkdir(parents=True)
+        project = root / "project"
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        (project / "existing.txt").write_text("before\n")
+        config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        path = root / "config/opencode/opencode.json"
+        env = {
+            "HOME": str(root / "home"),
+            "PATH": os.environ["PATH"],
+            "OPENCODE_CONFIG": str(path),
+            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        }
+        env.update(
+            {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+        )
+        before = snapshot(project)
+        plugin = str(Path(__file__).resolve().parent / "plugins/local-routing")
+        cases = (
+            (
+                "Fix add and add a regression", {"routingSignals": True}, [],
+                "build-auto", "subagent", {"edit", "write", "shell", "execute"},
+            ),
+            (
+                "Fix add", {"routingSignals": True}, [],
+                "build-auto", "edit", set(),
+            ),
+            (
+                "Fix add and add a regression", {"routingSignals": True, "adaptiveDelivery": False}, [],
+                None, "edit", set(),
+            ),
+            (
+                "Fix add and add a regression", {"routingSignals": True}, ["--agent", "plan"],
+                None, "edit", set(),  # native plan exposes edit for plan-only paths
+            ),
+            (
+                "Fix add and add a regression", {"routingSignals": True}, ["--agent", "build"],
+                None, "edit", set(),
+            ),
+            (
+                "Fix add and add a regression", {"routingSignals": True}, [],
+                None, "edit", {"subagent"},
+            ),
+        )
+        for title, options, agent_args, expected_role, expected_tool, excluded_tools in cases:
+            log.write_text("")
+            case_config = dict(config)
+            case_config["plugins"] = [{"package": plugin, "options": options}]
+            if "subagent" in excluded_tools:
+                case_config["permissions"] = [
+                    {"action": "subagent", "resource": "*", "effect": "deny"}
+                ]
+            if agent_args == ["--agent", "build"]:
+                case_config["agents"] = {
+                    "build": {"permissions": [
+                        {"action": "edit", "resource": "private.txt", "effect": "deny"}
+                    ]}
+                }
+            path.write_text(json.dumps(case_config))
+            result = subprocess.run(
+                [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                 "--title", title, *agent_args, title],
+                cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            )
+            assert result.returncode == 0, (title, options, result.stderr, result.stdout)
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert records, (title, options)
+            if expected_role is None:
+                assert all(r["instruction_role"] is None for r in records), records
+            else:
+                assert all(r["instruction_role"] == expected_role for r in records), records
+            if expected_tool is not None:
+                assert all(expected_tool in r["tools"] for r in records), records
+            assert all(excluded_tools.isdisjoint(r["tools"]) for r in records), records
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+            assert texts and texts[-1] == SUCCESS, (title, options, texts)
+        assert snapshot(project) == before, "Default auto session changed the project"
+        assert not (project / ".opencode").exists(), "Project config created without install()"
+        (log.parent / "assignment").unlink(missing_ok=True)
+    print("Default auto fixture exposed build-auto, edit, and subagent tools without a project config;")
+    print("plan and permission-denied subagent cases omitted Auto delivery, and no fixture executed project edits.")
+
+
 def exercise_decision_trace():
     valid = {"evidence": "valid", "approach": "delegate", "reason": "single", "candidate_count": 1}
     missing = {"evidence": "missing", "approach": "unknown", "reason": "unknown", "candidate_count": None}
@@ -1235,6 +1329,7 @@ if __name__ == "__main__":
         exercise_repeated_denial(fixture)
         exercise_repeated_denial(fixture, adaptive=True)
         exercise_repeated_denial(fixture, adaptive=True, implicit=True)
+        exercise_default_auto(fixture)
         exercise(fixture, "stack-developer", True)
         # Distinct proxies and random file contents prevent one worker from
         # satisfying the other worker's checks, even with identical file names.

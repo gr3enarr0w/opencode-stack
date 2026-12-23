@@ -6,6 +6,10 @@ export function requiresCoordination(text: string, developerFiles: string[], tes
   const token = /[A-Za-z0-9_./-]+/g
   const named = new Set((String(text).match(token) ?? []).map(clean))
   if (developerFiles.some((file) => named.has(clean(file))) && testFiles.some((file) => named.has(clean(file)))) return true
+  return requestsTestChanges(text)
+}
+
+export function requestsTestChanges(text: string): boolean {
   return String(text).split(/[.!?\n;]+/).some((sentence) => /\b(?:add|write|update|create|extend)\s+(?:(?:a|the|new|unit|regression)\s+){0,2}(?:tests?|regressions?|coverage)\b/i.test(sentence)
     && !/\b(?:without|not|never|don'?t|doesn'?t|won'?t|no|later|defer(?:red)?|eventually|skip|avoid)\b/i.test(sentence))
 }

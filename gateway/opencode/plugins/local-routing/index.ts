@@ -4,7 +4,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
-import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, TASK_FIELD } from "./task-signals.ts"
+import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -136,26 +136,59 @@ export default Plugin.define({
       }, { providerID: "local-gateway" })
       await ctx.session.hook("context", async (event) => {
         signals.activate(event.sessionID, event.messages)
+        const latestUserText = () => {
+          const message = [...event.messages].reverse().find((item) =>
+            item?.role === "user" && !(Array.isArray(item.content)
+              && item.content.some((part) => part?.type === "text"
+                && typeof part.text === "string" && part.text.startsWith("<background-result"))))
+          return (Array.isArray(message?.content) ? message.content : [])
+            .filter((part) => part?.type === "text" && typeof part.text === "string")
+            .map((part) => part.text as string).join("\n")
+        }
         if (event.agent === "stack-auto") {
           const rulesFor = async (agentID: string) => {
             const rules = (await ctx.agent.get({ agentID })).data.permissions
             return rules.slice(1 + rules.findLastIndex((r) =>
               r.action === "*" && r.resource === "*" && r.effect === "deny"))
           }
-          const message = [...event.messages].reverse().find((item) =>
-            item?.role === "user" && !(Array.isArray(item.content)
-              && item.content.some((part) => part?.type === "text"
-                && typeof part.text === "string" && part.text.startsWith("<background-result"))))
-          const text = (Array.isArray(message?.content) ? message.content : [])
-            .filter((part) => part?.type === "text" && typeof part.text === "string")
-            .map((part) => part.text as string).join("\n")
           const editsFor = async (agentID: string) => (await rulesFor(agentID))
             .filter((r) => r.action === "edit" && (r.effect === "allow" || r.effect === "ask")
               && typeof r.resource === "string").map((r) => r.resource as string)
-          if (requiresCoordination(text, await editsFor("stack-developer"), await editsFor("stack-tester"))) {
+          if (requiresCoordination(latestUserText(), await editsFor("stack-developer"), await editsFor("stack-tester"))) {
             delete event.tools.edit
             delete event.tools.write
           }
+        }
+        if (event.agent === "build" && event.model.id === "auto" && options.adaptiveDelivery !== false
+            && event.tools.subagent && event.tools.edit) {
+          // Native build and general share permissions except question; skip if they diverge or lookup fails.
+          try {
+            const [buildAgent, generalAgent] = await Promise.all([
+              ctx.agent.get({ agentID: "build" }),
+              ctx.agent.get({ agentID: "general" }),
+            ])
+            const comparablePermissions = (agent: typeof buildAgent) => agent.data.permissions
+              .filter((permission) => permission.action !== "question")
+              .map((permission) => [permission.action, permission.resource, permission.effect])
+            if (JSON.stringify(comparablePermissions(buildAgent))
+                !== JSON.stringify(comparablePermissions(generalAgent))) return
+          } catch {
+            return
+          }
+          const readOnlyParent = requestsTestChanges(latestUserText())
+          if (readOnlyParent) {
+            const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
+            for (const tool of Object.keys(event.tools)) {
+              if (!allowed.has(tool)) delete event.tools[tool]
+            }
+          }
+          event.system.push({
+            type: "text",
+            text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Wait for both before reviewing. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
+              + (readOnlyParent
+                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing."
+                : ""),
+          })
         }
         if (event.agent !== FREE_REPO_AGENT) return
         for (const tool of Object.keys(event.tools)) {
