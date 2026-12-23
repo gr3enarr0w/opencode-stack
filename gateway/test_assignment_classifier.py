@@ -268,3 +268,194 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         data = {"model": "auto", "litellm_call_id": "actual", "metadata": {"auto_call_id": "spoof"}}
         result = await stamp.async_pre_call_hook(None, None, data, "completion")
         self.assertEqual(result["metadata"]["auto_call_id"], "actual")
+
+    async def test_correlated_background_return_reuses_cached_prior_tier(self):
+        owner, session = "owner-tier-reuse", "ses_reuse"
+        self.context.metadata = {"trace_id": "trace-reuse", "auto_call_id": "call-reuse",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        ask = {"role": "user", "content": "parent design"}
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        self.context.raw_messages = [ask]
+        original = deepcopy(self.context.raw_messages)
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "parent design")
+        self.assertEqual(self.context.raw_messages, original)
+        self.evaluate.reset_mock()
+        self.answer.choice = "REASONING"
+        self.context.raw_messages = [ask, call, tool, wrapper]
+        transcript = deepcopy(self.context.raw_messages)
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.assert_not_awaited()
+        self.assertEqual(self.context.raw_messages, transcript)
+        self.assertEqual(self.context.metadata["headers"], {"x-opencode-session-id": session})
+
+    async def test_prior_tier_cache_is_bounded_and_expires(self):
+        owner, session = "owner-tier-bounded", "ses_bounded"
+        self.context.metadata = {"trace_id": "trace-bounded", "auto_call_id": "call-bounded",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        self.answer.choice = "MEDIUM"
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        clock = {"now": 5000.0}
+        with patch("assignment_classifier.monotonic", side_effect=lambda: clock["now"]):
+            for index in range(300):
+                self.context.raw_messages = [{"role": "user", "content": f"task {index}"}]
+                self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.assertEqual(self.evaluate.await_count, 300)
+            self.evaluate.reset_mock()
+            self.context.raw_messages = [{"role": "user", "content": "task 0"}, call, tool, wrapper]
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.assertEqual(self.evaluate.await_count, 1)
+            self.assertEqual(self.evaluate.await_args.args[0].state, "task 0")
+            self.evaluate.reset_mock()
+            self.context.raw_messages = [{"role": "user", "content": "task 299"}, call, tool, wrapper]
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.evaluate.assert_not_awaited()
+            clock["now"] = 5119.0
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.evaluate.assert_not_awaited()
+            clock["now"] = 5121.0
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.assertEqual(self.evaluate.await_count, 1)
+            self.assertEqual(self.evaluate.await_args.args[0].state, "task 299")
+
+    async def test_prior_tier_cache_is_scoped_to_owner_session_and_exact_history(self):
+        first_owner, second_owner = "owner-tier-scope-a", "owner-tier-scope-b"
+        first_session, second_session = "ses_scope_a", "ses_scope_b"
+
+        def metadata(owner, session):
+            return {"trace_id": "trace-scope", "auto_call_id": "call-scope",
+                    "user_api_key_hash": owner, "headers": {"x-opencode-session-id": session}}
+
+        ask = {"role": "user", "content": "scope parent design"}
+        other = {"role": "user", "content": "another parent task"}
+        call, tool = subagent_history(session=first_session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(first_session)}]}
+        other_call, other_tool = subagent_history(session=second_session, call_id="call_scope_other")
+        other_wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(second_session)}]}
+        self.answer.choice = "MEDIUM"
+        self.context.metadata = metadata(first_owner, first_session)
+        self.context.raw_messages = [ask]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.reset_mock()
+        self.context.metadata = metadata(second_owner, first_session)
+        self.context.raw_messages = [ask, call, tool, wrapper]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "scope parent design")
+        self.evaluate.reset_mock()
+        self.context.metadata = metadata(first_owner, second_session)
+        self.context.raw_messages = [ask, other_call, other_tool, other_wrapper]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "scope parent design")
+        self.evaluate.reset_mock()
+        self.context.metadata = metadata(first_owner, first_session)
+        self.context.raw_messages = [ask, other, call, tool, wrapper]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "another parent task")
+        self.evaluate.reset_mock()
+        self.context.metadata = {"trace_id": "trace-scope", "auto_call_id": "call-scope",
+                                 "headers": {"x-opencode-session-id": first_session}}
+        self.context.raw_messages = [ask, call, tool, wrapper]
+        transcript = deepcopy(self.context.raw_messages)
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "scope parent design")
+        self.assertEqual(self.context.raw_messages, transcript)
+        self.evaluate.reset_mock()
+        self.context.metadata = {"trace_id": "trace-scope", "auto_call_id": "call-scope",
+                                 "user_api_key_hash": "",
+                                 "headers": {"x-opencode-session-id": first_session}}
+        self.context.raw_messages = [ask]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.reset_mock()
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+
+    async def test_only_successful_non_resume_selections_are_cached(self):
+        def response(choice):
+            return SimpleNamespace(answers={"tier": SimpleNamespace(choice=choice)})
+
+        owner, session = "owner-tier-invalid", "ses_invalid"
+        self.context.metadata = {"trace_id": "trace-invalid", "auto_call_id": "call-invalid",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        ask = {"role": "user", "content": "parent design"}
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        self.answer.choice = "unexpected"
+        self.context.raw_messages = [ask]
+        self.assertIsNone(await classifier.classify(self.context))
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.evaluate.reset_mock()
+        self.answer.choice = "MEDIUM"
+        self.context.raw_messages = [ask, call, tool, wrapper]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "parent design")
+
+        owner, session = "owner-tier-resume", "ses_resume"
+        self.context.metadata = {"trace_id": "trace-resume", "auto_call_id": "call-resume",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        questions = {"role": "user", "content": "Choose replication semantics"}
+        confirm = {"role": "user", "content": "Yes please"}
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        self.evaluate.reset_mock()
+        self.evaluate.side_effect = [response("RESUME"), response("REASONING")]
+        self.context.raw_messages = [questions, {"role": "assistant", "content": "Would you like me to proceed?"}, confirm]
+        self.assertEqual(await classifier.classify(self.context), "REASONING")
+        self.assertEqual(self.evaluate.await_count, 2)
+        requests = [entry.args[0].model_dump(mode="json") for entry in self.evaluate.await_args_list]
+        self.assertEqual(requests[0]["state"], "Yes please")
+        self.assertEqual(requests[1]["state"], "Choose replication semantics")
+        self.evaluate.reset_mock()
+        self.evaluate.side_effect = [response("RESUME"), response("REASONING")]
+        self.context.raw_messages = [questions, confirm, call, tool, wrapper]
+        self.assertEqual(await classifier.classify(self.context), "REASONING")
+        self.assertEqual(self.evaluate.await_count, 2)
+        requests = [entry.args[0].model_dump(mode="json") for entry in self.evaluate.await_args_list]
+        self.assertEqual(requests[0]["state"], "Yes please")
+        self.assertEqual(requests[1]["state"], "Choose replication semantics")
+
+    async def test_fresh_prompts_and_uncorrelated_text_classify_normally(self):
+        owner, session = "owner-tier-fresh", "ses_fresh"
+        self.context.metadata = {"trace_id": "trace-fresh", "auto_call_id": "call-fresh",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        self.answer.choice = "MEDIUM"
+        ask = {"role": "user", "content": "parent design"}
+        fresh = {"role": "user", "content": "Fresh worker brief"}
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        uncorrelated = {"role": "user", "content": background_result(session)}
+        self.context.raw_messages = [ask]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.reset_mock()
+        self.context.raw_messages = [ask]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "parent design")
+        self.evaluate.reset_mock()
+        self.context.raw_messages = [ask, call, tool, wrapper]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.assert_not_awaited()
+        self.evaluate.reset_mock()
+        self.context.raw_messages = [ask, call, tool, wrapper, fresh]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, "Fresh worker brief")
+        self.evaluate.reset_mock()
+        self.context.raw_messages = [ask, uncorrelated]
+        transcript = deepcopy(self.context.raw_messages)
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.assertEqual(self.evaluate.await_count, 1)
+        self.assertEqual(self.evaluate.await_args.args[0].state, background_result(session))
+        self.assertEqual(self.context.raw_messages, transcript)

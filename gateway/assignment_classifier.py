@@ -1,5 +1,7 @@
 """LiteLLM assignment classifier for the generated Auto route."""
+from collections import OrderedDict
 from hashlib import sha256
+from time import monotonic
 import json
 import re
 from urllib.parse import urlsplit
@@ -92,9 +94,14 @@ def wrapper_session(message):
 
 def assignment_messages(messages):
     """Return user assignments, omitting only consumed native subagent results."""
+    return _assignment_history(messages)[0]
+
+
+def _assignment_history(messages):
     if not isinstance(messages, list):
-        return []
+        return [], False
     pending, outstanding, assigned = set(), {}, []
+    last_consumed = False
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -121,13 +128,14 @@ def assignment_messages(messages):
                 outstanding[session] = outstanding.get(session, 0) + 1
         elif role == "user":
             session = wrapper_session(message)
-            if session and outstanding.get(session, 0) > 0:
+            last_consumed = bool(session and outstanding.get(session, 0) > 0)
+            if last_consumed:
                 outstanding[session] -= 1
                 if not outstanding[session]:
                     del outstanding[session]
                 continue
             assigned.append(message)
-    return assigned
+    return assigned, last_consumed
 
 
 def scope_pin(data):
@@ -187,11 +195,36 @@ def assignment(message):
     return content if len(content) <= 2400 else content[:1198] + "\n…\n" + content[-1198:]
 
 
+def _tier_key(metadata, history):
+    owner = metadata.get("user_api_key_hash")
+    headers = metadata.get("headers")
+    session = headers.get("x-opencode-session-id") if isinstance(headers, dict) else None
+    if not isinstance(owner, str) or not owner.strip() or not native_session(session) or not history:
+        return None
+    try:
+        encoded = json.dumps(history, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return owner, session, sha256(encoded.encode()).digest()
+
+
 class AssignmentClassifier:
+    def __init__(self):
+        self._prior_tiers = OrderedDict()
+
     async def classify(self, context):
         from litellm.proxy.proxy_server import llm_router
 
-        turns = (m for m in reversed(assignment_messages(context.raw_messages)))
+        history, last_consumed = _assignment_history(context.raw_messages)
+        metadata = context.metadata
+        key = _tier_key(metadata, history)
+        if key is not None:
+            prior = self._prior_tiers.pop(key, None)
+            if last_consumed and prior is not None and monotonic() < prior[0]:
+                self._prior_tiers[key] = prior
+                return prior[1]
+
+        turns = iter(reversed(history))
         current = assignment(next(turns, {}))
         if not current or llm_router is None:
             return None
@@ -199,7 +232,6 @@ class AssignmentClassifier:
         if not name:
             return None
         client = RouterJevClassifierClient(llm_router, name)
-        metadata = context.metadata
         kwargs = {"metadata": metadata, "litellm_trace_id": metadata.get("trace_id"),
                   "proxy_server_request": {"body": {"litellm_call_id": metadata.get("auto_call_id")}}}
 
@@ -210,6 +242,10 @@ class AssignmentClassifier:
             return response.answers["tier"].choice
 
         choice = await choose(current, resume=True)
+        if choice in CRITERIA and key is not None and not last_consumed:
+            self._prior_tiers[key] = (monotonic() + 120, choice)
+            if len(self._prior_tiers) > 256:
+                self._prior_tiers.popitem(last=False)
         if choice == "RESUME":
             # The supplied transcript is the only source of prior work. Never
             # guess between multiple assignments or recursively follow a chain.
