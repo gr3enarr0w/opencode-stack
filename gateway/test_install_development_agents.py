@@ -118,6 +118,113 @@ class ProjectRoles(unittest.TestCase):
         self.invoke_direct("remove", *flags)
         self.assertFalse(self.target.exists())
 
+    def test_adaptive_preview_install_remove(self):
+        def invoke(action, *flags, expected=0):
+            result = subprocess.run(
+                [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                 action, "--project", self.project, "--adaptive", *flags],
+                capture_output=True, text=True, timeout=8,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout
+
+        flags = ("--assignment", self.assignment)
+        preview = json.loads(invoke("preview", *flags))
+        self.assertFalse(self.target.parent.exists())
+        self.assertEqual(preview["default_agent"], "stack-auto")
+        self.assertEqual(
+            set(preview["agents"]),
+            {"stack-orchestrator", "stack-developer", "stack-tester", "stack-reviewer", "stack-auto"},
+        )
+        auto = preview["agents"]["stack-auto"]
+        self.assertEqual(auto["mode"], "primary")
+        self.assertNotIn("model", auto)
+        self.assertEqual(auto["steps"], 12)
+        self.assertTrue(auto["system"].startswith("Role: stack-auto."))
+        permissions = auto["permissions"]
+        self.assertEqual(permissions[0], dict(action="*", resource="*", effect="deny"))
+        for path in ("src/main.py", "test.py"):
+            self.assertIn(dict(action="read", resource=path, effect="allow"), permissions)
+        self.assertIn(dict(action="edit", resource="src/main.py", effect="allow"), permissions)
+        self.assertFalse(any(rule["action"] == "edit" and rule["resource"] == "test.py" for rule in permissions))
+        for name in ("stack-developer", "stack-tester", "stack-reviewer"):
+            self.assertIn(dict(action="subagent", resource=name, effect="allow"), permissions)
+        self.assertFalse(any(rule["action"] == "shell" for rule in permissions))
+        installed = invoke("install", *flags)
+        self.assertIn("Installed ", installed)
+        self.assertIn("stack-auto", installed)
+        self.assertIn("src/main.py", installed)
+        self.assertEqual(json.loads(self.target.read_text()), preview)
+        already = invoke("install", *flags)
+        self.assertIn("Already installed", already)
+        self.assertIn("stack-auto", already)
+        invoke("remove", *flags)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.target.parent.is_dir())
+
+    def test_adaptive_interactive_permission_checks(self):
+        def invoke(action, *flags, expected=0):
+            result = subprocess.run(
+                [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                 action, "--project", self.project, "--adaptive", *flags],
+                capture_output=True, text=True, timeout=8,
+            )
+            if expected:
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+                return result.stderr
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        flags = ("--edit", "app.py", "--test", "test_app.py")
+        preview = json.loads(invoke("preview", *flags))
+        self.assertFalse(self.target.parent.exists())
+        self.assertEqual(preview["default_agent"], "stack-auto")
+        self.assertEqual(
+            set(preview["agents"]),
+            {"stack-orchestrator", "stack-developer", "stack-tester", "stack-reviewer", "stack-auto"},
+        )
+        auto = preview["agents"]["stack-auto"]
+        self.assertEqual(auto["mode"], "primary")
+        self.assertNotIn("model", auto)
+        self.assertIn("Role: stack-auto.", auto["system"])
+        permissions = auto["permissions"]
+        self.assertEqual(permissions[0], dict(action="*", resource="*", effect="deny"))
+        # Both assigned reads are permitted (developer and test files).
+        self.assertIn(dict(action="read", resource="app.py", effect="allow"), permissions)
+        self.assertIn(dict(action="read", resource="test_app.py", effect="allow"), permissions)
+        # Editing the developer file is prompted; the test file is never editable.
+        self.assertIn(dict(action="edit", resource="app.py", effect="ask"), permissions)
+        self.assertFalse(any(rule["action"] == "edit" and rule["resource"] == "test_app.py" for rule in permissions))
+        edits = [rule for rule in permissions if rule["action"] == "edit"]
+        self.assertTrue(edits)
+        self.assertTrue(all(rule["effect"] == "ask" for rule in edits))
+        self.assertEqual({rule["resource"] for rule in edits}, {"app.py"})
+        # No shell is ever offered, and subagent delegation stays allowed.
+        self.assertFalse(any(rule["action"] == "shell" for rule in permissions))
+        subagents = [rule for rule in permissions if rule["action"] == "subagent"]
+        self.assertTrue(all(rule["effect"] == "allow" for rule in subagents))
+        for name in ("stack-developer", "stack-tester", "stack-reviewer"):
+            self.assertIn(dict(action="subagent", resource=name, effect="allow"), permissions)
+
+        # Combining --adaptive with --direct is rejected for every action.
+        for action in ("preview", "install", "remove"):
+            error = invoke(action, *flags, "--direct", expected=2)
+            self.assertIn("--adaptive cannot be combined with --direct", error)
+        self.assertIn(
+            "--adaptive cannot be combined with --direct",
+            invoke("install", "--assignment", self.assignment, "--direct", expected=2),
+        )
+        self.assertFalse(self.target.exists())
+
+        installed = invoke("install", *flags)
+        self.assertIn("Installed ", installed)
+        self.assertIn("stack-auto", installed)
+        self.assertEqual(json.loads(self.target.read_text()), preview)
+        self.assertIn("Already installed", invoke("install", *flags))
+        invoke("remove", *flags)
+        self.assertFalse(self.target.exists())
+
     def test_direct_preserves_foreign_config_and_rejects_drift(self):
         self.target.parent.mkdir()
         foreign = '{"default_agent":"build","agents":{"custom":{}}}'

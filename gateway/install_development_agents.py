@@ -130,7 +130,9 @@ def _offer_snapshot(project, offered):
     return (json.dumps(identities, sort_keys=True) + "\n").encode()
 
 
-def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False):
+def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False, adaptive=False):
+    if direct and adaptive:
+        raise ValueError("adaptive delivery cannot be combined with direct delivery")
     if offered and not interactive:
         raise ValueError("source offers require interactive mode")
     if direct and offered:
@@ -229,9 +231,74 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
                     " offered file. After a rejection, stop and report it; do not retry or use another"
                     " tool or role to access the file. Ask the user to choose Allow once, not Always allow."
                 )
+    if adaptive:
+        orchestrator = agents["stack-orchestrator"]
+        developer = agents["stack-developer"]
+        cells = [("orchestrator", orchestrator["permissions"]), ("developer", developer["permissions"])]
+        permissions = [
+            dict(rule) for source, rules in cells for rule in rules
+            if source == "orchestrator" or rule["action"] == "edit"
+            or (rule["action"] == "read" and rule["resource"] in pending_set)
+        ]
+        developer_paths = ", ".join(assigned) or "(none)"
+        test_paths = ", ".join(assignment["test_files"]) or "(none)"
+        executable_tests = [path for path in assignment["test_files"] if RUN_TEST + path in assignment["checks"]]
+        editable_tests = [path for path in assignment["test_files"] if path not in executable_tests]
+        editable_paths = ", ".join(editable_tests) or "(none)"
+        executable_paths = ", ".join(executable_tests) or "(none)"
+        checks = ", ".join(assignment["checks"]) or "(none)"
+        pending_paths = ", ".join(pending) or "(none)"
+        approval = (
+            "assigned reads preapproved, prompt before edits, offered reads and approved checks prompt;"
+            " stack-auto has no shell permission, interactive shell grants are prompt-gated,"
+            " and checks are unavailable to stack-auto"
+            if interactive else
+            "preapproved: assigned reads and developer edits are preapproved; test files are"
+            " read-only for stack-auto; no shell permissions are granted to stack-auto"
+        )
+        system = (
+            "Role: stack-auto. Default to direct read, edit, and read-back, then finish."
+            " Handle exact edits, single routine edits, and verification of your own edits"
+            " directly without a planner or subagent. For independent deliverables or required"
+            " test changes, coordinate instead: stay read-only and make no parent edits."
+            " Use a fresh native subagent for each assignment, with actual role IDs:"
+            " stack-developer for developer paths, stack-tester for test edits and approved"
+            " checks, stack-reviewer for independently requested review. Keep every brief compact:"
+            " objective, settled decisions, relevant evidence, exact approved paths, dependencies,"
+            " and expected result. Wait for evidence before dependent checks. Never dispatch"
+            " unapproved checks; report unavailable checks. Stop on denial, make no retries,"
+            " preserve approvals, and ask the user about unresolved decisions. Ask the user to choose"
+            " Allow once, not Always allow in interactive mode."
+            " Assigned developer paths (editable): " + developer_paths + "."
+            " Assigned test paths (read-only): " + test_paths + "."
+            " Editable test paths for stack-tester (excluding executable scripts): " + editable_paths + "."
+            " Executable test scripts (read-only for stack-tester): " + executable_paths + "."
+            " Available approved checks: " + checks + " (unavailable to stack-auto without a"
+            " shell grant; delegate approved checks to stack-tester only)."
+            " Pending offered paths (not approved): " + pending_paths + "."
+            " Approval state: " + approval + "."
+        )
+        if pending:
+            system += (
+                " Pending offered paths need explicit user approval before reading or delegating;"
+                " tell the user the exact path and why, then wait for a follow-up in this session"
+                " explicitly adding that path. Do not read or delegate work on pending paths before"
+                " then. An updated assignment is not permission approval; request only exact paths"
+                " in the current task, wait for each user decision, and after a rejection stop and"
+                " report it without retrying or using another tool or role to access the file."
+            )
+        agents["stack-auto"] = {
+            "mode": "primary",
+            "system": system,
+            "description": system,
+            "steps": 12,
+            "permissions": permissions,
+        }
     configuration = {"agents": agents}
     if direct:
         configuration["default_agent"] = "stack-delivery"
+    elif adaptive:
+        configuration["default_agent"] = "stack-auto"
     content = json.dumps(configuration, indent=2) + "\n"
     # Removal checks the exact generated config below. It never uses assigned
     # paths, which may have been deleted or replaced since installation.
@@ -265,9 +332,39 @@ def _direct_scope_report(assignment, interactive):
     ])
 
 
-def install(project, assignment, action, *, interactive=False, gateway_alias="auto", offer_source_dirs=(), direct=False):
+def _adaptive_scope_report(assignment, interactive, pending=()):
+    developer_mode = "prompt before each edit" if interactive else "preapproved"
+    executable_tests = [path for path in assignment["test_files"] if RUN_TEST + path in assignment["checks"]]
+    editable_tests = [path for path in assignment["test_files"] if path not in executable_tests]
+    return "\n".join([
+        "Effective scope:",
+        "  Default agent: stack-auto",
+        "  Model: inherited from the client session (stack-auto has no fixed model)",
+        "  Assigned developer files (" + developer_mode + "): "
+        + (", ".join(assignment["developer_files"]) or "(none)"),
+        "  Assigned test files: " + (", ".join(assignment["test_files"]) or "(none)"),
+        "  Editable test paths for stack-tester (excluding executable scripts): "
+        + (", ".join(editable_tests) or "(none)"),
+        "  Executable test scripts (read-only for stack-tester): "
+        + (", ".join(executable_tests) or "(none)"),
+        "  Available approved checks: " + (", ".join(assignment["checks"]) or "(none)"),
+        "  Pending offered paths (not approved): " + (", ".join(pending) or "(none)"),
+        "  Approval state: " + (
+            "assigned reads preapproved, prompt before edits, offered reads and approved checks prompt"
+            if interactive else "preapproved edits and checks; read-only test files"
+        ),
+        "  Commands and checks for stack-auto: not permitted",
+        "  Delegation: fresh native stack-developer, stack-tester and stack-reviewer subagents",
+    ])
+
+
+def install(project, assignment, action, *, interactive=False, gateway_alias="auto", offer_source_dirs=(), direct=False, adaptive=False):
+    if direct and adaptive:
+        raise ValueError("--adaptive cannot be combined with --direct")
     if direct and action == "start":
-        raise ValueError("direct delivery does not support start")
+        raise ValueError("--direct is only supported for preview, install and remove")
+    if adaptive and action == "start":
+        raise ValueError("--adaptive is only supported for preview, install and remove")
     if direct and offer_source_dirs:
         raise ValueError("direct delivery does not support source directory offers")
     if project.is_symlink() or not project.is_dir():
@@ -290,7 +387,7 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             raise ValueError(f"installed source offers changed; refusing to start: {exc}") from exc
         raise
     content = render(project, assignment, interactive=interactive, removing=action == "remove",
-                     gateway_alias=gateway_alias, offered=offered, direct=direct)
+                     gateway_alias=gateway_alias, offered=offered, direct=direct, adaptive=adaptive)
     assigned = set(assignment["developer_files"])
     pending = [path for path in offered if path not in assigned]
     if action == "remove":
@@ -322,6 +419,8 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             return None
         if direct:
             return "Already installed\n" + _direct_scope_report(assignment, interactive)
+        if adaptive:
+            return "Already installed\n" + _adaptive_scope_report(assignment, interactive, pending)
         return "Already installed"
     if action == "start":
         raise ValueError("install the project roles before starting")
@@ -338,6 +437,8 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
     result = f"Installed {target}"
     if direct:
         result += "\n" + _direct_scope_report(assignment, interactive)
+    elif adaptive:
+        result += "\n" + _adaptive_scope_report(assignment, interactive, pending)
     return result
 
 
@@ -356,12 +457,18 @@ def main():
                         help="Prompt before reading or editing eligible tracked files in this directory (repeatable)")
     parser.add_argument("--direct", action="store_true",
                         help="Install a primary stack-delivery role as the project default agent")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="Install a stack-auto project entry (inherits the client model) for preview, install and remove")
     args = parser.parse_args()
     interactive = bool(args.edit or args.test or args.check or args.offer_source_dir)
     if args.prompt is not None and args.action != "start":
         parser.error("--prompt requires start")
     if args.direct and args.action == "start":
         parser.error("--direct is only supported for preview, install and remove")
+    if args.adaptive and args.direct:
+        parser.error("--adaptive cannot be combined with --direct")
+    if args.adaptive and args.action == "start":
+        parser.error("--adaptive is only supported for preview, install and remove")
     if args.direct and args.offer_source_dir:
         parser.error("--direct cannot be combined with --offer-source-dir")
     if interactive == bool(args.assignment):
@@ -371,7 +478,7 @@ def main():
                       if interactive else json.loads(args.assignment.read_text()))
         result = install(args.project, assignment, args.action, interactive=interactive,
                          gateway_alias=args.gateway_alias, offer_source_dirs=args.offer_source_dir,
-                         direct=args.direct)
+                         direct=args.direct, adaptive=args.adaptive)
         if args.action == "start":
             command = ["opencode", "mini", "--standalone", "--agent", "stack-orchestrator"]
             if args.prompt is not None:
