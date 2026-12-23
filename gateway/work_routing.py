@@ -466,6 +466,10 @@ def append_capture(directory, event):
         os.close(folder)
 
 
+class _StreamUsage(dict):
+    """Distinguish our numeric projection from request-supplied dictionaries."""
+
+
 class TaskMeter(CustomLogger):
     """A narrow private JSONL projection of LiteLLM event metadata."""
     def __init__(self, path, deployment_lookup=live_deployment, *, capture_dir=None):
@@ -473,6 +477,25 @@ class TaskMeter(CustomLogger):
         super().__init__()
         self.path = Path(path)
         self.deployment_lookup = deployment_lookup
+
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        # LiteLLM 1.113.4 rebuilds final usage without provider extensions.
+        # Its SDK wrapper retains the original usage chunk on this attempt.
+        async for item in response:
+            try:
+                chunks = getattr(response, "chunks", None)
+                details = getattr(getattr(response, "logging_obj", None), "model_call_details", None)
+                if isinstance(chunks, list) and chunks and isinstance(details, dict):
+                    usage = mapping(getattr(chunks[-1], "usage", None))
+                    if usage.get("opencode") or "prompt_cache_hit_tokens" in usage:
+                        fields = metering_fields({}, {"usage": usage})
+                        details["_auto_stream_usage"] = _StreamUsage(
+                            (key, value) for key, value in fields.items() if value is not None
+                        )
+            except Exception:
+                # An unfamiliar stream implementation must not disrupt delivery.
+                pass
+            yield item
 
     async def _record(self, kwargs, response, status, fallback_depth=None):
         metadata = metadata_from(kwargs)
@@ -510,6 +533,9 @@ class TaskMeter(CustomLogger):
             "reasoning_effort": safe_model(effort), "fallback_depth": count(fallback_depth),
             **metering_fields(kwargs, response),
         }
+        streamed = kwargs.get("_auto_stream_usage")
+        if isinstance(streamed, _StreamUsage):
+            row.update(streamed)
         trace = standard.get("trace_id") or kwargs.get("litellm_trace_id")
         event = None
         if isinstance(trace, str) and TASK_ID.fullmatch(trace):

@@ -289,6 +289,37 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(usage.read_text().splitlines()), 4)
         self.assertNotIn("private", usage.read_text())
 
+    async def test_stream_usage_is_attempt_local_and_cannot_be_supplied_by_caller(self):
+        path = self.path / "stream.jsonl"
+        meter = TaskMeter(path)
+        kwargs = {"litellm_params": {"metadata": context([MUSE]).metadata},
+                  "standard_logging_object": {"model_group": "auto", "response_cost": 0.5}}
+        native = {"tokens": {"input": 1200, "cache_read": 8000, "cache_write_5m": 0, "cache_write_1h": 0},
+                  "billing_source": "go", "allowance": 0.12}
+        sentinel = object()
+
+        class Stream:
+            logging_obj = SimpleNamespace(model_call_details=kwargs)
+            chunks = []
+
+            async def __aiter__(self):
+                yield sentinel
+                self.chunks.append(SimpleNamespace(usage={"opencode": native, "cost": 0, "secret": "private"}))
+                yield sentinel
+
+        stream = meter.async_post_call_streaming_iterator_hook(None, Stream(), {})
+        self.assertEqual([item async for item in stream], [sentinel, sentinel])
+        response = {"usage": {"prompt_tokens": 1200, "completion_tokens": 300}}
+        await meter.async_log_success_event(kwargs, response, None, None)
+        other = dict(kwargs, _auto_stream_usage={"billed_usd": 42, "secret": "private"})
+        await meter.async_log_success_event(other, response, None, None)
+        one, two = map(json.loads, path.read_text().splitlines())
+        self.assertEqual((one["prompt_tokens"], one["cache_read_input_tokens"]), (9200, 8000))
+        self.assertEqual((one["recorded_cost_usd"], one["allowance_usd"], one["billed_usd"]), (0.5, 0.12, 0))
+        self.assertIsNone(two["billed_usd"])
+        self.assertIsNone(two["cache_read_input_tokens"])
+        self.assertNotIn("private", path.read_text())
+
     async def test_meter_emits_only_usage_and_route_metadata(self):
         meter_path = self.path / "events.jsonl"
         meter = TaskMeter(meter_path, lambda deployment_id: {
