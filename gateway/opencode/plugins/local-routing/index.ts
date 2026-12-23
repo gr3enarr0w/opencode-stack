@@ -134,8 +134,35 @@ export default Plugin.define({
           event.model = { ...event.model, id: FREE_REPO_MODEL as typeof event.model.id, variant: undefined }
         }
       }, { providerID: "local-gateway" })
-      await ctx.session.hook("context", (event) => {
+      await ctx.session.hook("context", async (event) => {
         signals.activate(event.sessionID, event.messages)
+        if (event.agent === "stack-auto") {
+          const rulesFor = async (agentID: string) => {
+            const rules = (await ctx.agent.get({ agentID })).data.permissions
+            return rules.slice(1 + rules.findLastIndex((r) =>
+              r.action === "*" && r.resource === "*" && r.effect === "deny"))
+          }
+          const message = [...event.messages].reverse().find((item) =>
+            item?.role === "user" && !(Array.isArray(item.content)
+              && item.content.some((part) => part?.type === "text"
+                && typeof part.text === "string" && part.text.startsWith("<background-result"))))
+          const tokens = new Set<string>()
+          for (const part of Array.isArray(message?.content) ? message.content : []) {
+            if (part?.type !== "text" || typeof part.text !== "string") continue
+            for (const token of part.text.match(/[A-Za-z0-9_./-]+/g) ?? []) {
+              const name = token.replace(/\.$/, "").replace(/^\.\//, "")
+              if (name) tokens.add(name)
+            }
+          }
+          const allowed = (rules: Array<{ action: unknown; resource: unknown; effect: unknown }>) =>
+            rules.some((r) => r.action === "edit"
+              && (r.effect === "allow" || r.effect === "ask")
+              && typeof r.resource === "string" && tokens.has(r.resource))
+          if (allowed(await rulesFor("stack-developer")) && allowed(await rulesFor("stack-tester"))) {
+            delete event.tools.edit
+            delete event.tools.write
+          }
+        }
         if (event.agent !== FREE_REPO_AGENT) return
         for (const tool of Object.keys(event.tools)) {
           if (tool !== "read" && tool !== "grep" && tool !== "glob") delete event.tools[tool]

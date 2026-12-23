@@ -43,7 +43,7 @@ REPEATED_DENIAL = "development-agent-repeated-denial"
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
 ROLE_MARKERS = {
-    name: f"Role: {name}." for name in ("stack-orchestrator", *WORKFLOW)
+    name: f"Role: {name}." for name in ("stack-orchestrator", "stack-auto", *WORKFLOW)
 }
 MCP_SERVER = "role_fixture"
 MCP_WIRE_TOOL = "status"
@@ -803,7 +803,7 @@ def trace_step(timestamp=1000):
     return trace_event("step_start", timestamp=timestamp, part={"type": "step-start"})
 
 
-def exercise_repeated_denial(gateway):
+def exercise_repeated_denial(gateway, *, adaptive=False):
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
     (log.parent / "assignment").write_text(
@@ -821,7 +821,7 @@ def exercise_repeated_denial(gateway):
         assignment = dict(
             developer_files=["existing.txt"], test_files=["tests/check.py"], checks=[],
         )
-        install(project, assignment, "install")
+        install(project, assignment, "install", adaptive=adaptive)
         subprocess.run(
             ["git", "-C", str(project), "add", "tests/check.py", ".opencode/opencode.json"], check=True,
         )
@@ -858,7 +858,8 @@ def exercise_repeated_denial(gateway):
         before = snapshot(project)
         result = subprocess.run(
             [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
-             "--title", "repeated denial", REPEATED_DENIAL],
+             "--title", "repeated denial",
+             REPEATED_DENIAL + ("\nexisting.txt tests/check.py" if adaptive else "")],
             cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
         )
         assert result.returncode == 0, (result.stderr, result.stdout)
@@ -879,6 +880,15 @@ def exercise_repeated_denial(gateway):
         assert "permission.rejected" not in results[1], results
         texts = [event["part"]["text"] for event in events if event["type"] == "text"]
         assert texts and texts[-1] == SUCCESS, texts
+        if adaptive:
+            config_text = (project / ".opencode/opencode.json").read_text()
+            assert json.loads(config_text)["default_agent"] == "stack-auto", config_text
+            parent_records = [r for r in records if "subagent" in r["tools"]]
+            assert parent_records, records
+            # The provider derives instruction_role from the parent system prompt.
+            assert all(r["instruction_role"] == "stack-auto" for r in parent_records), parent_records
+            assert all({"edit", "write", "shell"}.isdisjoint(r["tools"]) and "subagent" in r["tools"]
+                       for r in parent_records), parent_records
     print("Repeated forbidden write left the tester-only file unchanged after one denied write.")
 
 
@@ -1070,6 +1080,7 @@ def exercise_decision_trace():
 if __name__ == "__main__":
     with gateway_session(DevelopmentProvider) as fixture:
         exercise_repeated_denial(fixture)
+        exercise_repeated_denial(fixture, adaptive=True)
         exercise(fixture, "stack-developer", True)
         # Distinct proxies and random file contents prevent one worker from
         # satisfying the other worker's checks, even with identical file names.
