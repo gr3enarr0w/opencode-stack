@@ -222,7 +222,7 @@ class DelegationProvider(Provider):
                 args = {
                     "agent": "general",
                     "description": "EDIT owned.txt",
-                    "prompt": NATIVE_CHILD,
+                    "prompt": NATIVE_CHILD + "\nCriterion: write assigned content\nCriterion: leave sibling untouched",
                 }
                 delta = {
                     "role": "assistant",
@@ -438,6 +438,12 @@ def exercise_native_cli_scope(gateway):
             for entry in trace
         ), trace
         serialized = json.dumps(trace)
+        assert len(set(trace[0]["criteria"])) == 2, trace
+        assert set(trace[1]["criteria"]) == set(trace[0]["criteria"]), trace
+        assert trace[0]["dependencies"] == [], trace
+        assert trace[1]["dependencies"] == [], trace
+        assert "write assigned content" not in serialized, trace
+        assert "leave sibling untouched" not in serialized, trace
         for path in (
             project,
             project / NATIVE_OWNED,
