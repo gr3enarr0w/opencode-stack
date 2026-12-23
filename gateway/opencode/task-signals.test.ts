@@ -6,6 +6,40 @@ import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, requestsTe
 const parentSession = "parent-session"
 const parentTaskID = "parent-task-id"
 
+test("worker assignments bind outcomes and wait for declared prerequisites", () => {
+  const a = createWorkerAssignments()
+  a.begin("p", "t")
+  a.reserve("p", "one", "calc.py", "Criterion: preserve signed addition\nCriterion: preserve public name")
+  const first = a.bind("p", "one", "worker")
+  const checks = a.criteriaFor("worker")
+  assert.deepEqual(checks.map(c => c.text), ["preserve signed addition", "preserve public name"])
+  assert.deepEqual(first.criteria, checks.map(c => c.id))
+  assert.equal(JSON.stringify(first).includes("signed addition"), false)
+  const reserve = () => a.reserve("p", "two", "test.py", "Depends-on: worker\nCriterion: assert sum")
+  assert.throws(reserve)
+  a.finish("p", "worker", "DELIVERED: changed function")
+  for (const brief of ["Criterion:", "Depends-on: missing", "Depends-on: worker\nDepends-on: worker"]) {
+    assert.throws(() => a.reserve("p", "two", "test.py", brief))
+  }
+  reserve()
+  assert.deepEqual(a.bind("p", "two", "tester").dependencies, [first.id])
+  a.begin("other", "t")
+  assert.throws(() => a.reserve("other", "two", "test.py", "Depends-on: worker"))
+  a.begin("p", "new")
+  assert.throws(reserve)
+})
+
+test("an incomplete or blocked worker cannot satisfy a prerequisite", () => {
+  for (const report of ["", "DELIVERED: ", blockerA, "failed"]) {
+    const a = createWorkerAssignments()
+    a.begin("p", "t")
+    a.reserve("p", "one", "calc.py")
+    a.bind("p", "one", "worker")
+    a.finish("p", "worker", report)
+    assert.throws(() => a.reserve("p", "two", "test.py", "Depends-on: worker"))
+  }
+})
+
 const blockerA = "BLOCKED: interaction conflict | evidence: failing test A"
 const blockerB = "BLOCKED: guard regression | evidence: failing test B"
 const decisionA = "DECISION: use guard | evidence: contract A"

@@ -267,7 +267,7 @@ export default Plugin.define({
             type: "text",
             text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Wait for both before reviewing. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
               + (readOnlyParent
-                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
+                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. In each prompt list each required outcome on its own line beginning Criterion: . For dependent work wait for the prerequisite worker to report DELIVERED with evidence, then add one Depends-on: <worker sessionID> line per prerequisite. This is ordering only, never proof of acceptance. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
                 : ""),
           })
         }
@@ -282,7 +282,7 @@ export default Plugin.define({
             type: "text",
             text: reviewer
               ? "[Auto scoped reviewer] Read-only review. Use only read, glob, and grep. Resolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead."
-              : `[Auto scoped worker] You may edit only ${record.path}. Make routine repairs directly. For a difficult unresolved design conflict, report on one line: write the literal BLOCKED: then the actual specific question, then the literal | evidence: and the conflicting observations.`,
+              : `[Auto scoped worker] You may edit only ${record.path}. Make routine repairs directly. Only after completing the requested edits, report DELIVERED: followed by concrete evidence. Report failures honestly. For a difficult unresolved design conflict, report on one line: write the literal BLOCKED: then the actual specific question, then the literal | evidence: and the conflicting observations.`,
           })
         } else if (event.agent === "general" && event.messages.some((message) =>
           message?.role === "user" && (Array.isArray(message.content) ? message.content : []).some((part) =>
@@ -367,7 +367,7 @@ export default Plugin.define({
             }
             if (editMatch) {
               if ("sessionID" in input) throw new Error("Worker scope: EDIT requires a fresh general worker")
-              workers.reserve(event.sessionID, event.id, editMatch[1])
+              workers.reserve(event.sessionID, event.id, editMatch[1], typeof input.prompt === "string" ? input.prompt : "")
               input.prompt = `${typeof input.prompt === "string" ? input.prompt : ""}\n[Auto scoped worker]`
             } else {
               const action = reviewMatch ? "REVIEW" : "RESUME"

@@ -15,7 +15,8 @@ export function requestsTestChanges(text: string): boolean {
 }
 
 export function createWorkerAssignments() {
-  type Scope = { task: string; revision: string; calls: Map<string, string | undefined>; paths: Set<string> }
+  type Reservation = { path: string; checks: string[]; deps: string[] }
+  type Scope = { task: string; revision: string; calls: Map<string, Reservation | undefined>; paths: Set<string> }
   type Assignment = Readonly<{
     id: string; owner: string; parent: string; parentSession: string; scopeRevision: string
     dependencies: readonly string[]; criteria: readonly string[]; path: string
@@ -23,6 +24,7 @@ export function createWorkerAssignments() {
   type Owner = {
     record: Assignment; finished: boolean; blocker?: string; decision?: string
     reviewerFor?: string; reviewer?: Owner; seen: Set<string>
+    delivered?: boolean; checks?: readonly string[]
   }
   const parents = new Map<string, Scope>()
   const owners = new Map<string, Owner>()
@@ -80,6 +82,7 @@ export function createWorkerAssignments() {
   }
   const revoke = (owner: Owner) => {
     owner.finished = true
+    owner.delivered = false
     delete owner.blocker
     delete owner.decision
     if (owner.reviewer) owner.reviewer.finished = true
@@ -91,6 +94,11 @@ export function createWorkerAssignments() {
     }
   }
 
+  const resolve = (parent: string, deps: string[]) => deps.map(id => {
+    const owner = worker(parent, id)
+    if (!owner.delivered) fail("dependency not delivered")
+    return owner.record.id
+  })
   return {
     begin(parentSession: string, parentTaskID: string) {
       requireID(parentSession, "parent session")
@@ -100,30 +108,46 @@ export function createWorkerAssignments() {
       if (!current && parents.size >= sessionLimit) fail("parent session limit reached")
       parents.set(parentSession, { task: parentTaskID, revision: randomUUID(), calls: new Map(), paths: new Set() })
     },
-    reserve(parentSession: string, callID: string, relativePath: string) {
+    reserve(parentSession: string, callID: string, relativePath: string, brief = "") {
       const scope = active(parentSession)
       requireID(callID, "call ID")
       requirePath(relativePath)
       const key = relativePath.toLowerCase()
       if (scope.calls.has(callID) || scope.paths.has(key)) fail("call ID or path already reserved")
       if (scope.calls.size >= reservationLimit) fail("reservation limit reached")
-      scope.calls.set(callID, relativePath)
+      const checks: string[] = []
+      const deps: string[] = []
+      for (const line of brief.split(/[\r\n]/)) {
+        const match = /^\s*(Criterion|Depends-on)\s*:(.*)$/i.exec(line)
+        if (!match) continue
+        const list = match[1].toLowerCase() === "criterion" ? checks : deps
+        const value = match[2].trim()
+        if (!value || list.includes(value)) fail("empty or duplicate directive")
+        list.push(value)
+      }
+      resolve(parentSession, deps)
+      if (!checks.length) checks.push(brief.trim() || relativePath)
+      scope.calls.set(callID, { path: relativePath, checks, deps })
       scope.paths.add(key)
     },
     bind(parentSession: string, callID: string, childSession: string): Assignment {
       const scope = active(parentSession)
       requireID(callID, "call ID")
       requireID(childSession, "child session")
-      const path = scope.calls.get(callID) ?? fail("call has no pending reservation")
+      const { path, checks, deps } = scope.calls.get(callID) ?? fail("call has no pending reservation")
       if (owners.has(childSession) || retiredReviewers.has(childSession)) fail("child session already bound")
       if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
       const record = Object.freeze({
         id: randomUUID(), owner: childSession, parent: scope.task, parentSession, scopeRevision: scope.revision,
-        dependencies: Object.freeze([]), criteria: Object.freeze([randomUUID()]), path,
+        dependencies: Object.freeze(resolve(parentSession, deps)), criteria: Object.freeze(checks.map(() => randomUUID())), path,
       })
       scope.calls.set(callID, undefined) // Keep the call ID reserved until the revision changes.
-      owners.set(childSession, { record, finished: false, seen: new Set() })
+      owners.set(childSession, { record, finished: false, seen: new Set(), checks })
       return record
+    },
+    criteriaFor(childSession: string) {
+      const { record, checks } = current(childSession)
+      return Object.freeze(record.criteria.map((id, i) => Object.freeze({ id, text: checks?.[i] ?? record.path })))
     },
     check(childSession: string, relativePath: string): Assignment {
       requirePath(relativePath)
@@ -144,7 +168,7 @@ export function createWorkerAssignments() {
       } else if (/^\s*BLOCKED\b/i.test(report)) {
         if (owner.seen.size >= 4) fail("consultation limit reached")
         owner.blocker = remember(owner, "BLOCKED", report)
-      }
+      } else if (/^DELIVERED: +\S/.test(report)) owner.delivered = true
       return owner.record
     },
     review(parentSession: string, workerSession: string, reviewerSession: string): Assignment {
@@ -156,7 +180,7 @@ export function createWorkerAssignments() {
       }
       if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
       const record = Object.freeze({ ...owner.record, id: randomUUID(), owner: reviewerSession })
-      const reviewer: Owner = { record, finished: false, reviewerFor: workerSession, seen: new Set() }
+      const reviewer: Owner = { record, finished: false, reviewerFor: workerSession, seen: new Set(), checks: owner.checks }
       owners.set(reviewerSession, reviewer)
       owner.reviewer = reviewer
       delete owner.blocker
