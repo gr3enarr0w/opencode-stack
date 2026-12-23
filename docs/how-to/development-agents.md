@@ -1,9 +1,19 @@
 # Delegate a scoped development task
 
-Use a fresh, trusted Git checkout with the OpenCode V2 client configured for
-`local-gateway/auto` through LiteLLM. Start a new standalone session in the
-checkout root. Existing sessions may retain their selected agent. A trial
-launcher that disables project config will not load these project roles.
+In a trusted checkout, choose `local-gateway/auto` and use OpenCode's built-in
+`build` agent with `routingSignals` enabled in the `local-routing` plugin
+options. No project role installation or agent flags are required. Routine
+work stays direct. Requests such as "Fix addition and add a regression" make
+the parent read-only for delegation when edit and subagent are available, and
+native `general` workers carry out the work.
+
+Worker instructions guide scope. Native agent permissions apply independently.
+For enforced file-level assignments, use the scoped roles below. To opt out,
+set `"adaptiveDelivery": false` within the existing `local-routing` plugin
+options. The plugin leaves native behavior unchanged if Build and General have
+different permissions apart from questions, or if edit or delegation is
+disabled. Existing sessions may retain their selected agent. Trial launchers
+may disable project config. This does not remove installed roles.
 
 ## Work in a user-directed OpenCode session
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { createTaskSignals, FREE_REPO_MODEL, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+import { createTaskSignals, FREE_REPO_MODEL, requestsTestChanges, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
 
 const firstTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b40"
 const secondTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b41"
@@ -769,4 +769,12 @@ test("similar partial filenames are not developer scope for coordination", () =>
       assert.equal(requiresCoordination(text, developerFiles, ["tests/calc.test.ts"]), false, `${developerFiles}: ${text}`)
     }
   }
+})
+
+test("requestsTestChanges identifies explicit test-change requests in plain strings", () => {
+  assert.equal(requestsTestChanges("Fix add and add a regression"), true)
+  assert.equal(requestsTestChanges("Update the tests for add"), true)
+  assert.equal(requestsTestChanges("Fix add"), false)
+  assert.equal(requestsTestChanges("Run existing tests"), false)
+  assert.equal(requestsTestChanges("Do not add tests"), false)
 })
