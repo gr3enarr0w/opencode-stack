@@ -136,9 +136,15 @@ def run_scenario(provider, trusted):
                 assert [r["outcome"] for r in signaled] == ["check_failed_after_repair"] * 2, requests
                 assert signaled[0]["outcome_id"] == signaled[1]["outcome_id"] and signaled[0]["outcome_id"], requests
                 assert primary[-1]["outcome"] is None, requests
+                # Native ordering sends the child prompt before session.created; the
+                # trusted session.created relink holds the helper and parent on one task.
                 helper=[r for r in requests if r["model"]==helper_alias]
                 assert helper and all(r["kind"]=="helper" and r["task"]==primary[0]["task"] for r in helper), requests
                 assert all(r["tools"] and set(r["tools"]) <= {"read","grep","glob"} for r in helper),helper
+                helper_at = next(i for i, r in enumerate(requests) if r["model"] == helper_alias)
+                after_helper = [r for r in requests[helper_at + 1:] if r["kind"] == "primary"]
+                assert after_helper and requests[-1] is after_helper[-1], requests
+                assert all(r["task"] == primary[0]["task"] for r in after_helper), requests
                 assert preview_sizes and max(preview_sizes) <= 32768, preview_sizes
                 rows=[json.loads(line) for line in path.read_text().splitlines()]
                 assert any(r["task"]==primary[0]["task"] and r["execution"]=="succeeded"

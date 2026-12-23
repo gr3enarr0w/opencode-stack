@@ -74,7 +74,6 @@ export default Plugin.define({
   id: "local-routing",
   async setup(ctx) {
     const consecutiveFailures = new Map<string, number>()
-    const sessionParents = new Map<string, string>()
     const options = ctx.options && typeof ctx.options === "object"
       ? ctx.options as unknown as Record<string, unknown> : {}
     const routingSignals = options.routingSignals === true
@@ -83,14 +82,6 @@ export default Plugin.define({
     const budgetFallback = keepFreeAtBudgetCap()
     const subscription = new AbortController()
 
-    const rememberSessionParent = (session: string, parent: string) => {
-      if (!sessionParents.has(session) && sessionParents.size >= 256) {
-        const oldest = sessionParents.keys().next().value
-        if (oldest !== undefined) sessionParents.delete(oldest)
-      }
-      sessionParents.set(session, parent)
-    }
-
     if (routingSignals) {
       await ctx.session.hook("prompt", (event) => {
         if (!trustedDispatch) {
@@ -98,8 +89,7 @@ export default Plugin.define({
           return
         }
         const details = event as unknown as { messageID?: unknown }
-        const parentSession = sessionParents.get(event.sessionID)
-        const parentAssignment = parentSession ? signals.assignmentFor(parentSession)?.taskID ?? null : null
+        const parentAssignment = signals.parentAssignmentFor(event.sessionID)
         const dispatched = signals.dispatchAssignment({
           ownerSession: event.sessionID,
           messageID: typeof details.messageID === "string" ? details.messageID : undefined,
@@ -132,14 +122,13 @@ export default Plugin.define({
         })) {
           if (event.type === "session.created") {
             if (event.data.parentID) {
-              rememberSessionParent(event.data.sessionID, event.data.parentID)
-              signals.attachHelper(event.data.sessionID, event.data.parentID)
+              signals.attachHelper(event.data.sessionID, event.data.parentID,
+                event as unknown as { id: string; created: number })
             }
             continue
           }
           if (event.type === "session.deleted") {
             signals.remove(event.data.sessionID)
-            sessionParents.delete(event.data.sessionID)
             continue
           }
           if (event.type === "session.execution.started") {
@@ -174,9 +163,13 @@ export default Plugin.define({
         consecutiveFailures.delete(session)
       }
     })
-    await ctx.session.hook("http.request", (event) => {
+    await ctx.session.hook("http.request", async (event) => {
       const url = new URL(event.request.url)
       if (routingSignals) {
+        const readiness = signals.waitForExecution({
+          sessionID: event.sessionID, kind: event.kind, model: event.model.id,
+        })
+        if (readiness !== undefined && !(await readiness)) return
         const metadata = signals.request({
           sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
         })

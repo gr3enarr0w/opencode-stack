@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Condition, Thread
+from urllib.parse import urlsplit
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
@@ -396,6 +397,52 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
             assignment_record.update(direct=True, expected_model="fixture-light")
         (log.parent / "assignment").write_text(json.dumps(assignment_record))
         config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        # Enable trusted assignments in an isolated copy, leaving the source plugin untouched.
+        plugin_source = Path(__file__).resolve().parent / "plugins/local-routing"
+        plugin_dir = root / "plugin"
+        plugin_dir.mkdir()
+        for name in ("free-budget-fallback.ts", "index.ts", "task-signals.ts"):
+            (plugin_dir / name).write_text((plugin_source / name).read_text())
+        origin = "{0.scheme}://{0.netloc}".format(urlsplit(gateway["OPENCODE_FIXTURE_GATEWAY"]))
+        signals = plugin_dir / "task-signals.ts"
+        signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", origin))
+        # The fixture upstream sits behind LiteLLM, which strips routing headers. Record
+        # plugin-side assignment identity and native parent links before forwarding.
+        plugin_index = (plugin_dir / "index.ts").read_text()
+        import_anchor = 'import { randomUUID } from "node:crypto"\n'
+        new_import = 'import { appendFileSync } from "node:fs"\n' + import_anchor
+        request_anchor = '''        const metadata = signals.request({
+          sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
+        })
+        if (metadata) {
+'''
+        new_request = '''        const metadata = signals.request({
+          sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
+        })
+        appendFileSync(join(process.env.XDG_STATE_HOME, "routing-native.jsonl"),
+          JSON.stringify({
+            session: event.sessionID,
+            task: metadata?.task ?? null,
+            parent: signals.assignmentFor(event.sessionID)?.parentAssignment ?? null,
+          }) + "\\n")
+        if (metadata) {
+'''
+        assert plugin_index.count(import_anchor) == 1, "Unexpected routing plugin imports"
+        assert plugin_index.count(request_anchor) == 1, "Unexpected routing plugin request hook"
+        plugin_index = plugin_index.replace(import_anchor, new_import, 1)
+        plugin_index = plugin_index.replace(request_anchor, new_request, 1)
+        (plugin_dir / "index.ts").write_text(plugin_index)
+        config["plugins"] = [{
+            "package": str(plugin_dir),
+            "options": {
+                "routingSignals": True,
+                "trustedAssignments": {
+                    "approvedScopeRevisions": ["fixture-scope-v1"],
+                    "scopeRevision": "fixture-scope-v1",
+                    "criteria": ["fixture-check"],
+                },
+            },
+        }]
         # The project roles must override broader global tool settings.
         actions = ("edit",)
         if mcp is not None:
@@ -548,6 +595,28 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
             [*git, "status", "--porcelain", "--untracked-files=all"], text=True
         ).splitlines()
         records = [json.loads(line) for line in log.read_text().splitlines()]
+        if role != "directed" and not direct:
+            # LiteLLM strips routing headers before the fixture upstream. Validate
+            # assignment and native parent identities from the isolated plugin's own log.
+            routing_log = [
+                json.loads(line)
+                for line in (root / "state/routing-native.jsonl").read_text().splitlines()
+            ]
+            assert routing_log, "Missing native routing log"
+            root_session = routing_log[0]["session"]
+            root_task = routing_log[0]["task"]
+            assert root_session and root_task, routing_log
+            assert routing_log[-1]["session"] == root_session, routing_log
+            root_entries = [entry for entry in routing_log if entry["session"] == root_session]
+            assert root_entries and all(entry["task"] == root_task and entry["parent"] is None
+                                        for entry in root_entries), root_entries
+            child_entries = [entry for entry in routing_log if entry["session"] != root_session]
+            if role == "general":
+                assert not child_entries, routing_log
+            else:
+                assert child_entries, routing_log
+            assert all(entry["task"] and entry["task"] != root_task and entry["parent"] == root_task
+                       for entry in child_entries), child_entries
         if direct:
             assert records and not any(record["parent"] for record in records)
         if role != "directed":

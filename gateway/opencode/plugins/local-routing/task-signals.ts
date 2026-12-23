@@ -139,11 +139,26 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     state: "active" | "completed"
     started: number
     completedAt?: number
+    background?: Set<string>
+    resultVersion?: number
+    backgroundOverflow?: boolean
+    dispatched?: boolean
+  }
+
+  type ExecutionWaiter = {
+    session: string
+    taskID: string
+    scopeRevision: string
+    timer?: ReturnType<typeof setTimeout>
+    settled: boolean
+    resolve: (ready: boolean) => void
   }
 
   const MAX_APPROVALS = 256
   const MAX_ASSIGNMENTS = 256
   const MAX_DISPATCHES = 256
+  const MAX_EXECUTION_WAITERS = 256
+  const EXECUTION_WAIT_MS = 100
 
   const tasks = new Map<string, Task>()
   const parents = new Map<string, Task>()
@@ -152,12 +167,24 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
   const assignments = new Map<string, Assignment>()
   const activeAssignments = new Map<string, string>()
   const executions = new Map<string, {
-    ownerSession: string; scopeRevision: string; taskID: string; startedAt: number; ambiguous?: boolean
+    ownerSession: string; scopeRevision: string; taskID: string; startedAt: number; resultVersion: number; ambiguous?: boolean
   }>()
   const executionEvents = new Set<string>()
   const executionWatermarks = new Map<string, number>()
   const dispatches = new Map<string, { ownerSession: string; taskID: string }>()
   const trustedSessions = new Set<string>()
+  const nativeChildren = new Map<string, { parentSession: string; parentTask?: string }>()
+  const waiters = new Set<ExecutionWaiter>()
+
+  function waitingForBackground(assignment: Assignment, resultVersion: number) {
+    return assignment.backgroundOverflow || !!assignment.background?.size || (assignment.resultVersion ?? 0) !== resultVersion
+  }
+
+  function settleChild(session: string) {
+    const parentID = nativeChildren.get(session)?.parentTask
+    const parent = parentID ? assignments.get(parentID) : undefined
+    if (parent?.background?.delete(session)) parent.resultVersion = (parent.resultVersion ?? 0) + 1
+  }
 
   function validRevision(value: unknown): value is string {
     return typeof value === "string" && value.length > 0 && value.length <= 256
@@ -301,8 +328,7 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     if (assignments.has(normalized.taskID)) return { rejected: "duplicate_task" }
     if (activeAssignments.has(normalized.ownerSession)) return { rejected: "owner_changed" }
     if (normalized.parentAssignment !== null) {
-      const parent = assignments.get(normalized.parentAssignment)
-      if (!parent || parent.state !== "active" || parent.ownerSession === normalized.ownerSession) {
+      if (!validParent(normalized.parentAssignment, normalized.ownerSession)) {
         return { rejected: "parent_unavailable" }
       }
     }
@@ -321,6 +347,7 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     activeAssignments.set(assignment.ownerSession, assignment.taskID)
     trustedSessions.add(assignment.ownerSession)
     ensureTask(assignment, true)
+    failWaiters(assignment.ownerSession)
     return { assignment: snapshot(assignment) }
   }
 
@@ -339,9 +366,42 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     if (assignment?.state === "active" && assignment.ownerSession === session) return assignment
   }
 
+  function validParent(taskID: string, ownerSession: string) {
+    const seen = new Set([ownerSession])
+    let id: string | null = taskID
+    while (id !== null) {
+      const parent: Assignment | undefined = assignments.get(id)
+      if (!parent || parent.state !== "active" || seen.has(parent.ownerSession) ||
+          activeAssignments.get(parent.ownerSession) !== id || !approvedRevisions.has(parent.scopeRevision) ||
+          !dependenciesMet(parent.dependencies)) return false
+      seen.add(parent.ownerSession)
+      id = parent.parentAssignment
+    }
+    return true
+  }
+
+  function dispatchRejection(assignment: Assignment, input: DispatchAssignmentInput) {
+    const activeID = activeAssignments.get(input.ownerSession)
+    if (assignment.ownerSession !== input.ownerSession ||
+        (assignment.state === "active" ? activeID !== assignment.taskID : activeID !== undefined)) return "owner_changed"
+    if (!approvedRevisions.has(assignment.scopeRevision)) return "scope_changed"
+    if (assignment.parentAssignment !== (input.parentAssignment ?? null) ||
+        (assignment.parentAssignment !== null && !validParent(assignment.parentAssignment, input.ownerSession))) {
+      return "parent_unavailable"
+    }
+    if (!dependenciesMet(assignment.dependencies)) return "dependencies_unmet"
+  }
+
+  function validNativeLink(assignment: Assignment) {
+    const link = nativeChildren.get(assignment.ownerSession)
+    return !link || (link.parentTask !== undefined && assignment.parentAssignment === link.parentTask &&
+      activeAssignments.get(link.parentSession) === link.parentTask && validParent(link.parentTask, assignment.ownerSession))
+  }
+
   function activeAssignment(session: string) {
     const assignment = ownedAssignment(session)
     if (!assignment || !approvedRevisions.has(assignment.scopeRevision) || !dependenciesMet(assignment.dependencies)) return
+    if (!validNativeLink(assignment)) return
     if (assignment.parentAssignment !== null && !assignments.has(assignment.parentAssignment)) return
     return assignment
   }
@@ -372,6 +432,42 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     executionWatermarks.set(session, created)
   }
 
+  function settleWaiter(waiter: ExecutionWaiter, ready: boolean) {
+    if (waiter.settled) return
+    waiter.settled = true
+    if (waiter.timer !== undefined) clearTimeout(waiter.timer)
+    waiters.delete(waiter)
+    waiter.resolve(ready)
+  }
+
+  function failWaiters(session: string) {
+    for (const waiter of [...waiters]) {
+      if (waiter.session === session) settleWaiter(waiter, false)
+    }
+  }
+
+  function failWaitersForScope(revision: string) {
+    for (const waiter of [...waiters]) {
+      if (waiter.scopeRevision === revision) settleWaiter(waiter, false)
+    }
+  }
+
+  function wakeWaiters(session: string) {
+    for (const waiter of [...waiters]) {
+      if (waiter.session !== session) continue
+      const active = activeAssignment(session)
+      const record = executions.get(session)
+      const execution = readExecutionContext(session)
+      const ready = !!active && !!record && !record.ambiguous &&
+        record.ownerSession === session && record.taskID === waiter.taskID &&
+        record.scopeRevision === waiter.scopeRevision &&
+        active.taskID === waiter.taskID && active.scopeRevision === waiter.scopeRevision &&
+        execution?.sessionID === session && execution.taskID === waiter.taskID &&
+        approvedRevisions.has(waiter.scopeRevision)
+      settleWaiter(waiter, ready)
+    }
+  }
+
   return {
     activate(session: string, messages: readonly Message[]) {
       if (!sessionID.test(session) || trusted) return
@@ -398,12 +494,17 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
 
     revokeScopeRevision(revision: string) {
       if (!trusted || !validRevision(revision)) return false
-      return approvedRevisions.delete(revision)
+      const removed = approvedRevisions.delete(revision)
+      if (removed) failWaitersForScope(revision)
+      return removed
     },
 
     dispatchAssignment(input: DispatchAssignmentInput): DispatchAssignmentResult {
       if (!trusted || !sessionID.test(input.ownerSession)) return { rejected: "invalid_assignment" }
       const ownerSession = input.ownerSession
+      const child = nativeChildren.get(ownerSession)
+      if (child && (!child.parentTask || child.parentTask !== input.parentAssignment ||
+          activeAssignments.get(child.parentSession) !== child.parentTask)) return { rejected: "parent_unavailable" }
       const messageID = typeof input.messageID === "string" && input.messageID.length > 0 && input.messageID.length <= 256
         ? input.messageID : undefined
       const dispatchKey = messageID
@@ -413,16 +514,19 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
           if (remembered.ownerSession !== ownerSession) return { rejected: "owner_changed" }
           const assignment = assignments.get(remembered.taskID)
           if (assignment) {
-            if (assignment.ownerSession !== ownerSession) return { rejected: "owner_changed" }
+            const rejected = dispatchRejection(assignment, input)
+            if (rejected) return { rejected }
             return { taskID: assignment.taskID, assignment: snapshot(assignment), duplicate: true }
           }
-          dispatches.delete(dispatchKey)
+          return { rejected: "stale_dispatch" }
         }
       }
       const activeID = activeAssignments.get(ownerSession)
       if (activeID !== undefined) {
         const active = assignments.get(activeID)
         if (active && active.state === "active" && active.ownerSession === ownerSession) {
+          const rejected = dispatchRejection(active, input)
+          if (rejected) return { rejected }
           if (dispatchKey !== undefined) rememberDispatch(dispatchKey, ownerSession, active.taskID)
           return { taskID: active.taskID, assignment: snapshot(active), duplicate: true }
         }
@@ -441,8 +545,14 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
         criteria: [...defaultCriteria],
       })
       if (!result.assignment) return { rejected: result.rejected ?? "invalid_assignment" }
+      const assignment = assignments.get(result.assignment.taskID)
+      if (assignment) assignment.dispatched = true
       if (dispatchKey !== undefined) rememberDispatch(dispatchKey, ownerSession, result.assignment.taskID)
       return { taskID: result.assignment.taskID, assignment: result.assignment }
+    },
+
+    parentAssignmentFor(session: string): string | null {
+      return nativeChildren.get(session)?.parentTask ?? null
     },
 
     assignmentFor(session: string): TrustedAssignment | undefined {
@@ -480,8 +590,9 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       if (assignment.ownerSession !== input.ownerSession) return
       if (assignment.scopeRevision !== input.scopeRevision || !approvedRevisions.has(assignment.scopeRevision)) return
       if (activeAssignments.get(assignment.ownerSession) !== assignment.taskID) return
-      if (!dependenciesMet(assignment.dependencies)) return
+      if (!dependenciesMet(assignment.dependencies) || !validNativeLink(assignment)) return
       if (assignment.parentAssignment !== null && !assignments.has(assignment.parentAssignment)) return
+      if (waitingForBackground(assignment, executions.get(assignment.ownerSession)?.resultVersion ?? 0)) return
       if (input.criteria !== undefined) {
         const claimed = validIDs(input.criteria)
         if (!claimed) return
@@ -494,14 +605,42 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       if (executions.get(assignment.ownerSession)?.taskID === assignment.taskID) executions.delete(assignment.ownerSession)
       if (tasks.get(assignment.ownerSession)?.id === assignment.taskID) tasks.delete(assignment.ownerSession)
       trustedSessions.delete(assignment.ownerSession)
+      settleChild(assignment.ownerSession)
+      failWaiters(assignment.ownerSession)
       return snapshot(assignment)
+    },
+
+    waitForExecution(input: { sessionID: string; kind: string; model: string }): Promise<boolean> | undefined {
+      if (!trusted) return
+      if (input.kind !== "primary") return
+      if (!["work", "auto"].includes(input.model)) return
+      if (!sessionID.test(input.sessionID)) return
+      const active = activeAssignment(input.sessionID)
+      if (!active) return
+      if (executions.has(input.sessionID)) return
+      if (waiters.size >= MAX_EXECUTION_WAITERS) return Promise.resolve(false)
+      const session = input.sessionID
+      return new Promise<boolean>((resolve) => {
+        const waiter: ExecutionWaiter = {
+          session,
+          taskID: active.taskID,
+          scopeRevision: active.scopeRevision,
+          settled: false,
+          resolve,
+        }
+        waiter.timer = setTimeout(() => settleWaiter(waiter, false), EXECUTION_WAIT_MS)
+        waiters.add(waiter)
+      })
     },
 
     startExecution(session: string, event?: ExecutionEnvelope): ExecutionStart | undefined {
       if (!trusted || !sessionID.test(session)) return
       const assignment = ownedAssignment(session)?.taskID
       const record = executions.get(session)
-      const rejected = (reason: string) => assignment ? { taskID: assignment, rejected: reason } : undefined
+      const rejected = (reason: string) => {
+        failWaiters(session)
+        return assignment ? { taskID: assignment, rejected: reason } : undefined
+      }
       if (record && (record.ownerSession !== session || record.taskID !== assignment)) return rejected("owner_changed")
       if (!validEnvelope(event)) {
         if (record) record.ambiguous = true
@@ -521,11 +660,16 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       }
       if (event.created <= watermark) return rejected(event.created === watermark ? "ambiguous_execution" : "stale_execution")
       const active = activeAssignment(session)
-      if (!active) return
+      if (!active) {
+        failWaiters(session)
+        return
+      }
       executions.set(session, {
         ownerSession: session, scopeRevision: active.scopeRevision, taskID: active.taskID, startedAt: event.created,
+        resultVersion: active.resultVersion ?? 0,
       })
       advanceWatermark(session, event.created)
+      wakeWaiters(session)
       return { sessionID: session, taskID: active.taskID, startedAt: event.created }
     },
 
@@ -533,7 +677,31 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       return readExecutionContext(session)
     },
 
-    attachHelper(session: string, parent: string) {
+    attachHelper(session: string, parent: string, event?: ExecutionEnvelope) {
+      if (trusted) {
+        if (!sessionID.test(session) || !sessionID.test(parent) || session === parent || nativeChildren.has(session)) return
+        if (event !== undefined && (!validEnvelope(event) || !rememberExecutionEvent(event.id))) return
+        const parentAssignment = activeAssignment(parent)
+        const child = ownedAssignment(session)
+        const eligibleChild = child && activeAssignment(session)
+        if (nativeChildren.size >= MAX_ASSIGNMENTS) {
+          if (parentAssignment) parentAssignment.backgroundOverflow = true
+          return
+        }
+        const link: { parentSession: string; parentTask?: string } = { parentSession: parent }
+        nativeChildren.set(session, link)
+        if (!parentAssignment || !validParent(parentAssignment.taskID, session)) return
+        if (child) {
+          if (!eligibleChild || (child.parentAssignment !== parentAssignment.taskID &&
+              !(child.dispatched && child.parentAssignment === null && !executions.has(session)))) return
+          // The early prompt already owns a task ID; only the trusted creation event can link it.
+          child.parentAssignment = parentAssignment.taskID
+        }
+        link.parentTask = parentAssignment.taskID
+        const pending = parentAssignment.background ??= new Set()
+        pending.add(session)
+        return
+      }
       const task = tasks.get(parent)
       if (!task || !sessionID.test(session)) return
       if (parents.size >= 256) {
@@ -587,15 +755,38 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       if (url.origin !== LOCAL_LITELLM_ORIGIN || !url.pathname.startsWith("/v1/") || !sessionID.test(input.sessionID)) return
       const helper = input.model === FREE_REPO_MODEL
       if (!helper && !["work", "auto"].includes(input.model)) return
-      if (trusted && trustedSessions.has(input.sessionID) && !readExecutionContext(input.sessionID)) return
-      const task = helper ? parents.get(input.sessionID) ?? tasks.get(input.sessionID) : tasks.get(input.sessionID)
-      if (!task) return
+      const execution = trusted ? readExecutionContext(input.sessionID) : undefined
+      if (trusted && trustedSessions.has(input.sessionID) && !execution) return
+      let task: Task | undefined
+      let taskID: string | undefined
+      if (helper) {
+        if (trusted) {
+          const parentTask = nativeChildren.get(input.sessionID)?.parentTask
+          const parent = parentTask ? assignments.get(parentTask) : undefined
+          if (!parent || parent.state !== "active" || !validParent(parent.taskID, input.sessionID)) return
+          taskID = parent.taskID
+        } else {
+          task = parents.get(input.sessionID) ?? tasks.get(input.sessionID)
+          taskID = task?.id
+        }
+      } else {
+        task = tasks.get(input.sessionID)
+        taskID = task?.id
+      }
+      if (!taskID) return
+      if (execution && !helper && input.kind === "primary") {
+        const active = activeAssignment(input.sessionID)
+        const record = executions.get(input.sessionID)
+        if (active && record?.taskID === active.taskID && active.taskID === taskID) {
+          record.resultVersion = active.resultVersion ?? 0
+        }
+      }
       const result: RequestMetadata = {
         session: input.sessionID,
-        task: task.id,
+        task: taskID,
         kind: helper && input.kind === "primary" ? "helper" : input.kind,
       }
-      if (!helper && input.kind === "primary" && task.outcome && !task.acknowledged) {
+      if (!helper && input.kind === "primary" && task?.outcome && !task.acknowledged) {
         result.outcome = task.outcome.type
         result.outcomeID = task.outcome.id
       }
@@ -640,7 +831,7 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
         if (record.scopeRevision !== assignment.scopeRevision || !approvedRevisions.has(assignment.scopeRevision)) {
           return rejected("scope_changed")
         }
-        if (!dependenciesMet(assignment.dependencies)) return rejected("dependency_changed")
+        if (!dependenciesMet(assignment.dependencies) || !validNativeLink(assignment)) return rejected("dependency_changed")
         if (assignment.parentAssignment !== null && !assignments.has(assignment.parentAssignment)) {
           return rejected("dependency_changed")
         }
@@ -651,6 +842,10 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
           observed_check: task?.check ?? "not_observed",
           elapsed_ms: Math.max(0, Date.now() - record.startedAt),
         }
+        if (waitingForBackground(assignment, record.resultVersion)) {
+          return execution === "succeeded" ? undefined : summary
+        }
+        settleChild(session)
         if (execution === "succeeded") {
           assignment.state = "completed"
           assignment.completedAt = Date.now()
@@ -672,6 +867,9 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
     },
 
     remove(session: string) {
+      failWaiters(session)
+      settleChild(session)
+      nativeChildren.delete(session)
       tasks.delete(session)
       parents.delete(session)
       executions.delete(session)
