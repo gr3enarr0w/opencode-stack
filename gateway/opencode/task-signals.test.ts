@@ -1,9 +1,21 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { createTaskSignals, FREE_REPO_MODEL, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
 
 const firstTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b40"
 const secondTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b41"
+const parentTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b42"
+const childTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b43"
+const otherTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b44"
+const missingTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b45"
+const ambigOwnerTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b46"
+const scope = "scope-v1"
+const ownerA = "ses_ownerA"
+const ownerB = "ses_ownerB"
+const ownerC = "ses_ownerC"
+const ownerD = "ses_ownerD"
+const envelope = (id: string, created: number) => ({ id, created })
 const session = "ses_fixture"
 const helper = "ses_helper"
 const prompt = (id = firstTask) => [{ role: "user", metadata: { [TASK_FIELD]: id } }]
@@ -120,4 +132,599 @@ test("auto receives the same primary task signal as work", () => {
   readFailure(signals, "auto-1")
   readFailure(signals, "auto-2")
   assert.equal(signals.request({ ...turn, model: "auto" })?.outcome, "repeated_tool_failure")
+})
+
+test("trusted stale execution rejects a revoked scope without completing the assignment", () => {
+  const signals = createTaskSignals({
+    trustedAssignments: { approvedScopeRevisions: [scope], scopeRevision: scope, criteria: ["tests"] },
+  })
+  const dispatched = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "stale-message", taskID: firstTask })
+  assert.equal(dispatched.taskID, firstTask)
+  assert.equal(dispatched.assignment?.state, "active")
+  const started = signals.startExecution(ownerA, envelope("stale-start", 100))
+  assert.equal(started?.taskID, firstTask)
+  assert.equal(signals.revokeScopeRevision(scope), true)
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("stale-result", 110)), {
+    task: firstTask, execution: "succeeded", rejected: "scope_changed",
+  })
+  const remaining = signals.assignmentFor(ownerA)
+  assert.equal(remaining?.taskID, firstTask)
+  assert.equal(remaining?.state, "active")
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("stale-result", 110)), undefined)
+  assert.equal(signals.approveScopeRevision(scope), true)
+  assert.ok(signals.startExecution(ownerA, envelope("stale-restart", 200)))
+  const completed = signals.finished(ownerA, "succeeded", envelope("stale-success", 210))
+  assert.equal(completed?.task, firstTask)
+  assert.equal(completed?.observed_check, "not_observed")
+  assert.equal(completed?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+})
+
+test("trusted duplicate dispatch and lifecycle calls are idempotent", async () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  const first = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "duplicate-message", taskID: firstTask })
+  assert.equal(first.taskID, firstTask)
+  assert.equal(first.duplicate, undefined)
+  assert.equal(first.assignment?.taskID, firstTask)
+  const repeated = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "duplicate-message" })
+  assert.equal(repeated.taskID, firstTask)
+  assert.equal(repeated.duplicate, true)
+  assert.deepEqual(repeated.assignment, first.assignment)
+  const newMessage = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "another-message" })
+  assert.equal(newMessage.taskID, firstTask)
+  assert.equal(newMessage.duplicate, true)
+  assert.equal(signals.dispatchAssignment({ ownerSession: ownerB, messageID: "duplicate-message" }).rejected, "owner_changed")
+  assert.equal(signals.bindAssignment({
+    taskID: firstTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  const started = signals.startExecution(ownerA, envelope("duplicate-start", 1000))
+  assert.deepEqual(started, { sessionID: ownerA, taskID: firstTask, startedAt: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.deepEqual(signals.startExecution(ownerA, envelope("duplicate-start", 1000)), {
+    taskID: firstTask, rejected: "duplicate_event",
+  })
+  assert.deepEqual(signals.executionContext(ownerA), started)
+  const completed = signals.completeAssignment({
+    taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"],
+  })
+  assert.equal(completed?.state, "completed")
+  assert.equal(signals.completeAssignment({
+    taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+  assert.ok(signals.bindAssignment({
+    taskID: secondTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"],
+  }))
+  assert.deepEqual(signals.startExecution(ownerC, envelope("duplicate-c-start", 2000)), {
+    sessionID: ownerC, taskID: secondTask, startedAt: 2000,
+  })
+  assert.equal(signals.finished(ownerC, "succeeded", envelope("duplicate-c-success", 2010))?.task, secondTask)
+  assert.equal(signals.finished(ownerC, "succeeded", envelope("duplicate-c-retry", 2020)), undefined)
+  assert.equal(signals.completeAssignment({
+    taskID: secondTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+})
+
+test("trusted foreign owners cannot mutate an active assignment", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  const dispatched = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "owned-message", taskID: firstTask })
+  assert.equal(dispatched.taskID, firstTask)
+  assert.equal(signals.startExecution(ownerB), undefined)
+  assert.equal(signals.finished(ownerB, "succeeded"), undefined)
+  assert.equal(signals.completeAssignment({
+    taskID: firstTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+  assert.equal(signals.continueAssignment({
+    taskID: firstTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+  assert.equal(signals.dispatchAssignment({ ownerSession: ownerB, messageID: "owned-message" }).rejected, "owner_changed")
+  assert.equal(signals.dispatchAssignment({ ownerSession: ownerB, taskID: firstTask }).rejected, "duplicate_task")
+  assert.equal(signals.completeAssignment({
+    taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["unrelated"],
+  }), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  const started = signals.startExecution(ownerA, envelope("foreign-a-start", 100))
+  assert.ok(started && "startedAt" in started)
+  assert.equal(signals.finished(ownerB, "succeeded", envelope("foreign-b-finish", 110)), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("foreign-a-success", 120))?.task, firstTask)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+})
+
+test("trusted dependencies and parents are enforced at bind and completion", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests", "lint"] } })
+  assert.ok(signals.bindAssignment({ taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"] }))
+  assert.equal(signals.bindAssignment({
+    taskID: secondTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"], dependencies: [firstTask],
+  }), undefined)
+  assert.equal(signals.completeAssignment({
+    taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"],
+  })?.state, "completed")
+  assert.ok(signals.bindAssignment({
+    taskID: secondTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"], dependencies: [firstTask],
+  }))
+  assert.equal(signals.completeAssignment({
+    taskID: secondTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"],
+  })?.state, "completed")
+  assert.ok(signals.bindAssignment({ taskID: parentTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"] }))
+  assert.equal(signals.bindAssignment({
+    taskID: otherTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"], parentAssignment: parentTask,
+  }), undefined)
+  assert.equal(signals.bindAssignment({
+    taskID: otherTask, ownerSession: ownerD, scopeRevision: scope, criteria: ["tests"], parentAssignment: missingTask,
+  }), undefined)
+  assert.ok(signals.bindAssignment({
+    taskID: childTask, ownerSession: ownerD, scopeRevision: scope, criteria: ["tests", "lint"], parentAssignment: parentTask,
+  }))
+  assert.equal(signals.completeAssignment({
+    taskID: childTask, ownerSession: ownerD, scopeRevision: scope, criteria: ["unrelated"],
+  }), undefined)
+  assert.equal(signals.assignmentFor(ownerD)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerD, envelope("dependent-child-start", 300)), {
+    sessionID: ownerD, taskID: childTask, startedAt: 300,
+  })
+  signals.remove(ownerC)
+  assert.deepEqual(signals.finished(ownerD, "succeeded", envelope("dependent-child-result", 310)), {
+    task: childTask, execution: "succeeded", rejected: "dependency_changed",
+  })
+  assert.equal(signals.completeAssignment({
+    taskID: childTask, ownerSession: ownerD, scopeRevision: scope, criteria: ["tests", "lint"],
+  }), undefined)
+  assert.equal(signals.assignmentFor(ownerD)?.state, "active")
+})
+
+test("trusted replay rejects older and tied terminals without closing the new execution", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerA, messageID: "replay-a", taskID: firstTask,
+  }).taskID, firstTask)
+  assert.deepEqual(signals.startExecution(ownerA, envelope("replay-a-start", 100)), {
+    sessionID: ownerA, taskID: firstTask, startedAt: 100,
+  })
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("replay-a-success", 110))?.task, firstTask)
+  const second = signals.dispatchAssignment({ ownerSession: ownerA, messageID: "replay-b" })
+  assert.ok(second.taskID && second.taskID !== firstTask)
+  const currentTask = second.taskID
+  assert.deepEqual(signals.startExecution(ownerA, envelope("replay-b-start", 200)), {
+    sessionID: ownerA, taskID: currentTask, startedAt: 200,
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("replay-a-success", 110)), {
+    task: currentTask, execution: "succeeded", rejected: "duplicate_event",
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("replay-a-delayed", 150)), {
+    task: currentTask, execution: "succeeded", rejected: "stale_execution",
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("replay-tied", 200)), {
+    task: currentTask, execution: "succeeded", rejected: "ambiguous_execution",
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", { id: "", created: 205 }), {
+    task: currentTask, execution: "succeeded", rejected: "invalid_envelope",
+  })
+  assert.equal(signals.assignmentFor(ownerA)?.taskID, currentTask)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  const finished = signals.finished(ownerA, "succeeded", envelope("replay-b-success", 210))
+  assert.equal(finished?.task, currentTask)
+  assert.equal(finished?.execution, "succeeded")
+  assert.equal(finished?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+})
+
+test("trusted overlapping starts fail closed without consuming another result", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.ok(signals.bindAssignment({
+    taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"],
+  }))
+  assert.deepEqual(signals.startExecution(ownerA, envelope("overlap-start-1", 100)), {
+    sessionID: ownerA, taskID: firstTask, startedAt: 100,
+  })
+  assert.deepEqual(signals.startExecution(ownerA, envelope("overlap-start-2", 200)), {
+    taskID: firstTask, rejected: "ambiguous_execution",
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("overlap-success", 300)), {
+    task: firstTask, execution: "succeeded", rejected: "ambiguous_execution",
+  })
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+})
+
+test("trusted assignment registry remains bounded and evicts old completed work", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  const taskIDs: string[] = []
+  for (let index = 0; index < 256; index += 1) {
+    const taskID = randomUUID()
+    const owner = `ses_owner${index}`
+    taskIDs.push(taskID)
+    assert.ok(signals.bindAssignment({ taskID, ownerSession: owner, scopeRevision: scope, criteria: ["tests"] }))
+    assert.equal(signals.completeAssignment({
+      taskID, ownerSession: owner, scopeRevision: scope, criteria: ["tests"],
+    })?.state, "completed")
+  }
+  assert.ok(signals.bindAssignment({
+    taskID: randomUUID(), ownerSession: "ses_nextowner", scopeRevision: scope, criteria: ["tests"],
+  }))
+  assert.equal(signals.bindAssignment({
+    taskID: randomUUID(), ownerSession: "ses_dependentowner", scopeRevision: scope, criteria: ["tests"],
+    dependencies: [taskIDs[0]],
+  }), undefined)
+})
+
+test("trusted early child prompt binds at session.created and parent completes only after child return", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerA, messageID: "native-parent-prompt", taskID: parentTask,
+  }).taskID, parentTask)
+  const prompted = signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "native-child-prompt", taskID: childTask,
+    parentAssignment: signals.parentAssignmentFor(ownerB),
+  })
+  assert.equal(prompted.taskID, childTask)
+  assert.equal(prompted.assignment?.parentAssignment, null)
+  assert.equal(prompted.assignment?.state, "active")
+  signals.attachHelper(ownerB, ownerA, envelope("native-child-created", 90))
+  assert.equal(signals.parentAssignmentFor(ownerB), parentTask)
+  assert.equal(signals.parentAssignmentFor(ownerA), null)
+  assert.deepEqual(signals.assignmentFor(ownerB), {
+    taskID: childTask, ownerSession: ownerB, parentAssignment: parentTask, scopeRevision: scope,
+    dependencies: [], criteria: ["tests"], state: "active",
+  })
+  assert.equal(signals.assignmentFor(ownerA)?.taskID, parentTask)
+  assert.deepEqual(signals.startExecution(ownerA, envelope("native-parent-start-1", 100)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 100,
+  })
+  const interim = signals.finished(ownerA, "succeeded", envelope("native-parent-result-1", 110))
+  assert.equal(interim, undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.equal(signals.assignmentFor(ownerA)?.taskID, parentTask)
+  assert.deepEqual(signals.startExecution(ownerB, envelope("native-child-start", 120)), {
+    sessionID: ownerB, taskID: childTask, startedAt: 120,
+  })
+  const childDone = signals.finished(ownerB, "succeeded", envelope("native-child-result", 130))
+  assert.equal(childDone?.task, childTask)
+  assert.equal(childDone?.execution, "succeeded")
+  assert.equal(childDone?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerB), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerA, envelope("native-parent-start-2", 140)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 140,
+  })
+  assert.equal(signals.executionContext(ownerA)?.taskID, parentTask)
+  const final = signals.finished(ownerA, "succeeded", envelope("native-parent-result-2", 150))
+  assert.equal(final?.task, parentTask)
+  assert.equal(final?.execution, "succeeded")
+  assert.equal(final?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+})
+
+test("trusted parallel child returns and replayed lifecycle events settle the parent once", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerA, messageID: "parallel-parent", taskID: parentTask,
+  }).taskID, parentTask)
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "parallel-b-prompt", taskID: childTask,
+    parentAssignment: signals.parentAssignmentFor(ownerB),
+  }).taskID, childTask)
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerC, messageID: "parallel-c-prompt", taskID: otherTask,
+    parentAssignment: signals.parentAssignmentFor(ownerC),
+  }).taskID, otherTask)
+  signals.attachHelper(ownerB, ownerA, envelope("parallel-b-created", 90))
+  signals.attachHelper(ownerC, ownerA, envelope("parallel-c-created", 95))
+  assert.equal(signals.parentAssignmentFor(ownerB), parentTask)
+  assert.equal(signals.parentAssignmentFor(ownerC), parentTask)
+  assert.equal(signals.assignmentFor(ownerB)?.parentAssignment, parentTask)
+  assert.equal(signals.assignmentFor(ownerC)?.parentAssignment, parentTask)
+  signals.attachHelper(ownerB, ownerA, envelope("parallel-b-created", 90))
+  assert.equal(signals.parentAssignmentFor(ownerB), parentTask)
+  assert.equal(signals.assignmentFor(ownerB)?.taskID, childTask)
+  assert.equal(signals.assignmentFor(ownerB)?.parentAssignment, parentTask)
+  const replayedDispatch = signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "parallel-b-prompt", parentAssignment: signals.parentAssignmentFor(ownerB),
+  })
+  assert.equal(replayedDispatch.taskID, childTask)
+  assert.equal(replayedDispatch.duplicate, true)
+  assert.equal(replayedDispatch.assignment?.state, "active")
+  assert.equal(replayedDispatch.assignment?.parentAssignment, parentTask)
+  assert.deepEqual(signals.startExecution(ownerA, envelope("parallel-parent-start-1", 100)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 100,
+  })
+  const interim = signals.finished(ownerA, "succeeded", envelope("parallel-parent-result-1", 110))
+  assert.equal(interim, undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerB, envelope("parallel-b-start", 120)), {
+    sessionID: ownerB, taskID: childTask, startedAt: 120,
+  })
+  assert.deepEqual(signals.startExecution(ownerB, envelope("parallel-b-start", 120)), {
+    taskID: childTask, rejected: "duplicate_event",
+  })
+  const bDone = signals.finished(ownerB, "succeeded", envelope("parallel-b-result", 130))
+  assert.equal(bDone?.task, childTask)
+  assert.equal(bDone?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerB), undefined)
+  assert.equal(signals.finished(ownerB, "succeeded", envelope("parallel-b-result", 130)), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerC, envelope("parallel-c-start", 140)), {
+    sessionID: ownerC, taskID: otherTask, startedAt: 140,
+  })
+  const cDone = signals.finished(ownerC, "succeeded", envelope("parallel-c-result", 150))
+  assert.equal(cDone?.task, otherTask)
+  assert.equal(cDone?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerC), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerA, envelope("parallel-parent-start-2", 200)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 200,
+  })
+  assert.deepEqual(signals.finished(ownerA, "succeeded", envelope("parallel-parent-result-1", 110)), {
+    task: parentTask, execution: "succeeded", rejected: "duplicate_event",
+  })
+  assert.deepEqual(signals.executionContext(ownerA), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 200,
+  })
+  const final = signals.finished(ownerA, "succeeded", envelope("parallel-parent-result-2", 210))
+  assert.equal(final?.task, parentTask)
+  assert.equal(final?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("parallel-parent-result-2", 210)), undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+  assert.equal(signals.finished(ownerB, "succeeded", envelope("parallel-b-result", 130)), undefined)
+})
+
+test("trusted same-execution child settlement is acknowledged by the post-return primary request", () => {
+  const signals = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerA, messageID: "same-exec-parent", taskID: parentTask,
+  }).taskID, parentTask)
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "same-exec-child", taskID: childTask,
+    parentAssignment: signals.parentAssignmentFor(ownerB),
+  }).taskID, childTask)
+  signals.attachHelper(ownerB, ownerA, envelope("same-exec-child-created", 90))
+  assert.equal(signals.parentAssignmentFor(ownerB), parentTask)
+  assert.deepEqual(signals.startExecution(ownerA, envelope("same-exec-parent-start", 100)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 100,
+  })
+  // A parent primary request while the child is pending must not release it.
+  assert.deepEqual(signals.request({ ...turn, sessionID: ownerA }), {
+    session: ownerA, task: parentTask, kind: "primary",
+  })
+  assert.equal(signals.completeAssignment({
+    taskID: parentTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"],
+  }), undefined)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.startExecution(ownerB, envelope("same-exec-child-start", 110)), {
+    sessionID: ownerB, taskID: childTask, startedAt: 110,
+  })
+  const childDone = signals.finished(ownerB, "succeeded", envelope("same-exec-child-result", 120))
+  assert.equal(childDone?.task, childTask)
+  assert.equal(childDone?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerB), undefined)
+  // The child settles within the parent execution without emitting a parent success.
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.deepEqual(signals.executionContext(ownerA), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 100,
+  })
+  // The post-return parent primary request acknowledges settled children in the same execution.
+  assert.deepEqual(signals.request({ ...turn, sessionID: ownerA, model: "auto" }), {
+    session: ownerA, task: parentTask, kind: "primary",
+  })
+  const final = signals.finished(ownerA, "succeeded", envelope("same-exec-parent-result", 130))
+  assert.equal(final?.task, parentTask)
+  assert.equal(final?.execution, "succeeded")
+  assert.equal(final?.observed_check, "not_observed")
+  assert.equal(final?.rejected, undefined)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+  // Final completion is emitted exactly once and terminal replays stay ignored.
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("same-exec-parent-result", 130)), undefined)
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("same-exec-parent-result-replay", 140)), undefined)
+})
+
+test("trusted remembered and active dispatch reuse reject revoked scope, stale parents, and foreign owners", () => {
+  const signals = createTaskSignals({
+    trustedAssignments: { approvedScopeRevisions: [scope], scopeRevision: scope, criteria: ["tests"] },
+  })
+  assert.equal(signals.dispatchAssignment({
+    ownerSession: ownerA, messageID: "reuse-parent", taskID: parentTask,
+  }).taskID, parentTask)
+  const dispatched = signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "reuse-child", taskID: childTask, parentAssignment: parentTask,
+  })
+  assert.equal(dispatched.taskID, childTask)
+  const baseline = signals.assignmentFor(ownerB)
+  assert.deepEqual(baseline, {
+    taskID: childTask, ownerSession: ownerB, parentAssignment: parentTask, scopeRevision: scope,
+    dependencies: [], criteria: ["tests"], state: "active",
+  })
+  assert.deepEqual(signals.dispatchAssignment({
+    ownerSession: ownerC, messageID: "reuse-child", parentAssignment: parentTask,
+  }), { rejected: "owner_changed" })
+  assert.equal(signals.assignmentFor(ownerC), undefined)
+  assert.equal(signals.revokeScopeRevision(scope), true)
+  assert.deepEqual(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "reuse-child", parentAssignment: parentTask,
+  }), { rejected: "scope_changed" })
+  assert.deepEqual(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "active-reuse", parentAssignment: parentTask,
+  }), { rejected: "scope_changed" })
+  assert.deepEqual(signals.assignmentFor(ownerB), baseline)
+  assert.equal(signals.assignmentFor(ownerA)?.state, "active")
+  assert.equal(signals.approveScopeRevision(scope), true)
+  signals.remove(ownerA)
+  assert.equal(signals.assignmentFor(ownerA), undefined)
+  assert.deepEqual(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "reuse-child", parentAssignment: parentTask,
+  }), { rejected: "parent_unavailable" })
+  assert.deepEqual(signals.dispatchAssignment({
+    ownerSession: ownerB, messageID: "active-reuse", parentAssignment: parentTask,
+  }), { rejected: "parent_unavailable" })
+  assert.deepEqual(signals.assignmentFor(ownerB), baseline)
+  assert.equal(signals.assignmentFor(ownerC), undefined)
+})
+
+test("trusted prompt metadata never infers parents and legacy activation is retained", () => {
+  const trusted = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  assert.equal(trusted.dispatchAssignment({
+    ownerSession: ownerA, messageID: "metadata-parent", taskID: parentTask,
+  }).taskID, parentTask)
+  const metadataPrompt = [{
+    role: "user",
+    metadata: {
+      [TASK_FIELD]: childTask, parent: parentTask, parentAssignment: parentTask, parentID: parentTask,
+      parentSession: ownerA, parentTaskID: parentTask, sessionID: ownerA,
+    },
+  }]
+  trusted.activate(ownerB, metadataPrompt)
+  assert.equal(trusted.assignmentFor(ownerB), undefined)
+  assert.ok(trusted.bindAssignment({
+    taskID: childTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"],
+  }))
+  trusted.activate(ownerB, metadataPrompt)
+  assert.deepEqual(trusted.assignmentFor(ownerB), {
+    taskID: childTask, ownerSession: ownerB, parentAssignment: null, scopeRevision: scope,
+    dependencies: [], criteria: ["tests"], state: "active",
+  })
+  assert.deepEqual(trusted.startExecution(ownerA, envelope("metadata-parent-start", 100)), {
+    sessionID: ownerA, taskID: parentTask, startedAt: 100,
+  })
+  const completed = trusted.finished(ownerA, "succeeded", envelope("metadata-parent-result", 110))
+  assert.equal(completed?.task, parentTask)
+  assert.equal(completed?.rejected, undefined)
+  assert.equal(trusted.assignmentFor(ownerA), undefined)
+
+  const legacy = createTaskSignals()
+  const legacyPrompt = [{
+    role: "user",
+    metadata: {
+      [TASK_FIELD]: firstTask, parent: parentTask, parentAssignment: parentTask, parentSession: ownerA,
+    },
+  }]
+  legacy.activate(session, legacyPrompt)
+  legacy.attachHelper(helper, session)
+  assert.equal(legacy.request(turn)?.task, firstTask)
+  assert.deepEqual(legacy.request({ ...turn, sessionID: helper, model: FREE_REPO_MODEL }),
+    { session: helper, task: firstTask, kind: "helper" })
+  readFailure(legacy, "metadata-tool-1")
+  readFailure(legacy, "metadata-tool-2")
+  assert.equal(legacy.request(turn)?.outcome, "repeated_tool_failure")
+  assert.equal(legacy.finished(session, "succeeded")?.task, firstTask)
+})
+
+const waitOptions = { trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } }
+const primaryRequest = (sessionID = ownerA, model = "work", kind = "primary") => ({
+  sessionID, kind, model, url: "http://127.0.0.1:4412/v1/chat/completions",
+})
+
+test("trusted primary work and auto wait for same-task execution before returning metadata", async () => {
+  const legacy = createTaskSignals()
+  legacy.activate(session, prompt())
+  assert.equal(legacy.waitForExecution({ sessionID: session, kind: "primary", model: "work" }), undefined)
+
+  const signals = createTaskSignals(waitOptions)
+  assert.equal(signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" }), undefined)
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "wait-a", taskID: firstTask })
+  assert.equal(signals.waitForExecution({ sessionID: ownerA, kind: "secondary", model: "work" }), undefined)
+  assert.equal(signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: FREE_REPO_MODEL }), undefined)
+  assert.equal(signals.waitForExecution({ sessionID: "bad", kind: "primary", model: "work" }), undefined)
+
+  const waiting = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(waiting)
+  assert.equal(signals.request(primaryRequest(ownerA)), undefined)
+  assert.equal(signals.startExecution(ownerA, envelope("wait-a-start", 100))?.taskID, firstTask)
+  assert.equal(await waiting, true)
+  assert.equal(signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" }), undefined)
+  assert.deepEqual(signals.request(primaryRequest(ownerA)), {
+    session: ownerA, task: firstTask, kind: "primary",
+  })
+  assert.equal(signals.finished(ownerA, "succeeded", envelope("wait-a-success", 110))?.task, firstTask)
+
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "wait-b", taskID: secondTask })
+  const autoWaiting = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "auto" })
+  assert.ok(autoWaiting)
+  assert.equal(signals.startExecution(ownerA, envelope("wait-b-start", 200))?.taskID, secondTask)
+  assert.equal(await autoWaiting, true)
+  assert.deepEqual(signals.request(primaryRequest(ownerA, "auto")), {
+    session: ownerA, task: secondTask, kind: "primary",
+  })
+})
+
+test("trusted execution readiness times out false and the request fails closed", async () => {
+  const signals = createTaskSignals(waitOptions)
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "timeout-a", taskID: firstTask })
+  const waiting = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(waiting)
+  assert.equal(await waiting, false)
+  assert.equal(signals.request(primaryRequest(ownerA)), undefined)
+})
+
+test("trusted readiness fails closed on revocation while foreign starts never wake it", async () => {
+  const signals = createTaskSignals({
+    trustedAssignments: { approvedScopeRevisions: [scope], scopeRevision: scope, criteria: ["tests"] },
+  })
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "revoke-a", taskID: firstTask })
+  signals.dispatchAssignment({ ownerSession: ownerB, messageID: "foreign-b", taskID: secondTask })
+  const waiting = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(waiting)
+  let settled: boolean | undefined
+  void waiting.then((value) => { settled = value })
+  assert.equal(signals.startExecution(ownerB, envelope("foreign-b-start", 100))?.taskID, secondTask)
+  await Promise.resolve()
+  assert.equal(settled, undefined)
+  assert.equal(signals.revokeScopeRevision(scope), true)
+  assert.equal(await waiting, false)
+  assert.equal(signals.request(primaryRequest(ownerA)), undefined)
+  assert.equal(signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" }), undefined)
+})
+
+test("trusted readiness fails closed on removal, replacement, and rejected or ambiguous starts", async () => {
+  const signals = createTaskSignals(waitOptions)
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "remove-a", taskID: firstTask })
+  const removed = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(removed)
+  signals.remove(ownerA)
+  assert.equal(await removed, false)
+  assert.equal(signals.request(primaryRequest(ownerA)), undefined)
+
+  signals.bindAssignment({ taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"] })
+  const replaced = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(replaced)
+  signals.completeAssignment({ taskID: firstTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"] })
+  signals.bindAssignment({ taskID: secondTask, ownerSession: ownerA, scopeRevision: scope, criteria: ["tests"] })
+  assert.equal(await replaced, false)
+  assert.equal(signals.request(primaryRequest(ownerA)), undefined)
+  assert.equal(signals.startExecution(ownerA, envelope("replace-start", 100))?.taskID, secondTask)
+
+  signals.bindAssignment({ taskID: otherTask, ownerSession: ownerC, scopeRevision: scope, criteria: ["tests"] })
+  const invalid = signals.waitForExecution({ sessionID: ownerC, kind: "primary", model: "auto" })
+  assert.ok(invalid)
+  assert.deepEqual(signals.startExecution(ownerC, { id: "", created: 200 }), {
+    taskID: otherTask, rejected: "invalid_envelope",
+  })
+  assert.equal(await invalid, false)
+  assert.equal(signals.request(primaryRequest(ownerC)), undefined)
+
+  assert.ok(signals.bindAssignment({ taskID: ambigOwnerTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"] }))
+  assert.ok(signals.startExecution(ownerB, envelope("ambig-first", 300)))
+  assert.equal(signals.finished(ownerB, "succeeded", envelope("ambig-finish", 400))?.task, ambigOwnerTask)
+  signals.bindAssignment({ taskID: childTask, ownerSession: ownerB, scopeRevision: scope, criteria: ["tests"] })
+  const ambiguous = signals.waitForExecution({ sessionID: ownerB, kind: "primary", model: "work" })
+  assert.ok(ambiguous)
+  assert.deepEqual(signals.startExecution(ownerB, envelope("ambig-tied", 400)), {
+    taskID: childTask, rejected: "ambiguous_execution",
+  })
+  assert.equal(await ambiguous, false)
+  assert.equal(signals.request(primaryRequest(ownerB)), undefined)
+})
+
+test("trusted execution waiters are globally bounded and settle together on start", async () => {
+  const signals = createTaskSignals(waitOptions)
+  signals.dispatchAssignment({ ownerSession: ownerA, messageID: "capacity-a", taskID: firstTask })
+  const pending: Promise<boolean>[] = []
+  for (let index = 0; index < 256; index += 1) {
+    const waiting = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+    assert.ok(waiting)
+    pending.push(waiting)
+  }
+  const overflow = signals.waitForExecution({ sessionID: ownerA, kind: "primary", model: "work" })
+  assert.ok(overflow)
+  assert.equal(await overflow, false)
+  signals.startExecution(ownerA, envelope("capacity-start", 100))
+  assert.deepEqual(await Promise.all(pending), Array(256).fill(true))
 })
