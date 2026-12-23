@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Condition, Thread
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text
@@ -28,6 +29,8 @@ DIFF_COMMAND = REVIEW_DIFF_COMMAND + "existing.txt"
 TEST_COMMAND = RUN_TEST_COMMAND + "tests/check.py"
 DIFF_CHECK = "git diff --check"
 CACHED_DIFF_CHECK = "git diff --cached --check"
+DISPATCH = Path(__file__).with_name("dispatch.py")
+PLANNER = "plan-readonly"
 PARENT = "development-agent-parent-fixture"
 CHILD = "development-agent-child-fixture"
 NESTED = "development-agent-nested-fixture"
@@ -127,6 +130,55 @@ class DevelopmentProvider(Provider):
     active = set()
     overlap = Condition()
 
+    def dispatch_reply(self, data, messages, users, systems, tools, calls):
+        assignment = json.loads((self.server.directory / "assignment").read_text())
+        if data["model"] != assignment["expected_model"]:
+            return self.send_error(403)
+        results = [str(m["content"]) for m in messages if m["role"] == "tool"]
+        direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
+        if not direct:
+            if not any("Role: " + PLANNER + "." in line for line in systems):
+                return self.send_error(403)
+            content = "```json\n" + json.dumps({"assignments": assignment["entries"]}) + "\n```"
+            finish = "stop"
+        else:
+            prompt = json.loads(users[-1])
+            if not results:
+                if len(prompt["writes"]) != 1:
+                    return self.send_error(409)
+                path = prompt["writes"][0]
+                if path not in ("one.txt", "two.txt"):
+                    return self.send_error(409)
+                if (self.server.directory / "project" / path).exists():
+                    return self.send_error(409)
+                delta = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "call_" + str(len(calls)), "type": "function",
+                    "function": {"name": "write", "arguments": json.dumps({
+                        "path": path,
+                        "content": "delivered:" + prompt["objective"] + "\n",
+                    })},
+                }]}
+                return self.send_chunks(data["model"], delta, "tool_calls")
+            elif len(results) == 1 and len(calls) == 1:
+                content = SUCCESS
+                finish = "stop"
+            else:
+                return self.send_error(409)
+        self.send_chunks(data["model"], {"role": "assistant", "content": content}, finish)
+
+    def send_chunks(self, model, delta, finish):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for part, reason in ((delta, None), ({}, finish)):
+            chunk = {
+                "id": "chatcmpl-dispatch", "object": "chat.completion.chunk",
+                "model": model, "created": 1,
+                "choices": [{"index": 0, "delta": part, "finish_reason": reason}],
+            }
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
     def do_POST(self):
         if self.path == "/v1/systemone":
             return super().do_POST()
@@ -136,15 +188,20 @@ class DevelopmentProvider(Provider):
         messages = data["messages"]
         users = [user_text(m["content"]) for m in messages if m["role"] == "user"]
         systems = [user_text(m["content"]) for m in messages if m["role"] in ("system", "developer")]
+        direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
+        assignment = json.loads((self.server.directory / "assignment").read_text())
+        if assignment.get("dispatch"):
+            tools = {t["function"]["name"] for t in data.get("tools", [])}
+            calls = [c for m in messages for c in m.get("tool_calls", [])]
+            return self.dispatch_reply(data, messages, users, systems, tools, calls)
         instruction_role = next((name for name, marker in ROLE_MARKERS.items()
                                  if any(marker in text for text in systems)), None)
-        if any(DIRECT_AGENT in text for text in systems):
+        if direct:
             instruction_role = DIRECT_AGENT
         tools = {t["function"]["name"] for t in data.get("tools", [])}
         calls = [c for m in messages for c in m.get("tool_calls", [])]
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
-        assignment = json.loads((self.server.directory / "assignment").read_text())
         role = assignment["role"]
         if assignment.get("direct") and instruction_role != DIRECT_AGENT:
             return self.send_error(403)
@@ -1067,7 +1124,81 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
+def exercise_dispatch(gateway, *, reject=False):
+    (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
+        "dispatch": "plan", "expected_model": "fixture-light",
+        "entries": [
+            {"id": "a1", "objective": "first", "decisions": [], "evidence": [],
+             "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
+             "expected_result": "delivered:first\n"},
+            {"id": "a2", "objective": "second", "decisions": [], "evidence": [],
+             "reads": [], "writes": ["two.txt"], "depends_on": ["a1"], "prerequisites": [],
+             "expected_result": "delivered:second\n"},
+        ],
+    }))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project = root / "project"
+        project.mkdir()
+        for name in ("config/opencode", "data", "state", "cache", "home"):
+            (root / name).mkdir(parents=True)
+        config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        (root / "config/opencode/opencode.json").write_text(json.dumps(config))
+        env = {
+            "HOME": str(root / "home"), "PATH": os.environ["PATH"],
+            "OPENCODE_CONFIG": str(root / "config/opencode/opencode.json"),
+            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_AUTOUPDATE": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+            "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
+            "XDG_STATE_HOME": str(root / "state"), "XDG_CACHE_HOME": str(root / "cache"),
+        }
+        command = [sys.executable, str(DISPATCH), "write two files",
+                   "--project", str(project), "--approved", "one.txt", "two.txt"]
+        result = subprocess.run(
+            command, env=env, input="reject\naccepted\n" if reject else "accepted\naccepted\n",
+            capture_output=True, text=True, timeout=90,
+        )
+        if reject:
+            assert result.returncode != 0, (result.stdout, result.stderr)
+            assert (project / "one.txt").read_text() == "delivered:first\n"
+            assert not (project / "two.txt").exists()
+            return result
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert (project / "one.txt").read_text() == "delivered:first\n"
+        assert (project / "two.txt").read_text() == "delivered:second\n"
+        return result
+
+
+def exercise_dispatch_alias():
+    import dispatch
+
+    assignment = {
+        "id": "a1", "objective": "first", "decisions": [], "evidence": [],
+        "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
+        "expected_result": "delivered:first\n",
+    }
+    calls = []
+
+    def run(project, agent, prompt, config, timeout):
+        calls.append(config["agents"][agent].get("model"))
+        if agent == "plan-readonly":
+            return json.dumps({"assignments": [assignment]})
+        return "done"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"):
+            for alias, expected in ((None, ["local-gateway/auto", None]), ("other", ["local-gateway/other"] * 2)):
+                calls.clear()
+                argv = ["first", "--project", tmp, "--approved", "one.txt"] + (["--gateway-alias", alias] if alias else [])
+                assert dispatch.main(argv) == 0 and calls == expected
+            calls.clear()
+            assert dispatch.main(["first", "--project", tmp, "--approved", "one.txt", "--gateway-alias", "bad/alias"]) == 2 and calls == []
+
+
 if __name__ == "__main__":
+    exercise_dispatch_alias()
     with gateway_session(DevelopmentProvider) as fixture:
         exercise_repeated_denial(fixture)
         exercise(fixture, "stack-developer", True)
@@ -1087,6 +1218,8 @@ if __name__ == "__main__":
                 exercise(fixture, role, mcp=mcp)
         exercise(fixture, "stack-developer", direct=True)
         exercise(fixture, "directed")
+        exercise_dispatch(fixture)
+        exercise_dispatch(fixture, reject=True)
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
