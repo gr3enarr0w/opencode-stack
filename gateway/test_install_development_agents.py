@@ -118,6 +118,23 @@ class ProjectRoles(unittest.TestCase):
         self.invoke_direct("remove", *flags)
         self.assertFalse(self.target.exists())
 
+    def test_adaptive_brief_maps_exact_owners_checks_and_fields(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            from install_development_agents import adaptive_brief
+
+        brief = adaptive_brief(["src/main.py"], ["test.py"], ["git diff --check"])
+        self.assertEqual(
+            brief,
+            {
+                "owners": {"src/main.py": "stack-developer", "test.py": "stack-tester"},
+                "checks": ["git diff --check"],
+                "fields": ["objective", "paths", "decisions", "evidence",
+                           "prerequisites", "expected_result"],
+            },
+        )
+        with self.assertRaises(ValueError):
+            adaptive_brief(["src/main.py"], ["src/main.py"], [])
+
     def test_adaptive_preview_install_remove(self):
         def invoke(action, *flags, expected=0):
             result = subprocess.run(
@@ -137,6 +154,21 @@ class ProjectRoles(unittest.TestCase):
             {"stack-orchestrator", "stack-developer", "stack-tester", "stack-reviewer", "stack-auto"},
         )
         auto = preview["agents"]["stack-auto"]
+        prefix = "Assignment contract: "
+        self.assertIn(prefix, auto["system"])
+        self.assertEqual(auto["system"].count(prefix), 1)
+        contract_text = auto["system"].split(prefix, 1)[1]
+        self.assertNotIn("\n", contract_text)
+        contract = json.loads(contract_text)
+        self.assertEqual(
+            contract,
+            {
+                "owners": {"src/main.py": "stack-developer", "test.py": "stack-tester"},
+                "checks": [],
+                "fields": ["objective", "paths", "decisions", "evidence",
+                           "prerequisites", "expected_result"],
+            },
+        )
         self.assertEqual(auto["mode"], "primary")
         self.assertNotIn("model", auto)
         self.assertEqual(auto["steps"], 12)
@@ -161,6 +193,38 @@ class ProjectRoles(unittest.TestCase):
         invoke("remove", *flags)
         self.assertFalse(self.target.exists())
         self.assertTrue(self.target.parent.is_dir())
+
+    def test_adaptive_contract_excludes_pending_and_executable_check_scripts(self):
+        def preview(*flags, expected=0):
+            result = subprocess.run(
+                [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                 "preview", "--project", self.project, "--adaptive", *flags],
+                capture_output=True, text=True, timeout=8,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout
+
+        self.git("init", "-q")
+        self.track("src/main.py", "src/extra.py", "checks/test_app.py")
+        (self.project / "checks/test_app.py").write_text("print('ok')\n")
+        flags = ("--edit", "src/main.py", "--test", "tests/editable.py",
+                 "--test", "checks/test_app.py", "--check", "python3 -I -B checks/test_app.py",
+                 "--offer-source-dir", "src")
+        system = json.loads(preview(*flags))["agents"]["stack-auto"]["system"]
+        self.assertEqual(system.count("Assignment contract: "), 1)
+        contract = json.loads(system.split("Assignment contract: ", 1)[1])
+        self.assertEqual(
+            contract["owners"],
+            {"src/main.py": "stack-developer", "tests/editable.py": "stack-tester"},
+        )
+        self.assertEqual(contract["checks"], ["python3 -I -B checks/test_app.py"])
+        self.assertNotIn("src/extra.py", contract["owners"])
+        self.assertNotIn("checks/test_app.py", contract["owners"])
+        self.assertNotIn("src/extra.py", json.dumps(contract))
+        self.assertNotIn("checks/test_app.py", json.dumps(contract["owners"]))
+        self.assertIn("src/extra.py", system.split("Assignment contract: ", 1)[0])
+        self.assertFalse(any(rule["action"] == "edit" and rule["resource"] == "checks/test_app.py"
+                             for rule in json.loads(preview(*flags))["agents"]["stack-tester"]["permissions"]))
 
     def test_adaptive_interactive_permission_checks(self):
         def invoke(action, *flags, expected=0):

@@ -130,6 +130,24 @@ def _offer_snapshot(project, offered):
     return (json.dumps(identities, sort_keys=True) + "\n").encode()
 
 
+def adaptive_brief(developer_files, editable_tests, checks):
+    owners = {}
+    for path in _paths(developer_files):
+        owners[path] = "stack-developer"
+    for path in _paths(editable_tests):
+        if path in owners:
+            raise ValueError(f"overlapping developer and editable test path: {path!r}")
+        owners[path] = "stack-tester"
+    approved_checks = list(checks)
+    if not all(isinstance(check, str) and check.strip() for check in approved_checks):
+        raise ValueError("expected approved check commands")
+    return {
+        "owners": owners,
+        "checks": approved_checks,
+        "fields": ["objective", "paths", "decisions", "evidence", "prerequisites", "expected_result"],
+    }
+
+
 def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False, adaptive=False):
     if direct and adaptive:
         raise ValueError("adaptive delivery cannot be combined with direct delivery")
@@ -257,18 +275,25 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
             " read-only for stack-auto; no shell permissions are granted to stack-auto"
         )
         system = (
-            "Role: stack-auto. Default to direct read, edit, and read-back, then finish."
-            " Handle exact edits, single routine edits, and verification of your own edits"
-            " directly without a planner or subagent. For independent deliverables or required"
-            " test changes, coordinate instead: stay read-only and make no parent edits."
-            " Use a fresh native subagent for each assignment, with actual role IDs:"
-            " stack-developer for developer paths, stack-tester for test edits and approved"
-            " checks, stack-reviewer for independently requested review. Keep every brief compact:"
-            " objective, settled decisions, relevant evidence, exact approved paths, dependencies,"
-            " and expected result. Wait for evidence before dependent checks. Never dispatch"
-            " unapproved checks; report unavailable checks. Stop on denial, make no retries,"
-            " preserve approvals, and ask the user about unresolved decisions. Ask the user to choose"
-            " Allow once, not Always allow in interactive mode."
+            "Role: stack-auto. Routine single source edits stay direct: read, edit, and read-back,"
+            " then finish without a planner or subagent; never delegate routine single-file fixes."
+            " For implicit scope, discover via only necessary assigned reads; if scope is unclear,"
+            " ask before writing. For test changes or independent deliverables, coordinate: stay"
+            " read-only and make no parent edits."
+            " As the read-only parent, launch a fresh native subagent for each assignment with"
+            " actual role IDs: stack-developer owns only the assigned developer WRITE paths,"
+            " stack-tester owns only the editable test WRITE paths (reviewer reads of assigned"
+            " test paths and approved checks are permitted, but executable approved check scripts"
+            " are read-only for stack-tester), and stack-reviewer handles independently requested"
+            " review with no write paths."
+            " Use JSON only for the delegated prompt, not the user response."
+            " Send each fresh subagent a compact JSON prompt using all contract fields; include"
+            " only paths owned by it, and use [] for missing evidence or other missing values."
+            " Launch independent children concurrently in one response, never overlap conflicting"
+            " paths, wait for successful evidence before dependent checks, and report blockers or"
+            " unavailable checks. Never dispatch unapproved checks, grant permissions, or retry"
+            " after denial. Preserve approvals, report blockers, and ask about unresolved decisions."
+            " Interactive mode: ask the user to choose Allow once, not Always allow."
             " Assigned developer paths (editable): " + developer_paths + "."
             " Assigned test paths (read-only): " + test_paths + "."
             " Editable test paths for stack-tester (excluding executable scripts): " + editable_paths + "."
@@ -287,6 +312,9 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
                 " in the current task, wait for each user decision, and after a rejection stop and"
                 " report it without retrying or using another tool or role to access the file."
             )
+        system += " Assignment contract: " + json.dumps(
+            adaptive_brief(assigned, editable_tests, assignment["checks"]), separators=(",", ":")
+        )
         agents["stack-auto"] = {
             "mode": "primary",
             "system": system,
