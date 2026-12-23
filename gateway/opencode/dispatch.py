@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Opt-in native OpenCode CLI dispatch using isolated generated config."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import install_development_agents
+import plan_readiness as readiness
+
+PLANNER = "plan-readonly"
+DELIVERY = "stack-delivery"
+RESOURCES = ("id", "reads", "writes", "depends_on")
+
+
+def _run(project, agent, prompt, config, timeout):
+    with tempfile.TemporaryDirectory(prefix="opencode-dispatch-") as folder:
+        Path(folder, "opencode.json").write_text(json.dumps(config) + "\n")
+        env = os.environ.copy()
+        env.update(OPENCODE_DISABLE_PROJECT_CONFIG="true", OPENCODE_CONFIG_DIR=folder)
+        if not env.get("OPENCODE_CONFIG"):
+            xdg_config = env.get("XDG_CONFIG_HOME")
+            global_config = (Path(xdg_config, "opencode/opencode.json") if xdg_config
+                             else Path.home() / ".config/opencode/opencode.json")
+            if global_config.is_file():
+                env["OPENCODE_CONFIG"] = str(global_config)
+        command = [env.get("OPENCODE_TEST_BINARY") or "opencode", "run",
+                   "--standalone", "--format", "json", "--agent", agent, "--title", "dispatch",
+                   prompt]
+        try:
+            completed = subprocess.run(command, cwd=project, env=env, text=True,
+                                       capture_output=True, stdin=subprocess.DEVNULL,
+                                       timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"opencode run failed for {agent}") from exc
+    if completed.returncode:
+        raise ValueError(f"opencode run failed for {agent}")
+    final = None
+    for line in completed.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError as exc:
+            raise ValueError("malformed OpenCode JSONL") from exc
+        if not isinstance(event, dict):
+            raise ValueError("invalid OpenCode event")
+        if event.get("type") == "error":
+            raise ValueError(f"OpenCode error event for {agent}")
+        if event.get("type") not in ("text", "tool_use"):
+            continue
+        part = event.get("part")
+        if not isinstance(part, dict):
+            continue
+        if event["type"] == "tool_use":
+            state = part.get("state")
+            if isinstance(state, dict) and state.get("status") == "error":
+                raise ValueError(f"OpenCode tool error for {agent}")
+        elif isinstance(part.get("text"), str):
+            final = part["text"]
+    if not final:
+        raise ValueError(f"OpenCode returned no final text for {agent}")
+    return final
+
+
+def _project(plan):
+    """Expose only the readiness fields to workers and readiness."""
+    return [{key: item.get(key, [] if key != "id" else None) for key in RESOURCES}
+            for item in plan]
+
+
+def _plan(project, objective, approved, gateway_alias=None):
+    prompt = json.dumps({
+        "role": PLANNER,
+        "request": objective,
+        "approved_paths": sorted(approved),
+        "response_format": {"assignments": [{
+            "id": "string", "objective": "string", "decisions": ["string"],
+            "evidence": ["string"], "reads": ["approved path"],
+            "writes": ["approved path"], "depends_on": ["assignment id"],
+            "prerequisites": ["string"], "expected_result": "string",
+        }]},
+    })
+    planner = (
+        "Role: plan-readonly. Return only raw JSON containing an assignments list."
+        " Every assignment must include decisions, evidence and prerequisites fields."
+        " Make assignments independent unless dependencies are needed, with explicit"
+        " depends_on. Ask for clarification if anything is unresolved. New files are"
+        " allowed only within approved paths. Read only approved paths. Use only"
+        " approved paths and never symlinks. All other actions are denied."
+    )
+    permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
+    permissions.extend({"action": "read", "resource": p, "effect": "allow"}
+                       for p in sorted(approved))
+    template = install_development_agents.build_agents([], [], [])
+    planner_config = dict(template["stack-developer"])
+    planner_config.update(
+        mode="primary", system=planner, description=planner, permissions=permissions,
+    )
+    if gateway_alias is not None:
+        planner_config["model"] = "local-gateway/" + gateway_alias
+    config = {"default_agent": PLANNER, "agents": {PLANNER: planner_config}}
+    raw = _run(project, PLANNER, prompt, config, 600)
+    if raw.startswith("```json\n") and raw.endswith("\n```"):
+        raw = raw[len("```json\n"):-len("\n```")]
+    try:
+        entries = json.loads(raw)["assignments"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("invalid planner JSON") from exc
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("empty plan")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("malformed plan entry")
+        if entry.get("needs_clarification") or entry.get("clarification"):
+            raise ValueError("planner requested clarification")
+        if any(not isinstance(entry.get(k), str) or not entry[k].strip()
+               for k in ("objective", "expected_result")):
+            raise ValueError("missing objective or expected_result")
+        if entry.get("unresolved") or entry.get("blocked_reason"):
+            raise ValueError("planner left assignment unresolved")
+        for key in ("decisions", "evidence", "prerequisites"):
+            values = entry.get(key)
+            if (not isinstance(values, list)
+                    or any(not isinstance(v, str) or not v.strip() for v in values)):
+                raise ValueError(f"missing or invalid {key}")
+        for key, allow_empty in (("reads", True), ("writes", False)):
+            values = entry.get(key)
+            if (not isinstance(values, list) or (not allow_empty and not values)
+                    or any(not isinstance(p, str) or p not in approved for p in values)):
+                raise ValueError(f"missing or invalid {key}")
+        depends = entry.get("depends_on", [])
+        if not isinstance(depends, list) or any(not isinstance(d, str) or not d for d in depends):
+            raise ValueError("invalid dependencies")
+        for key in ("reads", "writes", "depends_on"):
+            if len(entry.get(key, [])) != len(set(entry.get(key, []))):
+                raise ValueError("duplicate plan resource")
+    projected = _project(entries)
+    # Trusted graph/scope/conflict validation before any worker may start.
+    readiness.ready_assignments(projected, approved)
+    return entries
+
+
+def _ready(plan, approved, accepted=(), running=()):
+    return readiness.ready_assignments(_project(plan), approved, accepted, running)
+
+
+def _deliver(project, item, gateway_alias, approved):
+    if not item["writes"] or any(p not in approved for p in item["reads"] + item["writes"]):
+        raise ValueError("delivery paths must be approved")
+    config = json.loads(install_development_agents.render(project, {
+        "developer_files": item["writes"],
+        "test_files": [p for p in item["reads"] if p not in set(item["writes"])],
+        "checks": [],
+    }, gateway_alias=gateway_alias or "auto", direct=True))
+    # Generated direct stack-delivery deliberately has no fixed model.
+    if gateway_alias is not None:
+        config["agents"][DELIVERY]["model"] = "local-gateway/" + gateway_alias
+    return _run(project, DELIVERY, json.dumps(item), config, 900)
+
+
+def _approved(project, paths):
+    if project.is_symlink() or not project.is_dir():
+        raise ValueError("project must be a real directory")
+    approved = set()
+    for raw in paths:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            raise ValueError(f"invalid approved path: {raw}")
+        parts = candidate.parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"invalid approved path: {raw}")
+        relative = candidate.as_posix()
+        if relative != Path(raw).as_posix():
+            raise ValueError(f"invalid approved path: {raw}")
+        try:
+            install_development_agents.render(project, {
+                "developer_files": [relative], "test_files": [], "checks": [],
+            }, direct=True)
+        except ValueError as exc:
+            raise ValueError(f"invalid approved path: {raw}") from exc
+        approved.add(relative)
+    if not approved:
+        raise ValueError("at least one approved path is required")
+    return approved
+
+
+def _gate(item, raw):
+    print(f"[{item['id']}] result:\n{raw}", flush=True)
+    return input(f"[{item['id']}] operator verdict (accepted): ")
+
+
+def _dispatch(project, plan, approved, gateway_alias, gate):
+    accepted = set()
+    while True:
+        pending = [item for item in _project(plan) if item["id"] not in accepted]
+        if not pending:
+            return accepted
+        ready = _ready(plan, approved, accepted)
+        if not ready:
+            raise ValueError("unresolved assignments: " + ", ".join(i["id"] for i in pending))
+        wave = [item for item in plan if item["id"] in ready]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda item: _deliver(project, item, gateway_alias,
+                                                          approved), wave))
+        for item, raw in zip(wave, results):
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("missing delivery evidence: " + item["id"])
+            verdict = gate(item, raw)
+            if not isinstance(verdict, str) or verdict.strip().lower() != "accepted":
+                raise ValueError("operator did not accept: " + item["id"])
+            if item["expected_result"].strip():
+                accepted.add(item["id"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("objective")
+    parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--approved", nargs="+", type=Path, required=True)
+    parser.add_argument("--gateway-alias")
+    args = parser.parse_args(argv)
+    try:
+        if args.gateway_alias is not None and (
+            not isinstance(args.gateway_alias, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.gateway_alias)
+        ):
+            raise ValueError("expected a single local gateway alias")
+        project = args.project.resolve(strict=True)
+        approved = _approved(args.project, args.approved)
+        if not args.objective.strip():
+            raise ValueError("objective must be nonempty")
+        plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
+        accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate)
+        print("accepted:", ", ".join(sorted(accepted)))
+        return 0
+    except (OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
+        print("dispatch:", exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
