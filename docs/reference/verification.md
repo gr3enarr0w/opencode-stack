@@ -22,6 +22,22 @@ Use fixture results to verify behavior and live checks to verify your installati
 
 Record the requested alias, policy revision, observed tier or default, attempts and reasons, and final deployment, marking unavailable facts as unknown. Keep prompts, personal settings and credentials out of shared reports. Recheck after model, endpoint, capability, pricing, account, fallback, key scope or classifier changes. Regenerate and restart for profile changes; editing the input alone does not update the running policy.
 
+## Reconcile one Auto delivery
+
+Use matching JSONL snapshots from the same delivery window. The local routing plugin writes `dispatches.jsonl` under `$XDG_STATE_HOME/opencode/routing` (default `~/.local/state/opencode/routing`). The gateway writes `runtime/work-task-usage.jsonl` beside its installed `work_routing.py`. Keep both private. To isolate a parent, select the same `parent` UUID in both snapshots and keep all roles, attempts and statuses. Preserve the receipt even when no usage arrives.
+
+```sh
+python3 -B gateway/delivery_accounting.py dispatches.jsonl work-task-usage.jsonl
+```
+
+The command works offline. Exit 0 means the observed dispatches have matched attribution and input/output counts. Exit 1 means incomplete coverage. Exit 2 indicates an input error. Historical rows without attempt IDs cannot establish coverage. Exclude older windows when preparing the snapshots.
+
+- Each HTTP request has a dispatch ID. The independent receipt binds the parent, task, assignment and responsibility. Direct and planning calls use the task ID as their assignment. A scoped worker or reviewer uses its own assignment ID, which changes on resume. The client labels are diagnostic and grant no permissions.
+- Inspect `classified_tier` and `decision_reason` alongside `backend` and `deployment_id` in the private usage row. The reason identifies the observed routing path, such as a complexity decision or continuation. A selected tier may be served by a fallback. The report never infers a tier from a model name.
+- `by_role`, `by_parent`, `by_assignment` and `by_tier` are separate views of output tokens. `lower_share` divides Simple plus Medium output by all tiered output. Compare that ratio with `role_tiers.worker.lower_share`. Classifier output contributes to overall output only. Reasoning is already included in output.
+- Repeated copies of an attempt count once. `additional_attempts` counts extra non-classifier attempts under the same dispatch. A new HTTP request has a new ID. An exhausted request appears in `failed_dispatches`, while an absent callback appears in `missing_dispatches`. Missing retry evidence can be detected when a retry index or fallback depth is available. A request absent from both sources is unobservable.
+- With incomplete coverage, counts are known subtotals. Shares and cost totals are withheld. `unknown_fields` counts missing or invalid counters by field. A missing optional amount suppresses its own total. Recorded cost, allowance and billed amounts have distinct meanings. This report makes no savings claim.
+
 ## Replay Auto tier decisions
 
 Use the pinned LiteLLM 1.113.4 Python environment and a local SystemOne service with an installed tag.
