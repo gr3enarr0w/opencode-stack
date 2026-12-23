@@ -6,6 +6,124 @@ import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, requestsTe
 const parentSession = "parent-session"
 const parentTaskID = "parent-task-id"
 
+const blockerA = "BLOCKED: interaction conflict | evidence: failing test A"
+const blockerB = "BLOCKED: guard regression | evidence: failing test B"
+const decisionA = "DECISION: use guard | evidence: contract A"
+const decisionB = "DECISION: narrow guard | evidence: contract B"
+
+function bindReviewWorker() {
+  const a = createWorkerAssignments()
+  a.begin("p", "task")
+  a.reserve("p", "call", "a.ts")
+  const original = a.bind("p", "call", "w")
+  return { a, original }
+}
+
+test("worker assignments: two independent reviews renew the same scope", () => {
+  const { a, original } = bindReviewWorker()
+  const ids = new Set([original.id])
+  for (const [blocker, reviewer, decision] of [
+    [blockerA, "r1", decisionA],
+    [blockerB, "r2", decisionB],
+  ] as const) {
+    a.finish("p", "w", blocker)
+    assert.throws(() => a.check("w", "a.ts"))
+    assert.throws(() => a.review("foreign", "w", reviewer))
+    assert.throws(() => a.review("p", "w", "w"))
+    a.review("p", "w", reviewer)
+    assert.throws(() => a.review("p", "w", reviewer))
+    assert.throws(() => a.review("p", "w", "extra-reviewer"))
+    assert.throws(() => a.check(reviewer, "a.ts"))
+    assert.throws(() => a.resume("p", "w"))
+    assert.throws(() => a.check("w", "a.ts"))
+    a.finish("p", reviewer, decision)
+    assert.throws(() => a.check("w", "a.ts"))
+    const resumed = a.resume("p", "w")
+    assert.ok(!ids.has(resumed.id))
+    ids.add(resumed.id)
+    const { owner, parent, parentSession, path, scopeRevision, criteria, dependencies } = resumed
+    assert.deepEqual({ owner, parent, parentSession, path, scopeRevision, criteria, dependencies }, {
+      owner: original.owner, parent: original.parent, parentSession: original.parentSession,
+      path: original.path, scopeRevision: original.scopeRevision,
+      criteria: original.criteria, dependencies: original.dependencies,
+    })
+    assert.throws(() => a.resume("p", "w"))
+    assert.equal(a.check("w", "a.ts").id, resumed.id)
+  }
+})
+
+test("worker assignments: invalid blocker reports cannot open review", () => {
+  for (const report of ["BLOCKED: interaction conflict", "BLOCKED: interaction conflict | evidence:   "]) {
+    const { a } = bindReviewWorker()
+    assert.throws(() => a.finish("p", "w", report))
+    assert.throws(() => a.review("p", "w", "r1"))
+    assert.throws(() => a.resume("p", "w"))
+    assert.throws(() => a.check("w", "a.ts"))
+  }
+})
+
+test("worker assignments: repeated blocker or decision cannot renew edits", () => {
+  for (const repeat of ["blocker", "decision"]) {
+    const { a } = bindReviewWorker()
+    a.finish("p", "w", blockerA)
+    a.review("p", "w", "r1")
+    a.finish("p", "r1", decisionA)
+    a.resume("p", "w")
+    if (repeat === "blocker") {
+      assert.throws(() => a.finish("p", "w", blockerA))
+      assert.throws(() => a.review("p", "w", "r2"))
+    } else {
+      a.finish("p", "w", blockerB)
+      a.review("p", "w", "r2")
+      assert.throws(() => a.finish("p", "r2", decisionA))
+    }
+    assert.throws(() => a.resume("p", "w"))
+    assert.throws(() => a.check("w", "a.ts"))
+  }
+})
+
+test("worker assignments: invalid decision reports cannot renew edits", () => {
+  for (const report of [
+    "DECISION: use guard",
+    "DECISION: use guard | evidence:   ",
+    "DECISION: answer | evidence: contract",
+    "DECISION: use guard | evidence: proof",
+  ]) {
+    const { a } = bindReviewWorker()
+    a.finish("p", "w", blockerA)
+    a.review("p", "w", "r1")
+    assert.throws(() => a.finish("p", "r1", report))
+    assert.throws(() => a.resume("p", "w"))
+    assert.throws(() => a.check("w", "a.ts"))
+  }
+})
+
+test("worker assignments: missing, failed, canceled, or stale reviews cannot renew edits", () => {
+  for (const outcome of ["missing", "failed", "canceled", "stale"]) {
+    const { a } = bindReviewWorker()
+    a.finish("p", "w", blockerA)
+    a.review("p", "w", "r1")
+    if (outcome === "missing") assert.throws(() => a.finish("p", "r1"), /invalid DECISION/)
+    if (outcome === "failed") assert.throws(() => a.finish("p", "r1", "FAILED: could not verify contract A"), /invalid DECISION/)
+    if (outcome === "canceled") a.cancel("p", "r1")
+    if (outcome === "stale") {
+      a.finish("p", "r1", decisionA)
+      a.begin("p", "new-task")
+    }
+    assert.throws(() => a.resume("p", "w"), outcome)
+    assert.throws(() => a.check("w", "a.ts"), outcome)
+    assert.throws(() => a.check("r1", "a.ts"), outcome)
+  }
+})
+
+test("worker assignments: routine finish closes edits without opening review", () => {
+  const { a } = bindReviewWorker()
+  a.finish("p", "w")
+  assert.throws(() => a.review("p", "w", "r1"))
+  assert.throws(() => a.resume("p", "w"))
+  assert.throws(() => a.check("w", "a.ts"))
+})
+
 test("worker assignments: overlapping children keep distinct grants", () => {
   const a = createWorkerAssignments()
   a.begin(parentSession, parentTaskID)

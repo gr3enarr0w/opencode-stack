@@ -34,6 +34,8 @@ NATIVE_OWNED = "owned.txt"
 NATIVE_SIBLING = "sibling.txt"
 NATIVE_SCOPED_WRITE = "native-scoped-write-" + secrets.token_hex(6)
 NATIVE_ESCAPED_WRITE = "native-escaped-write-" + secrets.token_hex(6)
+CONSULT_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
+CONSULT_WORK = "work-" + secrets.token_hex(6)
 
 
 def has_line(users, text):
@@ -78,7 +80,90 @@ class DelegationProvider(Provider):
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
         stage = "background"
-        if NATIVE_PARENT in users or any(NATIVE_CHILD in text for text in users):
+        if CONSULT_PARENT in users:
+            results = completed_results(users)
+            n = len(results)
+            dispatches = tool_call_count(messages)
+            if dispatches > n:
+                pass
+            elif n == 5:
+                ids = {sid for sid, _ in results}
+                if (
+                    len(ids) == 3
+                    and len({results[0][0], results[2][0], results[4][0]}) == 1
+                    and len({results[1][0], results[3][0]}) == 2
+                    and results[0][0] not in {results[1][0], results[3][0]}
+                    and FINAL in results[-1][1]
+                ):
+                    delta = {"role": "assistant", "content": ACCEPTED}
+                else:
+                    delta = {"role": "assistant", "content": "Pending"}
+            else:
+                resume = n in (2, 4)
+                if n == 0:
+                    description = "EDIT owned.txt"
+                elif n == 1:
+                    description = "REVIEW " + results[0][0]
+                elif n == 2:
+                    description = "RESUME"
+                elif n == 3:
+                    description = "REVIEW " + results[0][0]
+                else:
+                    description = "RESUME"
+                args = {
+                    "agent": "general",
+                    "description": description,
+                    "prompt": CONSULT_WORK if n == 0 else "continue",
+                }
+                if resume:
+                    args["sessionID"] = results[0][0]
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": f"call_consult_{n}",
+                            "type": "function",
+                            "function": {"name": "subagent", "arguments": json.dumps(args)},
+                        }
+                    ],
+                }
+                finish = "tool_calls"
+        elif any(CONSULT_WORK in u for u in users):
+            if any(DECISION_TWO in u for u in users):
+                writes = [
+                    call
+                    for message in messages
+                    for call in message.get("tool_calls") or []
+                    if call.get("function", {}).get("name") == "write"
+                ]
+                if not writes:
+                    delta.pop("content", None)
+                    delta["tool_calls"] = [
+                        {
+                            "index": 0,
+                            "id": "call_consult_owned",
+                            "type": "function",
+                            "function": {
+                                "name": "write",
+                                "arguments": json.dumps({"path": "owned.txt", "content": FINAL}),
+                            },
+                        }
+                    ]
+                    finish = "tool_calls"
+                else:
+                    delta["content"] = FINAL
+            elif any(DECISION_ONE in u for u in users):
+                delta["content"] = "BLOCKED: constraint conflict | evidence: " + BLOCKER_TWO
+            else:
+                delta["content"] = "BLOCKED: interaction conflict | evidence: " + BLOCKER_ONE
+        elif any(BLOCKER_ONE in u or BLOCKER_TWO in u for u in users) and FOLLOW_PARENT not in users:
+            if "read" not in tools or tools & {"write", "edit", "subagent", "shell", "execute"}:
+                return self.send_error(403)
+            stage = "consult-review"
+            choice = DECISION_TWO if any(BLOCKER_TWO in u for u in users) else DECISION_ONE
+            delta["content"] = "DECISION: " + choice + " | evidence: contract"
+        elif NATIVE_PARENT in users or any(NATIVE_CHILD in text for text in users):
             results = [body for _, body in completed_results(users)]
             if any(NATIVE_CHILD in text for text in users):
                 if not tools.issuperset({"read", "write", "edit"}):
@@ -426,6 +511,52 @@ def exercise_native_reload(gateway):
     assert checked == [True], "native reload output directory was not checked before cleanup"
 
 
+def exercise_consult(gateway):
+    config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+    config["plugins"] = [
+        {
+            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+            "options": {"routingSignals": True},
+        }
+    ]
+    def verify(project):
+        assert (project / "owned.txt").read_text() == FINAL
+        routing = project.parent / "state/opencode/routing/workers.jsonl"
+        raw = routing.read_text()
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        phases = [r.get("phase") for r in records]
+        assert phases == [
+            "bound",
+            "blocked",
+            "review",
+            "decision",
+            "resumed",
+            "blocked",
+            "review",
+            "decision",
+            "resumed",
+            "completed",
+        ], records
+        ids = [records[i].get("id") for i in (0, 4, 8)]
+        assert len(set(ids)) == 3, records
+        owners = [records[i]["owner"] for i in (0, 4, 8)]
+        assert len(set(owners)) == 1, records
+        reviewers = [records[i]["owner"] for i in (2, 6)]
+        assert len(set(reviewers)) == 2 and all(r and r != owners[0] for r in reviewers), records
+        trace = raw
+        assert BLOCKER_ONE not in trace and DECISION_ONE not in trace, trace
+
+    result = run_cli(gateway, config, "Consult", CONSULT_PARENT, verify=verify)
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    texts = [e["part"]["text"] for e in events if e["type"] == "text"]
+    assert texts and texts[-1] == ACCEPTED and ACCEPTED not in texts[:-1], texts
+    calls = [
+        (e["part"]["tool"], e["part"]["state"]["status"]) for e in events if e["type"] == "tool_use"
+    ]
+    assert calls == [("subagent", "completed")] * 5, calls
+
+
 def exercise(gateway, allowed):
     deny = {"action": "*", "resource": "*", "effect": "deny"}
     config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
@@ -508,6 +639,7 @@ if __name__ == "__main__":
     with gateway_session(DelegationProvider) as fixture:
         exercise_native_cli_scope(fixture)
         exercise_native_reload(fixture)
+        exercise_consult(fixture)
         exercise(fixture, False)
         exercise(fixture, True)
         exercise_followups(fixture)
