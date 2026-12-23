@@ -479,6 +479,26 @@ export default Plugin.define({
           event.request.headers.set("x-local-session", metadata.session)
           event.request.headers.set("x-local-task", metadata.task)
           event.request.headers.set("x-local-kind", metadata.kind)
+          const dispatch = randomUUID()
+          const record = workers.lookup(event.sessionID)
+          const role = metadata.kind !== "primary" ? metadata.kind
+            : record ? (workers.isReviewer(event.sessionID) ? "review" : "worker")
+            : workers.isParent(event.sessionID) ? "planning" : "direct"
+          const parent = record?.parent ?? metadata.task
+          const assignment = record?.id ?? metadata.task
+          event.request.headers.set("x-local-dispatch", dispatch)
+          event.request.headers.set("x-local-assignment", assignment)
+          event.request.headers.set("x-local-parent", parent)
+          event.request.headers.set("x-local-responsibility", role)
+          // An independent receipt makes requests with no usage callback visible.
+          try {
+            const directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "routing")
+            await mkdir(directory, { recursive: true, mode: 0o700 })
+            const receipt = { dispatch, assignment, parent, responsibility: role, task: metadata.task }
+            await appendFile(join(directory, "dispatches.jsonl"), JSON.stringify(receipt) + "\n", { mode: 0o600 })
+          } catch {
+            console.warn("local-routing: dispatch receipt unavailable")
+          }
           if (metadata.outcome && metadata.outcomeID) {
             event.request.headers.set("x-local-outcome", metadata.outcome)
             event.request.headers.set("x-local-outcome-id", metadata.outcomeID)
