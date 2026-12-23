@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
 import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, TASK_FIELD } from "./task-signals.ts"
@@ -45,6 +45,13 @@ function redactCredentialLines(summary: string) {
 const checkpointStart = "<!-- OpenCode native checkpoint -->"
 const checkpointEnd = "<!-- End OpenCode native checkpoint -->"
 
+function normalizedWritePath(input: unknown) {
+  if (!input || typeof input !== "object") return undefined
+  const path = (input as { path?: unknown }).path
+  if (typeof path !== "string" || path.length === 0) return undefined
+  return normalize(isAbsolute(path) ? path : resolve(path))
+}
+
 async function saveSprintCheckpoint(path: string, summary: string) {
   const safeSummary = redactCredentialLines(summary).replaceAll(checkpointStart, "").replaceAll(checkpointEnd, "")
   if (!safeSummary || Buffer.byteLength(safeSummary) > 64 * 1024) return
@@ -74,6 +81,28 @@ export default Plugin.define({
   id: "local-routing",
   async setup(ctx) {
     const consecutiveFailures = new Map<string, number>()
+    const deniedWrites = new Map<string, string>()
+    const deniedWriteKey = (sessionID: string, agent: string) => `${sessionID}\u0000${agent}`
+    const rememberDeniedWrite = (sessionID: string, agent: string, path: string) => {
+      const key = deniedWriteKey(sessionID, agent)
+      deniedWrites.delete(key)
+      deniedWrites.set(key, path)
+      while (deniedWrites.size > 256) {
+        const oldest = deniedWrites.keys().next().value
+        if (oldest === undefined) break
+        deniedWrites.delete(oldest)
+      }
+    }
+    const isRepeatedDeniedWrite = (sessionID: string, agent: string, tool: string, path: string) => {
+      if (tool !== "write" && tool !== "edit") return false
+      if (agent !== "stack-developer" && agent !== "stack-tester") return false
+      return deniedWrites.get(deniedWriteKey(sessionID, agent)) === path
+    }
+    const forgetDeniedWrites = (sessionID: string) => {
+      for (const key of deniedWrites.keys()) {
+        if (key.startsWith(`${sessionID}\u0000`)) deniedWrites.delete(key)
+      }
+    }
     const options = ctx.options && typeof ctx.options === "object"
       ? ctx.options as unknown as Record<string, unknown> : {}
     const routingSignals = options.routingSignals === true
@@ -84,6 +113,7 @@ export default Plugin.define({
 
     if (routingSignals) {
       await ctx.session.hook("prompt", (event) => {
+        forgetDeniedWrites(event.sessionID)
         if (!trustedDispatch) {
           event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
           return
@@ -128,6 +158,7 @@ export default Plugin.define({
             continue
           }
           if (event.type === "session.deleted") {
+            forgetDeniedWrites(event.data.sessionID)
             signals.remove(event.data.sessionID)
             continue
           }
@@ -153,9 +184,24 @@ export default Plugin.define({
         if (!subscription.signal.aborted) console.warn("The local routing outcome subscription ended unexpectedly.")
       })
     }
+    await ctx.tool.hook("execute.before", (event) => {
+      if (routingSignals && typeof event.sessionID === "string") {
+        const path = normalizedWritePath(event.input)
+        if (path !== undefined && isRepeatedDeniedWrite(event.sessionID, event.agent, event.tool, path)) {
+          throw new Error("Repeated denied write blocked")
+        }
+      }
+    })
     await ctx.tool.hook("execute.after", (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
       if (routingSignals) signals.observe(event)
+      if (routingSignals && event.status === "error" && event.error?._tag === "Tool.Error"
+          && event.error.error?._tag === "Permission.BlockedError"
+          && (event.tool === "write" || event.tool === "edit")
+          && (event.agent === "stack-developer" || event.agent === "stack-tester")) {
+        const path = normalizedWritePath(event.input)
+        if (path !== undefined) rememberDeniedWrite(event.sessionID, event.agent, path)
+      }
       const session = event.sessionID
       if (event.status === "error") {
         consecutiveFailures.set(session, Math.min(2, (consecutiveFailures.get(session) ?? 0) + 1))

@@ -315,8 +315,12 @@ class ProjectRoles(unittest.TestCase):
                     [p for p in agent["permissions"] if p["resource"] not in offered],
                     manual_only[name]["permissions"],
                 )
+        orchestrator = roles["stack-orchestrator"]
+        for path in offered:
+            self.assertNotIn(path, orchestrator["description"])
+        self.assertIn("Assigned developer files: manual.py.", orchestrator["system"])
         for path in excluded:
-            self.assertNotIn(path, roles["stack-orchestrator"]["system"])
+            self.assertNotIn(path, orchestrator["system"])
 
     def test_source_offer_install_and_exact_removal(self):
         self.git("init", "-q")

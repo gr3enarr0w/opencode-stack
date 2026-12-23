@@ -91,6 +91,13 @@ def build_agents(developer_files, test_files, checks):
                 " objective, parent/assignment IDs, settled constraints, file and tool scope,"
                 " dependencies, relevant evidence, and acceptance criteria. Keep prompts concise."
                 " Use direct delivery for routine work. Omit sessionID on fresh assignments."
+                + (f" stack-developer may write only assigned edit paths subject to approval: {', '.join(developer_files)}."
+                   if developer_files else " stack-developer has no writable paths.")
+                + (f" stack-tester may write only assigned edit paths subject to approval: {', '.join(editable_tests)}."
+                   if editable_tests else " stack-tester has no writable paths.")
+                + " stack-reviewer has no writable paths. Delegate writes only within the"
+                " matching role's writable paths; do not request changes outside those paths,"
+                " and stop on permission denial rather than retrying or widening grants."
                 " Replan only for changed evidence or unresolved decisions: delegate the question"
                 " to read-only review, use the original worker sessionID for a scoped follow-up"
                 " after consultation, preserve settled decisions, and reconsider only the open"

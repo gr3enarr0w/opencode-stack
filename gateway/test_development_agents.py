@@ -163,6 +163,13 @@ class DevelopmentAgentsTest(unittest.TestCase):
             for command in expected:
                 self.assertIn("verbatim: " + command, roles[name]["system"])
         self.assertFalse(any(p["action"] == "edit" for p in roles["stack-tester"]["permissions"]))
+        executing = build_agents([], ["tests/check.py"], [test])
+        self.assertNotIn("tests/check.py", executing["stack-orchestrator"]["system"])
+        self.assertIn("stack-tester has no writable paths", executing["stack-orchestrator"]["system"])
+        empty = build_agents([], [], [])
+        self.assertIn("stack-developer has no writable paths", empty["stack-orchestrator"]["system"])
+        self.assertIn("stack-tester has no writable paths", empty["stack-orchestrator"]["system"])
+        self.assertIn("stack-reviewer has no writable paths", empty["stack-orchestrator"]["system"])
         for command in [test + " && true", "python3 -I -B app.py", diff + " private.py",
                         "git diff", "python3 -I -B tests/other.py", clean_test, clean_diff]:
             with self.subTest(command=command), self.assertRaises(ValueError):
