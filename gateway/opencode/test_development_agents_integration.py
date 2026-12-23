@@ -136,12 +136,13 @@ class DevelopmentProvider(Provider):
             return self.send_error(403)
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
-        if not direct:
+        reviewer = any("Role: stack-reviewer." in line for line in systems)
+        if not direct and not reviewer:
             if not any("Role: " + PLANNER + "." in line for line in systems):
                 return self.send_error(403)
             content = "```json\n" + json.dumps({"assignments": assignment["entries"]}) + "\n```"
             finish = "stop"
-        else:
+        elif direct:
             prompt = json.loads(users[-1])
             if not results:
                 if len(prompt["writes"]) != 1:
@@ -164,6 +165,22 @@ class DevelopmentProvider(Provider):
                 finish = "stop"
             else:
                 return self.send_error(409)
+        else:
+            prompt = json.loads(users[-1])
+            if tools & {"write", "edit", "shell", "subagent"}:
+                return self.send_error(403)
+            if len(results) < 2:
+                delta = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "call_" + str(len(calls)), "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({
+                        "path": ("one.txt", "two.txt")[len(results)],
+                    })},
+                }]}
+                return self.send_chunks(data["model"], delta, "tool_calls")
+            assert "delivered:first" in results[0], results
+            assert "delivered:second" in results[1], results
+            content = SUCCESS if not reviewer else "verified:" + prompt["objective"]
+            finish = "stop"
         self.send_chunks(data["model"], {"role": "assistant", "content": content}, finish)
 
     def send_chunks(self, model, delta, finish):
@@ -1134,6 +1151,9 @@ def exercise_dispatch(gateway, *, reject=False):
             {"id": "a2", "objective": "second", "decisions": [], "evidence": [],
              "reads": [], "writes": ["two.txt"], "depends_on": ["a1"], "prerequisites": [],
              "expected_result": "delivered:second\n"},
+            {"id": "a3", "objective": "verify", "decisions": [], "evidence": [],
+             "reads": ["one.txt", "two.txt"], "writes": [], "depends_on": ["a1", "a2"],
+             "prerequisites": [], "expected_result": "verified:verify\n"},
         ],
     }))
     with tempfile.TemporaryDirectory() as tmp:
@@ -1154,10 +1174,11 @@ def exercise_dispatch(gateway, *, reject=False):
             "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
             "XDG_STATE_HOME": str(root / "state"), "XDG_CACHE_HOME": str(root / "cache"),
         }
-        command = [sys.executable, str(DISPATCH), "write two files",
+        command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
         result = subprocess.run(
-            command, env=env, input="reject\naccepted\n" if reject else "accepted\naccepted\n",
+            command, env=env,
+            input="reject\naccepted\naccepted\n" if reject else "accepted\naccepted\naccepted\n",
             capture_output=True, text=True, timeout=90,
         )
         if reject:
@@ -1168,6 +1189,7 @@ def exercise_dispatch(gateway, *, reject=False):
         assert result.returncode == 0, (result.stdout, result.stderr)
         assert (project / "one.txt").read_text() == "delivered:first\n"
         assert (project / "two.txt").read_text() == "delivered:second\n"
+        assert "verified:verify" in result.stdout, result.stdout
         return result
 
 

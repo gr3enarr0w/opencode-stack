@@ -91,6 +91,8 @@ def _plan(project, objective, approved, gateway_alias=None):
     planner = (
         "Role: plan-readonly. Return only raw JSON containing an assignments list."
         " Every assignment must include decisions, evidence and prerequisites fields."
+        " Perform preliminary reads yourself when possible. Keep independent edits"
+        " separate. Specify read-only verification only when useful checks require it."
         " Make assignments independent unless dependencies are needed, with explicit"
         " depends_on. Ask for clarification if anything is unresolved. New files are"
         " allowed only within approved paths. Read only approved paths. Use only"
@@ -131,11 +133,13 @@ def _plan(project, objective, approved, gateway_alias=None):
             if (not isinstance(values, list)
                     or any(not isinstance(v, str) or not v.strip() for v in values)):
                 raise ValueError(f"missing or invalid {key}")
-        for key, allow_empty in (("reads", True), ("writes", False)):
+        for key in ("reads", "writes"):
             values = entry.get(key)
-            if (not isinstance(values, list) or (not allow_empty and not values)
+            if (not isinstance(values, list)
                     or any(not isinstance(p, str) or p not in approved for p in values)):
                 raise ValueError(f"missing or invalid {key}")
+        if not entry["reads"] and not entry["writes"]:
+            raise ValueError("assignment must read or write an approved path")
         depends = entry.get("depends_on", [])
         if not isinstance(depends, list) or any(not isinstance(d, str) or not d for d in depends):
             raise ValueError("invalid dependencies")
@@ -153,17 +157,43 @@ def _ready(plan, approved, accepted=(), running=()):
 
 
 def _deliver(project, item, gateway_alias, approved):
-    if not item["writes"] or any(p not in approved for p in item["reads"] + item["writes"]):
+    if not item["reads"] and not item["writes"]:
+        raise ValueError("delivery requires approved paths")
+    if any(p not in approved for p in item["reads"] + item["writes"]):
         raise ValueError("delivery paths must be approved")
+    if item["writes"]:
+        config = json.loads(install_development_agents.render(project, {
+            "developer_files": item["writes"],
+            "test_files": [p for p in item["reads"] if p not in set(item["writes"])],
+            "checks": [],
+        }, gateway_alias=gateway_alias or "auto", direct=True))
+        # Generated direct stack-delivery deliberately has no fixed model.
+        if gateway_alias is not None:
+            config["agents"][DELIVERY]["model"] = "local-gateway/" + gateway_alias
+        return _run(project, DELIVERY, json.dumps(item), config, 900)
     config = json.loads(install_development_agents.render(project, {
-        "developer_files": item["writes"],
-        "test_files": [p for p in item["reads"] if p not in set(item["writes"])],
+        "developer_files": [],
+        "test_files": item["reads"],
         "checks": [],
-    }, gateway_alias=gateway_alias or "auto", direct=True))
-    # Generated direct stack-delivery deliberately has no fixed model.
+    }, gateway_alias=gateway_alias or "auto", direct=False))
+    reviewer = config["agents"]["stack-reviewer"]
+    reviewer["mode"] = "primary"
+    reviewer["system"] = (
+        "Role: stack-reviewer. Verify the assigned criteria using only the assigned"
+        " read-only files. Return evidence only: report observations, gaps and"
+        " blockers. Do not edit, run commands or delegate."
+    )
+    reviewer["description"] = reviewer["system"]
+    reviewer["permissions"] = [
+        rule for rule in reviewer["permissions"]
+        if rule["effect"] == "deny" or rule["action"] == "read"
+    ]
+    config["default_agent"] = "stack-reviewer"
+    # Generated stack-reviewer is configured by the installer with the Auto model.
+    reviewer.pop("model", None)
     if gateway_alias is not None:
-        config["agents"][DELIVERY]["model"] = "local-gateway/" + gateway_alias
-    return _run(project, DELIVERY, json.dumps(item), config, 900)
+        reviewer["model"] = "local-gateway/" + gateway_alias
+    return _run(project, "stack-reviewer", json.dumps(item), config, 900)
 
 
 def _approved(project, paths):
