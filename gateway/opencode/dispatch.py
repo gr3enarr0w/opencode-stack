@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,7 +76,7 @@ def _project(plan):
             for item in plan]
 
 
-def _plan(project, objective, approved):
+def _plan(project, objective, approved, gateway_alias=None):
     prompt = json.dumps({
         "role": PLANNER,
         "request": objective,
@@ -103,6 +104,8 @@ def _plan(project, objective, approved):
     planner_config.update(
         mode="primary", system=planner, description=planner, permissions=permissions,
     )
+    if gateway_alias is not None:
+        planner_config["model"] = "local-gateway/" + gateway_alias
     config = {"default_agent": PLANNER, "agents": {PLANNER: planner_config}}
     raw = _run(project, PLANNER, prompt, config, 600)
     if raw.startswith("```json\n") and raw.endswith("\n```"):
@@ -156,8 +159,10 @@ def _deliver(project, item, gateway_alias, approved):
         "developer_files": item["writes"],
         "test_files": [p for p in item["reads"] if p not in set(item["writes"])],
         "checks": [],
-    }, gateway_alias=gateway_alias, direct=True))
+    }, gateway_alias=gateway_alias or "auto", direct=True))
     # Generated direct stack-delivery deliberately has no fixed model.
+    if gateway_alias is not None:
+        config["agents"][DELIVERY]["model"] = "local-gateway/" + gateway_alias
     return _run(project, DELIVERY, json.dumps(item), config, 900)
 
 
@@ -220,14 +225,19 @@ def main(argv=None):
     parser.add_argument("objective")
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--approved", nargs="+", type=Path, required=True)
-    parser.add_argument("--gateway-alias", default="auto")
+    parser.add_argument("--gateway-alias")
     args = parser.parse_args(argv)
     try:
+        if args.gateway_alias is not None and (
+            not isinstance(args.gateway_alias, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.gateway_alias)
+        ):
+            raise ValueError("expected a single local gateway alias")
         project = args.project.resolve(strict=True)
         approved = _approved(args.project, args.approved)
         if not args.objective.strip():
             raise ValueError("objective must be nonempty")
-        plan = _plan(project, args.objective, approved)
+        plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
         accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate)
         print("accepted:", ", ".join(sorted(accepted)))
         return 0

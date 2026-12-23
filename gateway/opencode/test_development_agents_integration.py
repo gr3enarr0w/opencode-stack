@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Condition, Thread
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text
@@ -1170,7 +1171,34 @@ def exercise_dispatch(gateway, *, reject=False):
         return result
 
 
+def exercise_dispatch_alias():
+    import dispatch
+
+    assignment = {
+        "id": "a1", "objective": "first", "decisions": [], "evidence": [],
+        "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
+        "expected_result": "delivered:first\n",
+    }
+    calls = []
+
+    def run(project, agent, prompt, config, timeout):
+        calls.append(config["agents"][agent].get("model"))
+        if agent == "plan-readonly":
+            return json.dumps({"assignments": [assignment]})
+        return "done"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"):
+            for alias, expected in ((None, ["local-gateway/auto", None]), ("other", ["local-gateway/other"] * 2)):
+                calls.clear()
+                argv = ["first", "--project", tmp, "--approved", "one.txt"] + (["--gateway-alias", alias] if alias else [])
+                assert dispatch.main(argv) == 0 and calls == expected
+            calls.clear()
+            assert dispatch.main(["first", "--project", tmp, "--approved", "one.txt", "--gateway-alias", "bad/alias"]) == 2 and calls == []
+
+
 if __name__ == "__main__":
+    exercise_dispatch_alias()
     with gateway_session(DevelopmentProvider) as fixture:
         exercise_repeated_denial(fixture)
         exercise(fixture, "stack-developer", True)
