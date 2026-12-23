@@ -14,6 +14,103 @@ export function requestsTestChanges(text: string): boolean {
     && !/\b(?:without|not|never|don'?t|doesn'?t|won'?t|no|later|defer(?:red)?|eventually|skip|avoid)\b/i.test(sentence))
 }
 
+export function createWorkerAssignments() {
+  type Scope = { task: string; revision: string; calls: Map<string, string | undefined>; paths: Set<string> }
+  type Assignment = Readonly<{
+    id: string; owner: string; parent: string; parentSession: string; scopeRevision: string
+    dependencies: readonly string[]; criteria: readonly string[]; path: string
+  }>
+  const parents = new Map<string, Scope>()
+  const owners = new Map<string, { record: Assignment; finished: boolean }>()
+  const sessionLimit = 1024
+  const reservationLimit = 256
+  const fail = (reason: string): never => { throw new Error(`Worker scope ${reason}`) }
+  const requireID = (id: string, label: string) => {
+    if (typeof id !== "string" || !id.trim() || id.includes("\0")) fail(`invalid ${label}`)
+  }
+  const requirePath = (path: string) => {
+    if (typeof path !== "string" || /^[a-z]:/i.test(path) || /[\\\x00]/.test(path)
+      || path.split("/").some((part) => !part || part === "." || part === "..")) fail("invalid relative path")
+  }
+  const active = (parentSession: string) => {
+    requireID(parentSession, "parent session")
+    return parents.get(parentSession) ?? fail("parent is not active")
+  }
+  const liveOwner = (childSession: string, parentSession?: string) => {
+    requireID(childSession, "child session")
+    const owner = owners.get(childSession) ?? fail("unknown child session")
+    const { record } = owner
+    if (parentSession !== undefined && record.parentSession !== parentSession) fail("wrong parent session")
+    if (parents.get(record.parentSession)?.revision !== record.scopeRevision) fail("stale assignment")
+    if (owner.finished) fail("assignment already completed")
+    return owner
+  }
+
+  return {
+    begin(parentSession: string, parentTaskID: string) {
+      requireID(parentSession, "parent session")
+      requireID(parentTaskID, "parent task ID")
+      const current = parents.get(parentSession)
+      if (current?.task === parentTaskID) return
+      if (!current && parents.size >= sessionLimit) fail("parent session limit reached")
+      parents.set(parentSession, { task: parentTaskID, revision: randomUUID(), calls: new Map(), paths: new Set() })
+    },
+    reserve(parentSession: string, callID: string, relativePath: string) {
+      const scope = active(parentSession)
+      requireID(callID, "call ID")
+      requirePath(relativePath)
+      const key = relativePath.toLowerCase()
+      if (scope.calls.has(callID) || scope.paths.has(key)) fail("call ID or path already reserved")
+      if (scope.calls.size >= reservationLimit) fail("reservation limit reached")
+      scope.calls.set(callID, relativePath)
+      scope.paths.add(key)
+    },
+    bind(parentSession: string, callID: string, childSession: string): Assignment {
+      const scope = active(parentSession)
+      requireID(callID, "call ID")
+      requireID(childSession, "child session")
+      const path = scope.calls.get(callID) ?? fail("call has no pending reservation")
+      if (owners.has(childSession)) fail("child session already bound")
+      if (owners.size >= sessionLimit) fail("child session limit reached")
+      const record = Object.freeze({
+        id: randomUUID(), owner: childSession, parent: scope.task, parentSession, scopeRevision: scope.revision,
+        dependencies: Object.freeze([]), criteria: Object.freeze([randomUUID()]), path,
+      })
+      scope.calls.set(callID, undefined) // Keep the call ID reserved until the revision changes.
+      owners.set(childSession, { record, finished: false })
+      return record
+    },
+    check(childSession: string, relativePath: string): Assignment {
+      requirePath(relativePath)
+      const { record } = liveOwner(childSession)
+      if (record.path !== relativePath) fail("path does not match assignment")
+      return record
+    },
+    finish(parentSession: string, childSession: string): Assignment {
+      requireID(parentSession, "parent session")
+      const owner = liveOwner(childSession, parentSession)
+      owner.finished = true
+      return owner.record
+    },
+    lookup(childSession: string): Assignment | undefined {
+      requireID(childSession, "child session")
+      return owners.get(childSession)?.record
+    },
+    isParent(sessionID: string): boolean {
+      requireID(sessionID, "session ID")
+      return parents.has(sessionID)
+    },
+    forget(parentSession: string) {
+      requireID(parentSession, "parent session")
+      parents.delete(parentSession) // Retain owners so stale workers remain identifiable.
+    },
+    removeOwner(childSession: string) {
+      requireID(childSession, "child session")
+      owners.delete(childSession)
+    },
+  }
+}
+
 export const TASK_FIELD = "localRoutingTask"
 export const FREE_REPO_AGENT = "free-repo-reader"
 export const FREE_REPO_MODEL = "enmaas-muse-spark-open-xhigh"

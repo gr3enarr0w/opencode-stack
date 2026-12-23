@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto"
+import { lstatSync } from "node:fs"
 import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join, normalize, resolve } from "node:path"
+import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
-import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
+import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -108,12 +109,37 @@ export default Plugin.define({
     const routingSignals = options.routingSignals === true
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const signals = createTaskSignals(taskSignalsOptions(options))
+    const workers = createWorkerAssignments()
+    const acceptedWorkerResults = new Map<string, string>()
+    const traceWorker = async (phase: "bound" | "completed" | "withheld", childID: string) => {
+      try {
+        const record = workers.lookup(childID)
+        if (!record) return
+        const directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "routing")
+        const path = join(directory, "workers.jsonl")
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+        const line = JSON.stringify({
+          at: new Date().toISOString(),
+          phase,
+          id: record.id,
+          owner: record.owner,
+          parent: record.parent,
+          scopeRevision: record.scopeRevision,
+          criteria: record.criteria,
+          dependencies: record.dependencies,
+        }) + "\n"
+        await appendFile(path, line, { mode: 0o600 })
+      } catch {
+        console.warn("local-routing: worker trace unavailable")
+      }
+    }
     const budgetFallback = keepFreeAtBudgetCap()
     const subscription = new AbortController()
 
     if (routingSignals) {
       await ctx.session.hook("prompt", (event) => {
         forgetDeniedWrites(event.sessionID)
+        workers.forget(event.sessionID)
         if (!trustedDispatch) {
           event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
           return
@@ -177,6 +203,38 @@ export default Plugin.define({
           }
           const readOnlyParent = requestsTestChanges(latestUserText())
           if (readOnlyParent) {
+            if (!trustedDispatch) {
+              const assignment = [...event.messages].reverse().find((item) =>
+                item?.role === "user" && !(item.metadata as Record<string, unknown> | undefined)?.childID)
+              const taskID = (assignment?.metadata as Record<string, unknown> | undefined)?.[TASK_FIELD]
+              if (typeof taskID !== "string") throw new Error("Worker scope missing task")
+              workers.begin(event.sessionID, taskID)
+              const seen = new Set<string>()
+              for (const message of event.messages) {
+                if (message?.role !== "user") continue
+                const metadata = message.metadata as Record<string, unknown> | undefined
+                if (metadata?.source !== "subagent" || typeof metadata.childID !== "string") continue
+                const { childID } = metadata
+                try {
+                  if (seen.has(childID)) throw new Error("duplicate worker result")
+                  seen.add(childID)
+                  if (metadata.state !== "completed") throw new Error("worker did not complete")
+                  const record = workers.lookup(childID)
+                  if (!record || record.parent !== taskID || record.parentSession !== event.sessionID) {
+                    throw new Error("foreign or stale worker assignment")
+                  }
+                  if (acceptedWorkerResults.get(childID) === record.id) continue
+                  workers.finish(event.sessionID, childID)
+                  acceptedWorkerResults.set(childID, record.id)
+                  await traceWorker("completed", childID)
+                } catch (error) {
+                  const reason = error instanceof Error ? error.message : "worker result rejected"
+                  message.content = [{ type: "text", text: "Worker scope result withheld: " + reason }]
+                  const metadata = message.metadata as Record<string, unknown>
+                  if (typeof metadata.childID === "string") await traceWorker("withheld", metadata.childID)
+                }
+              }
+            }
             const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
             for (const tool of Object.keys(event.tools)) {
               if (!allowed.has(tool)) delete event.tools[tool]
@@ -186,9 +244,24 @@ export default Plugin.define({
             type: "text",
             text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Wait for both before reviewing. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
               + (readOnlyParent
-                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing."
+                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers only. Every subagent call description must be EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, with no other text. Put all details in the prompt."
                 : ""),
           })
+        }
+        const record = workers.lookup(event.sessionID)
+        if (record) {
+          const allowed = new Set(["read", "glob", "grep", "write", "edit"])
+          for (const tool of Object.keys(event.tools)) {
+            if (!allowed.has(tool)) delete event.tools[tool]
+          }
+          event.system.push({
+            type: "text",
+            text: `[Auto scoped worker] You may edit only ${record.path}.`,
+          })
+        } else if (event.agent === "general" && event.messages.some((message) =>
+          message?.role === "user" && (Array.isArray(message.content) ? message.content : []).some((part) =>
+            part?.type === "text" && typeof part.text === "string" && part.text.includes("[Auto scoped worker]")))) {
+          throw new Error("Worker scope missing for marked general worker")
         }
         if (event.agent !== FREE_REPO_AGENT) return
         for (const tool of Object.keys(event.tools)) {
@@ -213,6 +286,9 @@ export default Plugin.define({
           }
           if (event.type === "session.deleted") {
             forgetDeniedWrites(event.data.sessionID)
+            workers.forget(event.data.sessionID)
+            workers.removeOwner(event.data.sessionID)
+            acceptedWorkerResults.delete(event.data.sessionID)
             signals.remove(event.data.sessionID)
             continue
           }
@@ -244,10 +320,50 @@ export default Plugin.define({
         if (path !== undefined && isRepeatedDeniedWrite(event.sessionID, event.agent, event.tool, path)) {
           throw new Error("Repeated denied write blocked")
         }
+        if (workers.isParent(event.sessionID)) {
+          const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
+          if (!allowed.has(event.tool)) throw new Error("Worker scope: parent may only read, search, question, or delegate")
+          if (event.tool === "subagent") {
+            const input = event.input as Record<string, unknown>
+            const match = typeof input?.description === "string" ? /^EDIT ([^\n\r]+)$/.exec(input.description) : null
+            if (input?.agent !== "general" || "sessionID" in input || !match) {
+              throw new Error("Worker scope: subagent requires fresh general and description 'EDIT <path>'")
+            }
+            workers.reserve(event.sessionID, event.id, match[1])
+            input.prompt = `${typeof input.prompt === "string" ? input.prompt : ""}\n[Auto scoped worker]`
+          }
+        }
+        const record = workers.lookup(event.sessionID)
+        if (record) {
+          const allowed = new Set(["read", "glob", "grep", "write", "edit"])
+          if (!allowed.has(event.tool)) throw new Error("Worker scope: tool not allowed for scoped worker")
+          if (event.tool === "write" || event.tool === "edit") {
+            const input = event.input as Record<string, unknown>
+            if (typeof input?.path !== "string") throw new Error("Worker scope: edit path must be a string")
+            const rel = relative(ctx.location.directory, resolve(ctx.location.directory, input.path))
+            workers.check(event.sessionID, rel)
+            let prefix = ""
+            for (const part of rel.split(/[\\/]/)) {
+              prefix = prefix ? join(prefix, part) : part
+              const stat = lstatSync(resolve(ctx.location.directory, prefix), { throwIfNoEntry: false })
+              if (!stat) break
+              if (stat.isSymbolicLink()) throw new Error("Worker scope: symlink rejected")
+              if (stat.isFile() && stat.nlink > 1) throw new Error("Worker scope: hardlinked file rejected")
+            }
+          }
+        }
       }
     })
-    await ctx.tool.hook("execute.after", (event) => {
+    await ctx.tool.hook("execute.after", async (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
+      if (routingSignals && workers.isParent(event.sessionID) && event.tool === "subagent"
+          && event.status === "completed" && "result" in event) {
+        const sessionID = (event.result as { metadata?: { sessionID?: unknown } })?.metadata?.sessionID
+        if (typeof sessionID === "string") {
+          workers.bind(event.sessionID, event.id, sessionID)
+          await traceWorker("bound", sessionID)
+        }
+      }
       if (routingSignals) signals.observe(event)
       if (routingSignals && event.status === "error" && event.error?._tag === "Tool.Error"
           && event.error.error?._tag === "Permission.BlockedError"

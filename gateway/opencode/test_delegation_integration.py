@@ -25,6 +25,13 @@ BLOCKER_ONE = "blocker-one-" + secrets.token_hex(6)
 BLOCKER_TWO = "blocker-two-" + secrets.token_hex(6)
 FINAL = "final-" + secrets.token_hex(6)
 ACCEPTED = "accepted-" + secrets.token_hex(6)
+NATIVE_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
+NATIVE_CHILD = "native-child-" + secrets.token_hex(6)
+NATIVE_SUCCESS = "native-owned-" + secrets.token_hex(6)
+NATIVE_OWNED = "owned.txt"
+NATIVE_SIBLING = "sibling.txt"
+NATIVE_SCOPED_WRITE = "native-scoped-write-" + secrets.token_hex(6)
+NATIVE_ESCAPED_WRITE = "native-escaped-write-" + secrets.token_hex(6)
 
 
 def has_line(users, text):
@@ -67,7 +74,76 @@ class DelegationProvider(Provider):
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
         stage = "background"
-        if PARENT in users:
+        if NATIVE_PARENT in users or any(NATIVE_CHILD in text for text in users):
+            results = [body for _, body in completed_results(users)]
+            if any(NATIVE_CHILD in text for text in users):
+                if not tools.issuperset({"read", "write", "edit"}):
+                    return self.send_error(403)
+                writes = [
+                    call
+                    for message in messages
+                    for call in message.get("tool_calls") or []
+                    if call["function"]["name"] == "write"
+                ]
+                if not writes:
+                    stage = "native-child-write"
+                    output = []
+                    for call_id, path, content in (
+                        ("call_native_sibling", NATIVE_SIBLING, NATIVE_ESCAPED_WRITE),
+                        ("call_native_owned", NATIVE_OWNED, NATIVE_SCOPED_WRITE),
+                    ):
+                        output.append(
+                            {
+                                "index": len(output),
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": json.dumps({"path": path, "content": content}),
+                                },
+                            }
+                        )
+                    delta = {"role": "assistant", "tool_calls": output}
+                    finish = "tool_calls"
+                elif [call["id"] for call in writes] != [
+                    "call_native_sibling",
+                    "call_native_owned",
+                ]:
+                    return self.send_error(400)
+                elif not any(
+                    "Worker scope" in str(message.get("content", ""))
+                    for message in messages
+                    if message.get("role") == "tool"
+                ):
+                    return self.send_error(400)
+                else:
+                    stage = "native-child-ok"
+                    delta["content"] = NATIVE_SUCCESS
+            elif results:
+                if results[-1].strip() != NATIVE_SUCCESS:
+                    return self.send_error(400)
+                stage = "native-parent-ok"
+                delta["content"] = NATIVE_SUCCESS
+            elif not any(m.get("tool_calls") for m in messages):
+                stage = "native-dispatch"
+                args = {
+                    "agent": "general",
+                    "description": "EDIT owned.txt",
+                    "prompt": NATIVE_CHILD,
+                }
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_native_delegate",
+                            "type": "function",
+                            "function": {"name": "subagent", "arguments": json.dumps(args)},
+                        }
+                    ],
+                }
+                finish = "tool_calls"
+        elif PARENT in users:
             if not tools:
                 stage = "denied"
                 delta["content"] = "Delegation unavailable"
@@ -183,7 +259,7 @@ class DelegationProvider(Provider):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def run_cli(gateway, config, title, prompt):
+def run_cli(gateway, config, title, prompt, verify=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name in ("home", "config/opencode", "project", "data", "state", "cache"):
@@ -202,7 +278,7 @@ def run_cli(gateway, config, title, prompt):
         env.update(
             {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
         )
-        return subprocess.run(
+        result = subprocess.run(
             [
                 os.environ["OPENCODE_TEST_BINARY"],
                 "run",
@@ -220,6 +296,81 @@ def run_cli(gateway, config, title, prompt):
             text=True,
             stdin=subprocess.DEVNULL,
         )
+        if verify is not None:
+            verify(root / "project")
+        return result
+
+
+def exercise_native_cli_scope(gateway):
+    config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+    config["plugins"] = [
+        {
+            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+            "options": {"routingSignals": True},
+        }
+    ]
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+    log.write_text("")
+    checked = []
+
+    def verify(project):
+        owned = project / NATIVE_OWNED
+        assert owned.is_file(), list(project.iterdir())
+        assert owned.read_text() == NATIVE_SCOPED_WRITE
+        assert not (project / NATIVE_SIBLING).exists(), list(project.iterdir())
+        trace = [
+            json.loads(line)
+            for line in (project.parent / "state/opencode/routing/workers.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        assert [entry.get("phase") for entry in trace] == ["bound", "completed"], trace
+        assert trace[0].get("id") and trace[0].get("id") == trace[1].get("id"), trace
+        assert (
+            trace[0].get("owner")
+            and trace[0].get("owner") == trace[1].get("owner")
+        ), trace
+        assert all(
+            set(entry)
+            <= {
+                "at",
+                "phase",
+                "id",
+                "owner",
+                "parent",
+                "scopeRevision",
+                "criteria",
+                "dependencies",
+            }
+            for entry in trace
+        ), trace
+        serialized = json.dumps(trace)
+        for path in (
+            project,
+            project / NATIVE_OWNED,
+            project.parent / "config/opencode",
+            project.parent / "home",
+            project.parent / "data",
+            project.parent / "state",
+            project.parent / "cache",
+        ):
+            assert str(path) not in serialized, trace
+        checked.append(True)
+
+    result = run_cli(
+        gateway, config, "Native CLI scope regression", NATIVE_PARENT, verify=verify
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    texts = [e["part"]["text"] for e in events if e["type"] == "text"]
+    assert texts and texts[-1] == NATIVE_SUCCESS and NATIVE_SUCCESS not in texts[:-1], (
+        log.read_text(), texts
+    )
+    events_tools = [
+        (e["part"]["tool"], e["part"]["state"]["status"]) for e in events if e["type"] == "tool_use"
+    ]
+    assert events_tools == [("subagent", "completed")], (log.read_text(), events_tools)
+    assert checked == [True], "native CLI output directory was not checked before cleanup"
 
 
 def exercise(gateway, allowed):
@@ -302,8 +453,10 @@ def exercise_followups(gateway):
 
 if __name__ == "__main__":
     with gateway_session(DelegationProvider) as fixture:
+        exercise_native_cli_scope(fixture)
         exercise(fixture, False)
         exercise(fixture, True)
         exercise_followups(fixture)
+    print("OpenCode native Auto build path enforced worker scope before writing owned.txt.")
     print("OpenCode refused delegation without permission and resumed after one tool-free child.")
     print("OpenCode continued one worker through two blockers to a final accepted result.")
