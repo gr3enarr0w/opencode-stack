@@ -15,6 +15,47 @@ from work_routing import (
 )
 
 
+class MeteringFieldsTests(unittest.TestCase):
+    def test_native_cache_counts(self):
+        from work_routing import metering_fields
+        go = {"tokens": {"input": 150, "cache_read": 800, "cache_write_5m": 30, "cache_write_1h": 20,
+                         "output": 50, "reasoning": 15}, "allowance": 0.1, "billing_source": "go"}
+        for usage in (
+            {"opencode": go, "cost": 0},
+            {"opencode": go, "prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}},
+            {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800}},
+            {"input_tokens": 150, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 800},
+            {"prompt_cache_hit_tokens": 800, "prompt_cache_miss_tokens": 200},
+        ):
+            with self.subTest(usage=usage):
+                row = metering_fields({}, {"usage": usage})
+                self.assertEqual((row["prompt_tokens"], row["cache_read_input_tokens"]), (1000, 800))
+        row = metering_fields({}, {"usage": {"opencode": go, "cost": 0}})
+        self.assertEqual((row["cache_write_input_tokens"], row["output_tokens"], row["reasoning_tokens"]), (50, 50, 15))
+        self.assertEqual((row["allowance_usd"], row["billed_usd"]), (0.1, 0))
+
+    def test_opencode_disjoint_input_and_estimated_cost(self):
+        from work_routing import metering_fields
+        native = {"billing_source": "go-plus", "allowance": 0.12,
+                  "tokens": {"input": 1200, "cache_read": 8000, "cache_write_5m": 0, "cache_write_1h": 0}}
+        response = {"usage": {"prompt_tokens": 1200, "cost": 0, "opencode": native}}
+        row = metering_fields({}, response)
+        self.assertEqual((row["prompt_tokens"], row["cache_read_input_tokens"]), (9200, 8000))
+        self.assertEqual((row["allowance_usd"], row["billed_usd"]), (0.12, 0))
+        native.update(billing_source="byok", estimated=True)
+        row = metering_fields({}, response)
+        self.assertIsNone(row["billed_usd"])
+        self.assertIsNone(row["allowance_usd"])
+
+    def test_unknown_cost_and_partial_cache(self):
+        from work_routing import metering_fields
+        for read in (True, -2, None, 0):
+            row = metering_fields({"response_cost": 0.5}, {"usage": {"opencode": {"tokens": {"cache_read": read}}}})
+            self.assertIsNone(row["prompt_tokens"])
+            self.assertIsNone(row["billed_usd"])
+            self.assertEqual(row["cache_read_input_tokens"], 0 if type(read) is int and read == 0 else None)
+
+
 def context(models, *, outcome=None, kind="primary", endpoint="/v1/chat/completions",
             owner="fixture-key", task="b6bf82b1-5d18-43ed-a60f-f26118b645ed"):
     headers = {"x-local-session": "ses_fixture", "x-local-task": task, "x-local-kind": kind}
@@ -265,9 +306,17 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         await meter.async_log_success_event(kwargs, response, None, None)
         metadata["headers"]["x-local-session"] = "ses_child"
         metadata["headers"]["x-local-kind"] = "helper"
+        response = {"usage": {"opencode": {"billing_source": "go", "allowance": 0.2,
+                                           "tokens": {"cache_read": 6, "input": 2, "cache_write_5m": 1,
+                                                      "cache_write_1h": 0, "output": 0, "reasoning": 0},
+                                           "other": "private"}, "cost": 0}}
         await meter.async_log_success_event(kwargs, response, None, None)
         text = meter_path.read_text()
         row, helper = map(json.loads, text.splitlines())
+        self.assertEqual((helper["prompt_tokens"], helper["cache_read_input_tokens"]), (9, 6))
+        self.assertEqual((helper["output_tokens"], helper["reasoning_tokens"]), (0, 0))
+        self.assertEqual((helper["allowance_usd"], helper["billed_usd"]), (0.2, 0))
+        self.assertIsNone(row["billed_usd"])
         self.assertEqual(row["task"], helper["task"])
         self.assertEqual(row["task_hash"], helper["task_hash"])
         self.assertEqual(row["task"], metadata["headers"]["x-local-task"])
