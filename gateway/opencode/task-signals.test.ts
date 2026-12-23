@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { createTaskSignals, FREE_REPO_MODEL, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+import { createTaskSignals, FREE_REPO_MODEL, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
 
 const firstTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b40"
 const secondTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b41"
@@ -727,4 +727,46 @@ test("trusted execution waiters are globally bounded and settle together on star
   assert.equal(await overflow, false)
   signals.startExecution(ownerA, envelope("capacity-start", 100))
   assert.deepEqual(await Promise.all(pending), Array(256).fill(true))
+})
+
+test("explicit developer and test file pairs require coordination", () => {
+  assert.equal(requiresCoordination("Fix add so it returns the sum.", ["existing.txt"], ["tests/check.py"]), false)
+  assert.equal(requiresCoordination("Fix existing.txt and tests/check.py", ["existing.txt"], ["tests/check.py"]), true)
+  assert.equal(requiresCoordination("Fix add so it returns the sum. Add a regression asserting add(2, 3) equals 5.", ["existing.txt"], ["tests/check.py"]), true)
+})
+
+test("partial named developer files require coordination only with an explicit test request", () => {
+  assert.equal(requiresCoordination("Fix the calculator and add regression coverage", ["src/calc.ts"], ["tests/calc.test.ts"]), true)
+  assert.equal(requiresCoordination("Update the tests for add", ["src/calc.ts"], ["tests/calc.test.ts"]), true)
+  assert.equal(requiresCoordination("Fix the calculator\nadd regression coverage", ["src/calc.ts"], ["tests/calc.test.ts"]), true)
+})
+
+test("ordinary fixes, run-existing-test requests, and scope-only requests do not require coordination", () => {
+  assert.equal(requiresCoordination("Fix the calculator", ["src/calc.ts"], ["tests/calc.test.ts"]), false)
+  assert.equal(requiresCoordination("Fix negatives", ["src/calc.ts"], ["tests/calc.test.ts"]), false)
+  assert.equal(requiresCoordination("run existing tests", ["src/calc.ts"], ["tests/calc.test.ts"]), false)
+  assert.equal(requiresCoordination("Do not add tests", ["src/calc.ts"], ["tests/calc.test.ts"]), false)
+  assert.equal(requiresCoordination("Fix the calculator and add regression coverage", ["src/calc.ts"], []), false)
+  assert.equal(requiresCoordination("Fix the calculator and add regression coverage", [], ["tests/calc.test.ts"]), false)
+})
+
+test("incidental test mentions do not require coordination for a partial developer request", () => {
+  for (const text of [
+    "Fix the calculator; regression tests are currently green",
+    "Fix the calculator and note the test output in a comment",
+    "Fix the calculator; add regression coverage later",
+    "Fix the calculator without adding regression coverage",
+  ]) {
+    assert.equal(requiresCoordination(text, ["src/calc.ts"], ["tests/calc.test.ts"]), false, text)
+  }
+})
+
+test("similar partial filenames are not developer scope for coordination", () => {
+  for (const developerFiles of [["calc.ts"], ["src/calculator.ts"], ["src/calc.ts.bak"], ["src/calc"]]) {
+    for (const text of [
+      "Fix src/calc.ts and tests/calc.test.ts",
+    ]) {
+      assert.equal(requiresCoordination(text, developerFiles, ["tests/calc.test.ts"]), false, `${developerFiles}: ${text}`)
+    }
+  }
 })

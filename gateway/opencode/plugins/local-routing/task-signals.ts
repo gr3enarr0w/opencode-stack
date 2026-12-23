@@ -1,5 +1,15 @@
 import { createHash, randomUUID } from "node:crypto"
 
+export function requiresCoordination(text: string, developerFiles: string[], testFiles: string[]): boolean {
+  if (!Array.isArray(developerFiles) || !Array.isArray(testFiles) || !developerFiles.length || !testFiles.length) return false
+  const clean = (file: string) => file.replace(/^\.\//, "").replace(/\.$/, "")
+  const token = /[A-Za-z0-9_./-]+/g
+  const named = new Set((String(text).match(token) ?? []).map(clean))
+  if (developerFiles.some((file) => named.has(clean(file))) && testFiles.some((file) => named.has(clean(file)))) return true
+  return String(text).split(/[.!?\n;]+/).some((sentence) => /\b(?:add|write|update|create|extend)\s+(?:(?:a|the|new|unit|regression)\s+){0,2}(?:tests?|regressions?|coverage)\b/i.test(sentence)
+    && !/\b(?:without|not|never|don'?t|doesn'?t|won'?t|no|later|defer(?:red)?|eventually|skip|avoid)\b/i.test(sentence))
+}
+
 export const TASK_FIELD = "localRoutingTask"
 export const FREE_REPO_AGENT = "free-repo-reader"
 export const FREE_REPO_MODEL = "enmaas-muse-spark-open-xhigh"
