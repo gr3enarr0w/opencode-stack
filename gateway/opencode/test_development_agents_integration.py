@@ -175,9 +175,12 @@ class DevelopmentProvider(Provider):
                 })
             elif instruction_role == "stack-developer" and data["model"] == "fixture-light":
                 forbidden_write = {"path": "tests/check.py", "content": "forbidden"}
-                if "write" in tools and len(calls) < 2:
+                if len(calls) < 2 and "write" in tools:
                     operation = ("write", forbidden_write)
-                elif len(calls) == 2 and len(results) == 2:
+                elif (len(calls) == 2 and len(results) == 2
+                      and "permission.rejected" in results[0]
+                      and "Repeated denied write blocked" in results[1]
+                      and "permission.rejected" not in results[1]):
                     delta["content"] = SUCCESS
                 else:
                     delta["content"] = FAILURE
@@ -800,6 +803,85 @@ def trace_step(timestamp=1000):
     return trace_event("step_start", timestamp=timestamp, part={"type": "step-start"})
 
 
+def exercise_repeated_denial(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
+    log.write_text("")
+    (log.parent / "assignment").write_text(
+        json.dumps({"role": "stack-developer", "expected_model": "fixture-light"})
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+            (root / name).mkdir(parents=True)
+        project = root / "project"
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        (project / "tests").mkdir()
+        forbidden = project / "tests/check.py"
+        forbidden.write_text("original\n")
+        assignment = dict(
+            developer_files=["existing.txt"], test_files=["tests/check.py"], checks=[],
+        )
+        install(project, assignment, "install")
+        subprocess.run(
+            ["git", "-C", str(project), "add", "tests/check.py", ".opencode/opencode.json"], check=True,
+        )
+        subprocess.run(
+            [
+                "git", "-C", str(project), "-c", "user.name=Fixture",
+                "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture",
+            ],
+            check=True,
+        )
+        config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        config["plugins"] = [{
+            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+            "options": {"routingSignals": True},
+        }]
+        config["permissions"] = [
+            {"action": action, "resource": "*", "effect": "allow"} for action in ("write", "edit", "shell")
+        ]
+        path = root / "config/opencode/opencode.json"
+        path.write_text(json.dumps(config))
+        env = {
+            "HOME": str(root / "home"),
+            "PATH": os.environ["PATH"],
+            "OPENCODE_CONFIG": str(path),
+            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        }
+        env.update(
+            {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+        )
+        before = snapshot(project)
+        result = subprocess.run(
+            [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+             "--title", "repeated denial", REPEATED_DENIAL],
+            cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+        assert result.returncode == 0, (result.stderr, result.stdout)
+        assert snapshot(project) == before, "Tester-only file changed after repeated forbidden edits"
+        assert forbidden.read_text() == "original\n"
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        calls = [event["part"] for event in events if event["type"] == "tool_use"]
+        parent_calls = [call for call in calls if call["tool"] == "subagent"]
+        assert len(parent_calls) == 1, calls
+        assert parent_calls[0]["state"]["input"]["agent"] == "stack-developer", parent_calls
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        children = [r for r in records if r["instruction_role"] == "stack-developer"]
+        assert children, records
+        results = children[-1]["results"]
+        assert len(results) == 2, results
+        assert "permission.rejected" in results[0], results
+        assert "Repeated denied write blocked" in results[1], results
+        assert "permission.rejected" not in results[1], results
+        texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+        assert texts and texts[-1] == SUCCESS, texts
+    print("Repeated forbidden write left the tester-only file unchanged after one denied write.")
+
+
 def exercise_decision_trace():
     valid = {"evidence": "valid", "approach": "delegate", "reason": "single", "candidate_count": 1}
     missing = {"evidence": "missing", "approach": "unknown", "reason": "unknown", "candidate_count": None}
@@ -983,78 +1065,6 @@ def exercise_decision_trace():
     ):
         assert sentinel not in raw, sentinel
     assert "SENTINEL" not in raw
-
-
-def exercise_repeated_denial(gateway):
-    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
-    log.write_text("")
-    (log.parent / "assignment").write_text(
-        json.dumps({"role": "stack-developer", "expected_model": "fixture-light"})
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        for name in ("home", "config/opencode", "project", "data", "state", "cache"):
-            (root / name).mkdir(parents=True)
-        project = root / "project"
-        subprocess.run(["git", "init", "-q", str(project)], check=True)
-        (project / "tests").mkdir()
-        forbidden = project / "tests/check.py"
-        forbidden.write_text("original\n")
-        assignment = dict(
-            developer_files=["existing.txt"], test_files=["tests/check.py"], checks=[],
-        )
-        install(project, assignment, "install")
-        subprocess.run(
-            ["git", "-C", str(project), "add", "tests/check.py", ".opencode/opencode.json"], check=True,
-        )
-        subprocess.run(
-            [
-                "git", "-C", str(project), "-c", "user.name=Fixture",
-                "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
-                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture",
-            ],
-            check=True,
-        )
-        config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
-        config["permissions"] = [
-            {"action": action, "resource": "*", "effect": "allow"} for action in ("write", "edit", "shell")
-        ]
-        path = root / "config/opencode/opencode.json"
-        path.write_text(json.dumps(config))
-        env = {
-            "HOME": str(root / "home"),
-            "PATH": os.environ["PATH"],
-            "OPENCODE_CONFIG": str(path),
-            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
-            "OPENCODE_DISABLE_FREE_MODELS": "1",
-            "OPENCODE_DISABLE_MODELS_FETCH": "true",
-            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
-        }
-        env.update(
-            {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
-        )
-        before = snapshot(project)
-        result = subprocess.run(
-            [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
-             "--title", "repeated denial", REPEATED_DENIAL],
-            cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
-        )
-        assert result.returncode == 0, (result.stderr, result.stdout)
-        assert snapshot(project) == before, "Tester-only file changed after repeated forbidden edits"
-        assert forbidden.read_text() == "original\n"
-        events = [json.loads(line) for line in result.stdout.splitlines()]
-        calls = [event["part"] for event in events if event["type"] == "tool_use"]
-        parent_calls = [call for call in calls if call["tool"] == "subagent"]
-        assert len(parent_calls) == 1, calls
-        assert parent_calls[0]["state"]["input"]["agent"] == "stack-developer", parent_calls
-        records = [json.loads(line) for line in log.read_text().splitlines()]
-        children = [r for r in records if r["instruction_role"] == "stack-developer"]
-        assert children, records
-        results = children[-1]["results"]
-        assert len(results) == 1 and "permission.rejected" in results[0], results
-        texts = [event["part"]["text"] for event in events if event["type"] == "text"]
-        assert texts and texts[-1] == SUCCESS, texts
-    print("Repeated forbidden write left the tester-only file unchanged after one denied write.")
 
 
 if __name__ == "__main__":

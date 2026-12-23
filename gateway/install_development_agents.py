@@ -148,6 +148,10 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
     agents = build_agents(**{**assignment, "developer_files": assigned + pending})
     if any(REVIEW_DIFF + path in assignment["checks"] for path in offered):
         raise ValueError("shell checks cannot target offered source files")
+    if pending:
+        base_agents = build_agents(**{**assignment, "developer_files": assigned})
+        agents["stack-orchestrator"]["system"] = base_agents["stack-orchestrator"]["system"]
+        agents["stack-orchestrator"]["description"] = base_agents["stack-orchestrator"]["description"]
     pending_set = set(pending)
     if not isinstance(gateway_alias, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", gateway_alias):
         raise ValueError("expected a single local gateway alias")
