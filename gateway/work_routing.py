@@ -239,17 +239,45 @@ def live_deployment(deployment_id):
 
 def metering_fields(kwargs, response):
     usage = mapping(mapping(response).get("usage"))
+    standard = mapping(kwargs.get("standard_logging_object"))
     prompting = mapping(usage.get("prompt_tokens_details"))
     completion = mapping(usage.get("completion_tokens_details"))
-    standard = mapping(kwargs.get("standard_logging_object"))
+    opencode = mapping(usage.get("opencode"))
+    tokens = mapping(opencode.get("tokens"))
+    known_source = opencode.get("billing_source") in ("go", "go-plus", "balance", "free") and not opencode.get("estimated")
+
+    def first(*values):
+        return next((v for v in values if count(v) is not None), None)
+
+    def total(*values):
+        return sum(values) if all(count(v) is not None for v in values) else None
+
+    writes = total(tokens.get("cache_write_5m"), tokens.get("cache_write_1h"))
+    hit = usage.get("prompt_cache_hit_tokens")
+    read = usage.get("cache_read_input_tokens")
+    created = usage.get("cache_creation_input_tokens")
+    raw = usage.get("input_tokens")
+    # Anthropic excludes cached reads and writes. Responses and normalized
+    # prompt totals already include them.
+    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+        raw = total(raw, read, created)
+    native = total(tokens.get("input"), tokens.get("cache_read"), writes)
     return {
-        "prompt_tokens": count(usage.get("prompt_tokens", standard.get("prompt_tokens"))),
-        "cache_read_input_tokens": count(prompting.get("cached_tokens", usage.get("cache_read_input_tokens"))),
-        "cache_write_input_tokens": count(prompting.get("cache_creation_tokens", usage.get("cache_creation_input_tokens"))),
-        "output_tokens": count(usage.get("completion_tokens", standard.get("completion_tokens"))),
-        "reasoning_tokens": count(completion.get("reasoning_tokens")),
+        "prompt_tokens": first(native, usage.get("prompt_tokens"), raw,
+                               total(hit, usage.get("prompt_cache_miss_tokens")), standard.get("prompt_tokens")),
+        "cache_read_input_tokens": first(tokens.get("cache_read"), prompting.get("cached_tokens"),
+                                         mapping(usage.get("input_tokens_details")).get("cached_tokens"),
+                                         read, hit),
+        "cache_write_input_tokens": first(writes, prompting.get("cache_creation_tokens"), created),
+        "output_tokens": first(usage.get("completion_tokens"), usage.get("output_tokens"),
+                               tokens.get("output"), standard.get("completion_tokens")),
+        "reasoning_tokens": first(completion.get("reasoning_tokens"),
+                                  mapping(usage.get("output_tokens_details")).get("reasoning_tokens"),
+                                  tokens.get("reasoning")),
         "recorded_cost_usd": number(standard.get("response_cost", kwargs.get("response_cost"))),
         "response_time_seconds": number(standard.get("response_time")),
+        "allowance_usd": number(opencode.get("allowance")) if opencode.get("billing_source") in ("go", "go-plus") else None,
+        "billed_usd": number(usage.get("cost")) if known_source else None,
     }
 
 
@@ -438,6 +466,10 @@ def append_capture(directory, event):
         os.close(folder)
 
 
+class _StreamUsage(dict):
+    """Distinguish our numeric projection from request-supplied dictionaries."""
+
+
 class TaskMeter(CustomLogger):
     """A narrow private JSONL projection of LiteLLM event metadata."""
     def __init__(self, path, deployment_lookup=live_deployment, *, capture_dir=None):
@@ -445,6 +477,25 @@ class TaskMeter(CustomLogger):
         super().__init__()
         self.path = Path(path)
         self.deployment_lookup = deployment_lookup
+
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        # LiteLLM 1.113.4 rebuilds final usage without provider extensions.
+        # Its SDK wrapper retains the original usage chunk on this attempt.
+        async for item in response:
+            try:
+                chunks = getattr(response, "chunks", None)
+                details = getattr(getattr(response, "logging_obj", None), "model_call_details", None)
+                if isinstance(chunks, list) and chunks and isinstance(details, dict):
+                    usage = mapping(getattr(chunks[-1], "usage", None))
+                    if usage.get("opencode") or "prompt_cache_hit_tokens" in usage:
+                        fields = metering_fields({}, {"usage": usage})
+                        details["_auto_stream_usage"] = _StreamUsage(
+                            (key, value) for key, value in fields.items() if value is not None
+                        )
+            except Exception:
+                # An unfamiliar stream implementation must not disrupt delivery.
+                pass
+            yield item
 
     async def _record(self, kwargs, response, status, fallback_depth=None):
         metadata = metadata_from(kwargs)
@@ -482,6 +533,9 @@ class TaskMeter(CustomLogger):
             "reasoning_effort": safe_model(effort), "fallback_depth": count(fallback_depth),
             **metering_fields(kwargs, response),
         }
+        streamed = kwargs.get("_auto_stream_usage")
+        if isinstance(streamed, _StreamUsage):
+            row.update(streamed)
         trace = standard.get("trace_id") or kwargs.get("litellm_trace_id")
         event = None
         if isinstance(trace, str) and TASK_ID.fullmatch(trace):
