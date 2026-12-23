@@ -1,7 +1,66 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { createTaskSignals, FREE_REPO_MODEL, requestsTestChanges, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, requestsTestChanges, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+
+const parentSession = "parent-session"
+const parentTaskID = "parent-task-id"
+
+test("worker assignments: overlapping children keep distinct grants", () => {
+  const a = createWorkerAssignments()
+  a.begin(parentSession, parentTaskID)
+  a.reserve(parentSession, "call-1", "src/a.ts")
+  a.reserve(parentSession, "call-2", "src/b.ts")
+  const r1 = a.bind(parentSession, "call-1", "child-1")
+  const r2 = a.bind(parentSession, "call-2", "child-2")
+  assert.notEqual(r1.id, r2.id)
+  assert.equal(r1.parent, parentTaskID)
+  assert.equal(r1.owner, "child-1")
+  assert.equal(r1.parentSession, parentSession)
+  assert.equal(r1.scopeRevision, r2.scopeRevision)
+  assert.notDeepEqual(r1.criteria, r2.criteria)
+  assert.deepEqual(r1.dependencies, [])
+  assert.deepEqual([r1.path, r2.path], ["src/a.ts", "src/b.ts"])
+  assert.throws(() => a.check("child-1", "src/b.ts"))
+  assert.equal(a.check("child-1", "src/a.ts").id, r1.id)
+  assert.equal(a.check("child-2", "src/b.ts").id, r2.id)
+})
+
+test("worker assignments: reservation and lifecycle guards", () => {
+  const a = createWorkerAssignments()
+  a.begin(parentSession, parentTaskID)
+  a.reserve(parentSession, "call-1", "src/A.ts")
+  assert.throws(() => a.reserve(parentSession, "call-2", "src/a.ts"), /reserv/i)
+  assert.throws(() => a.finish(parentSession, "child-1"))
+  const r = a.bind(parentSession, "call-1", "child-1")
+  assert.throws(() => a.check("child-1", "src/a.ts"))
+  assert.throws(() => a.finish("other", "child-1"))
+  assert.equal(a.check("child-1", "src/A.ts").id, r.id)
+  assert.equal(a.finish(parentSession, "child-1").id, r.id)
+  assert.throws(() => a.finish(parentSession, "child-1"))
+  assert.throws(() => a.check("child-1", "src/a.ts"))
+})
+
+test("worker assignments: stale results and writes after new begin", () => {
+  const a = createWorkerAssignments()
+  a.begin(parentSession, parentTaskID)
+  a.reserve(parentSession, "call-1", "src/a.ts")
+  const r = a.bind(parentSession, "call-1", "child-1")
+  a.begin(parentSession, "other-parent-task")
+  assert.throws(() => a.check("child-1", "src/a.ts"))
+  assert.throws(() => a.finish(parentSession, "child-1"))
+  assert.throws(() => a.bind(parentSession, "call-1", "child-2"))
+  assert.equal(r.path, "src/a.ts")
+})
+
+test("worker assignments: traversal rejected and missing child has no grant", () => {
+  const a = createWorkerAssignments()
+  a.begin(parentSession, parentTaskID)
+  assert.throws(() => a.reserve(parentSession, "call-1", "../secret.ts"))
+  assert.throws(() => a.reserve(parentSession, "call-1", "/etc/passwd"))
+  assert.throws(() => a.check("missing-child", "src/a.ts"))
+  assert.throws(() => a.check("missing-child", "../secret.ts"))
+})
 
 const firstTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b40"
 const secondTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b41"
