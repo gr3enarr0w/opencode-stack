@@ -877,7 +877,7 @@ def trace_step(timestamp=1000):
     return trace_event("step_start", timestamp=timestamp, part={"type": "step-start"})
 
 
-def exercise_repeated_denial(gateway, *, adaptive=False):
+def exercise_repeated_denial(gateway, *, adaptive=False, implicit=False):
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
     log.write_text("")
     (log.parent / "assignment").write_text(
@@ -933,7 +933,7 @@ def exercise_repeated_denial(gateway, *, adaptive=False):
         result = subprocess.run(
             [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
              "--title", "repeated denial",
-             REPEATED_DENIAL + ("\nexisting.txt tests/check.py" if adaptive else "")],
+             REPEATED_DENIAL + ("\nFix the calculator and add regression coverage." if implicit else ("\nexisting.txt tests/check.py" if adaptive else ""))],
             cwd=project, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
         )
         assert result.returncode == 0, (result.stderr, result.stdout)
@@ -1234,6 +1234,7 @@ if __name__ == "__main__":
     with gateway_session(DevelopmentProvider) as fixture:
         exercise_repeated_denial(fixture)
         exercise_repeated_denial(fixture, adaptive=True)
+        exercise_repeated_denial(fixture, adaptive=True, implicit=True)
         exercise(fixture, "stack-developer", True)
         # Distinct proxies and random file contents prevent one worker from
         # satisfying the other worker's checks, even with identical file names.

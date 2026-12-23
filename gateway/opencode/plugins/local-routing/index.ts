@@ -4,7 +4,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
-import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, TASK_FIELD } from "./task-signals.ts"
+import { createTaskSignals, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, TASK_FIELD } from "./task-signals.ts"
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -146,19 +146,13 @@ export default Plugin.define({
             item?.role === "user" && !(Array.isArray(item.content)
               && item.content.some((part) => part?.type === "text"
                 && typeof part.text === "string" && part.text.startsWith("<background-result"))))
-          const tokens = new Set<string>()
-          for (const part of Array.isArray(message?.content) ? message.content : []) {
-            if (part?.type !== "text" || typeof part.text !== "string") continue
-            for (const token of part.text.match(/[A-Za-z0-9_./-]+/g) ?? []) {
-              const name = token.replace(/\.$/, "").replace(/^\.\//, "")
-              if (name) tokens.add(name)
-            }
-          }
-          const allowed = (rules: Array<{ action: unknown; resource: unknown; effect: unknown }>) =>
-            rules.some((r) => r.action === "edit"
-              && (r.effect === "allow" || r.effect === "ask")
-              && typeof r.resource === "string" && tokens.has(r.resource))
-          if (allowed(await rulesFor("stack-developer")) && allowed(await rulesFor("stack-tester"))) {
+          const text = (Array.isArray(message?.content) ? message.content : [])
+            .filter((part) => part?.type === "text" && typeof part.text === "string")
+            .map((part) => part.text as string).join("\n")
+          const editsFor = async (agentID: string) => (await rulesFor(agentID))
+            .filter((r) => r.action === "edit" && (r.effect === "allow" || r.effect === "ask")
+              && typeof r.resource === "string").map((r) => r.resource as string)
+          if (requiresCoordination(text, await editsFor("stack-developer"), await editsFor("stack-tester"))) {
             delete event.tools.edit
             delete event.tools.write
           }
