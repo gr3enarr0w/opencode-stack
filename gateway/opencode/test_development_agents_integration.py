@@ -509,8 +509,6 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         # The fixture upstream sits behind LiteLLM, which strips routing headers. Record
         # plugin-side assignment identity and native parent links before forwarding.
         plugin_index = (plugin_dir / "index.ts").read_text()
-        import_anchor = 'import { randomUUID } from "node:crypto"\n'
-        new_import = 'import { appendFileSync } from "node:fs"\n' + import_anchor
         request_anchor = '''        const metadata = signals.request({
           sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
         })
@@ -527,9 +525,8 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
           }) + "\\n")
         if (metadata) {
 '''
-        assert plugin_index.count(import_anchor) == 1, "Unexpected routing plugin imports"
         assert plugin_index.count(request_anchor) == 1, "Unexpected routing plugin request hook"
-        plugin_index = plugin_index.replace(import_anchor, new_import, 1)
+        plugin_index = 'import { appendFileSync } from "node:fs"\n' + plugin_index
         plugin_index = plugin_index.replace(request_anchor, new_request, 1)
         (plugin_dir / "index.ts").write_text(plugin_index)
         config["plugins"] = [{

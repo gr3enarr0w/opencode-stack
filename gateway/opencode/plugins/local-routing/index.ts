@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { lstatSync } from "node:fs"
 import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -111,8 +111,9 @@ export default Plugin.define({
     const signals = createTaskSignals(taskSignalsOptions(options))
     const workers = createWorkerAssignments()
     const freshWorkerContexts = new Set<string>()
-    const acceptedWorkerResults = new Map<string, string>()
-    const traceWorker = async (phase: "bound" | "completed" | "withheld", childID: string) => {
+    const pendingWorkerActions = new Map<string, { parent: string; worker: string; action: "REVIEW" | "RESUME" }>()
+    const acceptedWorkerResults = new Map<string, Set<string>>()
+    const traceWorker = async (phase: "bound" | "completed" | "withheld" | "blocked" | "review" | "decision" | "resumed", childID: string) => {
       try {
         const record = workers.lookup(childID)
         if (!record) return
@@ -128,6 +129,7 @@ export default Plugin.define({
           scopeRevision: record.scopeRevision,
           criteria: record.criteria,
           dependencies: record.dependencies,
+          reason: phase === "blocked" ? "interaction_or_design_conflict" : undefined,
         }) + "\n"
         await appendFile(path, line, { mode: 0o600 })
       } catch {
@@ -227,17 +229,27 @@ export default Plugin.define({
                 if (metadata?.source !== "subagent" || typeof metadata.childID !== "string") continue
                 const { childID } = metadata
                 try {
-                  if (seen.has(childID)) throw new Error("duplicate worker result")
-                  seen.add(childID)
-                  if (metadata.state !== "completed") throw new Error("worker did not complete")
+                  const report = (Array.isArray(message.content) ? message.content : [])
+                    .map(part => part.type === "text" ? part.text : "").join("\n")
+                    .replace(/^<background-result[^>]*>/, "").replace(/<\/background-result>\s*$/, "").trim()
+                  const digest = createHash("sha256").update(report).digest("hex")
+                  const key = childID + ":" + digest
+                  if (seen.has(key)) throw new Error("duplicate worker result")
+                  seen.add(key)
+                  if (metadata.state !== "completed") {
+                    workers.cancel(event.sessionID, childID)
+                    throw new Error("worker did not complete")
+                  }
                   const record = workers.lookup(childID)
                   if (!record || record.parent !== taskID || record.parentSession !== event.sessionID) {
                     throw new Error("foreign or stale worker assignment")
                   }
-                  if (acceptedWorkerResults.get(childID) === record.id) continue
-                  workers.finish(event.sessionID, childID)
-                  acceptedWorkerResults.set(childID, record.id)
-                  await traceWorker("completed", childID)
+                  const accepted = acceptedWorkerResults.get(childID) ?? new Set<string>()
+                  if (accepted.has(digest)) continue
+                  workers.finish(event.sessionID, childID, report)
+                  accepted.add(digest)
+                  acceptedWorkerResults.set(childID, accepted)
+                  await traceWorker(workers.isReviewer(childID) ? "decision" : report.startsWith("BLOCKED:") ? "blocked" : "completed", childID)
                 } catch (error) {
                   const reason = error instanceof Error ? error.message : "worker result rejected"
                   message.content = [{ type: "text", text: "Worker scope result withheld: " + reason }]
@@ -255,19 +267,22 @@ export default Plugin.define({
             type: "text",
             text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Wait for both before reviewing. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
               + (readOnlyParent
-                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers only. Every subagent call description must be EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, with no other text. Put all details in the prompt."
+                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
                 : ""),
           })
         }
         const record = workers.lookup(event.sessionID)
         if (record) {
-          const allowed = new Set(["read", "glob", "grep", "write", "edit"])
+          const reviewer = workers.isReviewer(event.sessionID)
+          const allowed = new Set(reviewer ? ["read", "glob", "grep"] : ["read", "glob", "grep", "write", "edit"])
           for (const tool of Object.keys(event.tools)) {
             if (!allowed.has(tool)) delete event.tools[tool]
           }
           event.system.push({
             type: "text",
-            text: `[Auto scoped worker] You may edit only ${record.path}.`,
+            text: reviewer
+              ? "[Auto scoped reviewer] Read-only review. Use only read, glob, and grep. Resolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead."
+              : `[Auto scoped worker] You may edit only ${record.path}. Make routine repairs directly. For a difficult unresolved design conflict, report on one line: write the literal BLOCKED: then the actual specific question, then the literal | evidence: and the conflicting observations.`,
           })
         } else if (event.agent === "general" && event.messages.some((message) =>
           message?.role === "user" && (Array.isArray(message.content) ? message.content : []).some((part) =>
@@ -343,17 +358,46 @@ export default Plugin.define({
           if (!allowed.has(event.tool)) throw new Error("Worker scope: parent may only read, search, question, or delegate")
           if (event.tool === "subagent") {
             const input = event.input as Record<string, unknown>
-            const match = typeof input?.description === "string" ? /^EDIT ([^\n\r]+)$/.exec(input.description) : null
-            if (input?.agent !== "general" || "sessionID" in input || !match) {
-              throw new Error("Worker scope: subagent requires fresh general and description 'EDIT <path>'")
+            const description = typeof input?.description === "string" ? input.description : ""
+            const editMatch = /^EDIT ([^\n\r]+)$/.exec(description)
+            const reviewMatch = /^REVIEW ([^\n\r]+)$/.exec(description)
+            const resumeMatch = description === "RESUME"
+            if (input?.agent !== "general" || (!editMatch && !reviewMatch && !resumeMatch)) {
+              throw new Error("Worker scope: subagent requires general and description 'EDIT <path>', 'REVIEW <worker sessionID>', or 'RESUME'")
             }
-            workers.reserve(event.sessionID, event.id, match[1])
-            input.prompt = `${typeof input.prompt === "string" ? input.prompt : ""}\n[Auto scoped worker]`
+            if (editMatch) {
+              if ("sessionID" in input) throw new Error("Worker scope: EDIT requires a fresh general worker")
+              workers.reserve(event.sessionID, event.id, editMatch[1])
+              input.prompt = `${typeof input.prompt === "string" ? input.prompt : ""}\n[Auto scoped worker]`
+            } else {
+              const action = reviewMatch ? "REVIEW" : "RESUME"
+              if (action === "REVIEW" && "sessionID" in input) throw new Error("Worker scope: REVIEW must not specify input.sessionID")
+              if (action === "RESUME" && (typeof input.sessionID !== "string" || !input.sessionID.trim())) {
+                throw new Error("Worker scope: RESUME requires input.sessionID of the original worker")
+              }
+              const worker = action === "REVIEW" ? reviewMatch![1] : input.sessionID as string
+              const original = workers.lookup(worker)
+              if (!original || original.parentSession !== event.sessionID) {
+                throw new Error("Worker scope: consultation worker not found for this parent")
+              }
+              for (const pending of pendingWorkerActions.values()) {
+                if (pending.worker === worker) throw new Error("Worker scope: worker consultation already pending")
+              }
+              if (action === "REVIEW") {
+                const blocker = workers.blocker(event.sessionID, worker)
+                input.prompt = `Read-only review of worker ${original.path}. Use only read, glob, and grep. Blocker: ${blocker}\nResolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead.\n[Auto scoped worker]`
+              } else {
+                const decision = workers.decision(event.sessionID, worker)
+                input.prompt = "Continue within original scope and constraints. " + decision + "\n[Auto scoped worker]"
+              }
+              pendingWorkerActions.set(JSON.stringify([event.sessionID, event.id]), { parent: event.sessionID, worker, action })
+            }
           }
         }
         const record = workers.lookup(event.sessionID)
         if (record) {
-          const allowed = new Set(["read", "glob", "grep", "write", "edit"])
+          const reviewer = workers.isReviewer(event.sessionID)
+          const allowed = new Set(reviewer ? ["read", "glob", "grep"] : ["read", "glob", "grep", "write", "edit"])
           if (!allowed.has(event.tool)) throw new Error("Worker scope: tool not allowed for scoped worker")
           if (event.tool === "write" || event.tool === "edit") {
             const input = event.input as Record<string, unknown>
@@ -374,12 +418,36 @@ export default Plugin.define({
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
-      if (routingSignals && workers.isParent(event.sessionID) && event.tool === "subagent"
-          && event.status === "completed" && "result" in event) {
-        const sessionID = (event.result as { metadata?: { sessionID?: unknown } })?.metadata?.sessionID
-        if (typeof sessionID === "string") {
-          workers.bind(event.sessionID, event.id, sessionID)
-          await traceWorker("bound", sessionID)
+      if (event.tool === "subagent" && workers.isParent(event.sessionID)) {
+        const key = JSON.stringify([event.sessionID, event.id])
+        const pending = pendingWorkerActions.get(key)
+        if (pending) {
+          pendingWorkerActions.delete(key)
+          if (event.status !== "completed" || event.result === undefined) {
+            workers.cancel(event.sessionID, pending.worker)
+            throw new Error("Worker scope error: consultation did not return the original worker session")
+          }
+          const resultSessionID = (event.result as { metadata?: { sessionID?: unknown } } | undefined)?.metadata?.sessionID
+          if (typeof resultSessionID !== "string") {
+            workers.cancel(event.sessionID, pending.worker)
+            throw new Error("Worker scope error: consultation did not return the original worker session")
+          }
+          if (pending.action === "REVIEW") {
+            if (resultSessionID === pending.worker) throw new Error("Worker scope error: review did not create a fresh session")
+            workers.review(event.sessionID, pending.worker, resultSessionID)
+            await traceWorker("review", resultSessionID)
+          } else {
+            if (resultSessionID !== pending.worker) throw new Error("Worker scope error: resume session mismatch")
+            const resumed = workers.resume(event.sessionID, pending.worker)
+            if (resumed.owner !== pending.worker) throw new Error("Worker scope error: resumed worker mismatch")
+            await traceWorker("resumed", pending.worker)
+          }
+        } else if (routingSignals && event.status === "completed") {
+          const sessionID = (event.result as { metadata?: { sessionID?: unknown } })?.metadata?.sessionID
+          if (typeof sessionID === "string") {
+            workers.bind(event.sessionID, event.id, sessionID)
+            await traceWorker("bound", sessionID)
+          }
         }
       }
       if (routingSignals) signals.observe(event)

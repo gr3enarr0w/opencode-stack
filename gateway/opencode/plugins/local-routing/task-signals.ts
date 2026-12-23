@@ -20,8 +20,13 @@ export function createWorkerAssignments() {
     id: string; owner: string; parent: string; parentSession: string; scopeRevision: string
     dependencies: readonly string[]; criteria: readonly string[]; path: string
   }>
+  type Owner = {
+    record: Assignment; finished: boolean; blocker?: string; decision?: string
+    reviewerFor?: string; reviewer?: Owner; seen: Set<string>
+  }
   const parents = new Map<string, Scope>()
-  const owners = new Map<string, { record: Assignment; finished: boolean }>()
+  const owners = new Map<string, Owner>()
+  const retiredReviewers = new Set<string>()
   const sessionLimit = 1024
   const reservationLimit = 256
   const fail = (reason: string): never => { throw new Error(`Worker scope ${reason}`) }
@@ -36,14 +41,54 @@ export function createWorkerAssignments() {
     requireID(parentSession, "parent session")
     return parents.get(parentSession) ?? fail("parent is not active")
   }
-  const liveOwner = (childSession: string, parentSession?: string) => {
+  const current = (childSession: string, parentSession?: string) => {
     requireID(childSession, "child session")
     const owner = owners.get(childSession) ?? fail("unknown child session")
     const { record } = owner
     if (parentSession !== undefined && record.parentSession !== parentSession) fail("wrong parent session")
     if (parents.get(record.parentSession)?.revision !== record.scopeRevision) fail("stale assignment")
+    return owner
+  }
+  const liveOwner = (childSession: string, parentSession?: string) => {
+    const owner = current(childSession, parentSession)
     if (owner.finished) fail("assignment already completed")
     return owner
+  }
+  const worker = (parentSession: string, childSession: string) => {
+    requireID(parentSession, "parent session")
+    const owner = current(childSession, parentSession)
+    if (!owner.finished || owner.reviewerFor) fail("worker is not awaiting consultation")
+    return owner
+  }
+  const remember = (owner: Owner, kind: "BLOCKED" | "DECISION", report: string) => {
+    const prefix = `${kind}: `
+    const separator = " | evidence: "
+    const split = report.indexOf(separator, prefix.length)
+    if (report.length > 1000 || /[\x00\r\n\v\f\x85\u2028\u2029]/.test(report)
+      || !report.startsWith(prefix) || split < 0 || !report.slice(split + separator.length).trim()) {
+      fail(`invalid ${kind} report`)
+    }
+    // Evidence changes must not make the same blocker or choice eligible again.
+    const text = report.slice(prefix.length, split).normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase()
+    const proof = report.slice(split + separator.length).trim().toLowerCase()
+    if (!text) fail(`empty ${kind} report`)
+    if (text === "answer" || text === "question" || proof === "proof" || proof === "concrete conflict") fail(`invalid ${kind} report`)
+    const key = createHash("sha256").update(`${kind}:${text}`).digest("hex")
+    if (owner.seen.has(key)) fail(`repeated ${kind} report`)
+    owner.seen.add(key)
+    return report
+  }
+  const revoke = (owner: Owner) => {
+    owner.finished = true
+    delete owner.blocker
+    delete owner.decision
+    if (owner.reviewer) owner.reviewer.finished = true
+    delete owner.reviewer
+    const reviewed = owner.reviewerFor ? owners.get(owner.reviewerFor) : undefined
+    if (reviewed && reviewed.reviewer === owner) {
+      delete reviewed.decision
+      delete reviewed.reviewer
+    }
   }
 
   return {
@@ -70,27 +115,75 @@ export function createWorkerAssignments() {
       requireID(callID, "call ID")
       requireID(childSession, "child session")
       const path = scope.calls.get(callID) ?? fail("call has no pending reservation")
-      if (owners.has(childSession)) fail("child session already bound")
-      if (owners.size >= sessionLimit) fail("child session limit reached")
+      if (owners.has(childSession) || retiredReviewers.has(childSession)) fail("child session already bound")
+      if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
       const record = Object.freeze({
         id: randomUUID(), owner: childSession, parent: scope.task, parentSession, scopeRevision: scope.revision,
         dependencies: Object.freeze([]), criteria: Object.freeze([randomUUID()]), path,
       })
       scope.calls.set(callID, undefined) // Keep the call ID reserved until the revision changes.
-      owners.set(childSession, { record, finished: false })
+      owners.set(childSession, { record, finished: false, seen: new Set() })
       return record
     },
     check(childSession: string, relativePath: string): Assignment {
       requirePath(relativePath)
-      const { record } = liveOwner(childSession)
+      const { record, reviewerFor } = liveOwner(childSession)
+      if (reviewerFor) fail("reviewers are read-only")
       if (record.path !== relativePath) fail("path does not match assignment")
       return record
     },
-    finish(parentSession: string, childSession: string): Assignment {
+    finish(parentSession: string, childSession: string, report = ""): Assignment {
       requireID(parentSession, "parent session")
       const owner = liveOwner(childSession, parentSession)
       owner.finished = true
+      if (typeof report !== "string") fail("invalid completion report")
+      if (owner.reviewerFor) {
+        const reviewed = worker(parentSession, owner.reviewerFor)
+        if (reviewed.reviewer !== owner) fail("review is no longer authorized")
+        reviewed.decision = remember(reviewed, "DECISION", report)
+      } else if (/^\s*BLOCKED\b/i.test(report)) {
+        if (owner.seen.size >= 4) fail("consultation limit reached")
+        owner.blocker = remember(owner, "BLOCKED", report)
+      }
       return owner.record
+    },
+    review(parentSession: string, workerSession: string, reviewerSession: string): Assignment {
+      const owner = worker(parentSession, workerSession)
+      if (!owner.blocker) fail("no blocker available")
+      requireID(reviewerSession, "reviewer session")
+      if (owners.has(reviewerSession) || parents.has(reviewerSession) || retiredReviewers.has(reviewerSession)) {
+        fail("reviewer session already used")
+      }
+      if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
+      const record = Object.freeze({ ...owner.record, id: randomUUID(), owner: reviewerSession })
+      const reviewer: Owner = { record, finished: false, reviewerFor: workerSession, seen: new Set() }
+      owners.set(reviewerSession, reviewer)
+      owner.reviewer = reviewer
+      delete owner.blocker
+      return record
+    },
+    resume(parentSession: string, workerSession: string): Assignment {
+      const owner = worker(parentSession, workerSession)
+      if (!owner.decision) fail("no decision available")
+      owner.record = Object.freeze({ ...owner.record, id: randomUUID() })
+      delete owner.decision
+      delete owner.reviewer
+      owner.finished = false
+      return owner.record
+    },
+    isReviewer(childSession: string): boolean {
+      requireID(childSession, "child session")
+      return owners.get(childSession)?.reviewerFor !== undefined
+    },
+    blocker(parentSession: string, workerSession: string): string {
+      return worker(parentSession, workerSession).blocker ?? fail("no blocker available")
+    },
+    decision(parentSession: string, workerSession: string): string {
+      return worker(parentSession, workerSession).decision ?? fail("no decision available")
+    },
+    cancel(parentSession: string, childSession: string) {
+      requireID(parentSession, "parent session")
+      revoke(current(childSession, parentSession))
     },
     lookup(childSession: string): Assignment | undefined {
       requireID(childSession, "child session")
@@ -106,6 +199,10 @@ export function createWorkerAssignments() {
     },
     removeOwner(childSession: string) {
       requireID(childSession, "child session")
+      const owner = owners.get(childSession)
+      if (!owner) return
+      revoke(owner)
+      if (owner.reviewerFor) retiredReviewers.add(childSession)
       owners.delete(childSession)
     },
   }
