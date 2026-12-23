@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
@@ -60,6 +62,8 @@ def tool_call_count(messages):
 
 
 class DelegationProvider(Provider):
+    reload_plugin = None
+
     def do_POST(self):
         if self.path == "/v1/systemone":
             return super().do_POST()
@@ -125,6 +129,10 @@ class DelegationProvider(Provider):
                 stage = "native-parent-ok"
                 delta["content"] = NATIVE_SUCCESS
             elif not any(m.get("tool_calls") for m in messages):
+                if self.reload_plugin is not None:
+                    with open(self.reload_plugin, "a") as handle:
+                        handle.write("\n")
+                    time.sleep(2)
                 stage = "native-dispatch"
                 args = {
                     "agent": "general",
@@ -373,6 +381,51 @@ def exercise_native_cli_scope(gateway):
     assert checked == [True], "native CLI output directory was not checked before cleanup"
 
 
+def exercise_native_reload(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+    with tempfile.TemporaryDirectory() as tmp:
+        plugin = Path(tmp) / "local-routing"
+        shutil.copytree(
+            Path(__file__).resolve().parent / "plugins/local-routing", plugin
+        )
+        config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+        config["plugins"] = [
+            {
+                "package": str(plugin),
+                "options": {"routingSignals": True},
+            }
+        ]
+        log.write_text("")
+        checked = []
+
+        def verify(project):
+            assert not (project / NATIVE_OWNED).exists(), list(project.iterdir())
+            assert not (project / NATIVE_SIBLING).exists(), list(project.iterdir())
+            checked.append(True)
+
+        DelegationProvider.reload_plugin = plugin / "task-signals.ts"
+        try:
+            result = run_cli(
+                gateway,
+                config,
+                "Native plugin hot reload regression",
+                NATIVE_PARENT,
+                verify=verify,
+            )
+        finally:
+            DelegationProvider.reload_plugin = None
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert "Worker scope missing after reload" in result.stdout, (log.read_text(), result.stdout)
+    calls = [
+        (e["part"]["tool"], e["part"]["state"]["status"])
+        for e in events
+        if e["type"] == "tool_use"
+    ]
+    assert calls == [("subagent", "error")], (log.read_text(), calls)
+    assert checked == [True], "native reload output directory was not checked before cleanup"
+
+
 def exercise(gateway, allowed):
     deny = {"action": "*", "resource": "*", "effect": "deny"}
     config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
@@ -454,6 +507,7 @@ def exercise_followups(gateway):
 if __name__ == "__main__":
     with gateway_session(DelegationProvider) as fixture:
         exercise_native_cli_scope(fixture)
+        exercise_native_reload(fixture)
         exercise(fixture, False)
         exercise(fixture, True)
         exercise_followups(fixture)

@@ -110,6 +110,7 @@ export default Plugin.define({
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const signals = createTaskSignals(taskSignalsOptions(options))
     const workers = createWorkerAssignments()
+    const freshWorkerContexts = new Set<string>()
     const acceptedWorkerResults = new Map<string, string>()
     const traceWorker = async (phase: "bound" | "completed" | "withheld", childID: string) => {
       try {
@@ -137,7 +138,17 @@ export default Plugin.define({
     const subscription = new AbortController()
 
     if (routingSignals) {
+      await ctx.session.hook("context", (event) => {
+        if (event.agent !== "build" && event.agent !== "general") return
+        freshWorkerContexts.delete(event.sessionID)
+        freshWorkerContexts.add(event.sessionID)
+        if (freshWorkerContexts.size > 4096) {
+          const oldest = freshWorkerContexts.values().next().value
+          if (oldest !== undefined) freshWorkerContexts.delete(oldest)
+        }
+      })
       await ctx.session.hook("prompt", (event) => {
+        freshWorkerContexts.delete(event.sessionID)
         forgetDeniedWrites(event.sessionID)
         workers.forget(event.sessionID)
         if (!trustedDispatch) {
@@ -285,6 +296,7 @@ export default Plugin.define({
             continue
           }
           if (event.type === "session.deleted") {
+            freshWorkerContexts.delete(event.data.sessionID)
             forgetDeniedWrites(event.data.sessionID)
             workers.forget(event.data.sessionID)
             workers.removeOwner(event.data.sessionID)
@@ -316,6 +328,12 @@ export default Plugin.define({
     }
     await ctx.tool.hook("execute.before", (event) => {
       if (routingSignals && typeof event.sessionID === "string") {
+        // Native plugin reload can drop worker guards between context and tool execution.
+        if (options.adaptiveDelivery !== false && !trustedDispatch
+            && (event.agent === "build" || event.agent === "general")
+            && !["read", "glob", "grep", "question"].includes(event.tool) && !freshWorkerContexts.has(event.sessionID)) {
+          throw new Error("Worker scope missing after reload; request fresh classification before dispatch or edits")
+        }
         const path = normalizedWritePath(event.input)
         if (path !== undefined && isRepeatedDeniedWrite(event.sessionID, event.agent, event.tool, path)) {
           throw new Error("Repeated denied write blocked")
