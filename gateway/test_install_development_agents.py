@@ -45,6 +45,99 @@ class ProjectRoles(unittest.TestCase):
         self.invoke("remove")
         self.assertFalse(self.target.exists())
 
+    def invoke_direct(self, action, *flags, expected=0):
+        cmd = [
+            sys.executable,
+            "-B",
+            Path(__file__).with_name("install_development_agents.py"),
+            action,
+            "--project",
+            self.project,
+            "--direct",
+            *flags,
+        ]
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result.stdout
+
+    def test_direct_delivery_primary_inherits_model_and_has_no_delegation(self):
+        assignment = ("--assignment", self.assignment)
+        preview = json.loads(self.invoke_direct("preview", *assignment))
+        self.assertFalse(self.target.parent.exists())
+        self.assertEqual(preview["default_agent"], "stack-delivery")
+        self.assertEqual(
+            set(preview["agents"]),
+            {"stack-orchestrator", "stack-developer", "stack-tester", "stack-reviewer", "stack-delivery"},
+        )
+        delivery = preview["agents"]["stack-delivery"]
+        self.assertNotIn("model", delivery)
+        permissions = delivery["permissions"]
+        self.assertEqual(permissions[0], dict(action="*", resource="*", effect="deny"))
+        self.assertFalse(any(rule["action"] == "subagent" for rule in permissions))
+        for path in ("src/main.py", "test.py"):
+            self.assertIn(dict(action="read", resource=path, effect="allow"), permissions)
+        self.assertIn(dict(action="edit", resource="src/main.py", effect="allow"), permissions)
+        self.assertFalse(any(rule["action"] == "edit" and rule["resource"] == "test.py" for rule in permissions))
+        self.assertFalse(any(rule["action"] == "shell" for rule in permissions))
+        installed = self.invoke_direct("install", *assignment)
+        self.assertIn("Installed ", installed)
+        for text in ("stack-delivery", "inherited", "src/main.py", "test.py",
+                     "preapproved", "read-only", "not permitted", "No delegation"):
+            self.assertIn(text, installed)
+        self.assertEqual(json.loads(self.target.read_text()), preview)
+        already = self.invoke_direct("install", *assignment)
+        self.assertIn("Already installed", already)
+        for text in ("stack-delivery", "src/main.py", "read-only", "No delegation"):
+            self.assertIn(text, already)
+        self.invoke_direct("remove", *assignment)
+        self.assertFalse(self.target.exists())
+
+    def test_direct_interactive_edits_install_and_remove(self):
+        flags = ("--edit", "app.py", "--test", "test_app.py", "--check", "git diff --check")
+        preview = json.loads(self.invoke_direct("preview", *flags))
+        self.assertEqual(preview["default_agent"], "stack-delivery")
+        delivery = preview["agents"]["stack-delivery"]
+        self.assertNotIn("model", delivery)
+        permissions = delivery["permissions"]
+        self.assertFalse(any(rule["action"] == "subagent" for rule in permissions))
+        self.assertIn(dict(action="read", resource="app.py", effect="allow"), permissions)
+        self.assertIn(dict(action="edit", resource="app.py", effect="ask"), permissions)
+        self.assertIn(dict(action="read", resource="test_app.py", effect="allow"), permissions)
+        self.assertFalse(any(rule["action"] == "edit" and rule["resource"] == "test_app.py" for rule in permissions))
+        self.assertFalse(any(rule["action"] == "shell" for rule in permissions))
+        system = delivery["system"]
+        self.assertIn("preapproved", system)
+        self.assertIn("Interactive approval mode", system)
+        self.assertIn("Allow once", system)
+        self.invoke_direct("preview", "--assignment", self.assignment, "--edit", "app.py", expected=2)
+        installed = self.invoke_direct("install", *flags)
+        self.assertIn("Installed ", installed)
+        for text in ("prompt before each edit", "read-only", "not permitted"):
+            self.assertIn(text, installed)
+        self.assertEqual(json.loads(self.target.read_text()), preview)
+        self.invoke_direct("remove", *flags)
+        self.assertFalse(self.target.exists())
+
+    def test_direct_preserves_foreign_config_and_rejects_drift(self):
+        self.target.parent.mkdir()
+        foreign = '{"default_agent":"build","agents":{"custom":{}}}'
+        self.target.write_text(foreign)
+        for action in ("install", "remove"):
+            self.invoke_direct(action, "--assignment", self.assignment, expected=2)
+            self.assertEqual(self.target.read_text(), foreign)
+        self.target.unlink()
+        self.invoke_direct("install", "--assignment", self.assignment)
+        original = self.target.read_bytes()
+        settings = json.loads(original)
+        settings["default_agent"] = "custom"
+        drifted = (json.dumps(settings, indent=2) + "\n").encode()
+        self.target.write_bytes(drifted)
+        self.invoke_direct("remove", "--assignment", self.assignment, expected=2)
+        self.assertEqual(self.target.read_bytes(), drifted)
+        self.target.write_bytes(original)
+        self.invoke_direct("remove", "--assignment", self.assignment)
+        self.assertFalse(self.target.exists())
+
     def test_project_alias_stays_on_the_gateway_and_must_match_on_removal(self):
         def invoke(action, alias, code):
             cmd = [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
