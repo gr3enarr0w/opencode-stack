@@ -57,6 +57,22 @@ Run `python3 -B gateway/replay_assignments.py --model strands-decider:2b-nvfp4` 
 
 The [original 52 rows](../../gateway/assignment_cases.py) include 24 initial requests, 12 scope changes and 16 confirmations. Twelve fresh rows are scored separately. Identical requests share a per-run result, so repeated confirmations do not provide independent votes. The report scores resolved tiers. Inspect raw actions separately because a correct tier can still follow an incorrect Resume. Assignment links are supplied by the fixtures. The replay does not validate live session tracking or task completion.
 
+## Verify the delivery recovery journal
+
+The [delivery recovery journal](../../gateway/delivery_recovery.py) is a private local SQLite contract for resuming approved edits, not a permission grant. Keep the journal in a private, trusted local directory outside the approved edit paths. The file must remain a regular, singly linked `0600` file; it stores no paths or permissions.
+
+- **Pending and scope:** registration binds one owner, workspace identity, approved scope and base revision. Recovery returns `ready_for_claim` only when the workspace is inspectable and one consolidated workspace/scope/revision snapshot still matches; pending or accepted records whose workspace or scope is missing or unsafe return `reconcile`. A claim uses compare-and-set to issue one token.
+- **Completion:** active and completed records return `reconcile` from recovery. First completion requires the producer-observed `resulting_revision` and rejects it unless it matches the freshly derived snapshot and the approved scope is unchanged. Replaying completion requires the same token, scope and resulting revision.
+- **Acceptance and reuse:** acceptance requires the bound candidate context, passing evidence for every approved criterion and independent review, all against the freshly derived scope and resulting revision. Accepted records bind `accepted_revision` to that revision. Reuse requires the same workspace, scope and accepted revision; later edits return `reconcile`. Cancellation is terminal, and accepted deliveries cannot be cancelled.
+- **Authorization and trust:** the trusted coordinator authorizes registration and supplies current authorization and matching owner for subsequent operations; missing or revoked authorization fails closed. It also supplies approved scope, criteria and evidence. `accepted` is a bound verdict over supplied evidence, not raw evidence or proof of live behavior. Workspace observations do not lock out external edits; the journal serializes only journal transitions.
+
+This first [#162](https://github.com/gr3enarr0w/opencode-stack/issues/162) slice does not wire the journal into OpenCode, add telemetry, or change routing, fallback or rollback. Native restart during edits, consultation or verification, gateway outage versus ambiguous classification, and rollback remain separate verification work. The journal checks use temporary local fixtures with no Git repository, network, or inference:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_delivery_*.py'
+python3 -B -m unittest discover -s gateway -p 'test_recovery_binding.py'
+```
+
 ## Verification inventory
 
 | Command | Coverage |
