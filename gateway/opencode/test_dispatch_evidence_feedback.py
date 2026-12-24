@@ -39,7 +39,7 @@ class VerifyAssignmentTest(unittest.TestCase):
         self.output.write_text("ready result")
         self.raw = "task-1 completed: output.txt contains the verified ready result."
         self.item = {
-            "id": "task-1",
+            "id": "task-1", "decisions": ["use 7"], "depends_on": [],
             "reads": ["input.txt"],
             "writes": ["output.txt"],
             "expected_result": "output.txt must contain the ready result",
@@ -113,10 +113,11 @@ class VerifyAssignmentTest(unittest.TestCase):
             dispatch, "_verify", side_effect=[review_json(self.criteria, "failed"), review_json(self.criteria)]
         ) as reviewer:
             dispatch._accept(self.project, self.item, self.raw, None,
-                             {"input.txt","output.txt"}, accepting_gate)
+                             {"input.txt","output.txt"}, accepting_gate, [self.item], set())
             self.assertEqual(worker.call_count, 1)
             self.assertEqual(reviewer.call_count, 2)
             repair = worker.call_args.args[1]
+            self.assertEqual(repair["decisions"], ["use 7"])
             self.assertEqual(repair["writes"], self.item["writes"])
             self.assertEqual(repair["repair_gaps"][0]["name"], "criterion:" + self.criteria[0])
 

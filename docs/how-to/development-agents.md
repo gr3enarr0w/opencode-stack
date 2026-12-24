@@ -287,3 +287,11 @@ python3 gateway/opencode/dispatch.py 'Update the limit in limit.py to 7' --proje
 The command uses the configured Auto gateway unless you explicitly supply a gateway alias. It asks for an operator verdict before releasing dependent work. The ordinary chat plugin has its own native worker lifecycle.
 
 When a worker reports a structured interaction, competing requirement or contradiction with evidence, the dispatcher asks a read-only planner about that assignment. The planner receives the original objective and approved paths. Interaction and design questions describe the required depth to Auto. Actual tier selection remains with the gateway. A decision and its evidence return to a fresh delivery turn for the same assignment after the dependency check. Repeated questions, missing evidence and a third blocker stop dispatch. Ordinary reports and tool activity do not trigger planning.
+
+### Verify the final files
+
+The scoped dispatcher separates the planner's prior observations in `evidence` from required final outcomes in `criteria`. The expected result is always checked. Each assignment gets an independent, read-only verification turn through the selected gateway alias. It must read every assigned file and return one observation for every outcome. The operator sees those observations before deciding whether to type `accepted`.
+
+The dispatcher binds review to the approved file list and worktree contents, including untracked files and permissions. It recomputes the revision after review and again after operator input. A failed outcome on an editable assignment allows one scoped repair and a new review. A denial, stale revision, incomplete review, operator rejection or repeated failure stops dependent work. The worker gets no additional file or command permissions. No approval publishes changes.
+
+This path verifies file evidence only. A reviewer cannot infer that a command passed from a test file. If a required outcome cannot be verified by reading the assigned files, the reviewer must withhold approval. An operator still needs to evaluate the observations for correctness.

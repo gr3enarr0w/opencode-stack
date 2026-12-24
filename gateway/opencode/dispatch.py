@@ -238,11 +238,18 @@ def _consult(project, item, event, tier, gateway_alias):
 
 
 def _execute(project, item, plan, approved, accepted, gateway_alias):
-    return run_assignment(
-        item, _project(plan), approved, accepted,
-        lambda current: _deliver(project, current, gateway_alias, approved),
+    resolved = item
+
+    def deliver(current):
+        nonlocal resolved
+        resolved = current
+        return _deliver(project, current, gateway_alias, approved)
+
+    raw = run_assignment(
+        item, _project(plan), approved, accepted, deliver,
         lambda current, event, tier: _consult(project, current, event, tier, gateway_alias),
     )
+    return resolved, raw
 
 
 def _approved(project, paths):
@@ -289,7 +296,7 @@ def _verify(project, item, criteria, gateway_alias):
                 {"default_agent": "stack-verifier", "agents": {"stack-verifier": agent}}, 600)
 
 
-def _accept(project, item, raw, gateway_alias, approved, gate):
+def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted):
     def review(current, criteria):
         return _verify(project, current, criteria, gateway_alias)
 
@@ -302,7 +309,7 @@ def _accept(project, item, raw, gateway_alias, approved, gate):
         if (attempt or not item["writes"] or result.status != "failed"
                 or any(g.reason not in ("failed", "missing") for g in result.gaps)):
             raise ValueError(f"{result.owner} {item['id']}: {json.dumps(gaps)}")
-        raw = _deliver(project, dict(item, repair_gaps=gaps), gateway_alias, approved)
+        item, raw = _execute(project, dict(item, repair_gaps=gaps), plan, approved, accepted, gateway_alias)
 
 
 def _gate(item, raw):
@@ -323,8 +330,8 @@ def _dispatch(project, plan, approved, gateway_alias, gate):
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(lambda item: _execute(project, item, plan, approved,
                                                           accepted, gateway_alias), wave))
-        for item, raw in zip(wave, results):
-            _accept(project, item, raw, gateway_alias, approved, gate)
+        for item, raw in results:
+            _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted)
             accepted.add(item["id"])
 
 
