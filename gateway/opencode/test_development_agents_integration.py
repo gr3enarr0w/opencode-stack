@@ -1336,22 +1336,50 @@ def exercise_dispatch_alias():
         "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
         "expected_result": "delivered:first\n",
     }
+    active = [assignment]
     calls = []
+    observed = []
 
     def run(project, agent, prompt, config, timeout):
         calls.append(config["agents"][agent].get("model"))
+        observed.append((agent, prompt, config))
         if agent == "stack-verifier":
             return json.dumps({"checks": [{"index": 0, "status": "passed", "observation": "fixture"}]})
         if agent == "plan-readonly":
-            return json.dumps({"assignments": [assignment]})
+            return json.dumps({"assignments": [active[0]]})
         return "done"
+
+    def check_assignment(agent):
+        prompt = next(prompt for name, prompt, _ in observed if name == agent)
+        parsed = json.loads(prompt)
+        assert list(parsed) == ["reads", "writes", "criteria", "decisions", "depends_on",
+                                "evidence", "expected_result", "id", "objective", "prerequisites"]
+        assert parsed == active[0]
 
     with tempfile.TemporaryDirectory() as tmp:
         with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"):
             for alias, expected in ((None, ["local-gateway/auto", None, "local-gateway/auto"]), ("other", ["local-gateway/other"] * 3)):
                 calls.clear()
+                observed.clear()
                 argv = ["first", "--project", tmp, "--approved", "one.txt"] + (["--gateway-alias", alias] if alias else [])
                 assert dispatch.main(argv) == 0 and calls == expected
+                planner_prompt, planner_config = observed[0][1], observed[0][2]
+                planner = json.loads(planner_prompt)
+                assert list(planner) == ["role", "response_format", "approved_paths", "request"]
+                assert planner["role"] == dispatch.PLANNER and planner["request"] == "first"
+                assert planner["approved_paths"] == ["one.txt"]
+                assert planner_config["agents"][dispatch.PLANNER]["permissions"] == [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "one.txt", "effect": "allow"},
+                ]
+                check_assignment(dispatch.DELIVERY)
+            active[0] = dict(assignment, id="a2", objective="review", reads=["one.txt"], writes=[])
+            calls.clear()
+            observed.clear()
+            assert dispatch.main(["review", "--project", tmp, "--approved", "one.txt"]) == 0
+            assert calls == ["local-gateway/auto", None, "local-gateway/auto"]
+            check_assignment("stack-reviewer")
+            active[0] = assignment
             calls.clear()
             assert dispatch.main(["first", "--project", tmp, "--approved", "one.txt", "--gateway-alias", "bad/alias"]) == 2 and calls == []
 

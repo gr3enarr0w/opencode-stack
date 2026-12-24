@@ -301,6 +301,8 @@ python3 gateway/opencode/dispatch.py 'Update the limit in limit.py to 7' --proje
 
 The command uses the configured Auto gateway unless you explicitly supply a gateway alias. It asks for an operator verdict before releasing dependent work. The ordinary chat plugin has its own native worker lifecycle.
 
+Planner and assignment prompts serialize their response schema, sorted paths and other stable fields in a fixed order, with the changing objective last for planning. Assignment prompts keep `reads` and `writes` first and sort the remaining keys, so equivalent assignment data produces the same prompt bytes. This keeps the reusable prefix stable without assuming a provider cache hit; reported cache reads and writes still depend on the deployment.
+
 When a worker reports a structured interaction, competing requirement or contradiction with evidence, the dispatcher asks a read-only planner about that assignment. The planner receives the original objective and approved paths. Interaction and design questions describe the required depth to Auto. Actual tier selection remains with the gateway. A decision and its evidence return to a fresh delivery turn for the same assignment after the dependency check. Repeated questions, missing evidence and a third blocker stop dispatch. Ordinary reports and tool activity do not trigger planning.
 
 ### Verify the final files
