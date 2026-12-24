@@ -7,7 +7,7 @@ const parentSession = "parent-session"
 const parentTaskID = "parent-task-id"
 
 test("worker assignments bind outcomes and wait for declared prerequisites", () => {
-  const a = createWorkerAssignments()
+  const a = createWorkerAssignments(() => "digest")
   a.begin("p", "t")
   a.reserve("p", "one", "calc.py", "Criterion: preserve signed addition\nCriterion: preserve public name")
   const first = a.bind("p", "one", "worker")
@@ -18,6 +18,12 @@ test("worker assignments bind outcomes and wait for declared prerequisites", () 
   const reserve = () => a.reserve("p", "two", "test.py", "Depends-on: worker\nCriterion: assert sum")
   assert.throws(reserve)
   a.finish("p", "worker", "DELIVERED: changed function")
+  assert.throws(reserve)
+  a.review("p", "worker", "reviewer")
+  assert.throws(reserve)
+  a.observedRead("reviewer", "calc.py", "digest")
+  assert.throws(reserve)
+  a.finish("p", "reviewer", "VERIFIED: actual evidence")
   for (const brief of ["Criterion:", "Depends-on: missing", "Depends-on: worker\nDepends-on: worker"]) {
     assert.throws(() => a.reserve("p", "two", "test.py", brief))
   }
@@ -38,6 +44,110 @@ test("an incomplete or blocked worker cannot satisfy a prerequisite", () => {
     a.finish("p", "worker", report)
     assert.throws(() => a.reserve("p", "two", "test.py", "Depends-on: worker"))
   }
+})
+
+function deliveredWorker(revision = "rev-1") {
+  let current = revision
+  const a = createWorkerAssignments((_path: string) => current)
+  a.begin("p", "task")
+  a.reserve("p", "call", "calc.py")
+  const original = a.bind("p", "call", "w")
+  a.finish("p", "w", "DELIVERED: changed function")
+  return { a, original, setRevision(next: string) { current = next } }
+}
+
+function reviewedDelivery(revision = "rev-1") {
+  const delivery = deliveredWorker(revision)
+  delivery.a.review("p", "w", "r")
+  return delivery
+}
+
+const dependentBrief = "Depends-on: w\nCriterion: verify dependency"
+
+test("worker assignments: verification requires a current observed read of the delivered path", () => {
+  const missing = reviewedDelivery()
+  assert.throws(() => missing.a.finish("p", "r", "VERIFIED: actual evidence"))
+  assert.throws(() => missing.a.reserve("p", "dep", "dep.ts", dependentBrief))
+
+  for (const failedRead of [
+    (a: ReturnType<typeof createWorkerAssignments>) => a.observedRead("r", "calc.py", ""),
+    (a: ReturnType<typeof createWorkerAssignments>) => a.observedRead("r", "calc.py", undefined as unknown as string),
+  ]) {
+    const { a } = reviewedDelivery()
+    assert.throws(() => {
+      failedRead(a)
+      a.finish("p", "r", "VERIFIED: actual evidence")
+    })
+    assert.throws(() => a.reserve("p", "dep", "dep.ts", dependentBrief))
+  }
+
+  const wrongPath = reviewedDelivery()
+  assert.throws(() => {
+    wrongPath.a.observedRead("r", "other.py", "rev-1")
+    wrongPath.a.finish("p", "r", "VERIFIED: actual evidence")
+  })
+  assert.throws(() => wrongPath.a.reserve("p", "dep", "dep.ts", dependentBrief))
+
+  const changed = reviewedDelivery()
+  changed.a.observedRead("r", "calc.py", "rev-1")
+  changed.setRevision("rev-2")
+  assert.throws(() => changed.a.finish("p", "r", "VERIFIED: actual evidence"))
+  assert.throws(() => changed.a.reserve("p", "dep", "dep.ts", dependentBrief))
+})
+
+test("worker assignments: a delivered assignment accepts only one review", () => {
+  const { a } = reviewedDelivery()
+  assert.throws(() => a.review("p", "w", "r"))
+  assert.throws(() => a.review("p", "w", "r2"))
+  a.observedRead("r", "calc.py", "rev-1")
+  a.finish("p", "r", "VERIFIED: actual evidence")
+  a.reserve("p", "dep", "dep.ts", dependentBrief)
+})
+
+test("worker assignments: dependency fails if a verified file changes", () => {
+  const { a, setRevision } = reviewedDelivery()
+  a.observedRead("r", "calc.py", "rev-1")
+  a.finish("p", "r", "VERIFIED: actual evidence")
+  a.reserve("p", "dep", "dep.ts", dependentBrief)
+  setRevision("rev-2")
+  assert.throws(() => a.bind("p", "dep", "downstream"), /dependency revision changed/)
+  assert.throws(() => a.reserve("p", "another", "another.ts", dependentBrief), /dependency revision changed/)
+})
+
+test("worker assignments: failed verification allows one repair with fresh verification", () => {
+  const { a, original, setRevision } = reviewedDelivery()
+  a.observedRead("r", "calc.py", "rev-1")
+  a.finish("p", "r", "FAILED: specific gap")
+  assert.throws(() => a.reserve("p", "dep", "dep.ts", dependentBrief))
+  assert.throws(() => a.check("w", "calc.py"))
+  const resumed = a.resume("p", "w")
+  assert.notEqual(resumed.id, original.id)
+  assert.equal(resumed.owner, original.owner)
+  assert.equal(resumed.path, original.path)
+  assert.equal(a.check("w", "calc.py").id, resumed.id)
+  setRevision("rev-2")
+  a.finish("p", "w", "DELIVERED: repaired gap")
+  assert.throws(() => a.reserve("p", "dep", "dep.ts", dependentBrief))
+  a.review("p", "w", "r2")
+  assert.throws(() => a.reserve("p", "dep", "dep.ts", dependentBrief))
+  a.observedRead("r2", "calc.py", "rev-2")
+  a.finish("p", "r2", "VERIFIED: actual evidence")
+  a.reserve("p", "dep", "dep.ts", dependentBrief)
+})
+
+test("worker assignments: a second failed verification cannot resume the worker", () => {
+  const { a, setRevision } = reviewedDelivery()
+  a.observedRead("r", "calc.py", "rev-1")
+  a.finish("p", "r", "FAILED: specific gap")
+  a.resume("p", "w")
+  setRevision("rev-2")
+  a.finish("p", "w", "DELIVERED: repaired gap")
+  a.review("p", "w", "r2")
+  a.observedRead("r2", "calc.py", "rev-2")
+  assert.throws(() => a.finish("p", "r2", "FAILED: remaining gap"))
+  assert.throws(() => a.resume("p", "w"))
+  assert.throws(() => a.check("w", "calc.py"))
+  assert.throws(() => a.reserve("p", "dep", "dep.ts", dependentBrief))
 })
 
 const blockerA = "BLOCKED: interaction conflict | evidence: failing test A"

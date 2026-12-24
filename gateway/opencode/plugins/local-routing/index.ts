@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { lstatSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
 import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
@@ -51,6 +51,68 @@ function normalizedWritePath(input: unknown) {
   const path = (input as { path?: unknown }).path
   if (typeof path !== "string" || path.length === 0) return undefined
   return normalize(isAbsolute(path) ? path : resolve(path))
+}
+
+const maxRevisionFileSize = 2 * 1024 * 1024
+
+function safeFileRevision(directory: string, relativePath: string) {
+  if (typeof relativePath !== "string" || relativePath.length === 0 || isAbsolute(relativePath)) {
+    throw new Error("Worker revision: unsafe relative path")
+  }
+  const segments = relativePath.split(/[\\/]+/).filter((segment) => segment.length > 0 && segment !== ".")
+  if (segments.length === 0 || segments.some((segment) => segment === "..")) {
+    throw new Error("Worker revision: unsafe relative path")
+  }
+  const root = resolve(directory)
+  let current = root
+  let finalStat: Stats | undefined
+  for (let index = 0; index < segments.length; index++) {
+    current = join(current, segments[index])
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (!stat) throw new Error("Worker revision: file not found")
+    if (stat.isSymbolicLink()) throw new Error("Worker revision: symlink rejected")
+    const last = index === segments.length - 1
+    if (!last) {
+      if (!stat.isDirectory()) throw new Error("Worker revision: non-directory path segment rejected")
+      continue
+    }
+    if (!stat.isFile()) throw new Error("Worker revision: nonregular file rejected")
+    if (stat.nlink !== 1) throw new Error("Worker revision: hardlinked file rejected")
+    finalStat = stat
+  }
+  if (!finalStat) throw new Error("Worker revision: file not found")
+  let fd: number | undefined
+  try {
+    const flags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0)
+    fd = openSync(current, flags)
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error("Worker revision: nonregular file rejected")
+    if (stat.nlink !== 1) throw new Error("Worker revision: hardlinked file rejected")
+    if (stat.dev !== finalStat.dev || stat.ino !== finalStat.ino) {
+      throw new Error("Worker revision: file identity changed")
+    }
+    if (stat.size > maxRevisionFileSize) throw new Error("Worker revision: file exceeds size limit")
+    const hash = createHash("sha256")
+    const chunk = Buffer.allocUnsafe(64 * 1024)
+    let total = 0
+    while (true) {
+      let bytes: number
+      try {
+        bytes = readSync(fd, chunk, 0, chunk.length, null)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EINTR") continue
+        throw error
+      }
+      if (bytes === 0) break
+      total += bytes
+      if (total > maxRevisionFileSize) throw new Error("Worker revision: file exceeds size limit")
+      hash.update(chunk.subarray(0, bytes))
+    }
+    hash.update(`\0${stat.mode}\0${stat.dev}\0${stat.ino}`)
+    return hash.digest("hex")
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }
 
 async function saveSprintCheckpoint(path: string, summary: string) {
@@ -109,11 +171,27 @@ export default Plugin.define({
     const routingSignals = options.routingSignals === true
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const signals = createTaskSignals(taskSignalsOptions(options))
-    const workers = createWorkerAssignments()
+    const workers = createWorkerAssignments((path) => safeFileRevision(ctx.location.directory, path))
     const freshWorkerContexts = new Set<string>()
     const pendingWorkerActions = new Map<string, { parent: string; worker: string; action: "REVIEW" | "RESUME" }>()
     const acceptedWorkerResults = new Map<string, Set<string>>()
-    const traceWorker = async (phase: "bound" | "completed" | "withheld" | "blocked" | "review" | "decision" | "resumed", childID: string) => {
+    const verifierReads = new Map<string, { sessionID: string; path: string; revision: string }>()
+    const verifierReadKey = (sessionID: string, eventID: unknown) => JSON.stringify([sessionID, eventID])
+    const rememberVerifierRead = (key: string, sessionID: string, path: string, revision: string) => {
+      verifierReads.delete(key)
+      verifierReads.set(key, { sessionID, path, revision })
+      while (verifierReads.size > 1024) {
+        const oldest = verifierReads.keys().next().value
+        if (oldest === undefined) break
+        verifierReads.delete(oldest)
+      }
+    }
+    const forgetVerifierReads = (sessionID: string) => {
+      for (const [key, value] of verifierReads) {
+        if (value.sessionID === sessionID) verifierReads.delete(key)
+      }
+    }
+    const traceWorker = async (phase: "bound" | "completed" | "withheld" | "blocked" | "review" | "decision" | "resumed" | "verification" | "verified" | "failed", childID: string) => {
       try {
         const record = workers.lookup(childID)
         if (!record) return
@@ -249,7 +327,7 @@ export default Plugin.define({
                   workers.finish(event.sessionID, childID, report)
                   accepted.add(digest)
                   acceptedWorkerResults.set(childID, accepted)
-                  await traceWorker(workers.isReviewer(childID) ? "decision" : report.startsWith("BLOCKED:") ? "blocked" : "completed", childID)
+                  await traceWorker(workers.isVerifier(childID) ? (report.startsWith("VERIFIED:") ? "verified" : "failed") : workers.isReviewer(childID) ? "decision" : report.startsWith("BLOCKED:") ? "blocked" : "completed", childID)
                 } catch (error) {
                   const reason = error instanceof Error ? error.message : "worker result rejected"
                   message.content = [{ type: "text", text: "Worker scope result withheld: " + reason }]
@@ -265,24 +343,27 @@ export default Plugin.define({
           }
           event.system.push({
             type: "text",
-            text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Wait for both before reviewing. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
+            text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
               + (readOnlyParent
-                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. In each prompt list each required outcome on its own line beginning Criterion: . For dependent work wait for the prerequisite worker to report DELIVERED with evidence, then add one Depends-on: <worker sessionID> line per prerequisite. This is ordering only, never proof of acceptance. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
+                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending, stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. In each prompt list each required outcome on its own line beginning Criterion: . Each Criterion line must describe observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history, and cross-file checks outside criterion lines and report any unverified requirements separately. After each worker reports DELIVERED, call agent general with the description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain a fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
                 : ""),
           })
         }
         const record = workers.lookup(event.sessionID)
         if (record) {
           const reviewer = workers.isReviewer(event.sessionID)
+          const verifier = reviewer && workers.isVerifier(event.sessionID)
           const allowed = new Set(reviewer ? ["read", "glob", "grep"] : ["read", "glob", "grep", "write", "edit"])
           for (const tool of Object.keys(event.tools)) {
             if (!allowed.has(tool)) delete event.tools[tool]
           }
           event.system.push({
             type: "text",
-            text: reviewer
-              ? "[Auto scoped reviewer] Read-only review. Use only read, glob, and grep. Resolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead."
-              : `[Auto scoped worker] You may edit only ${record.path}. Make routine repairs directly. Only after completing the requested edits, report DELIVERED: followed by concrete evidence. Report failures honestly. For a difficult unresolved design conflict, report on one line: write the literal BLOCKED: then the actual specific question, then the literal | evidence: and the conflicting observations.`,
+            text: verifier
+              ? `[Auto scoped verifier] Independent read-only verification of ${record.path}. Use read, glob, and grep. You must use the read tool to read the complete assigned file with no offset or limit, then check it independently against the assigned criteria. Return ONE line starting with VERIFIED: followed by concrete evidence, or FAILED: followed by the specific gap. Never edit files or claim operator approval.`
+              : reviewer
+                ? "[Auto scoped reviewer] Read-only review. Use only read, glob, and grep. Resolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead."
+                : `[Auto scoped worker] You may edit only ${record.path}. Make routine repairs directly. Only after completing the requested edits, report DELIVERED: followed by concrete evidence. Report failures honestly. For a difficult unresolved design conflict, report on one line: write the literal BLOCKED: then the actual specific question, then the literal | evidence: and the conflicting observations.`,
           })
         } else if (event.agent === "general" && event.messages.some((message) =>
           message?.role === "user" && (Array.isArray(message.content) ? message.content : []).some((part) =>
@@ -313,6 +394,7 @@ export default Plugin.define({
           if (event.type === "session.deleted") {
             freshWorkerContexts.delete(event.data.sessionID)
             forgetDeniedWrites(event.data.sessionID)
+            forgetVerifierReads(event.data.sessionID)
             workers.forget(event.data.sessionID)
             workers.removeOwner(event.data.sessionID)
             acceptedWorkerResults.delete(event.data.sessionID)
@@ -384,8 +466,13 @@ export default Plugin.define({
                 if (pending.worker === worker) throw new Error("Worker scope: worker consultation already pending")
               }
               if (action === "REVIEW") {
-                const blocker = workers.blocker(event.sessionID, worker)
-                input.prompt = `Read-only review of worker ${original.path}. Use only read, glob, and grep. Blocker: ${blocker}\nResolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead.\n[Auto scoped worker]`
+                if (workers.verification(event.sessionID, worker)) {
+                  const criteria = workers.criteriaFor(worker).map((criterion) => criterion.text)
+                  input.prompt = `Independent read-only verification of worker ${worker} file ${original.path}. Use the read tool to read the complete file ${original.path} with no offset or limit. Check it against these criteria:\n${criteria.map((text) => `- ${text}`).join("\n")}\nReturn ONE line starting with VERIFIED: followed by concrete evidence, or FAILED: followed by the specific gap. Never edit files or claim operator approval.\n[Auto scoped worker]`
+                } else {
+                  const blocker = workers.blocker(event.sessionID, worker)
+                  input.prompt = `Read-only review of worker ${original.path}. Use only read, glob, and grep. Blocker: ${blocker}\nResolve only the disputed question using relevant files. Return ONE line starting with DECISION: followed by your concrete ruling, then the literal separator | evidence: and a specific file citation with the supporting fact. Never copy placeholder words. If unresolved, report why instead.\n[Auto scoped worker]`
+                }
               } else {
                 const decision = workers.decision(event.sessionID, worker)
                 input.prompt = "Continue within original scope and constraints. " + decision + "\n[Auto scoped worker]"
@@ -413,11 +500,44 @@ export default Plugin.define({
               if (stat.isFile() && stat.nlink > 1) throw new Error("Worker scope: hardlinked file rejected")
             }
           }
+          if (event.tool === "read" && workers.isVerifier(event.sessionID)) {
+            const input = event.input as Record<string, unknown> | undefined
+            const rawPath = typeof input?.filePath === "string" ? input.filePath
+              : typeof input?.path === "string" ? input.path : undefined
+            if (rawPath === undefined) throw new Error("Worker verification: read path must be a string")
+            const requested = relative(ctx.location.directory, resolve(ctx.location.directory, rawPath))
+            if (normalize(requested) === normalize(record.path)) {
+              if ((input?.offset !== undefined && input?.offset !== null && input.offset !== 0)
+                  || (input?.limit !== undefined && input?.limit !== null)) {
+                throw new Error("Worker verification: partial read rejected; read the complete assigned file")
+              }
+              const revision = safeFileRevision(ctx.location.directory, record.path)
+              rememberVerifierRead(verifierReadKey(event.sessionID, event.id), event.sessionID, record.path, revision)
+            }
+          }
         }
       }
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
+      if (event.tool === "read") {
+        const key = verifierReadKey(event.sessionID, event.id)
+        const pending = verifierReads.get(key)
+        if (pending && workers.isVerifier(event.sessionID)) {
+          verifierReads.delete(key)
+          if (event.status === "completed") {
+            let revision: string | undefined
+            try {
+              revision = safeFileRevision(ctx.location.directory, pending.path)
+            } catch {
+              revision = undefined
+            }
+            if (revision !== undefined && revision === pending.revision) {
+              workers.observedRead(event.sessionID, pending.path, revision)
+            }
+          }
+        }
+      }
       if (event.tool === "subagent" && workers.isParent(event.sessionID)) {
         const key = JSON.stringify([event.sessionID, event.id])
         const pending = pendingWorkerActions.get(key)
@@ -435,7 +555,7 @@ export default Plugin.define({
           if (pending.action === "REVIEW") {
             if (resultSessionID === pending.worker) throw new Error("Worker scope error: review did not create a fresh session")
             workers.review(event.sessionID, pending.worker, resultSessionID)
-            await traceWorker("review", resultSessionID)
+            await traceWorker(workers.isVerifier(resultSessionID) ? "verification" : "review", resultSessionID)
           } else {
             if (resultSessionID !== pending.worker) throw new Error("Worker scope error: resume session mismatch")
             const resumed = workers.resume(event.sessionID, pending.worker)

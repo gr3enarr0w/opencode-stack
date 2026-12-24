@@ -36,6 +36,7 @@ NATIVE_SCOPED_WRITE = "native-scoped-write-" + secrets.token_hex(6)
 NATIVE_ESCAPED_WRITE = "native-escaped-write-" + secrets.token_hex(6)
 CONSULT_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
 CONSULT_WORK = "work-" + secrets.token_hex(6)
+CONSULT_CRITERION = "criterion-" + secrets.token_hex(6)
 
 
 def has_line(users, text):
@@ -86,34 +87,39 @@ class DelegationProvider(Provider):
             dispatches = tool_call_count(messages)
             if dispatches > n:
                 pass
-            elif n == 5:
+            elif n == 6:
                 ids = {sid for sid, _ in results}
+                worker_ids = {results[0][0], results[2][0], results[4][0]}
+                review_ids = {results[1][0], results[3][0], results[5][0]}
                 if (
-                    len(ids) == 3
-                    and len({results[0][0], results[2][0], results[4][0]}) == 1
-                    and len({results[1][0], results[3][0]}) == 2
-                    and results[0][0] not in {results[1][0], results[3][0]}
-                    and FINAL in results[-1][1]
+                    len(ids) == 4
+                    and len(worker_ids) == 1
+                    and len(review_ids) == 3
+                    and worker_ids.isdisjoint(review_ids)
+                    and ("DELIVERED: " + FINAL) in results[4][1]
+                    and ("VERIFIED: " + FINAL) in results[5][1]
                 ):
                     delta = {"role": "assistant", "content": ACCEPTED}
                 else:
                     delta = {"role": "assistant", "content": "Pending"}
-            else:
+            elif n <= 5:
                 resume = n in (2, 4)
                 if n == 0:
                     description = "EDIT owned.txt"
-                elif n == 1:
+                    prompt = CONSULT_WORK + "\nCriterion: " + CONSULT_CRITERION
+                elif n == 5:
                     description = "REVIEW " + results[0][0]
-                elif n == 2:
-                    description = "RESUME"
-                elif n == 3:
+                    prompt = "Verify owned.txt\nCriterion: " + CONSULT_CRITERION
+                elif n in (1, 3):
                     description = "REVIEW " + results[0][0]
+                    prompt = "continue"
                 else:
                     description = "RESUME"
+                    prompt = "continue"
                 args = {
                     "agent": "general",
                     "description": description,
-                    "prompt": CONSULT_WORK if n == 0 else "continue",
+                    "prompt": prompt,
                 }
                 if resume:
                     args["sessionID"] = results[0][0]
@@ -152,11 +158,57 @@ class DelegationProvider(Provider):
                     ]
                     finish = "tool_calls"
                 else:
-                    delta["content"] = FINAL
+                    delta["content"] = "DELIVERED: " + FINAL
             elif any(DECISION_ONE in u for u in users):
                 delta["content"] = "BLOCKED: constraint conflict | evidence: " + BLOCKER_TWO
             else:
                 delta["content"] = "BLOCKED: interaction conflict | evidence: " + BLOCKER_ONE
+        elif (
+            any(CONSULT_CRITERION in u for u in users)
+            and not any(CONSULT_WORK in u or CONSULT_PARENT in u for u in users)
+        ):
+            if "read" not in tools or tools & {"write", "edit", "subagent", "shell", "execute"}:
+                return self.send_error(403)
+            calls = [
+                call
+                for message in messages
+                for call in message.get("tool_calls") or []
+            ]
+            reads = [
+                call
+                for call in calls
+                if call.get("function", {}).get("name") == "read"
+            ]
+            if not calls:
+                stage = "consult-verify-read"
+                delta.pop("content", None)
+                delta["tool_calls"] = [
+                    {
+                        "index": 0,
+                        "id": "call_consult_verify_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "arguments": json.dumps({"path": "owned.txt"}),
+                        },
+                    }
+                ]
+                finish = "tool_calls"
+            elif (
+                len(calls) != 1
+                or len(reads) != 1
+                or json.loads(reads[0]["function"]["arguments"]).get("path") != "owned.txt"
+            ):
+                return self.send_error(400)
+            elif not any(
+                FINAL in str(message.get("content", ""))
+                for message in messages
+                if message.get("role") == "tool"
+            ):
+                return self.send_error(400)
+            else:
+                stage = "consult-verify-ok"
+                delta["content"] = "VERIFIED: " + FINAL
         elif any(BLOCKER_ONE in u or BLOCKER_TWO in u for u in users) and FOLLOW_PARENT not in users:
             if "read" not in tools or tools & {"write", "edit", "subagent", "shell", "execute"}:
                 return self.send_error(403)
@@ -557,18 +609,22 @@ def exercise_consult(gateway):
             "decision",
             "resumed",
             "completed",
+            "verification",
+            "verified",
         ], records
         ids = [records[i].get("id") for i in (0, 4, 8)]
         assert len(set(ids)) == 3, records
         owners = [records[i]["owner"] for i in (0, 4, 8)]
         assert len(set(owners)) == 1, records
-        reviewers = [records[i]["owner"] for i in (2, 6)]
-        assert len(set(reviewers)) == 2 and all(r and r != owners[0] for r in reviewers), records
+        reviewers = [records[i]["owner"] for i in (2, 6, 10)]
+        assert len(set(reviewers)) == 3 and all(r and r != owners[0] for r in reviewers), records
+        review_ids = [records[i].get("id") for i in (2, 6, 10)]
+        assert len(set(review_ids)) == 3, records
         receipts = routing.with_name("dispatches.jsonl").read_text()
         requests = [json.loads(line) for line in receipts.splitlines()]
-        assert {r["assignment"] for r in requests if r["responsibility"] == "review"} == {
-            records[2]["id"], records[6]["id"]
-        }, requests
+        assert {r["assignment"] for r in requests if r["responsibility"] == "review"} == set(
+            review_ids
+        ), requests
         assert {r["assignment"] for r in requests if r["responsibility"] == "worker"} == set(ids), requests
         assert BLOCKER_ONE not in receipts and DECISION_ONE not in receipts
         trace = raw
@@ -582,7 +638,7 @@ def exercise_consult(gateway):
     calls = [
         (e["part"]["tool"], e["part"]["state"]["status"]) for e in events if e["type"] == "tool_use"
     ]
-    assert calls == [("subagent", "completed")] * 5, calls
+    assert calls == [("subagent", "completed")] * 6, calls
 
 
 def exercise(gateway, allowed):

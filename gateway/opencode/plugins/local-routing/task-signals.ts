@@ -14,7 +14,7 @@ export function requestsTestChanges(text: string): boolean {
     && !/\b(?:without|not|never|don'?t|doesn'?t|won'?t|no|later|defer(?:red)?|eventually|skip|avoid)\b/i.test(sentence))
 }
 
-export function createWorkerAssignments() {
+export function createWorkerAssignments(revision?: (path: string) => string) {
   type Reservation = { path: string; checks: string[]; deps: string[] }
   type Scope = { task: string; revision: string; calls: Map<string, Reservation | undefined>; paths: Set<string> }
   type Assignment = Readonly<{
@@ -25,6 +25,7 @@ export function createWorkerAssignments() {
     record: Assignment; finished: boolean; blocker?: string; decision?: string
     reviewerFor?: string; reviewer?: Owner; seen: Set<string>
     delivered?: boolean; checks?: readonly string[]
+    verificationPending?: boolean; verifier?: boolean; observedRevision?: string; failedVerification?: boolean
   }
   const parents = new Map<string, Scope>()
   const owners = new Map<string, Owner>()
@@ -83,6 +84,8 @@ export function createWorkerAssignments() {
   const revoke = (owner: Owner) => {
     owner.finished = true
     owner.delivered = false
+    owner.verificationPending = false
+    delete owner.observedRevision
     delete owner.blocker
     delete owner.decision
     if (owner.reviewer) owner.reviewer.finished = true
@@ -96,7 +99,10 @@ export function createWorkerAssignments() {
 
   const resolve = (parent: string, deps: string[]) => deps.map(id => {
     const owner = worker(parent, id)
-    if (!owner.delivered) fail("dependency not delivered")
+    if (!owner.delivered || !owner.observedRevision) fail("dependency not verified")
+    let actual: string | undefined
+    try { actual = revision?.(owner.record.path) } catch { actual = undefined }
+    if (!actual || actual !== owner.observedRevision) fail("dependency revision changed")
     return owner.record.id
   })
   return {
@@ -164,36 +170,75 @@ export function createWorkerAssignments() {
       if (owner.reviewerFor) {
         const reviewed = worker(parentSession, owner.reviewerFor)
         if (reviewed.reviewer !== owner) fail("review is no longer authorized")
-        reviewed.decision = remember(reviewed, "DECISION", report)
+        if (!owner.verifier) {
+          reviewed.decision = remember(reviewed, "DECISION", report)
+        } else {
+          if (!owner.observedRevision || revision?.(reviewed.record.path) !== owner.observedRevision) fail("verification revision changed")
+          if (/^VERIFIED: +\S[^\r\n]*$/.test(report)) {
+            reviewed.observedRevision = owner.observedRevision
+            reviewed.delivered = true
+            reviewed.verificationPending = false
+          } else if (/^FAILED: +\S[^\r\n]*$/.test(report)) {
+            if (reviewed.failedVerification) fail("verification already failed")
+            reviewed.decision = report
+            reviewed.failedVerification = true
+            reviewed.verificationPending = false
+          } else fail("invalid verification report")
+        }
       } else if (/^\s*BLOCKED\b/i.test(report)) {
         if (owner.seen.size >= 4) fail("consultation limit reached")
         owner.blocker = remember(owner, "BLOCKED", report)
-      } else if (/^DELIVERED: +\S/.test(report)) owner.delivered = true
+      } else if (/^DELIVERED: +\S/.test(report)) {
+        owner.delivered = false
+        owner.verificationPending = true
+      }
       return owner.record
     },
     review(parentSession: string, workerSession: string, reviewerSession: string): Assignment {
       const owner = worker(parentSession, workerSession)
-      if (!owner.blocker) fail("no blocker available")
+      if (!owner.blocker && !owner.verificationPending) fail("no blocker available")
+      if (owner.reviewer) fail("review already active")
       requireID(reviewerSession, "reviewer session")
       if (owners.has(reviewerSession) || parents.has(reviewerSession) || retiredReviewers.has(reviewerSession)) {
         fail("reviewer session already used")
       }
       if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
       const record = Object.freeze({ ...owner.record, id: randomUUID(), owner: reviewerSession })
-      const reviewer: Owner = { record, finished: false, reviewerFor: workerSession, seen: new Set(), checks: owner.checks }
+      const reviewer: Owner = { record, finished: false, reviewerFor: workerSession, verifier: owner.verificationPending, seen: new Set(), checks: owner.checks }
       owners.set(reviewerSession, reviewer)
       owner.reviewer = reviewer
       delete owner.blocker
+      delete owner.observedRevision
       return record
     },
     resume(parentSession: string, workerSession: string): Assignment {
       const owner = worker(parentSession, workerSession)
       if (!owner.decision) fail("no decision available")
       owner.record = Object.freeze({ ...owner.record, id: randomUUID() })
+      delete owner.observedRevision
+      owner.verificationPending = false
+      owner.delivered = false
       delete owner.decision
       delete owner.reviewer
       owner.finished = false
       return owner.record
+    },
+    verification(parentSession: string, workerSession: string): boolean {
+      const owner = current(workerSession, parentSession)
+      return owner.finished === true && owner.verificationPending === true && !owner.reviewer
+    },
+    observedRead(childSession: string, relativePath: string, observed: string): void {
+      requirePath(relativePath)
+      const owner = liveOwner(childSession)
+      if (!owner.verifier || owner.reviewerFor === undefined || owner.record.path !== relativePath) fail("read is not authorized")
+      let actual: string | undefined
+      try { actual = revision?.(relativePath) } catch { actual = undefined }
+      if (typeof observed !== "string" || !observed || !actual || observed !== actual) fail("read revision mismatch")
+      owner.observedRevision = observed
+    },
+    isVerifier(childSession: string): boolean {
+      requireID(childSession, "child session")
+      return owners.get(childSession)?.verifier === true
     },
     isReviewer(childSession: string): boolean {
       requireID(childSession, "child session")
