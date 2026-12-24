@@ -858,6 +858,20 @@ class ClaudeSdkFallbackTests(unittest.TestCase):
 
 
 class DispatchFallbackTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+        self.root = self.home / ".config/rex"
+        self.root.mkdir(parents=True)
+        env_patch = patch.dict(os.environ, {"HOME": str(self.home)}, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        root_patch = patch.object(pc, "ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
     def run_dispatch(self, stdout, returncode=1, agent="plan-readonly"):
         completed = subprocess.CompletedProcess(["opencode"], returncode, stdout, "")
         with tempfile.TemporaryDirectory() as folder, \
@@ -973,10 +987,12 @@ class DispatchFallbackTests(unittest.TestCase):
                         dispatch._consult(Path(folder), ITEM, dict(EVENT), tier, alias)
             consult.assert_not_called()
 
-    def test_delivery_plan_and_verification_never_fall_back(self):
+    def test_delivery_plan_and_verification_never_fall_back_without_sdk_key(self):
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(dispatch, "_run",
                              side_effect=dispatch.AccountRecoveryRequired("recovery")), \
+                patch.object(claude_sdk, "key_present", return_value=False), \
+                patch.object(claude_sdk, "request") as request, \
                 patch.object(claude_sdk, "consult") as consult:
             project = Path(folder)
             with self.assertRaises(dispatch.AccountRecoveryRequired):
@@ -987,6 +1003,7 @@ class DispatchFallbackTests(unittest.TestCase):
             with self.assertRaises(dispatch.AccountRecoveryRequired):
                 dispatch._verify(project, review_item, ["result"], None)
         consult.assert_not_called()
+        request.assert_not_called()
 
     def test_preflight_only_runs_before_plan_for_auto_with_key_and_never_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
