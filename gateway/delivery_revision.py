@@ -124,6 +124,8 @@ def _observe_path(
     seen_inodes: set[tuple[int, int]],
     *,
     read_content: bool,
+    capture_content: bool = False,
+    remaining_bytes: int | None = None,
 ) -> tuple[int, int, bytes | None] | None:
     components = path.split("/")
     current = os.dup(root_fd)
@@ -173,15 +175,29 @@ def _observe_path(
             mode = stat.S_IMODE(info.st_mode)
             if not read_content:
                 return mode, info.st_size, None
+            if remaining_bytes is not None and info.st_size > remaining_bytes:
+                raise RevisionBindingError(
+                    f"approved snapshot exceeds size limit: {path}"
+                )
 
             content = hashlib.sha256()
+            captured = bytearray() if capture_content else None
             total = 0
             while True:
-                chunk = os.read(fd, _CHUNK_SIZE)
+                read_size = _CHUNK_SIZE
+                if remaining_bytes is not None:
+                    read_size = min(_CHUNK_SIZE, remaining_bytes - total + 1)
+                chunk = os.read(fd, read_size)
                 if not chunk:
                     break
                 total += len(chunk)
+                if remaining_bytes is not None and total > remaining_bytes:
+                    raise RevisionBindingError(
+                        f"approved snapshot exceeds size limit: {path}"
+                    )
                 content.update(chunk)
+                if captured is not None:
+                    captured.extend(chunk)
             after = os.fstat(fd)
             if (
                 after.st_dev,
@@ -203,7 +219,9 @@ def _observe_path(
                 raise RevisionBindingError(
                     f"approved path changed while reading: {path}"
                 )
-            return mode, total, content.digest()
+            return mode, total, (
+                bytes(captured) if captured is not None else content.digest()
+            )
         finally:
             os.close(fd)
     finally:
@@ -257,6 +275,65 @@ def derive_revision_digest(
     paths = _approved_paths(approved_paths)
     with _open_root(root) as root_fd:
         return _revision_digest(root_fd, paths)
+
+
+def approved_text_snapshot(
+    root: str | os.PathLike[str],
+    paths: Sequence[str],
+    *,
+    max_bytes: int = 98304,
+    allow_missing: bool = False,
+) -> dict[str, str | None]:
+    """Return bounded UTF-8 text for approved paths from one checked root."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise RevisionBindingError("invalid snapshot size limit")
+    if type(allow_missing) is not bool:
+        raise RevisionBindingError("invalid missing-path mode")
+    canonical = _approved_paths(paths)
+    with _open_root(root) as root_fd:
+        seen_inodes: set[tuple[int, int]] = set()
+        declared_total = 0
+        for path in canonical:
+            state = _observe_path(root_fd, path, seen_inodes, read_content=False)
+            if state is None:
+                if not allow_missing:
+                    raise RevisionBindingError(f"missing approved path: {path}")
+                continue
+            declared_total += state[1]
+            if declared_total > max_bytes:
+                raise RevisionBindingError("approved snapshot exceeds size limit")
+
+        seen_inodes = set()
+        remaining = max_bytes
+        snapshot: dict[str, str | None] = {}
+        for path in canonical:
+            state = _observe_path(
+                root_fd,
+                path,
+                seen_inodes,
+                read_content=True,
+                capture_content=True,
+                remaining_bytes=remaining,
+            )
+            if state is None:
+                if not allow_missing:
+                    raise RevisionBindingError(f"missing approved path: {path}")
+                snapshot[path] = None
+                continue
+            _, size, content = state
+            if content is None:
+                raise RevisionBindingError(f"missing approved snapshot: {path}")
+            if b"\x00" in content:
+                raise RevisionBindingError(f"binary approved path: {path}")
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError:
+                raise RevisionBindingError(
+                    f"non-UTF-8 approved path: {path}"
+                ) from None
+            remaining -= size
+            snapshot[path] = text
+    return snapshot
 
 
 @dataclass(frozen=True)
