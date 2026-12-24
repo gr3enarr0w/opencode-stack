@@ -1088,6 +1088,107 @@ def exercise_default_auto(gateway):
     print("plan and permission-denied subagent cases omitted Auto delivery, and no fixture executed project edits.")
 
 
+class ConsultErrorFixture(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(data)
+        self.send_response(self.server.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.server.body)))
+        self.end_headers()
+        self.wfile.write(self.server.body)
+
+
+@contextmanager
+def consult_error_fixture(status, error):
+    body = json.dumps({"error": error}, separators=(",", ":")).encode()
+    with ThreadingHTTPServer(("127.0.0.1", 0), ConsultErrorFixture) as server:
+        server.status = status
+        server.body = body
+        server.requests = []
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def exercise_consult_fallback():
+    import dispatch
+
+    decision = json.dumps({"decision": "use first", "evidence": "approved dependency"})
+    item = {
+        "id": "a1", "objective": "choose an output format", "reads": ["src.py"],
+        "writes": ["out.py"], "depends_on": [], "decisions": ["seed decision"],
+        "evidence": ["seed evidence"], "prerequisites": [], "criteria": [],
+        "expected_result": "delivered:chosen\n",
+    }
+    event = {"kind": "new_interaction", "question": "which format?", "evidence": "two formats"}
+    cases = (
+        (424, {"message": "recovery", "type": "account_recovery_required", "param": None, "code": "424"}, True),
+        (424, {"type": "account_recovery_required", "message": "recovery", "code": "424"}, True),
+        (401, {"type": "authentication_error", "message": "denied", "code": "401"}, False),
+    )
+    for status, error, fallback in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+                (root / name).mkdir(parents=True)
+            project = root / "project"
+            (project / "src.py").write_text("before\n")
+            with consult_error_fixture(status, error) as server:
+                config = client_config(f"http://127.0.0.1:{server.server_port}/v1")
+                path = root / "config/opencode/opencode.json"
+                path.write_text(json.dumps(config))
+                env = {
+                    "HOME": str(root / "home"),
+                    "PATH": os.environ["PATH"],
+                    "OPENCODE_CONFIG": str(path),
+                    "OPENCODE_TEST_BINARY": os.environ["OPENCODE_TEST_BINARY"],
+                    "OPENCODE_GATEWAY_KEY": "isolated-consult-fixture-key",
+                    "OPENCODE_DISABLE_FREE_MODELS": "1",
+                    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                    "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                    "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                }
+                env.update(
+                    {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+                )
+                before = snapshot(project)
+
+                def fake_consult(tier, consulted_event):
+                    assert tier == "COMPLEX" and consulted_event == event
+                    return decision
+
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.object(dispatch.claude_sdk, "consult", side_effect=fake_consult) as consult:
+                    if fallback:
+                        result = dispatch._consult(project, item, event, "COMPLEX", "auto")
+                    else:
+                        try:
+                            dispatch._consult(project, item, event, "COMPLEX", "auto")
+                        except ValueError as exc:
+                            assert not isinstance(exc, dispatch.AccountRecoveryRequired), exc
+                        else:
+                            raise AssertionError("401 denial unexpectedly fell back")
+                assert server.requests, f"actual OpenCode did not reach the {status} fixture"
+                if fallback:
+                    assert result == decision, result
+                    consult.assert_called_once_with("COMPLEX", event)
+                else:
+                    consult.assert_not_called()
+                assert snapshot(project) == before, "consultation wrote to the project"
+                assert not (project / "out.py").exists()
+    print("Scoped Auto consultation used the Claude fallback once only for typed 424 before content; 401 stayed closed.")
+
+
 def exercise_decision_trace():
     valid = {"evidence": "valid", "approach": "delegate", "reason": "single", "candidate_count": 1}
     missing = {"evidence": "missing", "approach": "unknown", "reason": "unknown", "candidate_count": None}
@@ -1357,7 +1458,8 @@ def exercise_dispatch_alias():
         assert parsed == active[0]
 
     with tempfile.TemporaryDirectory() as tmp:
-        with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"):
+        with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"), \
+                patch.object(dispatch, "_preflight"):
             for alias, expected in ((None, ["local-gateway/auto", None, "local-gateway/auto"]), ("other", ["local-gateway/other"] * 3)):
                 calls.clear()
                 observed.clear()
@@ -1411,6 +1513,7 @@ if __name__ == "__main__":
         exercise_dispatch(fixture)
         exercise_dispatch(fixture, reject=True)
         exercise_dispatch(fixture, deny_review=True)
+    exercise_consult_fallback()
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
