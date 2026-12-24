@@ -205,11 +205,56 @@ assumes one account per upstream credential, including one ChatGPT OAuth store.
 Shared or rotating identities behind another proxy cannot be verified this way.
 The legacy static gateway has no such mapping.
 
+The recovery map reads the full active `model_list` in
+`runtime/profile-litellm.json`, not only rows generated with stack IDs. Rows
+without a `stack.<account>.<alias>` ID remain active but unmapped: they are never
+assigned to another account and cannot be probed or auto-restored. In particular,
+a direct `anthropic/*` row with no gateway `api_key` is reported as a missing
+direct credential. Native Claude Code sign-in cannot supply direct Anthropic
+gateway credentials. A subscription-only user should run `claude auth status`,
+sign in with `claude auth login` if needed, and use `claude` separately; for
+the gateway route, use a permitted configured fallback. Do not assume native
+sign-in will supply the gateway route.
+
 The no-paid profile launcher registers a LiteLLM callback for credentialed
 routes. A provider authentication failure blocks the account across aliases.
 Configured fallbacks still run through LiteLLM. The callback adds no new routes
-and never signs in. The private runtime directory holds availability and
-one-use challenge state in SQLite. Keep this directory local to the gateway.
+and never signs in. A caller credential error remains a caller error and does
+not quarantine a provider account. Outages and rate limits do not block an
+account. The private runtime directory holds availability and one-use challenge
+state in SQLite. Keep this directory local to the gateway.
+
+To inspect safe local status without a gateway key, network request or provider
+credential access, run:
+
+```sh
+runtime/litellm-venv/bin/python -B recover_account.py --status [ALIAS]
+```
+
+It reports provider, alias, local state and guidance, never secrets, account IDs
+or raw provider errors. `missing_direct_credential` means native Claude Code
+sign-in cannot supply direct Anthropic gateway credentials; a subscription-only
+user should run `claude auth status`, sign in with `claude auth login` if
+needed, and use `claude` separately, while the gateway route needs a permitted
+configured fallback.
+`credential_rejected_or_expired` means only that account is blocked;
+reauthenticate outside the gateway and use the exact-alias probe below.
+`not_blocked` means no local credential block is recorded: a caller key failure
+or a 429/5xx/timeout outage needs separate handling. `unmapped` is an active
+route outside the recovery map and cannot be probed.
+
+Local recovery is provider-specific. For ChatGPT, refresh the gateway credential
+with the gateway venv and do not print the token:
+
+```sh
+runtime/litellm-venv/bin/python -c "from litellm.llms.chatgpt.authenticator import Authenticator; Authenticator().get_access_token()"
+```
+
+For Go, update the Go credential in macOS Keychain and reload the gateway. After
+local recovery, check `recover_account.py --status` with
+`runtime/litellm-venv/bin/python -B recover_account.py --status` and retry only
+the affected account with `--direct` and its scoped Go alias:
+`runtime/litellm-venv/bin/python -B recover_account.py --direct "$GO_ROUTE_ALIAS"`.
 
 After signing in outside the service, run the following from the installed
 gateway directory with the scoped OPENCODE_GATEWAY_KEY in the environment.
@@ -220,22 +265,36 @@ Use the chat alias Auto should select for a simple prompt.
 runtime/litellm-venv/bin/python -B recover_account.py "$ROUTE_ALIAS"
 ```
 
-This explicitly requests one synthetic OpenCode turn through local LiteLLM
-Auto. It may consume subscription quota. The gateway must admit the matching
+`--direct` requests the exact mapped alias for both the isolated OpenCode client
+and the gateway model instead of asking Auto to choose the route. Use it with the
+scoped Go alias when recovering a Go account; it uses the same scoped gateway key
+without key expansion, and unmapped routes remain refused. Direct probes still
+require the same one-use challenge claim, exact response and expected deployment
+ID.
+
+Without `--direct`, this explicitly requests one synthetic OpenCode turn through
+local LiteLLM Auto. It may consume subscription quota. The dedicated recovery probe accepts an
+appended client suffix only to relay the exact trusted synthetic challenge; normal
+chat traffic is not rewritten. The gateway must admit the matching
 challenge once, then the client must receive the exact token and expected
 deployment ID within two minutes. A second in-flight probe for the same account
 is refused, even through another alias. A failed attempt releases the probe slot;
 an abandoned attempt releases it on expiry after two minutes. Another failure
 invalidates the attempt. A fallback, another tier, missing metadata or an active LiteLLM cooldown
 leaves the account blocked. Wait for cooldown expiry before trying again.
-A route Auto never selects cannot be verified by this check.
+A route Auto never selects cannot be verified by this check. Untracked aliases,
+including direct Anthropic routes missing a gateway credential, are refused
+without changing availability state.
 
 The CLI regression uses the generated profile mapping, local provider and
 classifier fixtures, real OpenCode and real LiteLLM. It checks the healthy
 primary, rejection, unsuccessful probe, continued isolation, recovery and
-the next ordinary Auto turn. It shortens native cooldowns to one second.
-For hosted sign-off, use an already affected mapped account after login,
-then verify an ordinary Auto turn. Never revoke credentials to create a test.
+the next ordinary Auto turn. It also checks an untracked direct Anthropic route:
+its permitted fallback remains usable, exhaustion returns safe missing-credential
+guidance instead of a raw provider error, and no account is blocked by it. It
+shortens native cooldowns to one second. For hosted sign-off, use an already
+affected mapped account after login, then verify an ordinary Auto turn. Never
+revoke credentials to create a test.
 
 ### Rehearse on a healthy gateway
 

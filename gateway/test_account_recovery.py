@@ -342,6 +342,487 @@ class RecoveryState(unittest.TestCase):
         self.assertTrue(self.state.allowed(self.sibling, []))
 
 
+class ActiveUntrackedRoutes(unittest.TestCase):
+    def setUp(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from account_recovery import Accounts
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        rows = [
+            {'model_name': 'chat', 'litellm_params': {'model': 'chatgpt/fixture', 'api_key': 'os.environ/FIXTURE_CHAT'},
+             'model_info': {'id': 'stack.accountchat.chat'}},
+            {'model_name': 'go', 'litellm_params': {'model': 'opencode_go/fixture',
+                                                    'api_key': 'os.environ/FIXTURE_GO'},
+             'model_info': {'id': 'stack.accountgo.go'}},
+            {'model_name': 'backup', 'litellm_params': {'model': 'openai/fixture-backup',
+                                                        'api_key': 'os.environ/FIXTURE_BACKUP'},
+             'model_info': {'id': 'stack.accountbackup.backup'}},
+            {'model_name': 'claude-sonnet-5-5', 'litellm_params': {'model': 'anthropic/claude-sonnet-5-5'}},
+            {'model_name': 'claude-opus-5-5', 'litellm_params': {'model': 'anthropic/claude-opus-5-5'}},
+        ]
+        (self.root / 'profile-litellm.json').write_text(json.dumps({'model_list': rows}))
+        self.state = Accounts(self.root)
+
+    def test_real_active_list_identifies_unmapped_direct_anthropic_without_mapping_it(self):
+        self.assertEqual(set(self.state.aliases), {'chat', 'go', 'backup'})
+        status = {row['alias']: row for row in self.state.status()}
+        for alias in ('claude-sonnet-5-5', 'claude-opus-5-5'):
+            with self.subTest(alias=alias):
+                route = self.state.routes[alias]
+                self.assertEqual((route['provider'], route['mapped'], route['missing_credential']),
+                                 ('anthropic', False, True))
+                self.assertEqual(status[alias]['provider'], 'anthropic')
+                self.assertEqual(status[alias]['status'], 'missing_direct_credential')
+                guidance = status[alias]['guidance']
+                for expected in ('claude auth status', 'claude auth login', 'claude separately',
+                                 'Claude Code', 'fallback'):
+                    self.assertIn(expected, guidance)
+                self.assertNotIn('API credential', guidance)
+                self.assertNotIn('paid', guidance.lower())
+                self.assertNotIn('stack.', guidance)
+        self.assertEqual(status['go']['status'], 'not_blocked')
+        self.assertIn('outage', status['go']['guidance'])
+        self.assertIn('caller', status['go']['guidance'])
+        rendered = str(status)
+        for private in ('FIXTURE_', 'os.environ', 'accountchat', 'accountgo', 'accountbackup'):
+            self.assertNotIn(private, rendered)
+
+    def test_mapping_proxy_request_routes_and_quarantines_only_exact_account(self):
+        import asyncio
+        from types import MappingProxyType
+        from litellm import AuthenticationError
+        from account_recovery import Guard
+
+        target = self.state.aliases['go']
+        other = self.state.aliases['backup']
+        request = MappingProxyType({
+            'model_info': MappingProxyType({'id': target}),
+            'litellm_params': MappingProxyType({'model': 'backup'}),
+        })
+        self.assertIs(self.state.route_for(request), self.state.routes['go'])
+        diagnostic = MappingProxyType({
+            'model_info': MappingProxyType({}),
+            'litellm_params': MappingProxyType({'model': 'anthropic/claude-opus-5-5'}),
+        })
+        self.assertIs(self.state.route_for(diagnostic), self.state.routes['claude-opus-5-5'])
+        self.assertTrue(self.state.allowed(target, []))
+        self.assertTrue(self.state.allowed(other, []))
+
+        guard = Guard(self.state)
+        error = AuthenticationError(message='synthetic', llm_provider='opencode_go', model='go')
+        asyncio.run(guard.async_post_call_failure_deployment_hook(request, error, 'acompletion'))
+
+        self.assertFalse(self.state.allowed(target, []))
+        self.assertTrue(self.state.allowed(other, []))
+        self.assertTrue(self.state.allowed(self.state.aliases['chat'], []))
+
+    def test_only_exact_mapped_deployment_id_resolves_or_quarantines_accounts(self):
+        import asyncio
+        from litellm import AuthenticationError
+        from account_recovery import Guard
+
+        guard = Guard(self.state)
+        error = AuthenticationError(message='synthetic', llm_provider='openai', model='fixture')
+        unknown_with_alias = {
+            'model_info': {'id': 'stack.unknown.deployment'},
+            'model_name': 'chat',
+            'model': 'chatgpt/fixture',
+            'litellm_params': {'model': 'go'},
+        }
+        alias_only = {'model_name': 'chat', 'model': 'chatgpt/fixture',
+                      'litellm_params': {'model': 'go'}}
+        self.assertIsNone(self.state.route_for(unknown_with_alias))
+        self.assertIsNone(self.state.route_for(alias_only))
+
+        async def report(data):
+            await guard.async_post_call_failure_deployment_hook(data, error, 'acompletion')
+
+        asyncio.run(report(unknown_with_alias))
+        asyncio.run(report(alias_only))
+        self.assertEqual(self.state.query('SELECT COUNT(*) FROM unavailable'), (0,))
+        for alias in ('chat', 'go', 'backup'):
+            self.assertTrue(self.state.allowed(self.state.aliases[alias], []))
+
+        diagnostic = self.state.route_for({
+            'model_info': {'id': 'stack.unknown.deployment'},
+            'model_name': 'claude-sonnet-5-5',
+        })
+        self.assertIsNotNone(diagnostic)
+        self.assertEqual((diagnostic['alias'], diagnostic['provider'], diagnostic['mapped']),
+                         ('claude-sonnet-5-5', 'anthropic', False))
+        by_model = self.state.route_for({
+            'model_info': {'id': 'stack.unknown.deployment'},
+            'model': 'anthropic/claude-opus-5-5',
+        })
+        self.assertIsNotNone(by_model)
+        self.assertEqual(by_model['alias'], 'claude-opus-5-5')
+
+        exact = {'model_info': {'id': 'stack.accountgo.go'}}
+        self.assertIs(self.state.route_for(exact), self.state.routes['go'])
+        asyncio.run(report(exact))
+        self.assertEqual(self.state.query('SELECT COUNT(*) FROM unavailable'), (1,))
+        self.assertFalse(self.state.allowed(self.state.aliases['go'], []))
+        self.assertTrue(self.state.allowed(self.state.aliases['chat'], []))
+        self.assertTrue(self.state.allowed(self.state.aliases['backup'], []))
+
+    def test_blocked_mapped_guidance_is_provider_specific_and_safe(self):
+        self.state.fail(self.state.aliases['chat'])
+        self.state.fail(self.state.aliases['go'])
+        status = {row['alias']: row for row in self.state.status()}
+        self.assertEqual(status['chat']['status'], 'credential_rejected_or_expired')
+        self.assertEqual(status['go']['status'], 'credential_rejected_or_expired')
+        chat_guidance = status['chat']['guidance']
+        go_guidance = status['go']['guidance']
+        self.assertIn(
+            'runtime/litellm-venv/bin/python -c "from litellm.llms.chatgpt.authenticator import '
+            'Authenticator; Authenticator().get_access_token()"',
+            chat_guidance,
+        )
+        self.assertIn('without printing', chat_guidance)
+        self.assertIn('macOS Keychain', go_guidance)
+        self.assertIn('reload the gateway', go_guidance)
+        self.assertIn('recover_account.py --status', chat_guidance)
+        self.assertIn('recover_account.py chat', chat_guidance)
+        self.assertIn('recover_account.py --status', go_guidance)
+        self.assertIn('recover_account.py --direct go', go_guidance)
+        self.assertIn('scoped Go alias', go_guidance)
+
+        rendered = str(self.state.status())
+        for private in ('accountchat', 'accountgo', 'accountbackup',
+                        'stack.accountchat.chat', 'stack.accountgo.go', 'stack.accountbackup.backup',
+                        'FIXTURE_CHAT', 'FIXTURE_GO', 'FIXTURE_BACKUP', 'FIXTURE_', 'os.environ'):
+            self.assertNotIn(private, rendered)
+
+    def test_untracked_direct_anthropic_auth_failure_is_safe_and_does_not_block_accounts(self):
+        import asyncio
+        from litellm import AuthenticationError, CallerCredentialAuthenticationError
+        from litellm.proxy._types import ProxyException
+        from account_recovery import DIRECT_CREDENTIAL, Guard, NO_ROUTE_STATUS
+
+        guard = Guard(self.state)
+        secret = 'synthetic missing direct credential private text'
+        attempt = AuthenticationError(message=secret, llm_provider='anthropic',
+                                      model='claude-sonnet-5-5')
+        request = {'model_name': 'claude-sonnet-5-5', 'model_info': {}}
+
+        async def fail():
+            await guard.async_pre_call_hook(None, None, request, 'completion')
+            await guard.async_post_call_failure_deployment_hook(request, attempt, 'acompletion')
+            with self.assertRaises(ProxyException) as raised:
+                await guard.async_post_call_failure_hook(request, attempt, None)
+            self.assertEqual((int(raised.exception.code), raised.exception.message),
+                             (NO_ROUTE_STATUS, DIRECT_CREDENTIAL))
+            self.assertEqual((attempt.status_code, attempt.message, str(attempt)),
+                             (NO_ROUTE_STATUS, DIRECT_CREDENTIAL, DIRECT_CREDENTIAL))
+            self.assertNotIn(secret, str(attempt))
+
+        asyncio.run(fail())
+        self.assertEqual(self.state.query('SELECT COUNT(*) FROM unavailable'), (0,))
+        for alias in ('chat', 'go', 'backup'):
+            self.assertTrue(self.state.allowed(self.state.aliases[alias], []))
+        for expected in ('claude auth status', 'claude auth login', 'claude separately',
+                         'Claude Code', 'fallback'):
+            self.assertIn(expected, DIRECT_CREDENTIAL)
+        self.assertNotIn('API credential', DIRECT_CREDENTIAL)
+        self.assertNotIn('paid', DIRECT_CREDENTIAL.lower())
+
+        caller = CallerCredentialAuthenticationError(message='synthetic caller secret',
+                                                     llm_provider='anthropic', model='claude-sonnet-5-5')
+        asyncio.run(guard.async_pre_call_hook(None, None, request, 'completion'))
+        asyncio.run(guard.async_post_call_failure_deployment_hook(request, caller, 'acompletion'))
+        self.assertIsNone(asyncio.run(guard.async_post_call_failure_hook(request, caller, None)))
+        self.assertIn('synthetic caller secret', str(caller))
+
+    def test_status_separates_rejected_account_outage_and_untracked_probe_refusal(self):
+        import asyncio
+        import io
+        from contextlib import redirect_stdout
+        from litellm import AuthenticationError, ServiceUnavailableError
+        from account_recovery import Guard
+        from recover_account import probe
+
+        guard = Guard(self.state)
+        go = {'model_info': {'id': 'stack.accountgo.go'}}
+        limited = {'model_info': {'id': 'stack.accountbackup.backup'}}
+
+        async def fail():
+            await guard.async_pre_call_hook(None, None, go, 'completion')
+            await guard.async_post_call_failure_deployment_hook(
+                go, AuthenticationError(message='synthetic private', llm_provider='openai', model='go'),
+                'acompletion')
+            await guard.async_pre_call_hook(None, None, limited, 'completion')
+            await guard.async_post_call_failure_deployment_hook(
+                limited, ServiceUnavailableError(message='synthetic upstream outage',
+                                                 llm_provider='openai', model='backup'),
+                'acompletion')
+
+        asyncio.run(fail())
+        status = {row['alias']: row for row in self.state.status()}
+        self.assertEqual(status['go']['status'], 'credential_rejected_or_expired')
+        self.assertIn('macOS Keychain', status['go']['guidance'])
+        self.assertIn('reload the gateway', status['go']['guidance'])
+        self.assertIn('recover_account.py --status', status['go']['guidance'])
+        self.assertIn('recover_account.py --direct go', status['go']['guidance'])
+        self.assertIn('scoped Go alias', status['go']['guidance'])
+        self.assertEqual(status['backup']['status'], 'not_blocked')
+        self.assertEqual(status['chat']['status'], 'not_blocked')
+        self.assertEqual(status['claude-opus-5-5']['status'], 'missing_direct_credential')
+        self.assertFalse(self.state.allowed(self.state.aliases['go'], []))
+        self.assertTrue(self.state.allowed(self.state.aliases['backup'], []))
+        self.assertTrue(self.state.allowed(self.state.aliases['chat'], []))
+        rendered = str(self.state.status())
+        for private in ('accountgo', 'accountbackup', 'synthetic private', 'synthetic upstream outage'):
+            self.assertNotIn(private, rendered)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(probe(self.state, 'claude-opus-5-5', 'unused', '/nonexistent'))
+        refusal = output.getvalue()
+        for expected in ('claude auth status', 'claude auth login', 'claude separately',
+                         'Claude Code', 'fallback'):
+            self.assertIn(expected, refusal)
+        self.assertNotIn('API credential', refusal)
+        self.assertNotIn('paid', refusal.lower())
+        self.assertEqual(self.state.query('SELECT COUNT(*) FROM unavailable'), (1,))
+        self.assertFalse(self.state.allowed(self.state.aliases['go'], []))
+
+
+class DirectProbe(unittest.TestCase):
+    def setUp(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from account_recovery import Accounts
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.alias = 'opencode-go-deepseek-v4.1-flash'
+        self.target = 'stack.accountgo.' + self.alias
+        rows = [
+            {'model_name': self.alias,
+             'litellm_params': {'model': 'opencode_go/deepseek-v4.1-flash',
+                                'api_key': 'os.environ/FIXTURE_GO'},
+             'model_info': {'id': self.target}},
+            {'model_name': 'backup', 'litellm_params': {'model': 'openai/fixture-backup',
+                                                        'api_key': 'os.environ/FIXTURE_BACKUP'},
+             'model_info': {'id': 'stack.accountbackup.backup'}},
+            {'model_name': 'raw', 'litellm_params': {'model': 'openai/fixture-raw'}},
+            {'model_name': 'claude-opus-5-5',
+             'litellm_params': {'model': 'anthropic/claude-opus-5-5'}},
+        ]
+        (self.root / 'profile-litellm.json').write_text(json.dumps({'model_list': rows}))
+        self.state = Accounts(self.root)
+
+    def run_probe(self, alias, *, direct=False, wrong_target=None):
+        import recover_account
+        from unittest.mock import patch
+
+        target = self.state.aliases[alias]
+        self.state.fail(target)
+        key = 'scoped-fixture-key'
+        calls = []
+        details = []
+
+        class FakeGate:
+            def __init__(self, address, handler):
+                self.posts = 0
+                self.completed = False
+                self.server_port = 1
+                self.shutdown_called = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                self.shutdown_called = True
+
+        def fake_invoke(args, gate):
+            calls.append((args.model, gate.model, gate.key))
+            details.append((getattr(args, 'output_limit', 256),
+                            getattr(gate, 'recovery_challenge', None), gate.marker))
+            prompt = [{'role': 'user', 'content':
+                       'Reply with exactly this token and nothing else: ' + gate.marker}]
+            if not self.state.allowed(target, prompt):
+                return 1
+            gate.posts = 1
+            gate.completed = True
+            gate.deployment_id = wrong_target or target
+            return 0
+
+        with patch.object(recover_account, 'HTTPServer', FakeGate), \
+                patch.object(recover_account, 'invoke', fake_invoke), \
+                patch.dict('os.environ', FIXTURE_GO='provider-secret'):
+            restored = recover_account.probe(self.state, alias, key, '/nonexistent', direct=direct)
+        return restored, calls, key, target, details
+
+    def test_direct_uses_exact_mapped_alias_and_same_scoped_key(self):
+        restored, calls, key, target, details = self.run_probe(self.alias, direct=True)
+        self.assertTrue(restored)
+        self.assertEqual(calls, [(self.alias, self.alias, key)])
+        self.assertNotEqual(key, 'provider-secret')
+        output_limit, challenge, marker = details[0]
+        self.assertEqual(output_limit, 1024)
+        self.assertEqual(challenge, 'Reply with exactly this token and nothing else: ' + marker)
+        self.assertTrue(self.state.allowed(target, []))
+
+    def test_default_probe_still_uses_auto(self):
+        restored, calls, key, target, details = self.run_probe('backup')
+        self.assertTrue(restored)
+        self.assertEqual(calls, [('auto', 'auto', key)])
+        output_limit, challenge, marker = details[0]
+        self.assertEqual(output_limit, 256)
+        self.assertEqual(challenge, 'Reply with exactly this token and nothing else: ' + marker)
+
+    def test_direct_wrong_deployment_cannot_restore_account(self):
+        backup = self.state.aliases['backup']
+        restored, calls, key, target, details = self.run_probe(
+            self.alias, direct=True, wrong_target=backup)
+        self.assertFalse(restored)
+        self.assertEqual(calls, [(self.alias, self.alias, key)])
+        self.assertFalse(self.state.allowed(target, []))
+        self.assertTrue(self.state.allowed(backup, []))
+
+    def test_direct_rejects_unmapped_routes_without_request(self):
+        import io
+        import recover_account
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        for alias in ('raw', 'claude-opus-5-5'):
+            with self.subTest(alias=alias):
+                output = io.StringIO()
+                called = []
+
+                def refuse(*args, **kwargs):
+                    called.append(True)
+                    raise AssertionError('unmapped route must not reach the gateway')
+
+                with patch.object(recover_account, 'HTTPServer', refuse), \
+                        patch.object(recover_account, 'invoke', refuse), \
+                        redirect_stdout(output):
+                    self.assertFalse(recover_account.probe(
+                        self.state, alias, 'scoped-fixture-key', '/nonexistent', direct=True))
+                self.assertFalse(called)
+                self.assertEqual(self.state.query('SELECT COUNT(*) FROM unavailable'), (0,))
+                self.assertTrue(output.getvalue().strip())
+
+
+class RecoveryRelay(unittest.TestCase):
+    PREFIX = 'Reply with exactly this token and nothing else: '
+
+    def gate(self):
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+
+        marker = 'recovery_' + 'a' * 32
+        return SimpleNamespace(
+            posts=0, token='local-token', key='scoped-key',
+            model='opencode-go-deepseek-v4.1-flash', marker=marker,
+            recovery_challenge=self.PREFIX + marker,
+            url=urlsplit('http://127.0.0.1:4412/v1'))
+
+    def request(self, gate, messages, **options):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        body = json.dumps({'model': gate.model, 'messages': messages, **options}).encode()
+        return SimpleNamespace(
+            server=gate, path='/v1/chat/completions',
+            headers={'Content-Length': str(len(body)), 'Authorization': 'Bearer ' + gate.token},
+            rfile=io.BytesIO(body), wfile=io.BytesIO(),
+            send_response=Mock(), send_header=Mock(), end_headers=Mock(), send_error=Mock())
+
+    def relay(self, gate, request):
+        from unittest.mock import patch
+        from opencode import hosted_probe
+
+        with patch.object(hosted_probe, 'HTTPConnection') as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.side_effect = lambda name, default=None: {
+                'Content-Type': 'text/event-stream', 'x-litellm-model-id': None,
+            }.get(name, default)
+            response.read1.side_effect = [b'data: {}\n\n', b'']
+            hosted_probe.OneShotGateway.do_POST(request)
+            if not connect.return_value.request.called:
+                return None, None
+            args = connect.return_value.request.call_args.args
+            return args[2], args[3]
+
+    def test_recovery_relay_forwards_exact_or_appended_challenge_only(self):
+        import json
+
+        challenge = self.PREFIX + 'recovery_' + 'a' * 32
+        cases = (
+            ('exact', [{'role': 'user', 'content': challenge}]),
+            ('system_and_appended', [
+                {'role': 'system', 'content': 'opencode instructions'},
+                {'role': 'user', 'content':
+                 challenge + '\n\n<context>appended OpenCode context</context>'},
+            ]),
+            ('space_boundary', [{'role': 'user', 'content': challenge + ' extra'}]),
+        )
+        for name, messages in cases:
+            with self.subTest(name=name):
+                gate = self.gate()
+                request = self.request(gate, messages, temperature=0.7, max_tokens=4096,
+                                       stream=False, tools=[])
+                body, headers = self.relay(gate, request)
+                self.assertIsNotNone(body)
+                self.assertEqual(json.loads(body), {
+                    'model': gate.model,
+                    'messages': [{'role': 'user', 'content': challenge}],
+                    'stream': True,
+                })
+                self.assertEqual(headers['Authorization'], 'Bearer scoped-key')
+                request.send_error.assert_not_called()
+
+    def test_recovery_relay_rejects_wrong_marker_second_user_and_history(self):
+        marker = 'recovery_' + 'a' * 32
+        challenge = self.PREFIX + marker
+        cases = (
+            ('wrong_marker', [
+                {'role': 'system', 'content': marker},
+                {'role': 'user', 'content': self.PREFIX + 'recovery_' + 'b' * 32},
+            ]),
+            ('missing_suffix_boundary', [{'role': 'user', 'content': challenge + 'suffix'}]),
+            ('second_user', [
+                {'role': 'user', 'content': challenge},
+                {'role': 'user', 'content': 'another user turn'},
+            ]),
+            ('prior_assistant', [
+                {'role': 'user', 'content': challenge},
+                {'role': 'assistant', 'content': 'prior reply'},
+            ]),
+            ('tool_history', [
+                {'role': 'system', 'content': 'instructions'},
+                {'role': 'user', 'content': challenge},
+                {'role': 'tool', 'content': 'tool result'},
+            ]),
+        )
+        for name, messages in cases:
+            with self.subTest(name=name):
+                gate = self.gate()
+                request = self.request(gate, messages)
+                body, headers = self.relay(gate, request)
+                self.assertIsNone(body)
+                self.assertIsNone(headers)
+                request.send_error.assert_called_once_with(403)
+
+
 class ProviderFailures(unittest.TestCase):
     def test_only_typed_provider_authentication_errors(self):
         from litellm import AuthenticationError, BadRequestError, RateLimitError, ServiceUnavailableError

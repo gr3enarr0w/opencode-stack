@@ -24,6 +24,46 @@ def verified(output, marker):
         return False
 
 
+def _recovery_content_matches(content, challenge):
+    if not isinstance(content, str):
+        return False
+    if content == challenge:
+        return True
+    if not content.startswith(challenge):
+        return False
+    boundary = content[len(challenge):len(challenge) + 1]
+    return bool(boundary) and not (boundary.isalnum() or boundary == '_')
+
+
+def _recovery_relay_payload(payload, challenge, model):
+    """Build the exact recovery challenge request or refuse the client request."""
+    if not isinstance(payload, dict) or payload.get('model') != model:
+        return None
+    if payload.get('tools') or payload.get('functions') or payload.get('tool_choice'):
+        return None
+    messages = payload.get('messages')
+    if not isinstance(messages, list) or not messages:
+        return None
+    users = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            return None
+        if (message.get('tool_calls') or message.get('function_call')
+                or message.get('tool_call_id')):
+            return None
+        role = message.get('role')
+        if role == 'system':
+            continue
+        if role != 'user':
+            return None
+        users += 1
+        if users > 1 or not _recovery_content_matches(message.get('content'), challenge):
+            return None
+    if users != 1:
+        return None
+    return {'model': model, 'messages': [{'role': 'user', 'content': challenge}], 'stream': True}
+
+
 class OneShotGateway(BaseHTTPRequestHandler):
     """Serialize probe calls and forward only the authenticated synthetic request."""
 
@@ -40,6 +80,7 @@ class OneShotGateway(BaseHTTPRequestHandler):
     def do_POST(self):
         gate = self.server
         mini = getattr(gate, 'mini_prompt', None)
+        recovery_challenge = getattr(gate, 'recovery_challenge', None)
         if not mini:
             gate.posts += 1
         if self.path != '/v1/chat/completions' or (not mini and gate.posts != 1):
@@ -54,7 +95,14 @@ class OneShotGateway(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if payload.get('model') != gate.model or gate.marker not in body.decode():
                 return self.send_error(403)
-            if mini:
+            if recovery_challenge:
+                if mini:
+                    return self.send_error(403)
+                relayed = _recovery_relay_payload(payload, recovery_challenge, gate.model)
+                if relayed is None:
+                    return self.send_error(403)
+                body = json.dumps(relayed).encode()
+            elif mini:
                 # A title request can quote the prompt. Only forward the
                 # single exact user turn, and reject all background calls.
                 users = [m.get('content') for m in payload.get('messages', []) if m.get('role') == 'user']
@@ -152,11 +200,12 @@ def main():
 
 def invoke(args, gate):
     marker = gate.marker
+    output_limit = getattr(args, 'output_limit', 256)
     config = {'model': 'probe/' + args.model, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}],
               'providers': {'probe': {
         'name': 'Probe gateway', 'package': '@opencode/ai/providers/openai-compatible',
         'settings': {'baseURL': f'http://127.0.0.1:{gate.server_port}/v1', 'apiKey': '{env:PROBE_GATEWAY_KEY}'},
-        'models': {args.model: {'name': args.model, 'limit': {'context': 65536, 'output': 256},
+        'models': {args.model: {'name': args.model, 'limit': {'context': 65536, 'output': output_limit},
                                'capabilities': {'tools': False, 'input': ['text'], 'output': ['text']}}}}}}
     with tempfile.TemporaryDirectory(prefix='opencode-hosted-probe-') as tmp:
         root = Path(tmp)

@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from fixture_proxy import proxy, serve_proxy
 from hosted_probe import OneShotGateway, deployment_verified, invoke, verified
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from account_recovery import Accounts as State, NO_ROUTE
+from account_recovery import Accounts as State, DIRECT_CREDENTIAL, NO_ROUTE
 from provider_profiles import generate
 from recover_account import probe
 from test_cli_ux import Provider
@@ -37,6 +37,16 @@ class Accounts(Provider):
         if self.path == "/v1/systemone":
             return super().do_POST()
         if self.path != "/v1/chat/completions":
+            if self.path.endswith("/messages"):
+                length = int(self.headers.get("Content-Length", 0))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"type":"error","error":{"type":"authentication_error",'
+                                 b'"message":"synthetic missing direct credential"}}')
+                return
             return self.send_error(404)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         model = data["model"]
@@ -97,23 +107,27 @@ class Accounts(Provider):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def check(provider, endpoint, key, healthy, state, expected):
+def check(provider, endpoint, key, healthy, state, expected, *, direct=False):
     provider.healthy = healthy
     provider.attempts = []
     posts = getattr(provider, "posts", 0)
 
     provider.marker = "recovery_" + secrets.token_hex(6)
+    model = expected[-1].removeprefix("fixture-") if direct else "auto"
+    if direct:
+        assert len(expected) == 1
     with HTTPServer(("127.0.0.1", 0), OneShotGateway) as gate:
         gate.token = secrets.token_urlsafe(24)
-        gate.key, gate.url, gate.model, gate.marker = key, urlsplit(endpoint), "auto", provider.marker
+        gate.key, gate.url, gate.model, gate.marker = key, urlsplit(endpoint), model, provider.marker
         gate.posts, gate.completed = 0, False
         Thread(target=gate.serve_forever, daemon=True).start()
         try:
-            status = invoke(SimpleNamespace(binary=os.environ["OPENCODE_TEST_BINARY"], model="auto"), gate)
+            status = invoke(SimpleNamespace(binary=os.environ["OPENCODE_TEST_BINARY"], model=model), gate)
         finally:
             gate.shutdown()
     print("Attempts", provider.attempts, "deployment", getattr(gate, "deployment_id", None))
     assert status == 0 and gate.posts == 1 and gate.completed
+    assert gate.model == model
     assert provider.attempts == expected
     assert provider.posts - posts == len(expected), provider.attempts
     assert deployment_verified(gate, state.aliases[expected[-1].removeprefix("fixture-")])
@@ -364,12 +378,16 @@ def exhausted_recovery():
         profiles[0]["api_key_env"] = "FIXTURE_UPSTREAM_KEY"
         profiles[1]["api_key_env"] = "FIXTURE_BACKUP_KEY"
         profiles.append(dict(profiles[0], id="shared"))
+        profiles.append(dict(id="claude", operator="anthropic", account="claude", connected=True,
+                             endpoint=upstream, paid=False))
         routes = [dict(alias=name, profile=account, model="openai/fixture-" + name,
                        capabilities={"tools": True})
                   for name, account in (("light", "primary"), ("sibling", "shared"), ("deep", "backup"),
                                         ("last", "local"), ("retained", "backup"))]
         routes[0]["fallbacks"] = ["deep", "last"]
         routes[-1]["fallbacks"] = ["last"]
+        routes.append(dict(alias="claude", profile="claude", model="anthropic/fixture-claude",
+                           capabilities={"tools": True}, fallbacks=["deep"]))
         config, client = generate(profiles, routes, environ=keys, allow_paid=False, recovery=True)
         config["general_settings"].pop("database_url")
         # Observe account quarantine without a native cooldown masking a provider attempt.
@@ -383,8 +401,20 @@ def exhausted_recovery():
                 owner = {alias: state.accounts[deployment] for alias, deployment in state.aliases.items()}
                 assert owner["auto"] == owner["light"] == owner["sibling"]
                 assert owner["deep"] == owner["retained"] != owner["auto"]
+                assert "claude" not in state.aliases
+                route = state.routes["claude"]
+                assert (route["provider"], route["mapped"], route["missing_credential"]) == (
+                    "anthropic", False, True)
+                status = {row["alias"]: row for row in state.status()}
+                assert status["claude"]["status"] == "missing_direct_credential"
+                guidance = status["claude"]["guidance"]
+                for phrase in ("claude auth status", "claude auth login", "claude separately",
+                               "Claude Code", "fallback", "recover_account.py --status"):
+                    assert phrase in guidance, guidance
+                assert "API credential" not in guidance
+                assert "paid" not in guidance.lower()
 
-                def turn(alias, *expected, success=False, explain=False, suffix=""):
+                def turn(alias, *expected, success=False, explain=False, suffix="", expected_error=None):
                     marker = reset_turn(server)
                     result, gate = cli_turn(root, client, *gateway, alias, marker, suffix=suffix, recovery=True)
                     expect_posts(server, *expected)
@@ -395,6 +425,10 @@ def exhausted_recovery():
                     else:
                         errors = cli_error(result)
                         assert not verified(result.stdout, marker), result.stdout[-1000:]
+                        if expected_error:
+                            assert any(expected_error in json.dumps(event) for event in errors), result.stdout[-1000:]
+                            for private in (*server.keys.values(), upstream, 'synthetic missing direct credential'):
+                                assert private not in result.stdout, 'Recovery explanation exposed route details'
                     if explain:
                         assert any(NO_ROUTE in json.dumps(event) for event in errors), result.stdout[-1000:]
                         for private in (*server.keys.values(), *state.accounts.values(), upstream,
@@ -436,6 +470,17 @@ def exhausted_recovery():
                 server.transient.clear()
                 turn("deep", "fixture-deep", success=True)
                 turn("last", "fixture-last", success=True)
+                # An untracked direct Anthropic route cannot borrow native Claude Code login.
+                # Its permitted configured fallback stays usable; exhaustion explains the missing credential.
+                turn("claude", "fixture-deep", success=True, suffix="-fallback")
+                server.transient.add("fixture-deep")
+                turn("claude", "fixture-deep", suffix="-missing-credential", expected_error=DIRECT_CREDENTIAL)
+                server.transient.clear()
+                status = {row["alias"]: row for row in state.status()}
+                assert status["light"]["status"] == "credential_rejected_or_expired"
+                assert status["deep"]["status"] == "not_blocked"
+                assert status["claude"]["status"] == "missing_direct_credential"
+                assert state.allowed(state.aliases["deep"], [])
                 # Control: the replay-test route can fall back before it emits anything.
                 server.transient.add("fixture-retained")
                 turn("retained", "fixture-retained", "fixture-last", success=True)
@@ -475,6 +520,7 @@ if __name__ == "__main__":
                        recovery_key=server.keys["fixture-deep"]) as (endpoint, key):
                 state = State(server.directory)
                 check(server, endpoint, key, True, state, ["fixture-light"])
+                check(server, endpoint, key, True, state, ["fixture-light"], direct=True)
                 server.marker = "rehearsal_"
                 assert probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint, rehearse=True)
                 assert state.allowed(state.aliases["light"], [])
@@ -500,6 +546,25 @@ if __name__ == "__main__":
                 server.attempts = []
                 assert probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint)
                 assert server.attempts == ["fixture-light"]
+                check(server, endpoint, key, True, state, ["fixture-light"])
+                # Direct probes require the exact alias and reject a fallback target.
+                state.fail(state.aliases["light"])
+                server.healthy = False
+                server.marker = "recovery_"
+                server.attempts = []
+                assert not probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint,
+                                 direct=True)
+                assert server.attempts == ["fixture-light", "fixture-deep"], server.attempts
+                assert not state.allowed(state.aliases["light"], [])
+                assert state.allowed(state.aliases["deep"], [])
+                sleep(1.1)  # allow the native fixture cooldown to expire
+                server.healthy = True
+                server.marker = "recovery_"
+                server.attempts = []
+                assert probe(state, "light", key, os.environ["OPENCODE_TEST_BINARY"], endpoint,
+                             direct=True)
+                assert server.attempts == ["fixture-light"], server.attempts
+                assert state.allowed(state.aliases["light"], [])
                 check(server, endpoint, key, True, state, ["fixture-light"])
         finally:
             server.shutdown()
