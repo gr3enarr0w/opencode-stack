@@ -92,6 +92,7 @@ class Provider(BaseHTTPRequestHandler):
                 expected = "fixture-light" if prompt.startswith("alpha-") else "fixture-deep"
                 if data["model"] != expected:
                     return self.send_error(400, "Unexpected complexity tier")
+                (directory / (prompt + ".effort")).write_text(str(data.get("reasoning_effort")))
                 descriptor = directory / prompt
                 if not descriptor.is_file():
                     return self.send_error(400)
@@ -503,8 +504,16 @@ def run_client(binary, mode, generated, gateway):
         else:
             terminal(cmd + terminal_flags(mode), root, env, requests,
                      display_model=provider["models"][alias]["name"])
+        if generated and mode == "run":
+            models = provider["models"]
+            assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
+            assert (directory / (ALPHA + ".effort")).read_text() == "None"
+            for level in ("low", "high"):
+                result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/auto#" + level, ALPHA], **opts)
+                assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
+                assert (directory / (ALPHA + ".effort")).read_text() == level
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
-        if observed != [ALPHA, BETA]:
+        if observed != [ALPHA, BETA] + ([ALPHA, ALPHA] if generated and mode == "run" else []):
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
         if generated:
             migrate("rollback")

@@ -16,6 +16,76 @@ IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
 
 
+EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
+REASONING_MODES = ('fixed', 'unknown', 'toggle', 'effort')
+DEEPSEEK_PREFIXES = ('opencode_go/deepseek-v4.1-', 'deepseek/deepseek-v4.1-')
+VARIANT_ORDER = ('off', 'on') + EFFORTS
+
+
+def effort_options(route):
+    """Emit only explicitly advertised options. Some providers use a separate toggle."""
+    alias = route['alias']
+    caps = route.get('capabilities', {})
+    if not isinstance(caps, dict):
+        raise ValueError(f'invalid capabilities for {alias}')
+    if 'reasoning' in caps and caps['reasoning'] not in REASONING_MODES:
+        raise ValueError(f'invalid reasoning capability for {alias}')
+    mode = caps.get('reasoning')
+    levels = caps.get('efforts', [])
+    default = route.get('effort')
+    if (not isinstance(levels, list) or any(not isinstance(level, str) or level not in EFFORTS for level in levels)
+            or len(set(levels)) != len(levels)
+            or ('effort' in route and default not in EFFORTS)
+            or ('efforts' in caps and default is not None and default not in levels)):
+        raise ValueError(f"invalid effort for {alias}")
+    model = route['model']
+    deepseek = model.startswith(DEEPSEEK_PREFIXES)
+    if model.startswith('strands_decider/') and (levels or default or mode in ('toggle', 'effort')):
+        raise ValueError('classifier does not accept reasoning levels')
+    controls_declared = 'efforts' in caps or 'effort' in route
+    if mode in ('fixed', 'unknown', 'toggle') and controls_declared:
+        raise ValueError(f'contradictory reasoning controls for {alias}')
+    if mode == 'toggle':
+        if not deepseek:
+            raise ValueError(f'unsupported reasoning toggle for {alias}')
+        def toggle(enabled):
+            return {'thinking': {'type': 'enabled' if enabled else 'disabled'},
+                    'allowed_openai_params': ['thinking']}
+        return {}, {'off': toggle(False), 'on': toggle(True)}
+    def body(level):
+        if deepseek and level == 'none':
+            return {'thinking': {'type': 'disabled'}, 'allowed_openai_params': ['thinking']}
+        return {'reasoning_effort': level}
+    if deepseek and any(level not in ('none', 'low', 'high', 'max') for level in [*levels, *([default] if default else [])]):
+        raise ValueError('unsupported DeepSeek effort')
+    if deepseek and default and 'none' in levels and len(levels) > 1:
+        raise ValueError('mixed DeepSeek toggle and effort require a provider default')
+    return (body(default) if default else {}), {level: body(level) for level in levels}
+
+
+def configure_variants(client_models, options, fallbacks, targets):
+    """Resolve a safe intersection across every reachable deployment."""
+    graph = {}
+    for group in fallbacks:
+        for name, values in group.items():
+            graph.setdefault(name, []).extend(values)
+    for alias, client in client_models.items():
+        reachable = set()
+        pending = list(targets.get(alias, [alias]))
+        while pending:
+            name = pending.pop()
+            if name not in reachable:
+                reachable.add(name)
+                pending.extend(graph.get(name, []))
+        common = []
+        for level in VARIANT_ORDER:
+            bodies = [options.get(name, {}).get(level) for name in sorted(reachable)]
+            if bodies and bodies[0] and all(body == bodies[0] for body in bodies):
+                common.append({'id': level, 'body': bodies[0]})
+        if common:
+            client['variants'] = common
+
+
 def configure_auto(config, tiers, classifier, default, *, assignment_routing=False):
     """Install one dynamic Auto route and a compatibility alias."""
     models = config['model_list']
@@ -91,6 +161,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
                 raise ValueError(f'profile {pid} requires operator and account')
             connected[pid] = profile
     models, client_models, active = [], {}, {}
+    options = {}
+    variant_targets = {}
     for route in routes:
         if type(route.get('enabled', True)) is not bool:
             raise ValueError('enabled must be a boolean')
@@ -134,14 +206,12 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             # The OpenAI adapter requires a key even on an unauthenticated local server.
             # Supplying a non-secret value also prevents use of an ambient provider key.
             params['api_key'] = 'local-no-auth'
-        if route.get('effort'):
-            if not isinstance(route['effort'], str) or PLACEHOLDER.search(route['effort']):
-                raise ValueError(f'invalid effort for {alias}')
-            params['reasoning_effort'] = route['effort']
         capabilities = route.get('capabilities', {})
         if not isinstance(capabilities, dict) or any(
                 type(capabilities.get(flag, False)) is not bool for flag in ('image', 'tools')):
             raise ValueError(f'invalid capabilities for {alias}')
+        defaults, options[alias] = effort_options(route)
+        params.update(defaults)
         entry = {'model_name': alias, 'litellm_params': params, 'model_info': {'mode': 'chat', 'supports_vision': capabilities.get('image') is True}}
         oauth = model.startswith('chatgpt/')
         if recovery and (key or oauth) and not model.startswith('strands_decider/'):
@@ -196,6 +266,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         if primary_caps.get('tools') and any(not active[t][0].get('capabilities', {}).get('tools') for t in targets[1:]):
             raise ValueError(f'{kind} helper fallback lacks tools capability')
         alias = kind + '-helper'
+        variant_targets[alias] = targets
         primary = active[targets[0]][1]
         models.append({**primary, 'model_name': alias})
         accounts[alias] = accounts.get(targets[0])
@@ -207,6 +278,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     if routing is None and 'work' not in active:
         first = models[0]['model_name']
         models.append({**models[0], 'model_name': 'work'})
+        variant_targets['work'] = [first]
         accounts['work'] = accounts.get(first)
         client_models['work'] = {**client_models[first], 'name': 'Work'}
         targets = active[first][0].get('fallbacks', [])
@@ -223,6 +295,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         configure_auto(gateway, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
+        variant_targets['work'] = targets
         caps = [active[target][0].get('capabilities', {}) for target in targets]
         client_models['work'] = {'name': 'Work', 'capabilities': {
             'tools': all(c.get('tools', False) for c in caps),
@@ -238,6 +311,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         if work_fallback:
             fallbacks.append({'auto': list(work_fallback)})
     client_models['auto'] = {**client_models['work'], 'name': 'Auto'}
+    variant_targets['auto'] = variant_targets.get('work', ['work'])
+    configure_variants(client_models, options, fallbacks, variant_targets)
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'local-gateway/auto',
