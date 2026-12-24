@@ -23,6 +23,11 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_claude_fallback_dependencies_select_cli_regressions(self):
+        for path in ("gateway/personal_calibration.py", "gateway/claude_session.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_operational_tool_changes_select_cli_regressions(self):
         for path in ("gateway/service_lifecycle.py", "gateway/setup_mac.py",
                      "gateway/managed_jobs.py", "gateway/refresh_tiers.py",

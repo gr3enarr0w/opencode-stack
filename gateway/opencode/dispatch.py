@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import claude_sdk
 import install_development_agents
 import plan_readiness as readiness
 from dispatch_planning import run_assignment
@@ -20,6 +21,55 @@ from dispatch_evidence import verify_assignment
 PLANNER = "plan-readonly"
 DELIVERY = "stack-delivery"
 RESOURCES = ("id", "reads", "writes", "depends_on")
+_RECOVERY_TYPE = "account_recovery_required"
+
+
+class AccountRecoveryRequired(ValueError):
+    """A typed proxy account-recovery response arrived before any output."""
+
+
+def _recovery_body(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        body = json.loads(value)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(body, dict) or set(body) != {"error"}:
+        return False
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return False
+    keys = set(error)
+    if not {"type", "code"} <= keys <= {"type", "code", "message", "param"}:
+        return False
+    if error.get("type") != _RECOVERY_TYPE or error.get("code") != "424":
+        return False
+    if "message" in error and not isinstance(error["message"], str):
+        return False
+    return "param" not in error or error["param"] is None
+
+
+def _account_recovery_event(event):
+    if (not isinstance(event, dict)
+            or not {"type", "error"} <= set(event) <= {"type", "error", "timestamp", "sessionID"}):
+        return False
+    if event.get("type") != "error":
+        return False
+    error = event.get("error")
+    if (not isinstance(error, dict)
+            or set(error) != {"type", "status", "message", "response"}):
+        return False
+    if error.get("type") != "provider.invalid-request":
+        return False
+    if type(error.get("status")) is not int or error.get("status") != 424:
+        return False
+    if not isinstance(error.get("message"), str):
+        return False
+    response = error.get("response")
+    if not isinstance(response, dict) or set(response) != {"body"}:
+        return False
+    return _recovery_body(response.get("body"))
 
 
 def _run(project, agent, prompt, config, timeout):
@@ -42,9 +92,10 @@ def _run(project, agent, prompt, config, timeout):
                                        timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError(f"opencode run failed for {agent}") from exc
-    if completed.returncode:
-        raise ValueError(f"opencode run failed for {agent}")
     final = None
+    errors = []
+    event_types = []
+    content = False
     unread = set(json.loads(prompt)["paths"]) if agent == "stack-verifier" else set()
     for line in completed.stdout.splitlines():
         if not line.strip():
@@ -55,14 +106,20 @@ def _run(project, agent, prompt, config, timeout):
             raise ValueError("malformed OpenCode JSONL") from exc
         if not isinstance(event, dict):
             raise ValueError("invalid OpenCode event")
-        if event.get("type") == "error":
-            raise ValueError(f"OpenCode error event for {agent}")
-        if event.get("type") not in ("text", "tool_use"):
+        kind = event.get("type")
+        event_types.append(kind)
+        if kind == "error":
+            if content or errors:
+                raise ValueError(f"OpenCode error event for {agent}")
+            errors.append(event)
             continue
+        if kind not in ("text", "tool_use"):
+            continue
+        content = True
         part = event.get("part")
         if not isinstance(part, dict):
             continue
-        if event["type"] == "tool_use":
+        if kind == "tool_use":
             state = part.get("state")
             if part.get("tool") == "read" and isinstance(state, dict) and state.get("status") == "completed":
                 source = state.get("input", {})
@@ -73,6 +130,16 @@ def _run(project, agent, prompt, config, timeout):
                 raise ValueError(f"OpenCode tool error for {agent}")
         elif isinstance(part.get("text"), str):
             final = part["text"]
+    if errors:
+        prefix = event_types[:-1]
+        if (completed.returncode == 1 and len(errors) == 1 and not content
+                and event_types[-1:] == ["error"] and prefix
+                and all(kind == "step_start" for kind in prefix)
+                and _account_recovery_event(errors[0])):
+            raise AccountRecoveryRequired(f"OpenCode account recovery required for {agent}")
+        raise ValueError(f"OpenCode error event for {agent}")
+    if completed.returncode:
+        raise ValueError(f"opencode run failed for {agent}")
     if unread:
         raise ValueError("verification missing file reads: " + ", ".join(sorted(unread)))
     if not final:
@@ -240,7 +307,12 @@ def _consult(project, item, event, tier, gateway_alias):
     }
     prompt = json.dumps(dict(request=role, blocker=event, assignment=item["id"],
                              objective=item["objective"], prior=item["decisions"], paths=paths))
-    return _run(project, PLANNER, prompt, {"agents": {PLANNER: agent}, "default_agent": PLANNER}, 600)
+    try:
+        return _run(project, PLANNER, prompt, {"agents": {PLANNER: agent}, "default_agent": PLANNER}, 600)
+    except AccountRecoveryRequired:
+        if tier not in claude_sdk.MODELS or gateway_alias not in (None, "auto"):
+            raise
+        return claude_sdk.consult(tier, event)
 
 
 def _execute(project, item, plan, approved, accepted, gateway_alias):
@@ -341,6 +413,17 @@ def _dispatch(project, plan, approved, gateway_alias, gate):
             accepted.add(item["id"])
 
 
+def _preflight(gateway_alias):
+    if gateway_alias not in (None, "auto"):
+        return
+    try:
+        if not claude_sdk.key_present():
+            return
+        claude_sdk.preflight()
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("objective")
@@ -358,6 +441,7 @@ def main(argv=None):
         approved = _approved(args.project, args.approved)
         if not args.objective.strip():
             raise ValueError("objective must be nonempty")
+        _preflight(args.gateway_alias)
         plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
         accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate)
         print("accepted:", ", ".join(sorted(accepted)))

@@ -27,6 +27,20 @@ State lives at `~/.local/state/opencode/claude-session/state.json` (or under `$X
 
 On a later signed-out or expired observation, the diagnosis compares the observation time with the prior expiry bounds and reports `within_prior_expiry_window`, `unexpected_early_logout`, `after_prior_expiry_estimate`, or `prior_expiry_unknown`. It does not claim a cause. The first logout diagnosis is retained until a signed-in recovery records a new expiry window.
 
+## Scoped Auto consultation fallback
+
+`gateway/opencode/dispatch.py` has one narrow fallback for planning consultations. Only when an Auto-scoped `_consult` (`--gateway-alias` omitted or `auto`) receives a typed `account_recovery_required` HTTP 424 error from OpenCode before any text or tool content, and the tier is `COMPLEX` or `REASONING`, may it ask the native Claude CLI once through the fixed local gateway at `http://127.0.0.1:4412`: `COMPLEX` uses `claude-sonnet-5-5` (Sonnet 5.5) and `REASONING` uses `claude-opus-5-5` (Opus 5.5). Any other status (including 401 denials), an untyped or post-content error, another alias or tier, or another dispatch phase fails closed without calling the fallback.
+
+Prerequisites:
+
+- The pinned native CLI at `~/.local/bin/claude`, signed in with a verified school `claude.ai` subscription login.
+- A separate supervisor-provisioned private credential at `~/.config/rex/gateway-private/claude-sdk-key` (`0600`, regular file). Its model scope must contain exactly the two approved Claude aliases; the fallback never reads the gateway master key.
+- The fixed local gateway at `http://127.0.0.1:4412`.
+
+The native CLI runs in an isolated empty working directory with no tools, no memory, and no session history (`-p --no-session-persistence --strict-mcp-config --disable-slash-commands --setting-sources empty --tools "" --output-format json --model ... --effort high`, plus `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). Provider and key environment overrides are stripped; the scoped credential is supplied only through the gateway header. The prompt contains only the consulted question and evidence, not the full assignment or repository, and the answer must be the exact nonempty JSON `decision`/`evidence` object. Failures, unexpected models, denials, or side effects fail closed without exposing credentials or raw output.
+
+When the supervisor-provisioned scoped key is present, Auto dispatch checks the native Claude session before relying on the fallback and warns or fails closed when the session needs renewal. This is not a broad interactive fallback: it does not replace the configured gateway, does not run for non-Auto aliases or other dispatch phases, and never starts an interactive login. Use the explicit `claude_session.py login` command to renew the subscription session.
+
 ## Auto preflight
 
 ```python
