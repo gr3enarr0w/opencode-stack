@@ -7,6 +7,21 @@ work stays direct. Requests such as "Fix addition and add a regression" make
 the parent read-only for delegation when edit and subagent are available, and
 native `general` workers carry out the work.
 
+For coordinated Build sessions, give each worker a single path and describe
+the expected final contents. After delivery, the coordinator requests a
+fresh read-only review for each file. A declared dependency can proceed only
+after the reviewer reads the assigned file and reports verification. Auto
+checks that the file still matches that read when it binds dependent work.
+A failed review can return a specific gap to the original worker for one
+repair and a new review. Missing evidence or a second failure stops that
+handoff. Inspect the result yourself before accepting it.
+
+This check covers regular files up to 2 MiB. It rejects symlinks, hard links
+and explicit partial reads. It cannot prove test execution, the absence of
+other changes, or that a reviewer interpreted the file correctly. Treat
+missing reviews and truncated output as unverified. Direct edits and
+sessions with adaptive delivery disabled do not use this workflow.
+
 Worker instructions guide scope. Native agent permissions apply independently.
 For enforced file-level assignments, use the scoped roles below. To opt out,
 set `"adaptiveDelivery": false` within the existing `local-routing` plugin
