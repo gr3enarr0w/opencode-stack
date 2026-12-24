@@ -1,0 +1,180 @@
+"""Join Auto dispatch receipts and private TaskMeter JSONL for the same time window."""
+import argparse
+from collections import Counter, defaultdict
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
+import re
+
+ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
+ROLES = ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
+TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+MONEY = ("recorded_cost_usd", "allowance_usd", "billed_usd")
+
+
+def valid_id(value):
+    return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def tokens(value):
+    return type(value) is int and value >= 0
+
+
+def reconcile(receipts, usage):
+    expected, attempts = {}, {}
+    problems = Counter()
+    duplicates = 0
+    for row in receipts:
+        key = row.get("dispatch")
+        if not valid_id(key) or not all(valid_id(row.get(k)) for k in ("parent", "task", "assignment")):
+            problems["invalid_receipt"] += 1
+        elif row.get("responsibility") not in ROLES:
+            problems["invalid_receipt"] += 1
+        elif key in expected and expected[key] != row:
+            problems["conflicting_receipt"] += 1
+        else:
+            expected[key] = row
+
+    for row in usage:
+        attempt = row.get("attempt_id")
+        if not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{64}", attempt):
+            problems["unidentified_attempt"] += 1
+            continue
+        row = {k: v for k, v in row.items() if k != "at"}
+        if attempt in attempts:
+            if attempts[attempt] != row:
+                problems["conflicting_attempt"] += 1
+            else:
+                duplicates += 1
+            continue
+        attempts[attempt] = row
+
+    roles, tiers, parents = Counter(), Counter(), Counter()
+    role_tiers = defaultdict(Counter)
+    failures, successes, retries = Counter(), set(), Counter()
+    assignments, per_dispatch = Counter(), Counter()
+    successful = Counter()
+    sums, unknown = Counter(), Counter()
+    amounts = defaultdict(Decimal)
+    for row in attempts.values():
+        key = row.get("dispatch")
+        receipt = expected.get(key) if valid_id(key) else None
+        role = row.get("responsibility")
+        classifier = row.get("kind") == "classifier"
+        matches = receipt and all(receipt.get(k) == row.get(k) for k in ("parent", "assignment", "task"))
+        if not matches or role != ("classifier" if classifier else receipt["responsibility"]):
+            problems["unmatched_attempt"] += 1
+            continue
+        if (role not in ROLES + ("classifier",) or not isinstance(row.get("backend"), str)
+                or not row.get("backend") or row.get("decision_reason") not in ("complexity", "continuation", "tier_selection", "helper")):
+            problems["missing_attribution"] += 1
+        if row.get("status") == "attempt_failed":
+            if not classifier:
+                failures[key] += 1
+                per_dispatch[key] += 1
+        elif row.get("status") != "succeeded":
+            problems["unknown_status"] += 1
+            if not classifier:
+                per_dispatch[key] += 1
+        elif not classifier:
+            successes.add(key)
+            per_dispatch[key] += 1
+            successful[key] += 1
+            if successful[key] > 1:
+                problems["multiple_successes"] += 1
+        if not classifier:
+            for field in ("retry_index", "fallback_depth"):
+                if tokens(row.get(field)):
+                    retries[key] = max(retries[key], row[field])
+        for name in ("prompt_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens"):
+            if tokens(row.get(name)):
+                sums[name] += row[name]
+            else:
+                unknown[name] += 1
+        for name in MONEY:
+            value = row.get(name)
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                amounts[name] += Decimal(str(value))
+            else:
+                unknown[name] += 1
+        output = row.get("output_tokens")
+        tier = row.get("classified_tier")
+        if tier not in TIERS and not classifier:
+            problems["unknown_tier"] += 1
+        if tokens(output):
+            if role in ROLES + ("classifier",):
+                roles[role] += output
+            parents[receipt["parent"]] += output
+            assignments[receipt["assignment"]] += output
+            if tier in TIERS and not classifier:
+                tiers[tier] += output
+                role_tiers[role][tier] += output
+            if tokens(row.get("reasoning_tokens")) and row["reasoning_tokens"] > output:
+                problems["invalid_reasoning"] += 1
+        prompt = row.get("prompt_tokens")
+        reads = row.get("cache_read_input_tokens")
+        writes = row.get("cache_write_input_tokens")
+        if tokens(prompt) and (reads is None or tokens(reads)) and (writes is None or tokens(writes)):
+            if (reads or 0) + (writes or 0) > prompt:
+                problems["invalid_cache"] += 1
+
+    missing = sorted(expected.keys() - per_dispatch.keys())
+    failed_only = sorted(per_dispatch.keys() - successes)
+    for key, depth in retries.items():
+        if failures[key] < depth:
+            problems["missing_failed_attempt"] += depth - failures[key]
+    complete = bool(expected) and not missing and not failed_only and not problems and not unknown["output_tokens"] and not unknown["prompt_tokens"]
+    lower = tiers["SIMPLE"] + tiers["MEDIUM"]
+    tiered = sum(tiers.values())
+    breakdown = {}
+    for role, counts in role_tiers.items():
+        denominator = sum(counts.values())
+        subtotal = counts["SIMPLE"] + counts["MEDIUM"]
+        breakdown[role] = {
+            "by_tier": dict(counts), "tiered_output": denominator, "lower_output": subtotal,
+            "lower_share": subtotal / denominator if complete and denominator else None,
+        }
+    return {
+        "complete": complete, "dispatches": len(expected), "attempts": len(attempts),
+        "duplicates": duplicates, "missing_dispatches": missing, "problems": dict(problems),
+        "failed_dispatches": failed_only, "by_assignment": dict(assignments),
+        "additional_attempts": sum(n - 1 for n in per_dispatch.values()),
+        "uncategorized_output": sums["output_tokens"] - tiered if "output_tokens" in sums else None,
+        "failed_attempts": sum(r.get("status") == "attempt_failed" for r in attempts.values()),
+        "unknown_fields": dict(unknown), "by_role": dict(roles), "by_tier": dict(tiers),
+        "by_parent": dict(parents), "tiered_output": tiered, "lower_output": lower,
+        "lower_share": lower / tiered if complete and tiered else None,
+        "output_tokens": sums.get("output_tokens"), "prompt_tokens": sums.get("prompt_tokens"),
+        "reasoning_in_output": sums.get("reasoning_tokens"),
+        "cache_read_input_tokens": sums.get("cache_read_input_tokens"),
+        "cache_write_input_tokens": sums.get("cache_write_input_tokens"),
+        **{k: float(amounts[k]) if complete and not unknown[k] else None for k in MONEY},
+        "role_tiers": breakdown,
+    }
+
+
+def rows(path):
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("Expected JSON objects")
+            yield row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipts", type=Path)
+    parser.add_argument("usage", type=Path)
+    args = parser.parse_args()
+    try:
+        report = reconcile(rows(args.receipts), rows(args.usage))
+    except (OSError, ValueError, TypeError, OverflowError):
+        parser.error("Cannot read delivery evidence as JSONL objects")
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["complete"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
