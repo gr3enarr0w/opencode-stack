@@ -13,9 +13,22 @@ runtime="$HOME/.config/rex/gateway/runtime"
   --output "$runtime/personal-calibration-$(date +%s).json"
 ```
 
-The default screen runs one existing case each for debugging, implementation, planning, and review on each eligible model. Use `--personal-full` for every fixture or `--discover-only` to list active registrations without calling models. Use a fresh output file for each run. Reports distinguish transport or authorization failures from incorrect answers.
+The default screen runs one existing case each for debugging, implementation, planning, and review on each eligible model. Use `--personal-full` for every fixture or `--discover-only` to list active registrations without calling models. Use a fresh output file for each run. Reports distinguish gateway authentication, model access, service outages, and incorrect answers.
 
-Go uses the existing native gateway's scoped key. For Claude, the benchmark uses Claude Code with the school OAuth login, a transient Claude-only LiteLLM key, and a session-local request for high effort. The CLI does not report effective effort, and the account may cap it. A model registered without an approved benchmark login is reported as untested; the benchmark does not call a paid API-key fallback. Results are comparable on the same prompts and scoring, but elapsed times include the client path and are not pure provider latency.
+Go uses the existing native gateway's scoped key. For Claude, the benchmark uses the verified subscription path: `claude -p` through the root gateway with the transient Claude-only LiteLLM key in the `x-litellm-api-key` custom header. Claude Code owns OAuth refresh; the benchmark does not copy OAuth, mutate login state, or call a paid API-key fallback. It resolves one exact executable and uses it for requests, status checks, and operator guidance. Claude attempts are serialized while Go keeps its existing concurrency. Native `claude auth status` is checked in a clean environment (with OAuth, API/provider overrides, and provider selection vars cleared) before and after each Claude request; login loss or an account change stops further Claude attempts immediately, and a successful answer from that request is flagged and not counted as passed. Results verify the intended model and record cache token counts on success, without storing secrets, account identities, raw errors, or unsanitized model keys.
+
+If a report asks for `auth login --claudeai`, use the exact resolved executable named in the report (home-relative or shell-quoted, never an absolute user path). Restore the school subscription session and verify it in a clean environment before rerunning with a fresh output file:
+
+```sh
+claude_bin='<exact executable named in the report>'
+"$claude_bin" auth login --claudeai
+env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+  -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL -u ANTHROPIC_CUSTOM_HEADERS \
+  -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
+  "$claude_bin" auth status
+```
+
+The CLI does not report effective effort, and the account may cap it. A model registered without an approved benchmark login is reported as untested. Results are comparable on the same prompts and scoring, but elapsed times include the client path and are not pure provider latency.
 
 ## Score the full personal roster against posted benchmarks
 
