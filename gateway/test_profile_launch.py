@@ -16,7 +16,7 @@ class ProfileLaunchTests(unittest.TestCase):
         home = Path(tmp.name)
         self.root = home / "gateway checkout"
         self.root.mkdir()
-        for name in ("provider_profiles.py", "mcp_profile.py", "run-service.sh"):
+        for name in ("provider_profiles.py", "subscription_routes.py", "mcp_profile.py", "run-service.sh"):
             shutil.copy(Path(__file__).with_name(name), self.root)
         self.runtime = self.root / "runtime"
         binary = self.runtime / "litellm-venv/bin"

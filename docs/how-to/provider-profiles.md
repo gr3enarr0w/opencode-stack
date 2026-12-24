@@ -64,6 +64,26 @@ count attempts. A one-request loopback relay checks the requested alias and
 converts upstream errors to a terminal rejection. This check uses no hosted
 credentials.
 
+## Keep Claude subscription-only
+
+Native Claude Code remains a separate client. Do not route Auto through keyless `anthropic/claude-*` deployments: LiteLLM direct fallbacks without provider credentials fail with HTTP 401 even when native Claude Code is signed in. Keep those registered model rows for direct use outside Auto, but remove them from Auto fallback routing.
+
+Inspect an existing private gateway YAML without writing or accessing credentials:
+
+```sh
+python gateway/subscription_routes.py inspect active.yaml
+```
+
+Create a new filtered YAML file with exclusive mode `0600` permissions:
+
+```sh
+python gateway/subscription_routes.py filter active.yaml new-subscription-filtered.yaml
+```
+
+The equivalent `--input` and `--output` form is also accepted. The tool validates the input, removes every fallback target whose registered row uses an `anthropic/claude-*` model (or whose target is itself an `anthropic/claude-*` name) from all `router_settings` fallback lists, and drops entries emptied by that removal. It adds no replacement target, performs no cross-tier downgrade, preserves registered direct Claude model rows, Auto settings, other fallbacks and unrelated configuration, and verifies idempotence before writing. It never edits the input file or overwrites an existing output. Counts and fixed native Claude Code guidance (`claude auth status`, `claude auth login`, and `claude`) are printed without reading or changing credentials. To roll back, keep using the original configuration and restart the service.
+
+For generated profiles, opt in during regeneration with `--subscription-only` or set `"subscription_only": true` in the private input JSON. The same fallback filter then applies to the generated LiteLLM fallback lists; leaving the option unset preserves existing profiles. Registered `anthropic/claude-*` rows remain present for separate native use, but Auto does not treat them as available fallbacks. Verify native sign-in separately with `claude auth status`; use `claude auth login` only when interactive login is needed.
+
 ## Choose a mode for the installed gateway
 
 Before restarting an existing LiteLLM service with the updated launcher, choose a mode in its service environment. With neither selector set, the launcher refuses to start; it does not load the tracked provider configuration or reuse generated files from an earlier launch. Set only one selector. Empty values are not treated as unset.

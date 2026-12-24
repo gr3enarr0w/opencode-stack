@@ -138,8 +138,10 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
     config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False):
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False, subscription_only=False):
     """Generate configs only after validating every enabled route and helper."""
+    if type(subscription_only) is not bool:
+        raise ValueError('subscription_only must be a boolean')
     environ = os.environ if environ is None else environ
     helpers = helpers or {}
     if recovery and allow_paid:
@@ -312,6 +314,16 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             fallbacks.append({'auto': list(work_fallback)})
     client_models['auto'] = {**client_models['work'], 'name': 'Auto'}
     variant_targets['auto'] = variant_targets.get('work', ['work'])
+    if subscription_only:
+        if __package__:
+            from .subscription_routes import filter_fallback_entries
+        else:
+            from subscription_routes import filter_fallback_entries
+        subscription_names = {
+            row['model_name'] for row in models
+            if row['litellm_params']['model'].startswith('anthropic/claude-')}
+        filtered_fallbacks, _ = filter_fallback_entries(fallbacks, subscription_names)
+        fallbacks[:] = filtered_fallbacks
     configure_variants(client_models, options, fallbacks, variant_targets)
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
@@ -354,10 +366,18 @@ def main():
     parser.add_argument('output_directory', type=Path)
     parser.add_argument('--recovery', action='store_true')
     parser.add_argument('--no-paid', action='store_true', help='Reject enabled paid routes')
+    parser.add_argument('--subscription-only', action='store_true',
+                        help='Keep anthropic/claude-* rows but remove them from fallback lists')
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
+    subscription_only = args.subscription_only
+    if 'subscription_only' in data:
+        if type(data['subscription_only']) is not bool:
+            raise ValueError('subscription_only must be a boolean')
+        subscription_only = subscription_only or data['subscription_only']
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
-                                 allow_paid=not args.no_paid, recovery=args.recovery, routing=data.get('routing'), connectors=data.get('connectors'))
+                                 allow_paid=not args.no_paid, recovery=args.recovery, routing=data.get('routing'), connectors=data.get('connectors'),
+                                 subscription_only=subscription_only)
     if data.get('routing') is None:
         print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]
