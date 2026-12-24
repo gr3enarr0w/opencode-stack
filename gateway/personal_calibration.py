@@ -116,7 +116,7 @@ def claude_reauth_guidance(binary):
             f"`env {cleared} {executable} auth status` and rerun.")
 
 
-def claude_auth(binary, clean_env):
+def claude_auth(binary, clean_env, *, expected_email=None):
     """Return native login state and an in-memory account fingerprint."""
     try:
         auth = subprocess.run([binary, "auth", "status"], env=clean_env,
@@ -140,8 +140,13 @@ def claude_auth(binary, clean_env):
     if data.get("authMethod") != "claude.ai":
         return "unsupported_auth", None
     email = data.get("email")
-    if not isinstance(email, str) or not email.lower().endswith("@uchicago.edu"):
-        return "wrong_account", None
+    if expected_email is None:
+        if not isinstance(email, str) or not email.lower().endswith("@uchicago.edu"):
+            return "wrong_account", None
+    else:
+        if (not isinstance(expected_email, str) or not expected_email
+                or not isinstance(email, str) or email.lower() != expected_email.lower()):
+            return "wrong_account", None
     # The fingerprint is compared in memory only and never written to reports.
     return "verified", sha256(email.lower().encode()).hexdigest()
 
@@ -150,8 +155,8 @@ def verify_school_claude(binary, env):
     return claude_auth(binary, env)[0] == "verified"
 
 
-def claude_session_issue(binary, clean_env, expected_account):
-    state, account = claude_auth(binary, clean_env)
+def claude_session_issue(binary, clean_env, expected_account, *, expected_email=None):
+    state, account = claude_auth(binary, clean_env, expected_email=expected_email)
     if state == "verified":
         return None if account == expected_account else "claude_account_changed"
     if state in {"signed_out", "wrong_account", "unsupported_auth"}:

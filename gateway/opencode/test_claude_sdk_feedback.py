@@ -27,6 +27,9 @@ import personal_calibration as pc
 KEY = "fixture-claude-sdk-credential"
 EMAIL = "fixture-student@uchicago.edu"
 OTHER_EMAIL = "other-fixture-student@uchicago.edu"
+CONFIGURED_EMAIL = "Developer@Example.ORG"
+PERSONAL_EMAIL = "developer@example.org"
+OTHER_PERSONAL_EMAIL = "other-developer@example.net"
 EVENT = {"kind": "new_interaction", "question": "which format?", "evidence": "two formats"}
 ITEM = {
     "id": "a1", "objective": "finish task", "reads": ["src.py"], "writes": ["out.py"],
@@ -179,6 +182,28 @@ class ClaudeSdkFallbackTests(unittest.TestCase):
                     result = claude_sdk.consult(tier, event)
             else:
                 result = claude_sdk.consult(tier, event)
+        return result, seen_keys
+
+    def request(self, fake, *, model="claude-sonnet-5-5", system="review system",
+                prompt="review prompt", models=None, extra_env=None):
+        if models is None:
+            models = set(claude_sdk.MODELS.values())
+        seen_keys = []
+
+        def model_ids(value):
+            seen_keys.append(value)
+            if isinstance(models, Exception):
+                raise models
+            return models
+
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+        if extra_env:
+            env.update(extra_env)
+        with patch.object(pc, "ROOT", self.root), \
+                patch.dict(os.environ, env, clear=True), \
+                patch.object(pc, "model_ids", side_effect=model_ids), \
+                patch.object(pc.subprocess, "run", side_effect=fake):
+            result = claude_sdk.request(model, system, prompt)
         return result, seen_keys
 
     def assert_safe(self, error, *secrets):
@@ -531,6 +556,305 @@ class ClaudeSdkFallbackTests(unittest.TestCase):
         self.assertEqual(fake.status_calls, 6)
         self.assertEqual(sorted(path.name for path in self.private.iterdir()),
                          ["claude-sdk-key", "claude-sdk.lock"])
+
+    def test_request_uses_exact_flags_clean_environment_and_stdin_for_planning_and_review(self):
+        cases = (
+            (
+                "claude-sonnet-5-5",
+                "Role: plan-readonly. Return only raw JSON containing an assignments list.",
+                json.dumps({"role": "plan-readonly", "request": "build feature",
+                            "approved_paths": ["src.py", "out.py"]}),
+                '{"assignments":[{"id":"a1"}]}',
+            ),
+            (
+                "claude-opus-5-5",
+                "Role: stack-reviewer. Return evidence only.",
+                json.dumps({"paths": ["src.py"], "criteria": {"0": "result is correct"}}),
+                '{"checks":[{"index":0,"status":"passed","observation":"verified"}]}',
+            ),
+        )
+        sentinel_env = {
+            "ANTHROPIC_API_KEY": "SENTINEL_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN": "SENTINEL_AUTH_TOKEN",
+            "OPENCODE_GATEWAY_KEY": "SENTINEL_GATEWAY_KEY",
+            "LITELLM_MASTER_KEY": "SENTINEL_MASTER_KEY",
+            "CLAUDE_CONFIG_DIR": str(self.home / "untrusted-claude-config"),
+            "PWD": str(self.home / "repository"),
+        }
+        for model, system, prompt, raw in cases:
+            fake = FakeNative(result=raw)
+            result, keys = self.request(
+                fake, model=model, system=system, prompt=prompt, extra_env=sentinel_env,
+            )
+            self.assertEqual(result, raw)
+            self.assertEqual(keys, [KEY])
+            self.assertEqual(fake.calls, [model])
+            self.assertEqual(fake.status_calls, 2)
+            args = fake.request_args[0]
+            self.assertEqual(args, [
+                str(self.binary), "-p", "--no-session-persistence",
+                "--strict-mcp-config", "--disable-slash-commands",
+                "--setting-sources", "", "--system-prompt", system,
+                "--tools", "", "--output-format", "json", "--model", model,
+            ])
+            self.assertEqual(fake.inputs[0], prompt)
+            self.assertNotIn(prompt, " ".join(args))
+            cwd = Path(fake.cwds[0])
+            self.assertEqual(cwd.parent, Path(tempfile.gettempdir()))
+            for env in (fake.request_envs[0], fake.status_envs[0], fake.status_envs[1]):
+                self.assertFalse(any("SENTINEL" in str(item) or "SENTINEL" in str(value)
+                                     for item, value in env.items()))
+            request_env = fake.request_envs[0]
+            self.assertEqual(request_env["ANTHROPIC_BASE_URL"], pc.URL)
+            self.assertEqual(request_env["ANTHROPIC_CUSTOM_HEADERS"],
+                             "x-litellm-api-key: Bearer " + KEY)
+            self.assertEqual(request_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+            self.assertEqual(request_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+            for status_env in (fake.status_envs[0], fake.status_envs[1]):
+                self.assertNotIn(KEY, " ".join(str(value) for value in status_env.values()))
+
+    def test_request_auth_fails_closed_before_call_and_after_account_change(self):
+        for auth in (
+            {"loggedIn": False, "authMethod": "none"},
+            {"loggedIn": True, "authMethod": "claude.ai", "email": "outside-fixture@example.invalid"},
+            {"loggedIn": True, "authMethod": "apiKey"},
+        ):
+            fake = FakeNative()
+            fake.auth = auth
+            preflight = Mock()
+            with patch.object(claude_sdk, "_session_preflight", preflight):
+                with self.assertRaises(ValueError) as raised:
+                    self.request(fake)
+            text = self.assert_safe(raised.exception, EMAIL, "outside-fixture@example.invalid")
+            self.assertIn("auth login --claudeai", text)
+            self.assertEqual(preflight.call_count, 1)
+            self.assertEqual(fake.calls, [])
+
+        fake = FakeNative()
+        preflight = Mock()
+        fake.on_request = lambda model, index: setattr(
+            fake, "auth", {"loggedIn": True, "authMethod": "claude.ai", "email": OTHER_EMAIL})
+        with patch.object(claude_sdk, "_session_preflight", preflight):
+            with self.assertRaises(ValueError) as raised:
+                self.request(fake)
+        text = self.assert_safe(raised.exception, EMAIL, OTHER_EMAIL)
+        self.assertIn("auth login --claudeai", text)
+        self.assertEqual(preflight.call_count, 1)
+        self.assertEqual(fake.calls, ["claude-sonnet-5-5"])
+        self.assertEqual(fake.status_calls, 2)
+
+    def test_request_rejects_wrong_model_and_unapproved_scope_before_any_call(self):
+        fake = FakeNative()
+        for model in ("claude-haiku-5-5", "other", "", None, ["claude-sonnet-5-5"]):
+            with self.subTest(model=model), self.assertRaises(ValueError) as raised:
+                self.request(fake, model=model)
+            self.assertEqual(str(raised.exception), "Unsupported model for Claude fallback")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(fake.status_calls, 0)
+        seen = []
+        with patch.object(pc, "model_ids", side_effect=lambda key: seen.append(key)):
+            with self.assertRaises(ValueError):
+                claude_sdk.request("claude-haiku-5-5", "system", "prompt")
+        self.assertEqual(seen, [])
+
+        with self.assertRaises(ValueError) as raised:
+            self.request(fake, models={"claude-sonnet-5-5"})
+        self.assertIn("approved Claude models", str(raised.exception))
+        self.assert_safe(raised.exception)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(fake.status_calls, 0)
+
+        fake = FakeNative()
+        fake.model_usage = "claude-haiku-5-5"
+        with self.assertRaises(ValueError) as raised:
+            self.request(fake)
+        self.assertIn("unexpected model", str(raised.exception))
+        self.assertEqual(fake.calls, ["claude-sonnet-5-5"])
+        self.assertEqual(fake.status_calls, 2)
+
+    def test_request_validates_bounded_nonempty_system_and_prompt_before_native_use(self):
+        fake = FakeNative()
+        cases = (
+            ("", "prompt"), ("   ", "prompt"), ("s" * 8193, "prompt"), (None, "prompt"),
+            ("system", ""), ("system", " \n "), ("system", "x" * 131073),
+            ("system", "é" * 65537), ("system", None),
+        )
+        for system, prompt in cases:
+            with self.subTest(system=system, prompt=prompt), self.assertRaises(ValueError):
+                self.request(fake, system=system, prompt=prompt)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(fake.status_calls, 0)
+        accepted = FakeNative(result="raw response")
+        result, _ = self.request(
+            accepted, system="s" * claude_sdk.MAX_SYSTEM,
+            prompt="é" * (claude_sdk.MAX_REQUEST_PROMPT // 2),
+        )
+        self.assertEqual(result, "raw response")
+        self.assertEqual(accepted.inputs[0], "é" * (claude_sdk.MAX_REQUEST_PROMPT // 2))
+
+    def test_request_fails_closed_on_invalid_completion_permissions_and_side_effects(self):
+        for case in (
+            dict(stop_reason="max_tokens"), dict(permission_denials=[{"tool": "shell"}]),
+            dict(model_usage="claude-haiku-5-5"), dict(result="   "),
+            dict(raw_stdout="not json"), dict(side_effect=True),
+        ):
+            fake = FakeNative(result="raw response")
+            for name, value in case.items():
+                setattr(fake, name, value)
+            with self.subTest(case=case), self.assertRaises(ValueError) as raised:
+                self.request(fake)
+            self.assert_safe(raised.exception)
+            self.assertEqual(fake.calls, ["claude-sonnet-5-5"])
+            self.assertEqual(fake.status_calls, 2)
+
+    def test_configured_account_allows_exact_non_school_email_without_leaking_or_storing(self):
+        account = self.private / claude_sdk.ACCOUNT_NAME
+        account.write_text(CONFIGURED_EMAIL + "\n")
+        account.chmod(0o600)
+        fake = FakeNative(result="planning output")
+        fake.auth = {"loggedIn": True, "authMethod": "claude.ai", "email": PERSONAL_EMAIL}
+        result, keys = self.request(fake, system="planning system", prompt="planning prompt")
+        self.assertEqual(result, "planning output")
+        self.assertEqual(keys, [KEY])
+        self.assertEqual(fake.calls, ["claude-sonnet-5-5"])
+        self.assertEqual(fake.status_calls, 2)
+        emitted = " ".join(fake.request_args[0]) + " " + str(fake.inputs[0])
+        emitted += " ".join(
+            str(value)
+            for env in (*fake.request_envs, *fake.status_envs)
+            for value in env.values()
+        )
+        for address in (CONFIGURED_EMAIL, PERSONAL_EMAIL):
+            self.assertNotIn(address.lower(), emitted.lower())
+        self.assertEqual(sorted(path.name for path in self.private.iterdir()), [
+            "claude-sdk-account", "claude-sdk-key", "claude-sdk.lock",
+        ])
+        for path in self.private.iterdir():
+            if path.name != claude_sdk.ACCOUNT_NAME:
+                self.assertNotIn(PERSONAL_EMAIL.lower(), path.read_text().lower())
+        self.assertEqual(account.read_text(), CONFIGURED_EMAIL + "\n")
+
+        fake = FakeNative()
+        fake.auth = {"loggedIn": True, "authMethod": "claude.ai", "email": CONFIGURED_EMAIL}
+        consult_result, _ = self.consult(fake)
+        self.assertEqual(consult_result, DECISION)
+
+    def test_configured_account_rejects_wrong_account_with_neutral_guidance_and_no_leak(self):
+        account = self.private / claude_sdk.ACCOUNT_NAME
+        account.write_text(CONFIGURED_EMAIL)
+        account.chmod(0o600)
+        fake = FakeNative()
+        fake.auth = {"loggedIn": True, "authMethod": "claude.ai", "email": OTHER_PERSONAL_EMAIL}
+        preflight = Mock()
+        with patch.object(claude_sdk, "_session_preflight", preflight):
+            with self.assertRaises(ValueError) as raised:
+                self.request(fake)
+        text = self.assert_safe(raised.exception, CONFIGURED_EMAIL, OTHER_PERSONAL_EMAIL)
+        self.assertIn("auth login --claudeai", text)
+        self.assertIn("auth status", text)
+        self.assertNotIn("school", text.lower())
+        self.assertEqual(preflight.call_count, 1)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(fake.status_calls, 1)
+
+    def test_configured_account_detects_login_and_account_changes_without_leaks(self):
+        account = self.private / claude_sdk.ACCOUNT_NAME
+        account.write_text(PERSONAL_EMAIL)
+        account.chmod(0o600)
+        for change in ("account", "logout"):
+            fake = FakeNative()
+            fake.auth = {"loggedIn": True, "authMethod": "claude.ai", "email": PERSONAL_EMAIL}
+
+            def mutate(model, index, change=change, fake=fake):
+                if change == "account":
+                    fake.auth = {"loggedIn": True, "authMethod": "claude.ai",
+                                 "email": OTHER_PERSONAL_EMAIL}
+                else:
+                    fake.auth = {"loggedIn": False, "authMethod": "none"}
+
+            fake.on_request = mutate
+            preflight = Mock()
+            with self.subTest(change=change), \
+                    patch.object(claude_sdk, "_session_preflight", preflight):
+                with self.assertRaises(ValueError) as raised:
+                    self.request(fake)
+            text = self.assert_safe(raised.exception, CONFIGURED_EMAIL, PERSONAL_EMAIL,
+                                    OTHER_PERSONAL_EMAIL)
+            self.assertIn("auth login --claudeai", text)
+            self.assertNotIn("school", text.lower())
+            self.assertEqual(preflight.call_count, 1)
+            self.assertEqual(fake.calls, ["claude-sonnet-5-5"])
+            self.assertEqual(fake.status_calls, 2)
+
+    def test_configured_account_file_fails_closed_when_unsafe_or_malformed(self):
+        path = self.private / claude_sdk.ACCOUNT_NAME
+        target = self.private / "account-target"
+        target.write_text(PERSONAL_EMAIL)
+        target.chmod(0o600)
+
+        def reset():
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                path.rmdir()
+
+        def reject(setup, *secrets):
+            reset()
+            setup()
+            fake = FakeNative()
+            with self.assertRaises(ValueError) as raised:
+                self.request(fake)
+            text = str(raised.exception)
+            self.assertIn("claude-sdk-account", text)
+            for secret in secrets:
+                self.assertNotIn(secret, text)
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(fake.status_calls, 0)
+
+        reject(lambda: path.symlink_to(target), PERSONAL_EMAIL)
+
+        def make_directory():
+            path.mkdir()
+
+        reject(make_directory)
+
+        def unsafe_mode():
+            path.write_text(PERSONAL_EMAIL)
+            path.chmod(0o644)
+
+        reject(unsafe_mode, PERSONAL_EMAIL)
+
+        def owner_only_but_not_600():
+            path.write_text(PERSONAL_EMAIL)
+            path.chmod(0o400)
+
+        reject(owner_only_but_not_600, PERSONAL_EMAIL)
+
+        def unreadable():
+            path.write_text(PERSONAL_EMAIL)
+            path.chmod(0o000)
+
+        reject(unreadable, PERSONAL_EMAIL)
+
+        for value in ("", "  \n", "not-an-email", "a@b", "a@@b.com",
+                      "user name@example.org", "valid@example.org\nextra@example.org"):
+            def write_value(value=value):
+                path.write_text(value)
+                path.chmod(0o600)
+            reject(write_value, "valid@example.org", "extra@example.org")
+
+        def invalid_utf8():
+            path.write_bytes(b"\xff\xfe")
+            path.chmod(0o600)
+
+        reject(invalid_utf8)
+
+        reset()
+        self.assertFalse(path.exists())
+        fake = FakeNative(result=DECISION)
+        result, _ = self.request(fake)
+        self.assertEqual(result, DECISION)
+        self.assertFalse(path.exists())
 
 
 class DispatchFallbackTests(unittest.TestCase):
