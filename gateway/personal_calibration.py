@@ -5,11 +5,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -18,6 +19,28 @@ from calibrate_routing import NoRedirect, SCORER_VERSION, answer_outcome
 
 ROOT = Path.home() / ".config/rex"
 URL = "http://127.0.0.1:4412"
+CLAUDE_ENV_VARS = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+)
+CLAUDE_AUTH_ISSUES = {
+    "signed_out": "School Claude Code login is not active",
+    "wrong_account": "School Claude Code is not signed in with the verified school account",
+    "unsupported_auth": "School Claude Code is not using the verified school subscription login",
+    "status_unavailable": "Could not verify school Claude Code login",
+}
+CLAUDE_SESSION_ISSUES = {
+    "claude_login_lost": "Claude Code school login was lost during the run",
+    "claude_account_changed": "Claude Code account changed during the run",
+    "claude_auth_unavailable": "Could not verify Claude Code login during the run",
+}
 
 
 def private_file(path):
@@ -53,19 +76,123 @@ def pick_cases(cases, full):
 
 def claude_environment():
     env = os.environ.copy()
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                 "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_EFFORT_LEVEL"):
+    for name in CLAUDE_ENV_VARS:
         env.pop(name, None)
     return env
 
 
-def verify_school_claude(binary, env):
-    auth = subprocess.run([binary, "auth", "status"], env=env, capture_output=True, text=True, timeout=10)
+def resolve_claude_binary():
+    binary = shutil.which("claude")
+    if not binary and (Path.home() / ".local/bin/claude").is_file():
+        binary = str(Path.home() / ".local/bin/claude")
+    if not binary:
+        return None
+    try:
+        return str(Path(binary).resolve())
+    except OSError:
+        return str(binary)
+
+
+def claude_executable_label(binary):
+    if not binary:
+        return "claude"
+    try:
+        executable = Path(binary).resolve()
+    except OSError:
+        executable = Path(binary)
+    try:
+        relative = executable.relative_to(Path.home().resolve())
+    except ValueError:
+        return shlex.quote(str(executable))
+    if str(relative) == ".":
+        return "~"
+    return "~/" + shlex.quote(str(relative))
+
+
+def claude_reauth_guidance(binary):
+    executable = claude_executable_label(binary)
+    cleared = " ".join("-u " + name for name in CLAUDE_ENV_VARS)
+    return (f"Run `{executable} auth login --claudeai` for the school account, then verify with "
+            f"`env {cleared} {executable} auth status` and rerun.")
+
+
+def claude_auth(binary, clean_env):
+    """Return native login state and an in-memory account fingerprint."""
+    try:
+        auth = subprocess.run([binary, "auth", "status"], env=clean_env,
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "status_unavailable", None
+    try:
+        data = json.loads(auth.stdout)
+    except (TypeError, ValueError):
+        return "status_unavailable", None
+    if not isinstance(data, dict) or type(data.get("loggedIn")) is not bool:
+        return "status_unavailable", None
+    if data["loggedIn"] is False:
+        if auth.returncode == 0:
+            return "signed_out", None
+        if auth.returncode == 1 and data.get("authMethod") in (None, "none"):
+            return "signed_out", None
+        return "status_unavailable", None
     if auth.returncode:
-        return False
-    data = json.loads(auth.stdout)
-    return (data.get("loggedIn") and data.get("authMethod") == "claude.ai"
-            and str(data.get("email", "")).lower().endswith("@uchicago.edu"))
+        return "status_unavailable", None
+    if data.get("authMethod") != "claude.ai":
+        return "unsupported_auth", None
+    email = data.get("email")
+    if not isinstance(email, str) or not email.lower().endswith("@uchicago.edu"):
+        return "wrong_account", None
+    # The fingerprint is compared in memory only and never written to reports.
+    return "verified", sha256(email.lower().encode()).hexdigest()
+
+
+def verify_school_claude(binary, env):
+    return claude_auth(binary, env)[0] == "verified"
+
+
+def claude_session_issue(binary, clean_env, expected_account):
+    state, account = claude_auth(binary, clean_env)
+    if state == "verified":
+        return None if account == expected_account else "claude_account_changed"
+    if state in {"signed_out", "wrong_account", "unsupported_auth"}:
+        return "claude_login_lost"
+    return "claude_auth_unavailable"
+
+
+def claude_auth_reason(state):
+    return CLAUDE_AUTH_ISSUES.get(state, "Could not verify school Claude Code login")
+
+
+def claude_stop_reason(issue, binary):
+    return (CLAUDE_SESSION_ISSUES.get(issue, "Claude Code login could not be verified")
+            + ". " + claude_reauth_guidance(binary))
+
+
+def gateway_failure_outcome(code):
+    if code == 401:
+        return "gateway_auth"
+    if code in {400, 403, 404}:
+        return "model_access"
+    if code in {408, 429} or code >= 500:
+        return "service_outage"
+    return "gateway_http_error"
+
+
+def claude_failure_outcome(text):
+    err = text.lower()
+    if any(token in err for token in (
+            "invalid credential", "invalid api key", "invalid proxy server token",
+            "unauthorized", "authentication", "401")):
+        return "gateway_auth"
+    if any(token in err for token in (
+            "not allowed", "not available", "forbidden", "does not have access",
+            "permission denied", "model not found", "404")):
+        return "model_access"
+    if any(token in err for token in (
+            "rate limit", "overloaded", "service unavailable", "temporarily unavailable",
+            "timeout", "timed out", "connection", "429", "500", "502", "503", "504", "529")):
+        return "service_outage"
+    return "claude_client_error"
 
 
 def input_prompt(case):
@@ -85,6 +212,16 @@ def go_attempt(row, case, key, token_cap):
         row["outcome"] = answer_outcome(choice["message"].get("content"), case["answer"], row["finish"])
 
 
+def token_count(primary, fallback, names):
+    for source in (primary, fallback):
+        if isinstance(source, dict):
+            for name in names:
+                value = source.get(name)
+                if type(value) is int and value >= 0:
+                    return value
+    return None
+
+
 def claude_attempt(row, case, binary, env, folder):
     proc = subprocess.run([binary, "-p", "--no-session-persistence", "--strict-mcp-config",
                            "--tools", "", "--output-format", "json", "--model", row["alias"],
@@ -92,18 +229,30 @@ def claude_attempt(row, case, binary, env, folder):
                           env=env, cwd=folder, capture_output=True, text=True, timeout=70)
     try:
         data = json.loads(proc.stdout)
-    except ValueError:
+    except (TypeError, ValueError):
         data = {}
-    observed = list(data.get("modelUsage", {}))
-    row.update(reported_models=observed, requested_effort="high")
+    if not isinstance(data, dict):
+        data = {}
+    model_usage = data.get("modelUsage")
+    observed = list(model_usage) if isinstance(model_usage, dict) else []
+    row.update(requested_effort="high")
     if proc.returncode or data.get("is_error"):
-        err = (proc.stderr + " " + str(data.get("result", ""))).lower()
-        row.update(status="client_error", outcome=next((x for x in
-            ("invalid credential", "rate limit", "not available", "not allowed", "unauthorized", "forbidden")
-            if x in err), "claude_client_error"))
+        err = (proc.stderr or "") + " " + str(data.get("result", ""))
+        row.update(status="client_error", outcome=claude_failure_outcome(err))
     elif observed != [row["upstream"]]:
-        row.update(status="route_mismatch", outcome="route_mismatch")
+        row.update(status="route_mismatch", outcome="route_mismatch",
+                   reported_model_count=len(observed))
     else:
+        row["reported_models"] = [row["upstream"]]
+        entry = model_usage.get(row["upstream"])
+        usage = data.get("usage")
+        for field, names in (
+            ("cache_read_input_tokens", ("cacheReadInputTokens", "cache_read_input_tokens")),
+            ("cache_creation_input_tokens", ("cacheCreationInputTokens", "cache_creation_input_tokens")),
+        ):
+            value = token_count(entry, usage, names)
+            if value is not None:
+                row[field] = value
         row.update(status=200, outcome=answer_outcome(data.get("result"), case["answer"], data.get("stop_reason")))
 
 
@@ -139,26 +288,47 @@ def collect(fixtures, *, max_output_tokens, full=False, discover_only=False):
         return report
     claude_models = sorted(alias for alias, (provider, _) in active_routes.items() if provider == "anthropic")
     key = None
-    binary = shutil.which("claude")
-    if not binary and (Path.home() / ".local/bin/claude").is_file():
-        binary = str(Path.home() / ".local/bin/claude")
-    env = claude_environment()
+    binary = resolve_claude_binary()
+    clean_env = claude_environment()
+    request_env, expected_account = None, None
     if claude_models:
-        try:
-            if binary and verify_school_claude(binary, env):
-                key = local_request("/key/generate", master, {
-                    "models": claude_models, "key_type": "llm_api",
-                    "key_alias": "personal-claude-bench-" + uuid4().hex[:10],
-                    "duration": "1h",
-                })["key"]
-                if model_ids(key) != set(claude_models):
-                    raise ValueError("Benchmark key scope mismatch")
-                env["ANTHROPIC_BASE_URL"] = URL
-                env["ANTHROPIC_CUSTOM_HEADERS"] = "x-litellm-api-key: Bearer " + key
+        if not binary:
+            not_tested.update({alias: "Claude Code CLI is not available for the school subscription login"
+                               for alias in claude_models})
+        else:
+            state, account = claude_auth(binary, clean_env)
+            if state != "verified":
+                guidance = claude_reauth_guidance(binary)
+                reason = claude_auth_reason(state) + ". " + guidance
+                report["operator_action"] = guidance
+                not_tested.update({alias: reason for alias in claude_models})
+                print("Claude: " + reason, flush=True)
             else:
-                not_tested.update({alias: "School Claude Code OAuth was not verified" for alias in claude_models})
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-            not_tested.update({alias: "Could not establish a scoped Claude Code gateway session" for alias in claude_models})
+                try:
+                    key = local_request("/key/generate", master, {
+                        "models": claude_models, "key_type": "llm_api",
+                        "key_alias": "personal-claude-bench-" + uuid4().hex[:10],
+                        "duration": "1h",
+                    })["key"]
+                    if model_ids(key) != set(claude_models):
+                        raise ValueError("Benchmark key scope mismatch")
+                    request_env = {**clean_env, "ANTHROPIC_BASE_URL": URL,
+                                   "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: Bearer " + key}
+                    expected_account = account
+                except HTTPError as exc:
+                    reason = {
+                        "gateway_auth": "Gateway rejected the scoped Claude benchmark credential",
+                        "model_access": "Gateway denied model access for the scoped Claude benchmark",
+                        "service_outage": "Gateway was unavailable while establishing the scoped Claude benchmark session",
+                    }.get(gateway_failure_outcome(exc.code),
+                          "Could not establish a scoped Claude Code gateway session")
+                    not_tested.update({alias: reason for alias in claude_models})
+                except URLError:
+                    not_tested.update({alias: "Gateway was unavailable while establishing the scoped Claude benchmark session"
+                                       for alias in claude_models})
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    not_tested.update({alias: "Could not establish a scoped Claude Code gateway session"
+                                       for alias in claude_models})
 
     def batch(alias, provider, upstream, folder):
         rows = []
@@ -167,24 +337,78 @@ def collect(fixtures, *, max_output_tokens, full=False, discover_only=False):
                    "case": case["id"], "workload": case["workload"]}
             start = time.monotonic()
             try:
-                if provider == "opencode_go":
-                    go_attempt(row, case, go_key, max_output_tokens)
-                else:
-                    claude_attempt(row, case, binary, env, folder)
+                go_attempt(row, case, go_key, max_output_tokens)
             except HTTPError as exc:
-                row.update(status=exc.code, outcome="gateway_http_error")
+                row.update(status=exc.code, outcome=gateway_failure_outcome(exc.code))
+            except (URLError, TimeoutError):
+                row.update(status="service_outage", outcome="service_outage")
             except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
                 row.update(status="request_error", outcome=type(exc).__name__)
             row.update(ms=round(1000 * (time.monotonic() - start)), passed=row.get("outcome") == "pass")
             rows.append(row)
-            if row.get("status") in {401, 403, 429, "client_error"}:
+            if (row.get("status") in {401, 403, 429, "client_error"}
+                    or row.get("outcome") in {"gateway_auth", "model_access", "service_outage"}):
                 break
+        return rows
+
+    def claude_batches(folder):
+        rows, stop_issue = [], None
+        for alias, (provider, upstream) in active_routes.items():
+            if provider != "anthropic" or alias in not_tested:
+                continue
+            for case in cases:
+                issue = claude_session_issue(binary, clean_env, expected_account)
+                if issue:
+                    stop_issue = issue
+                    break
+                row = {"alias": alias, "provider": provider, "upstream": upstream,
+                       "case": case["id"], "workload": case["workload"]}
+                start = time.monotonic()
+                try:
+                    claude_attempt(row, case, binary, request_env, folder)
+                except HTTPError as exc:
+                    row.update(status=exc.code, outcome=gateway_failure_outcome(exc.code))
+                except (subprocess.TimeoutExpired, URLError, TimeoutError):
+                    row.update(status="client_error", outcome="service_outage")
+                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+                    row.update(status="request_error", outcome=type(exc).__name__)
+                issue = claude_session_issue(binary, clean_env, expected_account)
+                if issue:
+                    stop_issue = issue
+                    if row.get("outcome") == "pass" or (
+                            row.get("status") != 200 and row.get("outcome") in {"gateway_auth", "claude_client_error"}):
+                        row["outcome"] = issue
+                    row["session_stopped"] = issue
+                row.update(ms=round(1000 * (time.monotonic() - start)), passed=row.get("outcome") == "pass")
+                rows.append(row)
+                if stop_issue:
+                    break
+                if (row.get("status") in {401, 403, 429, "client_error"}
+                        or row.get("outcome") in {"gateway_auth", "model_access", "service_outage"}):
+                    break
+            if stop_issue:
+                break
+        if stop_issue:
+            guidance = claude_reauth_guidance(binary)
+            reason = claude_stop_reason(stop_issue, binary)
+            report["operator_action"] = guidance
+            for alias in claude_models:
+                if sum(row["alias"] == alias for row in rows) < len(cases):
+                    not_tested[alias] = reason
+            print("Claude: " + reason, flush=True)
+        for alias in claude_models:
+            alias_rows = [row for row in rows if row["alias"] == alias]
+            if alias_rows:
+                print(f"{alias}: {sum(r['passed'] for r in alias_rows)}/{len(alias_rows)} passed", flush=True)
         return rows
 
     try:
         with tempfile.TemporaryDirectory(prefix="personal-calibration-") as folder, ThreadPoolExecutor(6) as pool:
             futures = {pool.submit(batch, alias, provider, upstream, folder): alias
-                       for alias, (provider, upstream) in active_routes.items() if alias not in not_tested}
+                       for alias, (provider, upstream) in active_routes.items()
+                       if provider == "opencode_go" and alias not in not_tested}
+            if request_env and expected_account:
+                report["results"].extend(claude_batches(folder))
             for f in as_completed(futures):
                 rows = f.result()
                 report["results"].extend(rows)
