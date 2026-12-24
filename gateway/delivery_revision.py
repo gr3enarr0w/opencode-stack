@@ -9,7 +9,7 @@ import os
 import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 if __package__:
     from .delivery_evidence import (
@@ -257,6 +257,25 @@ def derive_revision_digest(
     paths = _approved_paths(approved_paths)
     with _open_root(root) as root_fd:
         return _revision_digest(root_fd, paths)
+
+
+@dataclass(frozen=True)
+class DeliveryBinding:
+    workspace: tuple[int, int]
+    scope_digest: str
+    revision_digest: str
+
+
+def derive_delivery_binding(
+    root: str | os.PathLike[str], approved_paths: Sequence[str]
+) -> DeliveryBinding:
+    """Bind workspace identity and approved content using the same open directory."""
+    paths = _approved_paths(approved_paths)
+    with _open_root(root) as root_fd:
+        info = os.fstat(root_fd)
+        return DeliveryBinding(
+            (info.st_dev, info.st_ino), _scope_digest(paths), _revision_digest(root_fd, paths)
+        )
 
 
 def check_delivery_acceptance(

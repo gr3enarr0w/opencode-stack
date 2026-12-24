@@ -1,0 +1,272 @@
+"""Durable SQLite recovery journal for delivery edits; stores no paths or permissions."""
+
+import os
+import sqlite3
+import stat
+import uuid
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+from typing import Literal, Sequence
+
+if __package__:
+    from .delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence, check_acceptance
+    from .delivery_revision import DeliveryBinding, RevisionBindingError, derive_delivery_binding
+else:  # Direct discovery from gateway/.
+    from delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence, check_acceptance
+    from delivery_revision import DeliveryBinding, RevisionBindingError, derive_delivery_binding
+
+Action = Literal["ready_for_claim", "reuse", "reconcile", "cancelled"]
+
+
+class RecoveryConflict(RuntimeError):
+    """The journal state cannot accept the requested transition."""
+
+
+@dataclass(frozen=True)
+class RecoveryRecord:
+    assignment: str
+    owner: str
+    scope_digest: str
+    base_revision: str
+    state: str
+    token: str | None = None
+    resulting_revision: str | None = None
+    accepted_revision: str | None = None
+
+
+def _assignment(value: str) -> str:
+    try:
+        return str(uuid.UUID(value))
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("assignment must be a UUID") from None
+
+
+def _authorize(row: sqlite3.Row, owner: str, authorized: bool) -> None:
+    if authorized is not True or not isinstance(owner, str) or row["owner"] != owner:
+        raise PermissionError("current authorization and matching owner are required")
+
+def _record(row: sqlite3.Row) -> RecoveryRecord:
+    return RecoveryRecord(
+        row["assignment"], row["owner"], row["scope_digest"], row["base_revision"], row["state"],
+        row["token"], row["resulting_revision"], row["accepted_revision"])
+
+
+def _matching_binding(
+    row: sqlite3.Row, root: str | os.PathLike[str], approved_paths: Sequence[str],
+) -> DeliveryBinding:
+    try:
+        binding = derive_delivery_binding(root, approved_paths)
+    except (RevisionBindingError, OSError) as exc:
+        raise RecoveryConflict("workspace or approved scope cannot be verified") from exc
+    if binding.workspace != (row["workspace_dev"], row["workspace_ino"]):
+        raise RecoveryConflict("workspace identity changed")
+    if binding.scope_digest != row["scope_digest"]:
+        raise RecoveryConflict("approved scope changed")
+    return binding
+
+
+class Journal:
+    """SQLite journal for a trusted coordinator; keep it in a private local directory."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._path = os.fspath(path)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("journal must be a regular, singly-linked file")
+            if info.st_mode & 0o077:
+                raise ValueError("journal file must have private permissions")
+            self._inode = (info.st_dev, info.st_ino)
+        finally:
+            os.close(fd)
+        with self._tx() as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(recovery)")}
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS recovery ("
+                "assignment TEXT PRIMARY KEY, owner TEXT NOT NULL, "
+                "scope_digest TEXT NOT NULL, base_revision TEXT NOT NULL, "
+                "workspace_dev INTEGER NOT NULL, workspace_ino INTEGER NOT NULL, "
+                "state TEXT NOT NULL CHECK (state IN "
+                "('pending','active','completed','accepted','cancelled')), "
+                "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
+            )
+            if columns and not {"workspace_dev", "workspace_ino"}.issubset(columns):
+                raise RecoveryConflict("journal schema lacks workspace identity")
+
+    @contextmanager
+    def _tx(self):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._path, flags)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_mode & 0o077 or (info.st_dev, info.st_ino) != self._inode):
+                raise RecoveryConflict("journal file identity or permissions changed")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(self._path, timeout=10.0, isolation_level=None)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    @staticmethod
+    def _load(conn: sqlite3.Connection, assignment: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM recovery WHERE assignment=?", (assignment,)).fetchone()
+        if row is None: raise KeyError(assignment)
+        return row
+
+    def register_pending(
+        self, assignment: str, owner: str, root: str | os.PathLike[str], approved_paths: Sequence[str],
+    ) -> RecoveryRecord:
+        aid = _assignment(assignment)
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner must be non-empty")
+        with self._tx() as conn:
+            binding = derive_delivery_binding(root, approved_paths)
+            workspace, scope, revision = binding.workspace, binding.scope_digest, binding.revision_digest
+            row = conn.execute("SELECT * FROM recovery WHERE assignment=?", (aid,)).fetchone()
+            if row is not None:
+                key = (row["owner"], row["scope_digest"], row["base_revision"], row["workspace_dev"], row["workspace_ino"])
+                if key != (owner, scope, revision, *workspace):
+                    raise RecoveryConflict("assignment already has another context")
+                return _record(row)
+            conn.execute(
+                "INSERT INTO recovery (assignment, owner, scope_digest, base_revision, workspace_dev, workspace_ino, state) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending')", (aid, owner, scope, revision, *workspace),
+            )
+            return RecoveryRecord(aid, owner, scope, revision, "pending")
+
+    def read(self, assignment: str, *, owner: str, authorized: bool) -> RecoveryRecord:
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            return _record(row)
+
+    def claim_once(
+        self, assignment: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str],
+    ) -> str:
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if row["state"] != "pending":
+                raise RecoveryConflict("assignment is not pending")
+            binding = _matching_binding(row, root, approved_paths)
+            if binding.revision_digest != row["base_revision"]:
+                raise RecoveryConflict("pending revision changed before claim")
+            token = str(uuid.uuid4())
+            changed = conn.execute(
+                "UPDATE recovery SET state='active', token=? "
+                "WHERE assignment=? AND state='pending' AND owner=?", (token, aid, owner),
+            )
+            if changed.rowcount != 1: raise RecoveryConflict("claim lost compare-and-set")
+            return token
+
+    def record_completion(
+        self, assignment: str, token: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str], resulting_revision: str,
+    ) -> RecoveryRecord:
+        """Acknowledge the producer's revision, not whatever is on disk at replay time."""
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if (row["state"] not in ("active", "completed", "accepted")
+                    or row["token"] != token):
+                raise RecoveryConflict("completion requires a matching claim token")
+            revision = _matching_binding(row, root, approved_paths).revision_digest
+            if revision != resulting_revision:
+                raise RecoveryConflict("completion does not match current revision")
+            if row["state"] != "active":
+                if revision == row["resulting_revision"]:
+                    return _record(row)
+                raise RecoveryConflict("completion replay does not match recorded revision")
+            changed = conn.execute(
+                "UPDATE recovery SET state='completed', resulting_revision=? "
+                "WHERE assignment=? AND state='active' AND token=? AND owner=?",
+                (revision, aid, token, owner),
+            )
+            if changed.rowcount != 1: raise RecoveryConflict("completion lost compare-and-set")
+            return _record(self._load(conn, aid))
+
+    def record_acceptance(
+        self, assignment: str, token: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str],
+        candidate: Candidate, evidence: Sequence[CriterionEvidence],
+        review: ReviewEvidence | None = None,
+    ) -> RecoveryRecord:
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if candidate.assignment != aid or candidate.owner != owner:
+                raise RecoveryConflict("acceptance candidate context mismatch")
+            replay = row["state"] == "accepted"
+            if row["state"] not in ("completed", "accepted") or row["token"] != token:
+                raise RecoveryConflict("acceptance requires recorded completion")
+            binding = _matching_binding(row, root, approved_paths)
+            revision = binding.revision_digest
+            if revision != row["resulting_revision"]:
+                raise RecoveryConflict("acceptance is not bound to the resulting revision")
+            trusted = replace(candidate, approved_scope_digest=binding.scope_digest,
+                              current_revision_digest=revision)
+            acceptance = check_acceptance(trusted, evidence, review)
+            if (not acceptance.accepted or candidate.requires_review is not True
+                    or review is None or review.reviewer == owner):
+                raise RecoveryConflict("delivery acceptance was not verified")
+            if _matching_binding(row, root, approved_paths) != binding:
+                raise RecoveryConflict("revision changed during acceptance")
+            if replay:
+                if revision != row["accepted_revision"]:
+                    raise RecoveryConflict("accepted revision changed")
+                return _record(row)
+            changed = conn.execute(
+                "UPDATE recovery SET state='accepted', accepted_revision=resulting_revision "
+                "WHERE assignment=? AND state='completed' AND token=? "
+                "AND resulting_revision=? AND owner=?", (aid, token, revision, owner),
+            )
+            if changed.rowcount != 1: raise RecoveryConflict("acceptance lost compare-and-set")
+            return _record(self._load(conn, aid))
+
+    def cancel(self, assignment: str, *, owner: str, authorized: bool) -> RecoveryRecord:
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if row["state"] == "cancelled":
+                return _record(row)
+            if row["state"] == "accepted": raise RecoveryConflict("accepted assignment cannot be cancelled")
+            changed = conn.execute(
+                "UPDATE recovery SET state='cancelled', token=NULL "
+                "WHERE assignment=? AND owner=? AND state IN ('pending','active','completed')",
+                (aid, owner),
+            )
+            if changed.rowcount != 1: raise RecoveryConflict("cancellation lost compare-and-set")
+            return _record(self._load(conn, aid))
+
+    def recovery_action(
+        self, assignment: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str],
+    ) -> Action:
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            state = row["state"]
+            if state == "cancelled":
+                return "cancelled"
+            if state in ("active", "completed"):
+                return "reconcile"
+            try:
+                revision = _matching_binding(row, root, approved_paths).revision_digest
+            except RecoveryConflict:
+                return "reconcile"
+            if state == "pending" and revision == row["base_revision"]:
+                return "ready_for_claim"
+            if state == "accepted" and revision == row["accepted_revision"]:
+                return "reuse"
+            return "reconcile"
