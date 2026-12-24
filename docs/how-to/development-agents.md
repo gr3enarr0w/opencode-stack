@@ -275,3 +275,15 @@ python3 gateway/install_development_agents.py remove --project "$project" --assi
 Run `./test.sh --cli` from OpenCode-stack to exercise the four roles in fresh
 repositories with a disposable gateway. The regression uses scripted upstream
 responses. Live worker capability must be verified separately.
+
+### Reassess a scoped Auto assignment
+
+Run the dispatcher from the repository root against an approved checkout.
+
+```sh
+python3 gateway/opencode/dispatch.py 'Update the limit in limit.py to 7' --project /path/to/checkout --approved limit.py
+```
+
+The command uses the configured Auto gateway unless you explicitly supply a gateway alias. It asks for an operator verdict before releasing dependent work. The ordinary chat plugin has its own native worker lifecycle.
+
+When a worker reports a structured interaction, competing requirement or contradiction with evidence, the dispatcher asks a read-only planner about that assignment. The planner receives the original objective and approved paths. Interaction and design questions describe the required depth to Auto. Actual tier selection remains with the gateway. A decision and its evidence return to a fresh delivery turn for the same assignment after the dependency check. Repeated questions, missing evidence and a third blocker stop dispatch. Ordinary reports and tool activity do not trigger planning.

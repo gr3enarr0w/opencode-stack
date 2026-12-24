@@ -1,0 +1,74 @@
+"""Resolve a scoped worker's explicit blockers before fresh Auto delivery."""
+import json
+from copy import deepcopy
+
+from plan_readiness import ready_assignments
+from planning_decisions import ActionKind, Decision, Event, EventKind
+from planning_dispatch import DispatchState, dispatch
+
+
+def _report(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("missing delivery evidence")
+    text = raw.strip().removeprefix("```json").removesuffix("```").strip()
+    if not text.startswith("{"):
+        return None
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("invalid delivery report")
+    if "planning_event" not in data:
+        return None
+    event = data["planning_event"]
+    if set(data) != {"planning_event"} or not isinstance(event, dict) or set(event) != {"kind", "question", "evidence"}:
+        raise ValueError("invalid planning event")
+    if any(not isinstance(v, str) or not v.strip() for v in event.values()):
+        raise ValueError("incomplete planning event")
+    return event
+
+
+def run_assignment(item, plan, approved, accepted, deliver, consult):
+    """Only a structured, evidenced blocker can start a new consultation."""
+    current = deepcopy(item)
+    ident = item["id"]
+    resources = {key: item.get(key, []) for key in ("id", "reads", "writes", "depends_on")}
+    if resources not in plan or ident not in ready_assignments(plan, approved, accepted):
+        raise ValueError("delivery must match a ready assignment")
+    state = DispatchState({ident: Decision(ident, ident)})
+    seen = set()
+
+    def move(kind, reason, proof):
+        nonlocal state
+        version = state.decisions[ident].version
+        event = Event(kind, ident, reason, proof, version)
+        result = dispatch(state, event, plan, approved, accepted)
+        if len(result.actions) != 1:
+            raise ValueError("assignment not ready for fresh routing")
+        state = result.state
+        return result.actions[0]
+
+    while True:
+        raw = deliver(current)
+        event = _report(raw)
+        if event is None:
+            return raw
+        kind = EventKind(event["kind"])
+        if kind not in (EventKind.NEW_INTERACTION, EventKind.NEW_COMPETING, EventKind.CONTRADICTION):
+            raise ValueError("invalid blocker kind")
+        key = " ".join(event["question"].casefold().split())
+        if key in seen or len(seen) >= 2:
+            raise ValueError("repeated or unresolved blocker for " + ident)
+        seen.add(key)
+        action = move(kind, event["question"], event["evidence"])
+        reply = consult(current, event, action.tier_hint)
+        if not isinstance(reply, str):
+            raise ValueError("missing planning decision")
+        answer = json.loads(reply.strip().removeprefix("```json").removesuffix("```").strip())
+        if (not isinstance(answer, dict) or set(answer) != {"decision", "evidence"}
+                or any(not isinstance(v, str) or not v.strip() for v in answer.values())):
+            raise ValueError("unresolved planning decision")
+        release = move(EventKind.RESOLUTION, answer["decision"], answer["evidence"])
+        if release.kind != ActionKind.FRESH_ROUTING or release.assignment_id != ident:
+            raise ValueError("wrong execution assignment")
+        current = deepcopy(current)
+        current["decisions"].append(answer["decision"])
+        current["evidence"].extend((event["evidence"], answer["evidence"]))

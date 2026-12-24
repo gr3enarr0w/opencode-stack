@@ -1,0 +1,104 @@
+import json
+import sys
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import dispatch_planning
+
+PLAN = [{"id": "task", "reads": ["src.py"], "writes": ["out.py"], "depends_on": []}]
+APPROVED = {"src.py", "out.py"}
+
+def make_item(**changes):
+    item = {
+        "id": "task", "reads": ["src.py"], "writes": ["out.py"],
+        "depends_on": [], "objective": "finish task",
+        "decisions": ["seed decision"], "evidence": ["seed evidence"],
+        "prerequisites": [], "expected_result": "report",
+    }
+    item.update(changes)
+    return item
+
+def event(kind, question, evidence="something"):
+    return json.dumps({"planning_event": {"kind": kind, "question": question, "evidence": evidence}})
+
+def ruling(decision="choice", evidence="proof"):
+    return json.dumps({"decision": decision, "evidence": evidence})
+
+def arg(call, index, name):
+    return call.kwargs[name] if name in call.kwargs else call.args[index]
+
+
+class DispatchPlanningFeedbackTest(unittest.TestCase):
+    def run_assignment(self, item, deliver, consult, plan=PLAN, approved=APPROVED, accepted=None):
+        return dispatch_planning.run_assignment(
+            item, plan, approved, set() if accepted is None else accepted, deliver, consult
+        )
+
+    def test_ordinary_delivery_does_not_consult(self):
+        item, deliver, consult = make_item(), Mock(return_value="report"), Mock()
+        result = self.run_assignment(item, deliver, consult)
+        self.assertEqual((result, deliver.call_count), ("report", 1))
+        self.assertEqual(arg(deliver.call_args, 0, "item"), item)
+        consult.assert_not_called()
+
+    def test_progression_resolves_two_distinct_blockers(self):
+        deliver = Mock(side_effect=[
+            event("new_interaction", "first?"),
+            event("new_competing", "second?"),
+            "final report",
+        ])
+        consult = Mock(side_effect=[
+            ruling("ruling one", "proof one"),
+            ruling("ruling two", "proof two"),
+        ])
+        result = self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(result, "final report")
+        self.assertEqual((deliver.call_count, consult.call_count), (3, 2))
+        self.assertEqual(arg(consult.call_args_list[0], 2, "tier"), "COMPLEX")
+        self.assertEqual(arg(consult.call_args_list[1], 2, "tier"), "REASONING")
+        first = arg(deliver.call_args_list[1], 0, "item")
+        second = arg(deliver.call_args_list[2], 0, "item")
+        self.assertEqual(first["decisions"], ["seed decision", "ruling one"])
+        self.assertEqual(first["evidence"], ["seed evidence", "something", "proof one"])
+        self.assertEqual(second["decisions"], ["seed decision", "ruling one", "ruling two"])
+        self.assertEqual(second["evidence"], ["seed evidence", "something", "proof one", "something", "proof two"])
+
+    def test_contradiction_consults_without_tier(self):
+        deliver = Mock(side_effect=[event("contradiction", "conflict?"), "resolved"])
+        consult = Mock(return_value=ruling())
+        self.assertEqual(self.run_assignment(make_item(), deliver, consult), "resolved")
+        self.assertIsNone(arg(consult.call_args, 2, "tier"))
+
+    def test_resolution_preserves_original_inputs(self):
+        original = make_item()
+        before, plan_before, approved_before = deepcopy(original), deepcopy(PLAN), set(APPROVED)
+        deliver = Mock(side_effect=[event("new_interaction", "why?"), "done"])
+        consult = Mock(return_value=ruling())
+        self.run_assignment(original, deliver, consult)
+        self.assertEqual((original, PLAN, APPROVED), (before, plan_before, approved_before))
+        self.assertIsNot(arg(deliver.call_args_list[1], 0, "item"), original)
+
+    def test_failures_raise_value_error(self):
+        question = event("new_interaction", "same?")
+        deliver = Mock(side_effect=[question, question, "done"])
+        consult = Mock(return_value=ruling())
+        with self.assertRaises(ValueError):
+            self.run_assignment(make_item(), deliver, consult)
+        consult.assert_called_once()
+        payload = json.dumps({"planning_event": {"kind": "unknown", "question": "why?", "evidence": "x"}})
+        consult = Mock()
+        with self.assertRaises(ValueError):
+            self.run_assignment(make_item(), Mock(return_value=payload), consult)
+        consult.assert_not_called()
+        deliver = Mock(return_value=event("new_interaction", "why?"))
+        consult = Mock(return_value=ruling(decision=""))
+        with self.assertRaises(ValueError):
+            self.run_assignment(make_item(), deliver, consult)
+        deliver, consult = Mock(return_value="done"), Mock()
+        with self.assertRaises(ValueError):
+            self.run_assignment(make_item(depends_on=["missing"]), deliver, consult)
+        consult.assert_not_called()
