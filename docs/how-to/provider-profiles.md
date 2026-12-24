@@ -163,3 +163,44 @@ The command contacts loopback port 4412 and creates an exclusive mode 0600 file.
 The CLI suite creates disposable PostgreSQL and LiteLLM services, a synthetic chat backend and a controlled HTTP MCP server. Install the pinned proxy dependencies with Prisma and its cached engine. Set `OPENCODE_TEST_PG_BIN` to the directory containing `initdb` and `pg_ctl` if they are outside PATH. The checks exercise empty discovery, one permitted read, native denial, gateway denial, inference isolation, expiry and revocation without external tools or real grants.
 
 To evaluate the client before migrating an existing installation, see [Try the stack alongside OpenCode](trial.md).
+
+## Choose reasoning effort per route
+
+For a model that supports OpenAI-style reasoning effort, add verified levels
+to the existing route's capabilities. For example, preserve any existing
+tool and image settings alongside these fields.
+
+```json
+{"reasoning": "effort", "efforts": ["low", "high"]}
+```
+
+Regenerate the profile and select a variant in OpenCode. For example,
+`opencode run -m local-gateway/auto#low "Summarize this change"` selects low
+only when the generated Auto model lists it. Omitting the variant preserves
+the configured route default. Omitting both the variant and the route's
+`effort` leaves the choice to the provider.
+
+The generator relies on explicit declarations. Use `fixed` or `unknown`
+without levels for routes with no selectable effort. With DeepSeek V4.1
+routes that support a switch, `"reasoning": "toggle"` offers `off` and `on`
+instead of levels. Keep switches separate from an explicit effort default.
+DeepSeek effort levels are limited to `none`, `low`, `high` and `max`; `none`
+uses the disabled thinking control. Preflight rejects contradictory or
+unsupported capability declarations with an error instead of offering those
+controls. Only declare controls supported by your provider and gateway.
+
+Shared aliases and direct routes with fallbacks advertise only controls
+with identical request bodies across all reachable deployments. A route
+with unknown support removes those shared choices. Changing a profile
+does not change the installed gateway until you deploy it. Keep the
+previous client and gateway files together for rollback.
+
+### Verified live coverage
+
+Live checks of generated OpenCode variants on `main` have covered only
+DeepSeek V4.1 Flash through a disposable LiteLLM fixture. The default request,
+`low`, `high` and the `off` and `on` thinking controls were accepted. The `off`
+request reported zero reasoning tokens; one run missed an expected text marker
+and a retry passed. Other DeepSeek routes, providers, models and gateways have
+not been verified live. Automatic effort selection is tracked separately in
+[#191](https://github.com/gr3enarr0w/opencode-stack/issues/191).

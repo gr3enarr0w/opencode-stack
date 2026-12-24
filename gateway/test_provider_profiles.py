@@ -21,6 +21,133 @@ class ProviderProfilesTest(unittest.TestCase):
         ]
         self.env = {'ALPHA': 'secret-a', 'BETA': 'secret-b'}
 
+    def test_efforts_follow_fallback_and_helper(self):
+        self.routes[0]['capabilities']['efforts'] = ['none', 'low', 'high']
+        self.routes[1]['capabilities']['efforts'] = ['low', 'medium']
+        config, client = generate(self.profiles, self.routes, {'text': ['work', 'backup']}, self.env)
+        models = client['providers']['local-gateway']['models']
+        for name in ('auto', 'work', 'text-helper'):
+            self.assertEqual(models[name]['variants'], [{'id': 'low', 'body': {'reasoning_effort': 'low'}}])
+        self.assertEqual([v['id'] for v in models['backup']['variants']], ['low', 'medium'])
+        self.assertEqual(config['model_list'][0]['litellm_params']['reasoning_effort'], 'high')
+        del self.routes[1]['capabilities']['efforts']
+        _, client = generate(self.profiles, self.routes, environ=self.env)
+        self.assertNotIn('variants', client['providers']['local-gateway']['models']['auto'])
+
+    def test_effort_restrictions_and_deepseek_toggle(self):
+        route = dict(self.routes[0], model='opencode_go/deepseek-v4.1-flash', fallbacks=[])
+        del route['effort']
+        for bad in ('low', ['unknown'], ['low', 'low'], ['medium'], [None]):
+            route['capabilities']['efforts'] = bad
+            with self.assertRaises(ValueError):
+                generate(self.profiles, [route], environ=self.env)
+        route['capabilities']['efforts'] = ['none', 'low', 'high', 'max']
+        config, client = generate(self.profiles, [route], environ=self.env)
+        self.assertNotIn('reasoning_effort', config['model_list'][0]['litellm_params'])
+        variants = client['providers']['local-gateway']['models']['auto']['variants']
+        self.assertEqual(variants[0]['body']['thinking'], {'type': 'disabled'})
+        self.assertEqual(variants[1]['body'], {'reasoning_effort': 'low'})
+        with self.assertRaises(ValueError):
+            generate(self.profiles, [dict(route, effort='ultra')], environ=self.env)
+
+    def test_reasoning_variants_cover_indirect_fallbacks_and_unknown(self):
+        routes = [
+            {'alias': 'work', 'profile': 'alpha', 'model': 'openai/shared', 'fallbacks': ['mid'],
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'medium', 'high']}},
+            {'alias': 'mid', 'profile': 'beta', 'model': 'openai/shared', 'fallbacks': ['tail'],
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'medium']}},
+            {'alias': 'tail', 'profile': 'beta', 'model': 'openai/shared',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low']}},
+        ]
+        _, client = generate(self.profiles, routes, {'text': ['work', 'tail']}, self.env)
+        models = client['providers']['local-gateway']['models']
+        for name in ('auto', 'work', 'text-helper', 'mid', 'tail'):
+            self.assertEqual(models[name]['variants'], [{'id': 'low', 'body': {'reasoning_effort': 'low'}}])
+        routes[2]['capabilities'] = {'image': True, 'tools': True, 'reasoning': 'unknown'}
+        _, client = generate(self.profiles, routes, {'text': ['work', 'tail']}, self.env)
+        models = client['providers']['local-gateway']['models']
+        for name in ('auto', 'work', 'text-helper', 'mid', 'tail'):
+            self.assertNotIn('variants', models[name])
+
+    def test_dynamic_auto_variants_intersect_tiers_and_fallbacks(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'local',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        def chat(alias, levels, fallbacks=()):
+            return {'alias': alias, 'profile': 'local', 'model': 'openai/' + alias,
+                    'fallbacks': list(fallbacks),
+                    'capabilities': {'tools': True, 'reasoning': 'effort', 'efforts': levels}}
+        routes = [
+            chat('backend', ['low', 'high'], ['tail']),
+            chat('tail', ['low']),
+            chat('second', ['low', 'high']),
+            {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+        ]
+        tiers = {tier: ['backend', 'second'] for tier in ('SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING')}
+        _, client = generate([local], routes, environ={}, routing={
+            'tiers': tiers, 'classifier': 'classifier', 'default': 'backend'})
+        models = client['providers']['local-gateway']['models']
+        for name in ('auto', 'work', 'backend', 'tail'):
+            self.assertEqual(models[name]['variants'], [{'id': 'low', 'body': {'reasoning_effort': 'low'}}])
+        self.assertEqual([v['id'] for v in models['second']['variants']], ['low', 'high'])
+
+    def test_reasoning_capability_modes_and_defaults(self):
+        route = copy.deepcopy(self.routes[0])
+        route.pop('fallbacks')
+        route['capabilities'].update(reasoning='effort', efforts=['low', 'high'])
+        del route['effort']
+        config, client = generate(self.profiles, [route], environ=self.env)
+        params = config['model_list'][0]['litellm_params']
+        self.assertNotIn('reasoning_effort', params)
+        self.assertNotIn('thinking', params)
+        variants = client['providers']['local-gateway']['models']['auto']['variants']
+        self.assertEqual([v['id'] for v in variants], ['low', 'high'])
+        route['effort'] = 'high'
+        config, _ = generate(self.profiles, [route], environ=self.env)
+        self.assertEqual(config['model_list'][0]['litellm_params']['reasoning_effort'], 'high')
+        for mode in ('fixed', 'unknown'):
+            fixed = copy.deepcopy(route)
+            fixed.pop('effort')
+            fixed['capabilities'] = {'image': True, 'tools': True, 'reasoning': mode}
+            _, client = generate(self.profiles, [fixed], environ=self.env)
+            self.assertNotIn('variants', client['providers']['local-gateway']['models']['work'])
+            self.assertNotIn('variants', client['providers']['local-gateway']['models']['auto'])
+        for reasoning, route_effort, efforts in (
+                ('fixed', None, ['low']), ('fixed', 'low', None), ('unknown', None, ['low']),
+                ('unknown', 'low', None), ('toggle', None, ['low']), ('toggle', 'none', None)):
+            bad = copy.deepcopy(route)
+            bad.pop('effort')
+            bad['capabilities'] = {'image': True, 'tools': True, 'reasoning': reasoning}
+            if route_effort is not None:
+                bad['effort'] = route_effort
+            if efforts is not None:
+                bad['capabilities']['efforts'] = efforts
+            with self.subTest(reasoning=reasoning, effort=route_effort, efforts=efforts), self.assertRaises(ValueError):
+                generate(self.profiles, [bad], environ=self.env)
+        bad = copy.deepcopy(route)
+        bad.pop('effort')
+        bad['capabilities'] = {'image': True, 'tools': True, 'reasoning': 'toggle'}
+        with self.assertRaisesRegex(ValueError, 'unsupported reasoning toggle'):
+            generate(self.profiles, [bad], environ=self.env)
+        for malformed in ('auto', None, True, ['toggle']):
+            bad = copy.deepcopy(route)
+            bad.pop('effort')
+            bad['capabilities'] = {'image': True, 'tools': True, 'reasoning': malformed}
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                generate(self.profiles, [bad], environ=self.env)
+        for model in ('opencode_go/deepseek-v4.1-flash', 'deepseek/deepseek-v4.1-reasoner'):
+            toggle = copy.deepcopy(route)
+            toggle.pop('effort')
+            toggle['model'] = model
+            toggle['capabilities'] = {'image': True, 'tools': True, 'reasoning': 'toggle'}
+            config, client = generate(self.profiles, [toggle], environ=self.env)
+            params = config['model_list'][0]['litellm_params']
+            self.assertNotIn('thinking', params)
+            self.assertNotIn('reasoning_effort', params)
+            variants = client['providers']['local-gateway']['models']['auto']['variants']
+            self.assertEqual([v['id'] for v in variants], ['off', 'on'])
+            self.assertEqual(variants[0]['body'], {'thinking': {'type': 'disabled'}, 'allowed_openai_params': ['thinking']})
+            self.assertEqual(variants[1]['body'], {'thinking': {'type': 'enabled'}, 'allowed_openai_params': ['thinking']})
+
     def test_keyless_openai_loopback_does_not_inherit_ambient_credentials(self):
         for host in ('localhost', '127.0.0.1', '[::1]'):
             profile = dict(self.profiles[0], endpoint=f'http://{host}:11434/v1', paid=False)
