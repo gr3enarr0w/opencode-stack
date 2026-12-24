@@ -466,6 +466,42 @@ def append_capture(directory, event):
         os.close(folder)
 
 
+def delivery_fields(kwargs, metadata, standard, row, decision):
+    """Project correlation data only. Client labels never authorize work or change routing."""
+    headers = mapping(metadata.get("headers"))
+
+    def identifier(value):
+        return value if isinstance(value, str) and TASK_ID.fullmatch(value) else None
+
+    dispatch = identifier(headers.get("x-local-dispatch"))
+    if not dispatch:
+        return {}
+    role = headers.get("x-local-responsibility")
+    if role not in ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction"):
+        role = None
+    classifier = row["kind"] == "classifier"
+    reason = None
+    if classifier:
+        role, reason = "classifier", "tier_selection"
+    elif decision.get("router_type") == "complexity":
+        reason = "continuation" if decision.get("conversation_continuing") is True else "complexity"
+    elif row["kind"] == "helper":
+        reason = "helper"
+    call = identifier(kwargs.get("litellm_call_id")) or identifier(standard.get("id"))
+    previous = metadata.get("previous_models")
+    retry = len(previous) if isinstance(previous, list) else None
+    # A trace may cover several provider attempts. Never deduplicate on trace alone.
+    attempt = None
+    if call:
+        parts = [dispatch, call, row["kind"], row["status"], row["deployment_id"],
+                 row["backend"], row["fallback_depth"], retry, str(kwargs.get("start_time", ""))]
+        attempt = sha256(json.dumps(parts).encode()).hexdigest()
+    return {"dispatch": dispatch, "attempt_id": attempt, "retry_index": retry,
+            "assignment": identifier(headers.get("x-local-assignment")),
+            "parent": identifier(headers.get("x-local-parent")),
+            "responsibility": role, "decision_reason": reason}
+
+
 class _StreamUsage(dict):
     """Distinguish our numeric projection from request-supplied dictionaries."""
 
@@ -533,6 +569,7 @@ class TaskMeter(CustomLogger):
             "reasoning_effort": safe_model(effort), "fallback_depth": count(fallback_depth),
             **metering_fields(kwargs, response),
         }
+        row.update(delivery_fields(kwargs, metadata, standard, row, decision))
         streamed = kwargs.get("_auto_stream_usage")
         if isinstance(streamed, _StreamUsage):
             row.update(streamed)

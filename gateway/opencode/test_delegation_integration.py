@@ -394,14 +394,25 @@ def run_cli(gateway, config, title, prompt, verify=None):
         return result
 
 
-def exercise_native_cli_scope(gateway):
+def metered_config(gateway):
     config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+    # The trusted origin is the ephemeral fixture gateway for this copy only.
+    plugin = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "scope-routing"
+    shutil.copytree(Path(__file__).resolve().parent / "plugins/local-routing", plugin, dirs_exist_ok=True)
+    signals = plugin / "task-signals.ts"
+    origin = gateway["OPENCODE_FIXTURE_GATEWAY"].rstrip("/").removesuffix("/v1")
+    signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", origin))
     config["plugins"] = [
         {
-            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+            "package": str(plugin),
             "options": {"routingSignals": True},
         }
     ]
+    return config
+
+
+def exercise_native_cli_scope(gateway):
+    config = metered_config(gateway)
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
     log.write_text("")
     checked = []
@@ -444,6 +455,15 @@ def exercise_native_cli_scope(gateway):
         assert trace[1]["dependencies"] == [], trace
         assert "write assigned content" not in serialized, trace
         assert "leave sibling untouched" not in serialized, trace
+        receipts = (project.parent / "state/opencode/routing/dispatches.jsonl").read_text()
+        rows = [json.loads(line) for line in receipts.splitlines()]
+        assert len({r["dispatch"] for r in rows}) == len(rows)
+        assert all(set(r) == {"task", "assignment", "dispatch", "parent", "responsibility"} for r in rows)
+        assert any(r["responsibility"] == "planning" and r["parent"] == trace[0]["parent"] for r in rows), rows
+        workers = [r for r in rows if r["responsibility"] == "worker"]
+        assert workers and all(r["assignment"] == trace[0]["id"] and r["parent"] == trace[0]["parent"]
+                               for r in workers), rows
+        assert NATIVE_OWNED not in receipts and "write assigned content" not in receipts
         for path in (
             project,
             project / NATIVE_OWNED,
@@ -518,13 +538,8 @@ def exercise_native_reload(gateway):
 
 
 def exercise_consult(gateway):
-    config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
-    config["plugins"] = [
-        {
-            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
-            "options": {"routingSignals": True},
-        }
-    ]
+    config = metered_config(gateway)
+
     def verify(project):
         assert (project / "owned.txt").read_text() == FINAL
         routing = project.parent / "state/opencode/routing/workers.jsonl"
@@ -549,6 +564,13 @@ def exercise_consult(gateway):
         assert len(set(owners)) == 1, records
         reviewers = [records[i]["owner"] for i in (2, 6)]
         assert len(set(reviewers)) == 2 and all(r and r != owners[0] for r in reviewers), records
+        receipts = routing.with_name("dispatches.jsonl").read_text()
+        requests = [json.loads(line) for line in receipts.splitlines()]
+        assert {r["assignment"] for r in requests if r["responsibility"] == "review"} == {
+            records[2]["id"], records[6]["id"]
+        }, requests
+        assert {r["assignment"] for r in requests if r["responsibility"] == "worker"} == set(ids), requests
+        assert BLOCKER_ONE not in receipts and DECISION_ONE not in receipts
         trace = raw
         assert BLOCKER_ONE not in trace and DECISION_ONE not in trace, trace
 

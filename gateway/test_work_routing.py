@@ -218,6 +218,8 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
             metadata = context([]).metadata
             metadata["user_api_key_alias"] = "opencode-native-auto"
             metadata["headers"]["authorization"] = "Bearer private-credential"
+            metadata["headers"].update({"x-local-dispatch": f"{index+1:032x}", "x-local-parent": "f"*32,
+                                        "x-local-assignment": "a"*32, "x-local-responsibility": "worker"})
             await router.acompletion(model="auto", messages=[{"role": "system", "content": "private system"},
                                                            *messages], metadata=metadata,
                                      litellm_trace_id=f"{index+1:032x}")
@@ -247,6 +249,12 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(source["state_bytes"], len(received["state"].encode()))
             self.assertIn("ask", source["section_bytes"])
             self.assertEqual(outcome["conversation_continuing"], i > 2)
+            self.assertEqual((source["dispatch"], outcome["dispatch"]), (trace, trace))
+            self.assertEqual((source["responsibility"], outcome["responsibility"]), ("classifier", "worker"))
+            self.assertEqual(outcome["decision_reason"], "continuation" if i > 2 else "complexity")
+            self.assertTrue(source["attempt_id"] and outcome["attempt_id"])
+            self.assertNotEqual(source["attempt_id"], outcome["attempt_id"])
+            self.assertEqual((outcome["classified_tier"], outcome["deployment"]), ("SIMPLE", "light"))
 
     def test_resume_action_is_preserved_in_opt_in_question(self):
         from assignment_rubric import question
@@ -318,6 +326,33 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((one["recorded_cost_usd"], one["allowance_usd"], one["billed_usd"]), (0.5, 0.12, 0))
         self.assertIsNone(two["billed_usd"])
         self.assertIsNone(two["cache_read_input_tokens"])
+        self.assertNotIn("private", path.read_text())
+
+    async def test_dispatch_attribution_and_replay(self):
+        path = self.path / "meter"
+        meter = TaskMeter(path)
+        meta = context([MUSE]).metadata
+        task = meta["headers"]["x-local-task"]
+        meta["headers"].update({"x-local-dispatch": task, "x-local-assignment": task,
+                                "x-local-parent": task, "x-local-responsibility": "worker"})
+        meta["routing_decision"] = {"router_type": "complexity", "tier": "medium", "reason": "private"}
+        kwargs = {"metadata": meta, "litellm_call_id": task, "model": "fixture",
+                  "standard_logging_object": {"model_group": "auto"}}
+        for _ in range(2):
+            await meter.async_log_success_event(kwargs, {}, None, None)
+        await meter.async_post_call_failure_deployment_hook(kwargs, Exception(), "acompletion", 1)
+        meta["headers"].update({"x-local-assignment": "private", "x-local-responsibility": "private"})
+        await meter.async_log_success_event(kwargs, {}, None, None)
+        first, replay, failure, invalid = map(json.loads, path.read_text().splitlines())
+        self.assertEqual(first["dispatch"], task)
+        self.assertEqual(first["assignment"], task)
+        self.assertEqual(first["parent"], task)
+        self.assertEqual(first["responsibility"], "worker")
+        self.assertEqual(first["decision_reason"], "complexity")
+        self.assertTrue(first["attempt_id"])
+        self.assertEqual(first["attempt_id"], replay["attempt_id"])
+        self.assertNotEqual(first["attempt_id"], failure["attempt_id"])
+        self.assertIsNone(invalid.get("assignment"))
         self.assertNotIn("private", path.read_text())
 
     async def test_meter_emits_only_usage_and_route_metadata(self):
