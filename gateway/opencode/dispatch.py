@@ -89,14 +89,14 @@ def _project(plan):
 def _plan(project, objective, approved, gateway_alias=None):
     prompt = json.dumps({
         "role": PLANNER,
-        "request": objective,
-        "approved_paths": sorted(approved),
         "response_format": {"assignments": [{
             "id": "string", "objective": "string", "decisions": ["string"],
             "evidence": ["prior observations"], "criteria": ["required final outcome"], "reads": ["approved path"],
             "writes": ["approved path"], "depends_on": ["assignment id"],
             "prerequisites": ["string"], "expected_result": "string",
         }]},
+        "approved_paths": sorted(approved),
+        "request": objective,
     })
     planner = (
         "Role: plan-readonly. Return only raw JSON containing an assignments list."
@@ -169,6 +169,12 @@ def _ready(plan, approved, accepted=(), running=()):
     return readiness.ready_assignments(_project(plan), approved, accepted, running)
 
 
+def _assignment_prompt(item):
+    keys = [key for key in ("reads", "writes") if key in item]
+    keys.extend(sorted(key for key in item if key not in ("reads", "writes")))
+    return json.dumps({key: item[key] for key in keys})
+
+
 def _deliver(project, item, gateway_alias, approved):
     if not item["reads"] and not item["writes"]:
         raise ValueError("delivery requires approved paths")
@@ -190,7 +196,7 @@ def _deliver(project, item, gateway_alias, approved):
         # Generated direct stack-delivery deliberately has no fixed model.
         if gateway_alias is not None:
             config["agents"][DELIVERY]["model"] = "local-gateway/" + gateway_alias
-        return _run(project, DELIVERY, json.dumps(item), config, 900)
+        return _run(project, DELIVERY, _assignment_prompt(item), config, 900)
     config = json.loads(install_development_agents.render(project, {
         "developer_files": [],
         "test_files": item["reads"],
@@ -213,7 +219,7 @@ def _deliver(project, item, gateway_alias, approved):
     reviewer.pop("model", None)
     if gateway_alias is not None:
         reviewer["model"] = "local-gateway/" + gateway_alias
-    return _run(project, "stack-reviewer", json.dumps(item), config, 900)
+    return _run(project, "stack-reviewer", _assignment_prompt(item), config, 900)
 
 
 def _consult(project, item, event, tier, gateway_alias):
