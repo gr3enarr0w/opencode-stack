@@ -140,10 +140,23 @@ class DevelopmentProvider(Provider):
         if not direct and not reviewer:
             if not any("Role: " + PLANNER + "." in line for line in systems):
                 return self.send_error(403)
-            content = "```json\n" + json.dumps({"assignments": assignment["entries"]}) + "\n```"
+            if '"blocker":' in users[-1]:
+                if tools & {"write", "edit", "shell", "subagent"}:
+                    return self.send_error(403)
+                assert "design tradeoff" in users[-1]
+                content = json.dumps({"decision": "use first", "evidence": "approved dependency"})
+            else:
+                content = "```json\n" + json.dumps({"assignments": assignment["entries"]}) + "\n```"
             finish = "stop"
         elif direct:
             prompt = json.loads(users[-1])
+            if prompt["id"] == "a1" and assignment.get("replan"):
+                if not prompt["decisions"]:
+                    blocker = {"kind": "new_competing", "question": "which format?", "evidence": "two formats"}
+                    return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
+                        {"planning_event": blocker})}, "stop")
+                assert prompt["decisions"] == ["use first"]
+                assert prompt["evidence"][-2:] == ["two formats", "approved dependency"]
             if not results:
                 if len(prompt["writes"]) != 1:
                     return self.send_error(409)
@@ -1244,7 +1257,7 @@ def exercise_decision_trace():
 
 def exercise_dispatch(gateway, *, reject=False):
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
-        "dispatch": "plan", "expected_model": "fixture-light",
+        "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject,
         "entries": [
             {"id": "a1", "objective": "first", "decisions": [], "evidence": [],
              "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
