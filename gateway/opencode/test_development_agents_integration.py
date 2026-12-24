@@ -1,8 +1,9 @@
 """Exercise development-agent permissions through the native CLI and gateway."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -1430,8 +1431,28 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False):
 
 
 def exercise_dispatch_alias():
-    import dispatch
+    with tempfile.TemporaryDirectory() as isolated:
+        home = Path(isolated) / "home"
+        for name in ("config/rex/gateway-private", "config/opencode", "data", "state", "cache"):
+            (home / name).mkdir(parents=True)
+        env = {
+            "HOME": str(home),
+            "PATH": os.environ["PATH"],
+            "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_DATA_HOME": str(home / "data"),
+            "XDG_STATE_HOME": str(home / "state"),
+            "XDG_CACHE_HOME": str(home / "cache"),
+        }
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(Path, "home", return_value=home):
+            import dispatch
+            import personal_calibration
+            with patch.object(personal_calibration, "ROOT", home / ".config/rex"):
+                _exercise_local_dispatch_alias(dispatch)
+                exercise_claude_dispatch_alias(dispatch, Path(isolated))
 
+
+def _exercise_local_dispatch_alias(dispatch):
     assignment = {
         "id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
         "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
@@ -1484,6 +1505,87 @@ def exercise_dispatch_alias():
             active[0] = assignment
             calls.clear()
             assert dispatch.main(["first", "--project", tmp, "--approved", "one.txt", "--gateway-alias", "bad/alias"]) == 2 and calls == []
+
+
+def exercise_claude_dispatch_alias(dispatch, root):
+    assignment = {
+        "id": "a1", "objective": "review approved file", "decisions": [], "evidence": [], "criteria": [],
+        "reads": ["one.txt"], "writes": [], "depends_on": [], "prerequisites": [],
+        "expected_result": "verified:review\n",
+    }
+    status = ["passed"]
+    calls = []
+
+    def request(model, system, prompt):
+        if "Role: plan-readonly." in system:
+            role = "planner"
+            reply = json.dumps({"assignments": [assignment]})
+        elif "Role: stack-reviewer." in system:
+            role = "reviewer"
+            reply = "reviewed approved file"
+        elif "Role: stack-verifier." in system:
+            role = "verifier"
+            criteria = json.loads(prompt)["criteria"]
+            reply = json.dumps({"checks": [
+                {"index": int(index), "status": status[0], "observation": "fixture observation"}
+                for index in criteria
+            ]})
+        else:
+            raise AssertionError(f"unexpected Claude role system prompt: {system}")
+        calls.append((role, model, system, prompt))
+        return reply
+
+    project = root / "project"
+    project.mkdir()
+    (project / "one.txt").write_text("approved content\n")
+    before = snapshot(project)
+    command = [
+        "review approved file", "--project", str(project), "--approved", "one.txt",
+        "--gateway-alias", "claude-sonnet-5-5",
+    ]
+    with patch.object(dispatch, "_run",
+                      side_effect=AssertionError("raw OpenCode used for Claude route")) as raw, \
+            patch.object(dispatch, "_gate", return_value="accepted") as gate, \
+            patch.object(dispatch, "_preflight"), \
+            patch.object(dispatch.claude_sdk, "request", side_effect=request) as claude:
+        assert dispatch.main(command) == 0
+        raw.assert_not_called()
+        assert claude.call_count == 3 and gate.call_count == 1
+        assert [call[0] for call in calls] == ["planner", "reviewer", "verifier"], calls
+        assert all(call[1] == "claude-sonnet-5-5" for call in calls), calls
+        planner = json.loads(calls[0][3])
+        assert list(planner) == ["role", "response_format", "approved_paths", "request", "files"]
+        assert planner["role"] == dispatch.PLANNER and planner["request"] == "review approved file"
+        assert planner["approved_paths"] == ["one.txt"]
+        assert planner["files"] == {"one.txt": "approved content\n"}
+        reviewer = json.loads(calls[1][3])
+        assert reviewer == {**assignment, "files": {"one.txt": "approved content\n"}}, reviewer
+        verifier = json.loads(calls[2][3])
+        assert verifier == {
+            "paths": ["one.txt"], "criteria": {"0": "verified:review\n"},
+            "files": {"one.txt": "approved content\n"},
+        }, verifier
+        item, reviewed = gate.call_args.args
+        assert item["id"] == "a1" and "reviewed approved file" in reviewed
+        assert "fixture observation" in reviewed
+        assert snapshot(project) == before
+
+        status[0] = "denied"
+        calls.clear()
+        raw.reset_mock()
+        gate.reset_mock()
+        claude.reset_mock()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = dispatch.main(command)
+        assert result != 0
+        assert "denied" in stderr.getvalue() and "operator verdict" not in stdout.getvalue(), (
+            stdout.getvalue(), stderr.getvalue())
+        raw.assert_not_called()
+        gate.assert_not_called()
+        assert [call[0] for call in calls] == ["planner", "reviewer", "verifier"], calls
+        assert all(call[1] == "claude-sonnet-5-5" for call in calls), calls
+        assert snapshot(project) == before
 
 
 if __name__ == "__main__":
