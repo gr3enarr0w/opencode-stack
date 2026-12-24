@@ -137,6 +137,24 @@ class DevelopmentProvider(Provider):
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
         direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
         reviewer = any("Role: stack-reviewer." in line for line in systems)
+        if any("Role: stack-verifier." in line for line in systems):
+            if tools & {"write", "edit", "shell", "subagent"}:
+                return self.send_error(403)
+            request = json.loads(users[-1])
+            if len(results) < len(request["paths"]):
+                path = request["paths"][len(results)]
+                delta = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "read_" + str(len(results)), "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({"path": path})},
+                }]}
+                return self.send_chunks(data["model"], delta, "tool_calls")
+            assert all("delivered:" in r for r in results)
+            checks = [{"index": int(i), "status": "passed", "observation": "read assigned delivery"}
+                      for i in request["criteria"]]
+            if assignment.get("deny_review"):
+                checks[0]["status"] = "denied"
+            return self.send_chunks(data["model"], {"role": "assistant",
+                "content": json.dumps({"checks": checks})}, "stop")
         if not direct and not reviewer:
             if not any("Role: " + PLANNER + "." in line for line in systems):
                 return self.send_error(403)
@@ -1255,17 +1273,18 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
-def exercise_dispatch(gateway, *, reject=False):
+def exercise_dispatch(gateway, *, reject=False, deny_review=False):
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject,
+        "deny_review": deny_review,
         "entries": [
-            {"id": "a1", "objective": "first", "decisions": [], "evidence": [],
+            {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
              "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
              "expected_result": "delivered:first\n"},
-            {"id": "a2", "objective": "second", "decisions": [], "evidence": [],
+            {"id": "a2", "objective": "second", "decisions": [], "evidence": [], "criteria": [],
              "reads": [], "writes": ["two.txt"], "depends_on": ["a1"], "prerequisites": [],
              "expected_result": "delivered:second\n"},
-            {"id": "a3", "objective": "verify", "decisions": [], "evidence": [],
+            {"id": "a3", "objective": "verify", "decisions": [], "evidence": [], "criteria": [],
              "reads": ["one.txt", "two.txt"], "writes": [], "depends_on": ["a1", "a2"],
              "prerequisites": [], "expected_result": "verified:verify\n"},
         ],
@@ -1295,7 +1314,9 @@ def exercise_dispatch(gateway, *, reject=False):
             input="reject\naccepted\naccepted\n" if reject else "accepted\naccepted\naccepted\n",
             capture_output=True, text=True, timeout=90,
         )
-        if reject:
+        if reject or deny_review:
+            if deny_review:
+                assert "denied" in result.stderr and "operator verdict" not in result.stdout, (result.stdout, result.stderr)
             assert result.returncode != 0, (result.stdout, result.stderr)
             assert (project / "one.txt").read_text() == "delivered:first\n"
             assert not (project / "two.txt").exists()
@@ -1311,7 +1332,7 @@ def exercise_dispatch_alias():
     import dispatch
 
     assignment = {
-        "id": "a1", "objective": "first", "decisions": [], "evidence": [],
+        "id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
         "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
         "expected_result": "delivered:first\n",
     }
@@ -1319,13 +1340,15 @@ def exercise_dispatch_alias():
 
     def run(project, agent, prompt, config, timeout):
         calls.append(config["agents"][agent].get("model"))
+        if agent == "stack-verifier":
+            return json.dumps({"checks": [{"index": 0, "status": "passed", "observation": "fixture"}]})
         if agent == "plan-readonly":
             return json.dumps({"assignments": [assignment]})
         return "done"
 
     with tempfile.TemporaryDirectory() as tmp:
         with patch.object(dispatch, "_run", side_effect=run), patch.object(dispatch, "_gate", return_value="accepted"):
-            for alias, expected in ((None, ["local-gateway/auto", None]), ("other", ["local-gateway/other"] * 2)):
+            for alias, expected in ((None, ["local-gateway/auto", None, "local-gateway/auto"]), ("other", ["local-gateway/other"] * 3)):
                 calls.clear()
                 argv = ["first", "--project", tmp, "--approved", "one.txt"] + (["--gateway-alias", alias] if alias else [])
                 assert dispatch.main(argv) == 0 and calls == expected
@@ -1359,6 +1382,7 @@ if __name__ == "__main__":
         exercise(fixture, "directed")
         exercise_dispatch(fixture)
         exercise_dispatch(fixture, reject=True)
+        exercise_dispatch(fixture, deny_review=True)
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")
     print("Native development delegation enforced scoped roles, denials and child failure reporting.")
