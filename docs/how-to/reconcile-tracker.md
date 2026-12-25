@@ -50,7 +50,7 @@ merge queue below with its own state file.
 
 Use the report as a starting point, not as completion evidence. Its
 `main_sha` is the PR's audit target; `observed_main_sha` is the default branch
-tip used to verify ancestry. Take up each merge separately: read #19, the
+tip used to verify ancestry. Take up each merge separately: read [#19](https://github.com/gr3enarr0w/opencode-stack/issues/19), the
 open tracker and relevant closed issues and PRs, inspect the implementation
 at the recorded SHA, and review direct and indirect overlaps, including
 overlaps with the next proposed assignment.

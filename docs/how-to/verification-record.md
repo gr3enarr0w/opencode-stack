@@ -25,7 +25,7 @@ appear before submitting the first prompt. Both use the configured profile
 model rather than `--model`, which OpenCode 2.6.6 rejects in the TUI. Both
 require two visible replies and retained conversation context.
 
-## Record an overlap run for issue #27
+## Record an overlap run for [issue #27](https://github.com/gr3enarr0w/opencode-stack/issues/27)
 
 ```sh
 python3 -B gateway/verification_record.py --overlap-suites > /path/outside/repo/overlap.json

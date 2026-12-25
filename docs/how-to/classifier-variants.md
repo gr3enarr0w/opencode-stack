@@ -47,7 +47,7 @@ do not establish actual gains or deployment readiness.
    every timing. Record those choices with the exports. Do not treat missing
    timings, timeouts, or incompatible responses as intentional abstentions.
 
-## Small export/load pilot (issue #12)
+## Small export/load pilot ([issue #12](https://github.com/gr3enarr0w/opencode-stack/issues/12))
 
 Use a pre-existing approved checkpoint; do not download a model or train as
 part of preflight. Start with a few unseen skill families, including a
@@ -66,7 +66,7 @@ a wiring and regression pilot, not a sample large enough to claim a gain.
    digests must be those of the supplied splits, not those of newly assembled
    substitutes. If the trainer used a transformation, document the pinned
    conversion and input mapping in the provenance record. Exclude private
-   feedback and memory from the corpus; individual training is tracked in #18.
+   feedback and memory from the corpus; individual training is tracked in [#18](https://github.com/gr3enarr0w/opencode-stack/issues/18).
 3. Use the installed runtime's documented converter and loader. Save the
    converter and loader commands/configuration, versions, artifact digests,
    observed device/memory, and logs. Configure the runtime to load the exact
@@ -142,7 +142,7 @@ that the referenced logs are from the live run and substantiate the installed
 runtime, training inputs, hardware, licensing, and observed load with no
 fallback. Do not relabel simulated evidence as live. Attach the reviewed
 profile, receipt, logs/configuration, artifact digests and JSON evaluation
-report to the PR and link that evidence from issue #12. Do not attach private
+report to the PR and link that evidence from [issue #12](https://github.com/gr3enarr0w/opencode-stack/issues/12). Do not attach private
 records or redistribute checkpoint bytes against their terms.
 
 The regression suite uses disposable files to simulate these dependencies;

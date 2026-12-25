@@ -8,8 +8,8 @@ Use this guide with providers you are authorized to use. The repository supplies
 | Upgrade or migrate | Inventory the existing home first. Use [profile migration](#preview-a-reversible-profile-migration) for client settings and [Auto migration](provider-profiles.md#migrate-an-installed-profile) for an existing direct-config LiteLLM deployment. |
 | Check what's running | Use the [running-state checks](../reference/verification.md#verify-the-running-installation), not setup output or a checkout's model list. |
 | Change routing policy | Review [generated profiles and tiers](provider-profiles.md#route-through-existing-tiers) and [measurement and attribution](../reference/verification.md#explain-a-routing-decision). |
-| Experiment | Use the [isolated client trial](trial.md) with a separate, already running gateway. It does not migrate the original client. |
-| Keep a historical deployment | See [explicit compatibility mode](provider-profiles.md#choose-a-mode-for-the-installed-gateway). The tracked EnMaaS deployment is provider-specific; the former broker and Laya are historical fallback components. |
+| Experiment | Use the [isolated client trial](trial.md) with a separate, already running gateway, or review the [experiments and design proposals](../experiments.md) index. The trial does not migrate the original client. |
+| Keep a historical deployment | See [explicit compatibility mode](provider-profiles.md#choose-a-mode-for-the-installed-gateway). The tracked EnMaaS deployment is provider-specific; the [gateway runbook](../../gateway/README.md) records its verification history, and the former broker and Laya are historical fallback components. |
 
 From the checkout, preview known paths without writing or starting services:
 
