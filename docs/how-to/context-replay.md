@@ -115,7 +115,7 @@ one `resume` call in the resume turn; the overflow control must receive HTTP
 Extra calls, including duplicate continuations and overflow retries, fail the
 sequence check.
 
-For issue #8 evidence, attach the command's JSON report to the PR. The command
+For [issue #8](https://github.com/gr3enarr0w/opencode-stack/issues/8) evidence, attach the command's JSON report to the PR. The command
 exits nonzero on a failed assertion. The report separates harness pass/fail
 from executable success (`null` when no answer was returned). It includes
 retention at the provider boundary, CLI-observed usage, fixture-emitted usage,
