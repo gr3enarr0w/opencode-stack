@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildIndex, candidates, compatible, select } from './selector.mjs'
+import { buildIndex, candidates, compatible, select, selectWithStatus } from './selector.mjs'
 
 test('indexes approved local content and selects compatible workflows independently', async () => {
   const root = mkdtempSync(join(tmpdir(), 'skill-index-'))
@@ -28,6 +28,20 @@ test('indexes approved local content and selects compatible workflows independen
     assert.deepEqual(candidates(index, 'hello'), [])
     assert.deepEqual(compatible(['alpha', 'alpha', 'beta', 'hidden'], [{ id: 'alpha', conflicts: ['beta'] }, { id: 'beta' }]), ['alpha'])
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('distinguishes unavailable classifier calls from abstentions', async () => {
+  const entries = [{ id: 'alpha', criteria: 'alpha workflow' }]
+  const endpoint = 'http://127.0.0.1:9/v1/systemone'
+  const respond = answer => async () => ({ ok: true, json: async () => ({ answers: { skill0: answer } }) })
+  assert.deepEqual(await selectWithStatus('q', [], 'https://example.com'), { skills: [], available: true })
+  assert.deepEqual(await selectWithStatus('q', entries, 'https://example.com', respond({ choice: 'yes' })), { skills: [], available: false })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, async () => ({ ok: false })), { skills: [], available: false })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, async () => { throw Error('offline') }), { skills: [], available: false })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, respond({ choice: 'no' })), { skills: [], available: true })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, respond({ choice: 'yes', abstain: true })), { skills: [], available: true })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, respond({ choice: 'yes', low_confidence: true })), { skills: [], available: true })
+  assert.deepEqual(await selectWithStatus('q', entries, endpoint, respond({ choice: 'yes' })), { skills: ['alpha'], available: true })
 })
 
 const evaluator = fileURLToPath(new URL('./evaluate.mjs', import.meta.url))

@@ -49,19 +49,23 @@ export function compatible(selected, index) {
   return result
 }
 
-export async function select(query, entries, endpoint, fetcher = fetch) {
-  if (!entries.length) return []
+export async function selectWithStatus(query, entries, endpoint, fetcher = fetch) {
+  if (!entries.length) return { skills: [], available: true }
   const questions = Object.fromEntries(entries.map((entry, i) => [`skill${i}`, {
     type: 'choice', instructions: `Does workflow ${entry.id} directly help execute this request? Select independently; complementary workflows may both apply.`,
     criteria: { yes: entry.criteria, no: 'Unnecessary, tangential, or inappropriate for this request.' },
   }]))
   try {
     const url = new URL(endpoint)
-    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password) return []
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.username || url.password) return { skills: [], available: false }
     const response = await fetcher(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(3000), body: JSON.stringify({ model: 'strands-decider:2b-nvfp4', state: query, keep_alive: '5m', questions }) })
-    if (!response.ok) return []
+    if (!response.ok) return { skills: [], available: false }
     const data = await response.json()
     const chosen = entries.filter((_, i) => { const answer = data?.answers?.[`skill${i}`]; return answer?.choice === 'yes' && !answer.abstain && !answer.low_confidence }).map(entry => entry.id)
-    return compatible(chosen, entries)
-  } catch { return [] }
+    return { skills: compatible(chosen, entries), available: true }
+  } catch { return { skills: [], available: false } }
+}
+
+export async function select(query, entries, endpoint, fetcher = fetch) {
+  return (await selectWithStatus(query, entries, endpoint, fetcher)).skills
 }

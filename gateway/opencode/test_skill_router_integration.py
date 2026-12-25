@@ -9,6 +9,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 SOURCE = Path(__file__).resolve().parent
 BINARY = Path(os.environ.get('OPENCODE_TEST_BINARY', Path.home() / '.local/bin/opencode'))
 requests = []
+failed_outages = set()
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_POST(self):
@@ -16,6 +17,9 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path == '/v1/systemone':
             questions = data['questions']
             requests.append(('classifier', data['state'], list(questions)))
+            if 'outage fixture' in data['state'] and data['state'] not in failed_outages:
+                failed_outages.add(data['state'])
+                self.send_response(503); self.send_header('Content-Length', '0'); self.end_headers(); return
             result = {'answers': {key: {'choice': 'yes', 'abstain': 'abstain fixture' in data['state']} for key in questions}}
             self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(json.dumps(result).encode()); return
         messages = data['messages']
@@ -80,23 +84,40 @@ def main():
             process=subprocess.Popen([str(BINARY),'serve','--hostname','127.0.0.1','--port',str(port)],cwd=root/'project',env=env,stdout=log,stderr=subprocess.STDOUT)
             try:
                 session=poll(lambda:find_session(api('/api/session',{'title':'Skill fixture'}))); ref='/api/session/'+session
+                complete_count=lambda: json.dumps(api(ref+'/message')).count('Fixture complete.')
                 api(ref+'/prompt',{'text':'Inspect database corruption and recovery audit.'})
                 first=poll(lambda: (v if 'Fixture complete.' in json.dumps(v) else None) if (v:=api(ref+'/message')) else None)
                 assert 'release packaging deployment' not in next(r[2] for r in requests if r[0]=='model')
                 raw=json.dumps(first); assert 'ALPHA_WORKFLOW' in raw and 'BETA_WORKFLOW' in raw, raw; assert 'BLOCKED_WORKFLOW' not in raw and 'denied' in raw.lower(), raw
+                completed=complete_count()
                 api(ref+'/prompt',{'text':'Now perform release packaging deployment.'})
                 poll(lambda: 'GAMMA_WORKFLOW' in json.dumps(api(ref+'/message')))
-                before = len([r for r in requests if r[0] == 'model'])
+                poll(lambda: complete_count() > completed)
+                completed=complete_count(); before = len([r for r in requests if r[0] == 'model'])
                 api(ref+'/prompt',{'text':'database corruption abstain fixture'})
                 poll(lambda: any(r[0] == 'model' and 'abstain fixture' in r[1] for r in requests[before:]))
+                poll(lambda: complete_count() > completed)
                 after = [r for r in requests if r[0] == 'model' and 'abstain fixture' in r[1]]
                 assert after and 'Local skill selector recommendations:' not in after[-1][2], after[-1][2][-1000:]
+                outage_prompt='database corruption outage fixture'
+                completed=complete_count(); before = len(requests)
+                api(ref+'/prompt',{'text':outage_prompt})
+                failed_model=poll(lambda: next((r for r in requests[before:] if r[0]=='model' and outage_prompt in r[1]), None))
+                assert 'Local skill selector recommendations:' not in failed_model[2], failed_model[2][-1000:]
+                assert len([r for r in requests[before:] if r[0]=='classifier' and r[1]==outage_prompt]) == 1
+                poll(lambda: complete_count() > completed)
+                completed=complete_count(); before = len(requests)
+                api(ref+'/prompt',{'text':outage_prompt})
+                recovered_model=poll(lambda: next((r for r in requests[before:] if r[0]=='model' and outage_prompt in r[1]), None))
+                assert 'Local skill selector recommendations:' in recovered_model[2], recovered_model[2][-1000:]
+                assert len([r for r in requests[before:] if r[0]=='classifier' and r[1]==outage_prompt]) == 1
+                poll(lambda: complete_count() > completed)
                 for prompt in ('database corruption Authorization: Bearer fixture-token', 'database corruption Authorization: Basic Zml4dHVyZQ==', 'database corruption @alpha'):
                     before = len(requests)
                     api(ref+'/prompt', {'text': prompt})
                     poll(lambda: any(r[0] == 'model' and prompt in r[1] for r in requests[before:]))
                     assert not any(r[0] == 'classifier' for r in requests[before:]), prompt
-                print('Native OpenCode loaded two recommended workflows, denied a third, reassessed on a new stage, and abstained.')
+                print('Native OpenCode loaded two recommended workflows, denied a third, reassessed on a new stage, abstained, and retried after a classifier outage.')
             except BaseException:
                 log.seek(0); print(log.read()[-6000:]); print([(x[0],x[1],str(x[2])[-300:]) for x in requests]); raise
             finally:
