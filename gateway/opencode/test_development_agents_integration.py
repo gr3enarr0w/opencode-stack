@@ -24,6 +24,8 @@ from development_agents import DIFF_CHECK_COMMANDS, REVIEW_DIFF_COMMAND, RUN_TES
 from trial import client_config
 from install_development_agents import install
 from handoff_verification import snapshot, verify_changes, verify_parent_calls
+from delivery_recovery import Journal
+from delivery_revision import derive_delivery_binding
 
 DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
 TEST = "python3 -I -B tests/check.py"
@@ -2233,6 +2235,18 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False)
             "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
             "XDG_STATE_HOME": str(root / "state"), "XDG_CACHE_HOME": str(root / "cache"),
         }
+        if os.environ.get("OPENCODE_TEST_BINARY"):
+            env["OPENCODE_TEST_BINARY"] = os.environ["OPENCODE_TEST_BINARY"]
+        if deny_review:
+            # Seed the trusted journal boundary; the native worker still produces the edit.
+            db = root / "delivery.sqlite"
+            assignment = "ca548b55-ea63-49ad-8a35-8b2cc755cebe"
+            project = project.resolve()
+            context = dict(owner="stack-delivery", authorized=True, root=project,
+                           approved_paths=["one.txt"])
+            journal = Journal(db)
+            journal.register_pending(assignment, "stack-delivery", project, ["one.txt"])
+            token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
         result = subprocess.run(
@@ -2246,6 +2260,39 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False)
             assert result.returncode != 0, (result.stdout, result.stderr)
             assert (project / "one.txt").read_text() == "delivered:first\n"
             assert not (project / "two.txt").exists()
+            if deny_review:
+                recovery = [sys.executable, str(DISPATCH), "--recover", str(db),
+                            "--assignment", assignment, "--owner", "stack-delivery",
+                            "--project", str(project), "--approved", "one.txt"]
+
+                def assert_paused(reason):
+                    before = snapshot(project)
+                    journal_before = db.read_bytes()
+                    resumed = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,
+                                             capture_output=True, text=True, timeout=10)
+                    assert (resumed.returncode, resumed.stdout) == (2, ""), resumed
+                    assert reason in resumed.stderr, resumed.stderr
+                    assert snapshot(project) == before
+                    assert db.read_bytes() == journal_before
+
+                # Without current authorization attestation, recovery stays paused.
+                before = snapshot(project)
+                journal_before = db.read_bytes()
+                unconfirmed = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,
+                                             capture_output=True, text=True, timeout=10)
+                assert (unconfirmed.returncode, unconfirmed.stdout) == (2, ""), unconfirmed
+                assert "paused" in unconfirmed.stderr, unconfirmed.stderr
+                assert snapshot(project) == before
+                assert db.read_bytes() == journal_before
+                recovery = recovery + ["--confirm-current-authorization"]
+                assert_paused("reconcile")
+                journal.record_completion(
+                    assignment, token, **context,
+                    resulting_revision=derive_delivery_binding(project, ["one.txt"]).revision_digest,
+                )
+                assert_paused("fresh verification")
+                (project / "one.txt").write_text("changed after completion\n")
+                assert_paused("reconcile")
             return result
         assert result.returncode == 0, (result.stdout, result.stderr)
         assert (project / "one.txt").read_text() == "delivered:first\n"

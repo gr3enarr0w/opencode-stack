@@ -6,6 +6,7 @@ import stat
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Literal, Sequence
 
 if __package__:
@@ -68,9 +69,11 @@ def _matching_binding(
 class Journal:
     """SQLite journal for a trusted coordinator; keep it in a private local directory."""
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(self, path: str | os.PathLike[str], *, read_only: bool = False) -> None:
         self._path = os.fspath(path)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        self._read_only = read_only
+        flags = (os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
         fd = os.open(self._path, flags, 0o600)
         try:
             info = os.fstat(fd)
@@ -83,21 +86,26 @@ class Journal:
             os.close(fd)
         with self._tx() as conn:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(recovery)")}
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS recovery ("
-                "assignment TEXT PRIMARY KEY, owner TEXT NOT NULL, "
-                "scope_digest TEXT NOT NULL, base_revision TEXT NOT NULL, "
-                "workspace_dev INTEGER NOT NULL, workspace_ino INTEGER NOT NULL, "
-                "state TEXT NOT NULL CHECK (state IN "
-                "('pending','active','completed','accepted','cancelled')), "
-                "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
-            )
-            if columns and not {"workspace_dev", "workspace_ino"}.issubset(columns):
-                raise RecoveryConflict("journal schema lacks workspace identity")
+            required = {"assignment", "owner", "scope_digest", "base_revision", "workspace_dev",
+                        "workspace_ino", "state", "token", "resulting_revision", "accepted_revision"}
+            if columns and not required.issubset(columns):
+                raise RecoveryConflict("incompatible recovery journal schema")
+            if not columns:
+                if read_only:
+                    raise RecoveryConflict("recovery journal has no schema")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS recovery ("
+                    "assignment TEXT PRIMARY KEY, owner TEXT NOT NULL, "
+                    "scope_digest TEXT NOT NULL, base_revision TEXT NOT NULL, "
+                    "workspace_dev INTEGER NOT NULL, workspace_ino INTEGER NOT NULL, "
+                    "state TEXT NOT NULL CHECK (state IN "
+                    "('pending','active','completed','accepted','cancelled')), "
+                    "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
+                )
 
     @contextmanager
     def _tx(self):
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self._path, flags)
         try:
             info = os.fstat(fd)
@@ -106,9 +114,11 @@ class Journal:
                 raise RecoveryConflict("journal file identity or permissions changed")
         finally:
             os.close(fd)
-        with closing(sqlite3.connect(self._path, timeout=10.0, isolation_level=None)) as conn, conn:
+        target = Path(self._path).absolute().as_uri() + "?mode=ro" if self._read_only else self._path
+        with closing(sqlite3.connect(target, uri=self._read_only, timeout=10.0,
+                                     isolation_level=None)) as conn, conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
             yield conn
 
     @staticmethod

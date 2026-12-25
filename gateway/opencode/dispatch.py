@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import claude_routes
 import claude_sdk
 import install_development_agents
 import plan_readiness as readiness
+from delivery_recovery import Journal, RecoveryConflict
 from dispatch_planning import run_assignment
 from dispatch_evidence import verify_assignment
 
@@ -535,13 +537,59 @@ def _preflight(gateway_alias):
         pass
 
 
+_RECOVERY_PAUSES = {
+    "ready_for_claim": "assignment not yet claimed; ask the coordinator to claim this assignment once",
+    "ready_for_verification": "completion recorded; request fresh verification without editing",
+    "reconcile": "reconcile current files, scope and ownership before continuing",
+    "cancelled": "assignment cancelled; leave it closed",
+}
+
+
+def _recover(journal_path, assignment, owner, project, approved, *, authorized):
+    # Only the trusted local operator can supply current authorization and scope.
+    # The inspection never claims work or feeds a verdict to the scheduler.
+    try:
+        if authorized is not True:
+            raise PermissionError("current authorization required")
+        if project.is_symlink():
+            raise ValueError("project must not be a symlink")
+        action = Journal(journal_path, read_only=True).recovery_action(
+            assignment, owner=owner, authorized=authorized, root=project.resolve(strict=True),
+            approved_paths=approved,
+        )
+    except (KeyError, OSError, ValueError, RecoveryConflict, sqlite3.Error):
+        print("recovery: paused; confirm current authorization, owner, scope and journal",
+              file=sys.stderr)
+        return 2
+    if action == "reuse":
+        print("recovery: reuse recorded acceptance")
+        return 0
+    print(f"recovery: paused; {_RECOVERY_PAUSES[action]}", file=sys.stderr)
+    return 2
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("objective")
+    parser.add_argument("objective", nargs="?")
     parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--approved", nargs="+", type=Path, required=True)
+    parser.add_argument("--approved", nargs="+", required=True, help="currently approved relative paths")
     parser.add_argument("--gateway-alias")
+    parser.add_argument("--recover", type=Path, metavar="JOURNAL",
+                        help="inspect one existing private journal assignment without dispatching")
+    parser.add_argument("--assignment", metavar="UUID", help="journal assignment for --recover")
+    parser.add_argument("--owner", help="current assignment owner for --recover")
+    parser.add_argument("--confirm-current-authorization", action="store_true",
+                        help="attest that the owner and supplied scope are still authorized")
     args = parser.parse_args(argv)
+    if args.recover is not None:
+        if (args.objective is not None or args.gateway_alias is not None
+                or not args.assignment or not args.owner):
+            parser.error("--recover requires --assignment and --owner, without objective or --gateway-alias")
+        return _recover(args.recover, args.assignment, args.owner, args.project, args.approved,
+                        authorized=args.confirm_current_authorization)
+    if (args.objective is None or args.assignment is not None or args.owner is not None
+            or args.confirm_current_authorization):
+        parser.error("dispatch requires an objective; recovery options require --recover")
     try:
         if args.gateway_alias is not None and (
             not isinstance(args.gateway_alias, str)
