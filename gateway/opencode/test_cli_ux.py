@@ -52,7 +52,7 @@ class Provider(BaseHTTPRequestHandler):
                 from assignment_rubric import question
                 if data["questions"] != {"tier": question(data["state"] != "beta-prior")}:
                     return self.send_error(400)
-                if data["state"] in ("alpha-isolation", "beta-isolation", "beta-prior", "resume-now"):
+                if data["state"] in ("alpha-isolation", "beta-isolation", "beta-plan", "beta-prior", "resume-now"):
                     self.server.isolation_votes.append(data["state"])
                 if re.fullmatch(r"(alpha|beta)-[a-f0-9]{8}", data["state"]):
                     self.server.votes.append(data["state"].split("-")[0])
@@ -60,7 +60,8 @@ class Provider(BaseHTTPRequestHandler):
                 # Require native fallback to the configured default during classifier outage.
                 (self.server.directory / "classifier-outage").touch()
                 return self.send_error(503)
-            tier = "COMPLEX" if "beta-" in state else "SIMPLE"
+            tier = "REASONING" if data["state"] == "beta-plan" else (
+                "COMPLEX" if "beta-" in state else "SIMPLE")
             if data["state"] == "resume-now":
                 tier = "RESUME"
             answer = {"type": "choice", "choice": tier, "confidence": 1.0,
@@ -85,7 +86,7 @@ class Provider(BaseHTTPRequestHandler):
             # or a wrong model must never produce a passing response.
             if not authorized or data.get("model") not in ("fixture-light", "fixture-deep") or self.path != "/v1/chat/completions":
                 return self.send_error(403)
-            if prompt in ("alpha-isolation", "beta-isolation", "resume-now"):
+            if prompt in ("alpha-isolation", "beta-isolation", "beta-plan", "resume-now"):
                 self.server.isolation_models.append(data["model"])
             match = re.fullmatch(r"(?:alpha|beta)-[a-f0-9]{8}", prompt)
             if match:
@@ -309,20 +310,27 @@ def check_pin_isolation(server, endpoint, token):
         {"role": "user", "content": '<background-result kind="subagent" sessionID="ses_ABC" '
          'state="completed" description="Check">\nalpha-isolation\n</background-result>'},
     ]
+    plan = [{"role": "user", "content": "beta-plan"},
+            {"role": "assistant", "content": "Use the approved plan."}]
     # Interleave two assignments in ses_one. A returning tool must retain
     # its own assignment even when the latest vote differs.
-    for session, prompt, suffix in (
+    for session, prompt, suffix, *prefix in (
         ("ses_one", "beta-isolation", []), ("ses_two", "alpha-isolation", tool),
         (None, "alpha-isolation", tool), ("ses_one", "alpha-isolation", []),
         ("ses_one", "beta-isolation", tool), ("ses_three", "resume-now", []),
         # A correlated background result must not replace the parent's assignment.
         ("ses_four", "beta-isolation", subagent), ("ses_four", "alpha-isolation", []),
+        # An ordinary assignment after higher planning starts fresh; its normal
+        # tool continuation keeps the ordinary tier rather than the plan's.
+        ("ses_five", "beta-plan", []),
+        ("ses_five", "alpha-isolation", [], *plan),
+        ("ses_five", "alpha-isolation", tool, *plan),
     ):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "x-session-id": "ses_one",
                    "X-Stack-Assignment": "spoofed"}
         if session:
             headers["x-opencode-session-id"] = session
-        messages = [{"role": "user", "content": prompt}, *suffix]
+        messages = [*prefix, {"role": "user", "content": prompt}, *suffix]
         if prompt == "resume-now":
             messages[:0] = [{"role": "user", "content": "beta-prior"}, {"role": "assistant", "content": "Ready?"}]
         body = json.dumps({"model": "auto", "stream": True, "messages": messages}).encode()
@@ -330,10 +338,12 @@ def check_pin_isolation(server, endpoint, token):
             response.read()
     if (server.isolation_votes != ["beta-isolation", "alpha-isolation", "alpha-isolation",
                                   "alpha-isolation", "resume-now", "beta-prior",
-                                  "beta-isolation", "alpha-isolation"]
+                                  "beta-isolation", "alpha-isolation",
+                                  "beta-plan", "alpha-isolation"]
             or server.isolation_models != ["fixture-deep", "fixture-light", "fixture-light",
                                           "fixture-light", "fixture-deep", "fixture-deep",
-                                          "fixture-deep", "fixture-light"]):
+                                          "fixture-deep", "fixture-light",
+                                          "fixture-deep", "fixture-light", "fixture-light"]):
         raise AssertionError((server.isolation_votes, server.isolation_models))
 
 
