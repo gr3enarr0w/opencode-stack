@@ -6,7 +6,7 @@ import sys
 from threading import Thread
 import unittest
 
-from assignment_cases import ORIGINAL, FRESH, CONFIRMATIONS
+from assignment_cases import ORIGINAL, FRESH, CONFIRMATIONS, MATCHED
 from assignment_rubric import question
 from replay_assignments import evaluate
 
@@ -81,3 +81,28 @@ class AssignmentReplayTests(unittest.TestCase):
             self.assertEqual(row["action"], "unresolved")
             self.assertEqual(row["grade"], "unknown")
             self.assertIsNone(row["resolved"])
+
+    def test_matched_routine_traceback_and_hard_case_grading(self):
+        routine, trace, multi_file, hard = MATCHED
+        self.assertEqual((routine.id, trace.id, multi_file.id, hard.id),
+                         ("header", "trace", "column", "review"))
+        self.assertEqual((routine.parent, trace.parent, multi_file.parent, hard.parent),
+                         ("storage",) * 4)
+        self.assertEqual((routine.expected, trace.expected, multi_file.expected, hard.expected),
+                         ("SIMPLE", "SIMPLE", "MEDIUM", "COMPLEX"))
+        self.assertTrue(trace.prompt.startswith(routine.prompt + "\nTraceback (most recent call last):\n"))
+        self.assertTrue(trace.prompt.endswith("AssertionError: utc_date != date"))
+        self.assertGreater(len(trace.prompt), 2400)
+        self.assertNotIn("Traceback", routine.prompt)
+        self.assertNotIn("Traceback", multi_file.prompt)
+        self.assertNotIn("Traceback", hard.prompt)
+
+        over_routed = evaluate(MATCHED, lambda prompt, resume: "COMPLEX", False)
+        self.assertEqual((over_routed["matches"], over_routed["total"]), (1, 4))
+        self.assertEqual([row["grade"] for row in over_routed["rows"]],
+                         ["over", "over", "over", "match"])
+
+        expected = {case.prompt: case.expected for case in MATCHED}
+        selected = evaluate(MATCHED, lambda prompt, resume: expected[prompt], False)
+        self.assertEqual((selected["matches"], selected["total"]), (4, 4))
+        self.assertEqual([row["grade"] for row in selected["rows"]], ["match"] * 4)
