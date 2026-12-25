@@ -59,6 +59,26 @@ The sanitizer reads at most 8 KiB of UTF-8 JSON plus one byte to detect oversize
 
 Every field and value must match the fixed band vocabularies above, including `source_size` power-of-two bands. Extra fields, missing fields, seeded identifiers, free text, paths, and source names are rejected as invalid fields or bands. Before schema checks, keys and string values are also screened for common credential patterns such as authorization headers, private-key markers, URL user info, JWT shapes, key assignments, and token prefixes; a match returns `credential detected`. This fixed pattern screen is a gate, not a complete secret detector, and acceptance does not establish isolation or authorize generation. The sanitizer is separate from the [#63](https://github.com/gr3enarr0w/opencode-stack/issues/63) manifest gate below and writes no generation inputs.
 
+## Compare a rebuilt synthetic counterpart locally
+
+`gateway/benchmark_counterpart.py` is the local structural checker for the [#211](https://github.com/gr3enarr0w/opencode-stack/issues/211) counterpart slice. It compares one rebuilt synthetic Python repository on local storage against recorded expectations in a JSON object on stdin with exactly `root` (an absolute repository path with no symlink components) and `expectations`. Supply the path privately and keep it out of command arguments, logs, and reports.
+
+`expectations` has exactly four fields, all recorded locally from the intended synthetic structure:
+
+| Field | Contents |
+| --- | --- |
+| `build` | Relative paths of expected build metadata files (`pyproject.toml`, `package.json`, `makefile`, `cargo.toml`, `go.mod`, `pom.xml`, `build.gradle`, or `build.gradle.kts`). A counterpart produces a build mismatch if those files differ or a Python source does not compile. |
+| `module_edges` | Sorted pairs of relative source files. The checker statically resolves repository-local imports, including relative package imports, without executing them. |
+| `interfaces` | Top-level public functions and classes with parameter names, default counts, and public class methods. Private names are excluded. Any missing, extra, or changed public signature returns an interface mismatch. |
+| `behavior` | Up to 64 local probes with `module`, `function`, `args`, and expected `result` JSON. Probes run in an isolated subprocess against restricted pure-Python builtins with a five-second timeout; imports and file access fail as a behavior mismatch. |
+
+```sh
+python3 -B gateway/benchmark_counterpart.py < comparison.json
+python3 -B -m unittest discover -s gateway -p test_benchmark_counterpart.py
+```
+
+The request is at most 64 KiB of UTF-8 JSON. The checker reads the counterpart read-only through no-follow directory handles, skips hidden, vendor, generated, symlinked, and hard-linked entries, accesses no network, runs no build tool, and writes nothing. It exits 0 with a fixed acceptance message, 1 with a fixed rejection message, and 2 for invalid arguments. Duplicate JSON keys and non-finite numbers are rejected, and diagnostics never echo input paths, markers, or parser text. Acceptance means only that the observed structure matches the supplied expectations; it does not authenticate the expectations, prove rebuild provenance, or establish source isolation.
+
 ## Check a synthetic counterpart manifest locally
 
 The [#63](https://github.com/gr3enarr0w/opencode-stack/issues/63) manifest gate checks a bounded JSON manifest, not a repository or benchmark artifact. Prepare the manifest from approved coarse workload bands and already-collected synthetic evidence. Do not put source, prompts, test code, paths, project or reviewer names, hashes, secrets, logs, or free text in it. The gate rejects extra fields; it does not redact or sanitize a manifest for reuse.
