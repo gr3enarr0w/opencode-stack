@@ -40,6 +40,33 @@ class AllowanceProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_policy(path)
 
+    def test_profile_rejects_conflicting_terms_for_one_account(self):
+        for terms in ('free', 'unlimited', 'metered'):
+            with self.subTest(terms=terms):
+                policies = {'chat-id': route('chat', 'shared'),
+                            'work-id': route('work', 'shared', terms=terms)}
+                config = {'model_list': [
+                    {'model_name': alias, 'litellm_params': {
+                        'model': 'openai/test', 'api_base': 'http://127.0.0.1:1/v1'}}
+                    for alias in ('chat', 'work')]}
+                with self.assertRaisesRegex(ValueError, 'terms'):
+                    profile_config(config, policies)
+
+    def test_profile_accepts_shared_terms_and_distinct_account_terms(self):
+        policies = {'chat-id': route('chat', 'shared'),
+                    'work-id': route('work', 'shared'),
+                    'free-id': route('free', 'free-pool', terms='free'),
+                    'paid-id': route('paid', 'cash', terms='metered')}
+        config = {'model_list': [
+            {'model_name': alias, 'litellm_params': {
+                'model': 'openai/test', 'api_base': 'http://127.0.0.1:1/v1'}}
+            for alias in ('chat', 'work', 'free', 'paid')]}
+        result = profile_config(config, policies)
+        self.assertEqual({row['model_name']: row['model_info']['id']
+                          for row in result['model_list']},
+                         {'chat': 'chat-id', 'work': 'work-id',
+                          'free': 'free-id', 'paid': 'paid-id'})
+
 
 def route(alias, account, **overrides):
     return dict(alias=alias, account=account, terms='included', units=2,
@@ -92,6 +119,41 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
                       [meter('b', terms='unknown')], [meter('b', max_tokens=20)]):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.guard({'chat': route('chat', 'a', additional_meters=extra)})
+
+    def test_rejects_conflicting_terms_for_one_account_across_policies(self):
+        conflicts = (
+            {'chat': route('chat', 'a'), 'work': route('work', 'a', terms='free')},
+            {'chat': route('chat', 'a', additional_meters=[meter('b')]),
+             'work': route('work', 'b', terms='unlimited')},
+            {'chat': route('chat', 'a', additional_meters=[meter('b')]),
+             'work': route('work', 'a', terms='metered')},
+        )
+        for policies in conflicts:
+            with self.subTest(policies=policies), self.assertRaisesRegex(ValueError, 'terms'):
+                self.guard(policies)
+
+    async def test_allows_shared_account_meters_and_distinct_account_terms(self):
+        for account in ('a', 'b'):
+            self.configure(account)
+            self.snapshot(account)
+        policies = {
+            'chat': route('chat', 'a', additional_meters=[meter('b')]),
+            'work': route('work', 'a', additional_meters=[meter('b')]),
+            'free': route('free', 'c', terms='free'),
+            'unlimited': route('unlimited', 'd', terms='unlimited'),
+            'paid': route('paid', 'cash', terms='metered'),
+        }
+        guard = self.guard(policies)
+        await self.attempt(guard, 'chat', ['chat'])
+        await self.attempt(guard, 'work', ['work'])
+        rows = self.rows()
+        self.assertEqual(len(rows), 4)
+        attempts = {row[0] for row in rows}
+        self.assertEqual(len(attempts), 2)
+        for attempt_id in attempts:
+            self.assertEqual(sorted((account, amount) for ident, account, amount in rows
+                                    if ident == attempt_id),
+                             [('a', 2), ('b', 3)])
 
     def test_rejects_mixed_paid_routes_and_paid_peers(self):
         first = route('included', 'a')

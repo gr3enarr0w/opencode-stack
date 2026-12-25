@@ -97,6 +97,17 @@ class PaidFallbackGeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "terms do not match"):
             self.generate()
 
+    def test_rejects_unsupported_nonpaid_terms(self):
+        for terms in ("unknown", "trial"):
+            with self.subTest(terms=terms), patch.dict(self.policies[PEERS["chat"]], terms=terms):
+                with self.assertRaisesRegex(ValueError, "terms do not match"):
+                    self.generate()
+
+    def test_rejects_conflicting_nonpaid_terms_for_one_account(self):
+        self.policies[PEERS["reserve"]]["terms"] = "unlimited"
+        with self.assertRaisesRegex(ValueError, "ambiguous allowance account"):
+            self.generate()
+
     def test_rejects_paid_primary(self):
         self.profile["routes"].insert(0, self.profile["routes"].pop())
         with self.assertRaises(ValueError):
