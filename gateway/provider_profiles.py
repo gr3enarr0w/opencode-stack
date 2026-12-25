@@ -63,8 +63,9 @@ def effort_options(route):
     return (body(default) if default else {}), {level: body(level) for level in levels}
 
 
-def configure_variants(client_models, options, fallbacks, targets):
+def configure_variants(client_models, options, fallbacks, targets, clones=None):
     """Resolve a safe intersection across every reachable deployment."""
+    clones = clones or {}
     graph = {}
     for group in fallbacks:
         for name, values in group.items():
@@ -72,12 +73,22 @@ def configure_variants(client_models, options, fallbacks, targets):
     destinations = {}
     for alias, client in client_models.items():
         reachable = set()
-        pending = list(targets.get(alias, [alias]))
+        expanded = set()
+        if alias in clones:
+            # A cloned alias inherits its primary deployment directly, not the
+            # primary alias's fallback chain. Only this alias's own configured
+            # fallback edges are traversable.
+            reachable.add(clones[alias])
+            pending = list(graph.get(alias, []))
+        else:
+            pending = list(targets.get(alias, [alias]))
         while pending:
             name = pending.pop()
-            if name not in reachable:
-                reachable.add(name)
-                pending.extend(graph.get(name, []))
+            reachable.add(name)
+            if name in expanded:
+                continue
+            expanded.add(name)
+            pending.extend(graph.get(name, []))
         destinations[alias] = sorted(reachable)
         common = []
         for level in VARIANT_ORDER:
@@ -168,6 +179,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     models, client_models, active = [], {}, {}
     options = {}
     variant_targets = {}
+    variant_clones = {}
     for route in routes:
         if type(route.get('enabled', True)) is not bool:
             raise ValueError('enabled must be a boolean')
@@ -272,6 +284,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             raise ValueError(f'{kind} helper fallback lacks tools capability')
         alias = kind + '-helper'
         variant_targets[alias] = targets
+        variant_clones[alias] = targets[0]
         primary = active[targets[0]][1]
         models.append({**primary, 'model_name': alias})
         accounts[alias] = accounts.get(targets[0])
@@ -327,7 +340,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             if row['litellm_params']['model'].startswith('anthropic/claude-')}
         filtered_fallbacks, _ = filter_fallback_entries(fallbacks, subscription_names)
         fallbacks[:] = filtered_fallbacks
-    destinations = configure_variants(client_models, options, fallbacks, variant_targets)
+    destinations = configure_variants(client_models, options, fallbacks, variant_targets, variant_clones)
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'local-gateway/auto',

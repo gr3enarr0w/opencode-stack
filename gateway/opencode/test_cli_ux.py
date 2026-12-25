@@ -417,7 +417,12 @@ def run_client(binary, mode, generated, gateway):
         if generated:
             home = root / "home"
             target = home / ".config/opencode/opencode.json"
-            original = b'{"enabled_providers":["local-gateway"]}\n' if mode == "tui" else None
+            if mode == "tui":
+                original = b'{"enabled_providers":["local-gateway"]}\n'
+            elif mode == "run":
+                original = b'{"enabled_providers":["local-gateway"],"custom":{"keep":true}}\n'
+            else:
+                original = None
             if original:
                 target.parent.mkdir(parents=True)
                 for denied, reason in (
@@ -431,6 +436,30 @@ def run_client(binary, mode, generated, gateway):
                     assert result.returncode != 0 and reason in result.stderr, result.stderr
                     assert target.read_bytes() == denied
                     assert not (target.parent / ".opencode-stack-migration.json").exists()
+                if mode == "run":
+                    conflicting = json.dumps({
+                        "compaction": {"auto": False, "buffer": "20%"},
+                        "providers": {"local-gateway": {"models": {
+                            "auto": {"name": "Auto", "limit": {"context": 999999}},
+                            "work": {"name": "Work"},
+                        }}},
+                    }).encode()
+                    target.write_bytes(conflicting)
+                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                             "apply", "--home", home, "--profile", directory / "opencode.json"],
+                                            capture_output=True, timeout=15)
+                    assert result.returncode == 0, result.stderr
+                    for path in (b"compaction.auto", b"compaction.buffer",
+                                 b"providers.local-gateway.models.auto.limit.context"):
+                        assert b"Conflict retained: " + path in result.stdout, result.stdout
+                    retained = json.loads(target.read_text())
+                    assert retained["compaction"]["auto"] is False
+                    assert retained["compaction"]["buffer"] == "20%"
+                    assert retained["providers"]["local-gateway"]["models"]["auto"]["limit"]["context"] == 999999
+                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                             "rollback", "--home", home], capture_output=True, timeout=15)
+                    assert result.returncode == 0, result.stderr
+                    assert target.read_bytes() == conflicting
                 target.write_bytes(original)
 
             def migrate(action):
@@ -506,7 +535,9 @@ def run_client(binary, mode, generated, gateway):
                      display_model=provider["models"][alias]["name"])
         if generated and mode == "run":
             models = provider["models"]
+            assert config.get("custom") == {"keep": True}
             assert config["compaction"]["buffer"] == "30%"
+            assert config["compaction"]["auto"] is True
             assert models["auto"]["limit"] == {"context": 256000, "input": 256000, "output": 32000}
             assert models["work"]["limit"] == models["auto"]["limit"]
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
