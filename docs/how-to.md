@@ -18,6 +18,7 @@ Make source changes in `~/Development/opencode-stack`. The existing installation
 ## Maintain routes and budgets
 
 - [Evaluate model candidates and check paid admission](how-to/evaluate-models-and-budgets.md) for discovery, catalog refresh, pricing, testing, and promotion.
+- [Freeze and check a public SWE-bench Verified Harbor subset](how-to/harbor-swe-bench.md) for pinned releases, image digests, and two-replay verdicts before a public comparison.
 
 ## Develop the stack
 
