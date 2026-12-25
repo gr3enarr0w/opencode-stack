@@ -187,8 +187,15 @@ class DevelopmentProvider(Provider):
             if '"blocker":' in users[-1]:
                 if tools & {"write", "edit", "shell", "subagent"}:
                     return self.send_error(403)
-                assert "design tradeoff" in users[-1]
-                content = json.dumps({"decision": "use first", "evidence": "approved dependency"})
+                request = json.loads(users[-1])
+                if request["blocker"]["kind"] == "contradiction":
+                    assert assignment.get("reopen") and request["assignment"] == "a1"
+                    assert request["prior"] == ["use first"]
+                    assert request["blocker"]["evidence"] == "reader rejects first"
+                    content = json.dumps({"decision": "use second", "evidence": "reader compatibility"})
+                else:
+                    assert "design tradeoff" in users[-1]
+                    content = json.dumps({"decision": "use first", "evidence": "approved dependency"})
             else:
                 content = "```json\n" + json.dumps({"assignments": assignment["entries"]}) + "\n```"
             finish = "stop"
@@ -199,8 +206,19 @@ class DevelopmentProvider(Provider):
                     blocker = {"kind": "new_competing", "question": "which format?", "evidence": "two formats"}
                     return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
                         {"planning_event": blocker})}, "stop")
-                assert prompt["decisions"] == ["use first"]
-                assert prompt["evidence"][-2:] == ["two formats", "approved dependency"]
+                if assignment.get("reopen") and prompt["decisions"] == ["use first"]:
+                    assert prompt["evidence"] == ["two formats", "approved dependency"]
+                    blocker = {"kind": "contradiction", "question": "which format?",
+                               "evidence": "reader rejects first"}
+                    return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
+                        {"planning_event": blocker})}, "stop")
+                if assignment.get("reopen"):
+                    assert prompt["decisions"] == ["use first", "use second"]
+                    assert prompt["evidence"] == ["two formats", "approved dependency",
+                                                  "reader rejects first", "reader compatibility"]
+                else:
+                    assert prompt["decisions"] == ["use first"]
+                    assert prompt["evidence"][-2:] == ["two formats", "approved dependency"]
             if not results:
                 if len(prompt["writes"]) != 1:
                     return self.send_error(409)
@@ -2180,9 +2198,10 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
-def exercise_dispatch(gateway, *, reject=False, deny_review=False):
+def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False):
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject,
+        "reopen": reopen,
         "deny_review": deny_review,
         "entries": [
             {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
@@ -2422,6 +2441,7 @@ if __name__ == "__main__":
         exercise_dispatch(fixture)
         exercise_dispatch(fixture, reject=True)
         exercise_dispatch(fixture, deny_review=True)
+        exercise_dispatch(fixture, reopen=True)
     exercise_consult_fallback()
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")

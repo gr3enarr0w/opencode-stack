@@ -34,7 +34,8 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
     if resources not in plan or ident not in ready_assignments(plan, approved, accepted):
         raise ValueError("delivery must match a ready assignment")
     state = DispatchState({ident: Decision(ident, ident)})
-    seen = set()
+    seen = {}
+    rounds = 0
 
     def move(kind, reason, proof):
         nonlocal state
@@ -55,9 +56,11 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
         if kind not in (EventKind.NEW_INTERACTION, EventKind.NEW_COMPETING, EventKind.CONTRADICTION):
             raise ValueError("invalid blocker kind")
         key = " ".join(event["question"].casefold().split())
-        if key in seen or len(seen) >= 2:
+        proof = " ".join(event["evidence"].casefold().split())
+        if proof in seen.get(key, set()) or rounds >= 2:
             raise ValueError("repeated or unresolved blocker for " + ident)
-        seen.add(key)
+        seen.setdefault(key, set()).add(proof)
+        rounds += 1
         action = move(kind, event["question"], event["evidence"])
         reply = consult(current, event, action.tier_hint)
         if not isinstance(reply, str):
