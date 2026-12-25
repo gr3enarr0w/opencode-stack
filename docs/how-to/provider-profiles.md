@@ -234,6 +234,22 @@ with unknown support removes those shared choices. Changing a profile
 does not change the installed gateway until you deploy it. Keep the
 previous client and gateway files together for rollback.
 
+### Inactive per-task effort decision
+
+The standalone [effort decision module](../../gateway/effort_decision.py)
+evaluates structured assignment evidence against the resolved deployment's
+declared capabilities. It does not map routing tiers to effort levels, keeps an
+explicit route default or override, preserves effort during continuation of the
+same known assignment on the same resolved deployment, and otherwise reassesses
+on handoff, retry, a new turn or fallback. It returns no automatic selection for
+unknown, fixed or toggle capabilities and never automatically requests `none` or
+`off`. Its record keeps requested, confirmed and observed effort distinct and
+accepts only allowlisted usage counters without prompt contents.
+
+Nothing in gateway routing or OpenCode imports this module yet. Automatic effort
+selection remains inactive until #190 is accepted and the bounded quality,
+latency and token comparison for #191 is complete.
+
 ### Verified live coverage
 
 Live checks of generated OpenCode variants on `main` have covered only
