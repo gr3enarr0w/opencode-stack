@@ -28,7 +28,7 @@ CASES = [
     (
         "routing",
         calibration["visible-adjustments"],
-        "complex",
+        "medium",
         ("simple", "medium", "complex", "reasoning"),
     ),
     ("routing", "Say hello.", "simple", ("simple", "medium", "complex", "reasoning")),
@@ -40,13 +40,27 @@ CASES = [
     ),
     (
         "routing",
-        "Implement and test a multi-file feature.",
+        "Implement and test this settled multi-file feature using the existing CSV writer and test helpers.",
+        "medium",
+        ("simple", "medium", "complex", "reasoning"),
+    ),
+    (
+        "routing",
+        "Determine why concurrent cleanup and upload publish a manifest pointing to missing shards even "
+        "though each worker checks its lease. Reconstruct the interleaving.",
         "complex",
         ("simple", "medium", "complex", "reasoning"),
     ),
     (
         "routing",
         "Prove whether this algorithm is correct for all inputs.",
+        "reasoning",
+        ("simple", "medium", "complex", "reasoning"),
+    ),
+    (
+        "routing",
+        "Choose between dual writes and change data capture for migrating billing records with no "
+        "downtime. Weigh ordering, recovery and storage cost.",
         "reasoning",
         ("simple", "medium", "complex", "reasoning"),
     ),
