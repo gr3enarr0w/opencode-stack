@@ -21,6 +21,50 @@ class ProviderProfilesTest(unittest.TestCase):
         ]
         self.env = {'ALPHA': 'secret-a', 'BETA': 'secret-b'}
 
+    def test_context_budget_follows_all_fallbacks(self):
+        self.routes[0]['capabilities']['limit'] = dict(context=1000000, output=65536)
+        with self.assertRaises(ValueError):
+            generate(self.profiles, self.routes, environ=self.env)
+        self.routes[1]['capabilities']['limit'] = dict(context=128000, input=120000, output=8000)
+        _, client = generate(self.profiles, self.routes, {'text': ['work', 'backup']}, self.env)
+        for model in client['providers']['local-gateway']['models'].values():
+            self.assertEqual(model['limit'], dict(context=128000, input=120000, output=8000))
+        self.assertEqual(client['compaction']['buffer'], '40%')
+
+    def test_helper_budget_ignores_primary_fallback_chain(self):
+        self.routes[0]['capabilities']['limit'] = dict(context=256000, input=256000, output=32000)
+        self.routes[1]['capabilities']['limit'] = dict(context=128000, input=128000, output=32000)
+        _, client = generate(self.profiles, self.routes, {'text': ['work']}, self.env)
+        models = client['providers']['local-gateway']['models']
+        self.assertEqual(models['work']['limit'], dict(context=128000, input=128000, output=32000))
+        self.assertEqual(models['auto']['limit'], models['work']['limit'])
+        self.assertEqual(models['text-helper']['limit'], dict(context=256000, input=256000, output=32000))
+
+    def test_helper_budget_and_variants_follow_only_own_reachable_fallbacks(self):
+        routes = [
+            {'alias': 'work', 'profile': 'alpha', 'model': 'openai/shared', 'fallbacks': ['unused', 'mid'],
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'high'],
+                              'limit': dict(context=256000, input=256000, output=32000)}},
+            {'alias': 'unused', 'profile': 'beta', 'model': 'openai/shared',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low'],
+                              'limit': dict(context=64000, input=64000, output=8000)}},
+            {'alias': 'mid', 'profile': 'beta', 'model': 'openai/shared', 'fallbacks': ['tail'],
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'high'],
+                              'limit': dict(context=128000, input=128000, output=16000)}},
+            {'alias': 'tail', 'profile': 'beta', 'model': 'openai/shared',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'high'],
+                              'limit': dict(context=96000, input=96000, output=12000)}},
+        ]
+        _, client = generate(self.profiles, routes, {'text': ['work', 'mid']}, self.env)
+        models = client['providers']['local-gateway']['models']
+        self.assertEqual(models['work']['limit'], dict(context=64000, input=64000, output=8000))
+        self.assertEqual(models['auto']['limit'], models['work']['limit'])
+        self.assertEqual(models['text-helper']['limit'], dict(context=96000, input=96000, output=12000))
+        self.assertEqual(models['text-helper']['variants'], [
+            {'id': 'low', 'body': {'reasoning_effort': 'low'}},
+            {'id': 'high', 'body': {'reasoning_effort': 'high'}}])
+        self.assertEqual(models['work']['variants'], [{'id': 'low', 'body': {'reasoning_effort': 'low'}}])
+
     def test_efforts_follow_fallback_and_helper(self):
         self.routes[0]['capabilities']['efforts'] = ['none', 'low', 'high']
         self.routes[1]['capabilities']['efforts'] = ['low', 'medium']
