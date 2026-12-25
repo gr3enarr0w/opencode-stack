@@ -229,6 +229,41 @@ def inspect_job(target, backup, name, entry, phases):
     return live is not None
 
 
+def inspect_batch(home):
+    """Return a read-only summary of the retained managed LaunchAgent batch."""
+    try:
+        with ExitStack() as stack:
+            home_fd = absolute_directory(stack, home)
+            fcntl.flock(home_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            library = directory(stack, home_fd, 'Library', optional=True)
+            target = None if library is None else directory(
+                stack, library, 'LaunchAgents', optional=True)
+            backup = None if target is None else directory(
+                stack, target, BACKUP, private=True, optional=True)
+            if backup is None:
+                return {'status': 'absent', 'jobs': [], 'live_jobs': []}
+            entries, phases = read_backup(stack, backup, target)
+            try:
+                status = {name: inspect_job(target, backup, name, entry, phases)
+                          for name, entry in entries.items()}
+            except (OSError, ValueError, RecursionError):
+                return {'status': 'drift', 'jobs': sorted(entries), 'live_jobs': []}
+            live = sorted(name for name, present in status.items() if present)
+            if 'rolled-back' in phases:
+                state = 'rolled-back'
+            elif 'rollback' in phases:
+                state = 'interrupted'
+            elif 'applied' in phases:
+                state = 'applied'
+            elif live:
+                state = 'interrupted'
+            else:
+                state = 'ready'
+            return {'status': state, 'jobs': sorted(entries), 'live_jobs': live}
+    except (OSError, ValueError, RecursionError):
+        return {'status': 'unverified', 'jobs': [], 'live_jobs': []}
+
+
 def manage(home, stage, mode):
     with ExitStack() as stack:
         home_fd = absolute_directory(stack, home)

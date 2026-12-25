@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from install_inventory import inventory
+from managed_jobs import inspect_batch
 
 
 def preview(home):
@@ -14,9 +15,15 @@ def preview(home):
     unsafe = status in ('drift', 'interrupted', 'invalid_backup', 'unverified')
     target = '.config/opencode/opencode.json'
     managed = [target] if status == 'managed' else []
+    launchagents = inspect_batch(home)
+    if launchagents['status'] in ('drift', 'unverified', 'ready', 'interrupted'):
+        unsafe = True
+    if launchagents['status'] == 'applied':
+        managed.extend('Library/LaunchAgents/' + name for name in launchagents['live_jobs'])
     retained = [entry for entry in report['paths'] if entry['kind'] != 'absent' and entry['path'] not in managed]
     return {'profile_status': status, 'managed_candidates': managed, 'retained_unverified': retained,
-            'blocked': unsafe, 'note': 'Preview only; ownership of other paths is not established. No changes are made.'}
+            'managed_launchagents': launchagents, 'blocked': unsafe,
+            'note': 'Preview only; ownership of other paths is not established. No changes are made.'}
 
 
 def main():

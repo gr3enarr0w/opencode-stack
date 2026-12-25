@@ -7,7 +7,7 @@ class ToolingChangeTests(unittest.TestCase):
         for path in ["test.sh", "gateway/account_recovery.py", "gateway/recover_account.py", "gateway/recovery_evidence.py", "gateway/handoff_verification.py", "gateway/delivery_revision.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
-                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/subscription_routes.py", "gateway/mcp_profile.py", "gateway/check_install.py", "gateway/install_inventory.py", "gateway/migrate_profile.py", "gateway/migrate_auto.py"]:
+                     "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/subscription_routes.py", "gateway/mcp_profile.py", "gateway/check_install.py", "gateway/install_inventory.py", "gateway/preview_install.py", "gateway/migrate_profile.py", "gateway/migrate_auto.py"]:
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 

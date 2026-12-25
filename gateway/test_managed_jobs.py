@@ -197,6 +197,41 @@ class ManagedJobsTests(unittest.TestCase):
         self.assertEqual(list(self.target.iterdir()), [self.backup])
         self.assertIn('already rolled back', self.cli('--rollback'))
 
+    def snapshot(self):
+        return {str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode, path.lstat().st_mtime_ns,
+            path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}
+
+    def test_inspect_batch_is_read_only_and_reports_verified_state(self):
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'absent', 'jobs': [], 'live_jobs': []})
+        self.cli('--apply', '--stage', self.stage)
+        names = sorted(self.names)
+        before = self.snapshot()
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'applied', 'jobs': names, 'live_jobs': names})
+        self.assertEqual(self.snapshot(), before)
+        (self.backup / 'rollback').mkdir(mode=0o700)
+        before = self.snapshot()
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'interrupted', 'jobs': names, 'live_jobs': names})
+        self.assertEqual(self.snapshot(), before)
+        (self.backup / 'rollback').rmdir()
+        first = self.target / self.names[0]
+        first.write_bytes(b'drift')
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'drift', 'jobs': names, 'live_jobs': []})
+        first.write_bytes(self.payloads[first.name])
+        record = self.backup / 'backup.json'
+        record.chmod(0o644)
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'unverified', 'jobs': [], 'live_jobs': []})
+        record.chmod(0o600)
+        self.cli('--rollback')
+        self.assertEqual(managed_jobs.inspect_batch(self.home),
+                         {'status': 'rolled-back', 'jobs': names, 'live_jobs': []})
+
     def test_interrupted_backup_never_publishes_and_requires_review(self):
         write_new = managed_jobs.write_new
 
