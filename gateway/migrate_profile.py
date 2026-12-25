@@ -12,6 +12,28 @@ import hashlib
 import stat
 
 from install_inventory import validate_backup
+from provider_profiles import VARIANT_ORDER
+
+
+def validate_variants(model, alias):
+    if 'variants' not in model:
+        return
+    variants = model['variants']
+    if not isinstance(variants, list):
+        raise ValueError(f'Invalid local-gateway/{alias} variants')
+    seen = set()
+    for variant in variants:
+        if (
+            not isinstance(variant, dict)
+            or set(variant) != {'id', 'body'}
+            or not isinstance(variant['id'], str)
+            or variant['id'] not in VARIANT_ORDER
+            or variant['id'] in seen
+            or not isinstance(variant['body'], dict)
+            or not variant['body']
+        ):
+            raise ValueError(f'Invalid local-gateway/{alias} variants')
+        seen.add(variant['id'])
 
 
 def merge(existing, defaults):
@@ -49,6 +71,7 @@ def validate_access(config):
                 modes = capabilities[direction]
                 if not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes):
                     raise ValueError(f"Invalid local-gateway/{alias} {direction} capabilities")
+        validate_variants(model, alias)
 
 
 def atomic(path, data):

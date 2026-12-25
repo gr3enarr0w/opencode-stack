@@ -22,7 +22,22 @@ class ProfileMigrationTest(unittest.TestCase):
                     "model": "local-gateway/auto",
                     "providers": {
                         "local-gateway": {
-                            "models": {"auto": {"name": "Auto"}, "work": {"name": "Work"}},
+                            "models": {
+                                "auto": {
+                                    "name": "Auto",
+                                    "variants": [
+                                        {"id": "low", "body": {"reasoning_effort": "low"}},
+                                        {"id": "high", "body": {"reasoning_effort": "high"}},
+                                    ],
+                                },
+                                "work": {
+                                    "name": "Work",
+                                    "variants": [
+                                        {"id": "low", "body": {"reasoning_effort": "low"}},
+                                        {"id": "high", "body": {"reasoning_effort": "high"}},
+                                    ],
+                                },
+                            },
                             "settings": {
                                 "baseURL": "http://127.0.0.1:4412/v1",
                                 "apiKey": "{env:OPENCODE_GATEWAY_KEY}",
@@ -65,6 +80,19 @@ class ProfileMigrationTest(unittest.TestCase):
             {"providers": {"local-gateway": {"models": {"auto": {"capabilities": None}}}}},
             {"providers": {"local-gateway": {"models": {"auto": {"capabilities": {"tools": "no"}}}}}},
             {"providers": {"local-gateway": {"models": {"work": {"capabilities": {"input": [None]}}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": None}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": "low"}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": [None]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": [{"id": "low"}]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": [{"id": "low", "body": []}]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {"variants": [{"id": "low", "body": {}}]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {
+                "variants": [{"id": "low", "body": {}, "extra": True}]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {
+                "variants": [{"id": "turbo", "body": {}}]}}}}},
+            {"providers": {"local-gateway": {"models": {"auto": {
+                "variants": [{"id": "low", "body": {}}, {"id": "low", "body": {}}]}}}}},
+            {"providers": {"local-gateway": {"models": {"work": {"variants": [{"id": "huge", "body": {}}]}}}}},
         ):
             original = json.dumps(existing)
             self.target.write_text(original)
@@ -87,6 +115,32 @@ class ProfileMigrationTest(unittest.TestCase):
         self.assertEqual(result["enabled_providers"], original["enabled_providers"])
         self.assertEqual(result["disabled_providers"], original["disabled_providers"])
         self.assertEqual(result["providers"]["local-gateway"]["models"]["auto"]["name"], "Personal")
+        self.assertEqual(
+            [variant["id"] for variant in result["providers"]["local-gateway"]["models"]["auto"]["variants"]],
+            ["low", "high"],
+        )
+        self.run_tool("rollback")
+        self.assertEqual(json.loads(self.target.read_text()), original)
+
+    def test_supported_variants_preserve_existing_and_rollback(self):
+        self.target.parent.mkdir(parents=True)
+        existing = [{"id": "high", "body": {"reasoning_effort": "high"}}]
+        original = {
+            "providers": {
+                "local-gateway": {
+                    "models": {
+                        "auto": {"name": "Personal", "variants": existing},
+                        "work": {"name": "Work"},
+                    }
+                }
+            }
+        }
+        self.target.write_text(json.dumps(original))
+        self.run_tool("apply")
+        models = json.loads(self.target.read_text())["providers"]["local-gateway"]["models"]
+        self.assertEqual(models["auto"]["variants"], existing)
+        self.assertEqual([variant["id"] for variant in models["work"]["variants"]], ["low", "high"])
+        self.run_tool("apply")
         self.run_tool("rollback")
         self.assertEqual(json.loads(self.target.read_text()), original)
 
@@ -95,7 +149,13 @@ class ProfileMigrationTest(unittest.TestCase):
         self.assertIn("Add model", preview)
         self.assertFalse(self.target.parent.exists())
         self.run_tool("apply")
-        self.assertEqual(json.loads(self.target.read_text())["model"], "local-gateway/auto")
+        applied = json.loads(self.target.read_text())
+        self.assertEqual(applied["model"], "local-gateway/auto")
+        for alias in ("auto", "work"):
+            self.assertEqual(
+                [variant["id"] for variant in applied["providers"]["local-gateway"]["models"][alias]["variants"]],
+                ["low", "high"],
+            )
         self.run_tool("apply")
         self.run_tool("rollback")
         self.assertFalse(self.target.exists())
