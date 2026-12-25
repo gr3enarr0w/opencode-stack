@@ -6,6 +6,9 @@ from plan_readiness import ready_assignments
 from planning_decisions import ActionKind, Decision, Event, EventKind
 from planning_dispatch import DispatchState, dispatch
 
+_MAX_ROUNDS = 3
+_MAX_QUESTION_ROUNDS = 2
+
 
 def _report(raw):
     if not isinstance(raw, str) or not raw.strip():
@@ -35,6 +38,7 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
         raise ValueError("delivery must match a ready assignment")
     state = DispatchState({ident: Decision(ident, ident)})
     seen = {}
+    asked = {}
     rounds = 0
 
     def move(kind, reason, proof):
@@ -57,9 +61,12 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
             raise ValueError("invalid blocker kind")
         key = " ".join(event["question"].casefold().split())
         proof = " ".join(event["evidence"].casefold().split())
-        if proof in seen.get(key, set()) or rounds >= 2:
+        prior = asked.get(key, 0)
+        if (proof in seen.get(key, set()) or prior >= _MAX_QUESTION_ROUNDS
+                or rounds >= _MAX_ROUNDS):
             raise ValueError("repeated or unresolved blocker for " + ident)
         seen.setdefault(key, set()).add(proof)
+        asked[key] = prior + 1
         rounds += 1
         action = move(kind, event["question"], event["evidence"])
         reply = consult(current, event, action.tier_hint)

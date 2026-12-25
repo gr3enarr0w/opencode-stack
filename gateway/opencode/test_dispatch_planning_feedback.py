@@ -67,6 +67,78 @@ class DispatchPlanningFeedbackTest(unittest.TestCase):
         self.assertEqual(second["decisions"], ["seed decision", "ruling one", "ruling two"])
         self.assertEqual(second["evidence"], ["seed evidence", "something", "proof one", "something", "proof two"])
 
+    def test_progression_resolves_third_distinct_blocker_after_two_resolutions(self):
+        question = "which storage?"
+        deliver = Mock(side_effect=[
+            event("new_interaction", "first?", "interaction evidence"),
+            event("new_competing", "second?", "competition evidence"),
+            event("contradiction", question, "reader rejects first"),
+            "final report",
+        ])
+        consult = Mock(side_effect=[
+            ruling("ruling one", "proof one"),
+            ruling("ruling two", "proof two"),
+            ruling("use second", "reader compatibility"),
+        ])
+        result = self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(result, "final report")
+        self.assertEqual((deliver.call_count, consult.call_count), (4, 3))
+        self.assertEqual(arg(consult.call_args_list[0], 2, "tier"), "COMPLEX")
+        self.assertEqual(arg(consult.call_args_list[1], 2, "tier"), "REASONING")
+        self.assertIsNone(arg(consult.call_args_list[2], 2, "tier"))
+        prior = arg(consult.call_args_list[2], 0, "item")
+        self.assertEqual(prior["decisions"], ["seed decision", "ruling one", "ruling two"])
+        resumed = arg(deliver.call_args_list[3], 0, "item")
+        self.assertEqual(resumed["decisions"], [
+            "seed decision", "ruling one", "ruling two", "use second",
+        ])
+        self.assertEqual(resumed["evidence"], [
+            "seed evidence", "interaction evidence", "proof one",
+            "competition evidence", "proof two",
+            "reader rejects first", "reader compatibility",
+        ])
+
+    def test_unresolved_reopening_loop_stops_dispatch(self):
+        question = "which format?"
+        deliver = Mock(side_effect=[
+            event("new_competing", question, "first evidence"),
+            event("contradiction", question, "second evidence"),
+            event("contradiction", question, "third evidence"),
+            "unexpected delivery",
+        ])
+        consult = Mock(return_value=ruling())
+        with self.assertRaisesRegex(ValueError, "repeated or unresolved blocker"):
+            self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(consult.call_count, 2)
+
+    def test_repeated_evidence_is_rejected_after_other_progress(self):
+        deliver = Mock(side_effect=[
+            event("new_interaction", "first?", "evidence one"),
+            event("new_competing", "second?", "evidence two"),
+            event("contradiction", "first?", "evidence one"),
+            "unexpected delivery",
+        ])
+        consult = Mock(side_effect=[
+            ruling("ruling one", "proof one"),
+            ruling("ruling two", "proof two"),
+        ])
+        with self.assertRaisesRegex(ValueError, "repeated or unresolved blocker"):
+            self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(consult.call_count, 2)
+
+    def test_distinct_blocker_loop_is_bounded(self):
+        deliver = Mock(side_effect=[
+            event("new_interaction", "question one?", "evidence one"),
+            event("new_competing", "question two?", "evidence two"),
+            event("contradiction", "question three?", "evidence three"),
+            event("new_interaction", "question four?", "evidence four"),
+            "unexpected delivery",
+        ])
+        consult = Mock(side_effect=[ruling(f"decision {i}", f"proof {i}") for i in range(4)])
+        with self.assertRaisesRegex(ValueError, "repeated or unresolved blocker"):
+            self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(consult.call_count, 3)
+
     def test_new_evidence_reopens_the_same_settled_question(self):
         question = "which format?"
         deliver = Mock(side_effect=[
