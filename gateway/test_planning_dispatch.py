@@ -76,6 +76,31 @@ class PlanningDispatchTest(unittest.TestCase):
         again = check_readiness(released.state, PLAN, APPROVED, accepted={"P"})
         self.assertEqual((again.actions, again.state.pending), ((), {}))
 
+    def test_sibling_constraint_cancels_only_the_affected_pending_release(self):
+        state = self.state(self.dec("design", "A", settled=False),
+                           self.dec("interface", "A"),
+                           self.dec("local", "B", settled=False))
+        design = self.go(state, self.ev(EventKind.RESOLUTION, "design", evidence="choice"))
+        local = self.go(design.state, self.ev(EventKind.RESOLUTION, "local", evidence="check"),
+                        running={"B"})
+        self.assertEqual((design.actions, local.actions), ((), ()))
+        self.assertEqual(set(local.state.pending), {"A", "B"})
+
+        # Both assignments now have resources, but only A needs more planning.
+        changed = self.go(local.state, self.ev(EventKind.NEW_INTERACTION, "interface",
+                                              reason="incompatible contract"), accepted={"P"})
+        self.assertEqual([(a.assignment_id, a.decision_id, a.kind) for a in changed.actions],
+                         [("A", "interface", ActionKind.REASSESS)])
+        self.assertEqual(changed.state.pending, {"B": local.state.pending["B"]})
+        for key in ("design", "local"):
+            self.assertIs(changed.state.decisions[key], local.state.decisions[key])
+
+        released = check_readiness(changed.state, PLAN, APPROVED, accepted={"P"})
+        self.assertEqual([(a.assignment_id, a.kind, a.evidence) for a in released.actions],
+                         [("B", ActionKind.FRESH_ROUTING, ("check",))])
+        self.assertEqual(released.state.pending, {})
+        self.assertEqual(check_readiness(released.state, PLAN, APPROVED, accepted={"P"}).actions, ())
+
     def test_partial_and_accepted_settlements_wait(self):
         s = self.state(self.dec("d1", "B", settled=False), self.dec("d2", "B", settled=False))
         r = self.go(s, self.ev(EventKind.RESOLUTION, "d1", version=0))
