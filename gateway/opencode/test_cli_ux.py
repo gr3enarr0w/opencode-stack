@@ -432,17 +432,28 @@ def run_client(binary, mode, generated, gateway):
                 original = None
             if original:
                 target.parent.mkdir(parents=True)
-                for denied, reason in (
+                denied = [
                     (b'{"enabled_providers":["other"]}', b"enabled_providers"),
                     (b'{"providers":{"local-gateway":{"models":{"auto":null}}}}', b"local-gateway/auto"),
-                ):
-                    target.write_bytes(denied)
-                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
-                                             "apply", "--home", home, "--profile", directory / "opencode.json"],
-                                            capture_output=True, timeout=15)
-                    assert result.returncode != 0 and reason in result.stderr, result.stderr
-                    assert target.read_bytes() == denied
-                    assert not (target.parent / ".opencode-stack-migration.json").exists()
+                ]
+                denied.extend((json.dumps(case).encode(), b"variants") for case in (
+                    {"providers": {"local-gateway": {"models": {
+                        "auto": {"name": "Auto", "variants": [{"id": "turbo", "body": {}}]},
+                        "work": {"name": "Work"}}}}},
+                    {"providers": {"local-gateway": {"models": {
+                        "auto": {"name": "Auto", "variants": [
+                            {"id": "low", "body": {}}, {"id": "low", "body": {}}]},
+                        "work": {"name": "Work"}}}}},
+                ))
+                for denied_config, reason in denied:
+                    target.write_bytes(denied_config)
+                    for action in ("preview", "apply"):
+                        result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                                 action, "--home", home, "--profile", directory / "opencode.json"],
+                                                capture_output=True, timeout=15)
+                        assert result.returncode != 0 and reason in result.stderr, (action, result.stderr)
+                        assert target.read_bytes() == denied_config
+                        assert not (target.parent / ".opencode-stack-migration.json").exists()
                 if mode == "run":
                     conflicting = json.dumps({
                         "compaction": {"auto": False, "buffer": "20%"},
@@ -475,6 +486,10 @@ def run_client(binary, mode, generated, gateway):
             migrate("apply")
             migrate("apply")
             config = json.loads(target.read_text())
+            models = config["providers"]["local-gateway"]["models"]
+            for alias in ("auto", "work", "light"):
+                assert [variant["id"] for variant in models[alias]["variants"]] == ["low", "high"]
+            assert [variant["id"] for variant in models["deep"]["variants"]] == ["low", "medium", "high"]
             if original:
                 assert config["enabled_providers"] == ["local-gateway"]
                 # A contradictory backup must never remove an existing client.
@@ -487,6 +502,17 @@ def run_client(binary, mode, generated, gateway):
                 assert result.returncode != 0 and b"Backup contains prior data" in result.stderr, result.stderr
                 assert backup.read_bytes() == damaged and target.read_bytes() == installed
                 backup.write_bytes(valid)
+                # Drift after migration must not overwrite an edited variant list.
+                changed = json.loads(installed)
+                changed["providers"]["local-gateway"]["models"]["auto"]["variants"] = [
+                    {"id": "turbo", "body": {}}]
+                target.write_text(json.dumps(changed))
+                drifted = target.read_bytes()
+                result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                         "rollback", "--home", home], capture_output=True, timeout=15)
+                assert result.returncode != 0 and b"Profile changed since migration" in result.stderr, result.stderr
+                assert target.read_bytes() == drifted and backup.read_bytes() == valid
+                target.write_bytes(installed)
         else:
             config = json.loads((HERE / "opencode.json").read_text())
         provider = config["providers"]["local-gateway"]

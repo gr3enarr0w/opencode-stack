@@ -73,6 +73,10 @@ class CheckInstallTest(unittest.TestCase):
                 client["enabled_providers"] = ["private-client-value"]
                 reject_before_request("Check provider access")
                 del client["enabled_providers"]
+                client["providers"]["local-gateway"]["models"]["auto"]["variants"] = [
+                    {"id": "turbo", "body": {}}]
+                reject_before_request("Check provider access")
+                del client["providers"]["local-gateway"]["models"]["auto"]["variants"]
                 reject_before_request("Set OPENCODE_GATEWAY_KEY", key=None)
                 reject_before_request("Set OPENCODE_GATEWAY_KEY", key="private-token extra")
                 reject_before_request("Cannot read client", raw=(
