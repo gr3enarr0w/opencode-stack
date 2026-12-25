@@ -46,6 +46,19 @@ The bands reuse the same read-only scan and exclusions. Build metadata does not 
 
 Keep the ordered pair in the approved offline environment. Unlike the intersection, separate descriptions reveal one-sided traits and differences; those can fingerprint a source or be linked to it by anyone who knows the input order. Thresholds and fixed labels reduce detail but do not guarantee anonymity. The flag does not enforce isolation or prevent copying. Do not put the output in shared logs, reports, benchmark inputs, or training data.
 
+## Reject an unsafe outbound description before generation
+
+`gateway/benchmark_outbound.py` is the outbound sanitizer for the [#211](https://github.com/gr3enarr0w/opencode-stack/issues/211) generation slice. Pass one coarse band object on stdin: either the shared `workload` object from `workload_profile.py` or one local-only `workloads` entry. Do not pass the surrounding `schema_version` envelope or source content. Supply the description privately and keep it out of logs and reports.
+
+```sh
+python3 -B gateway/benchmark_outbound.py < outbound-description.json
+python3 -B -m unittest discover -s gateway -p test_benchmark_outbound.py
+```
+
+The sanitizer reads at most 8 KiB of UTF-8 JSON plus one byte to detect oversize input. It accepts no file argument, accesses no network or source tree, and writes nothing. It exits 0 with a fixed acceptance message, 1 with a fixed rejection message, and 2 for invalid arguments. Duplicate JSON keys and non-finite numbers are rejected, and diagnostics never echo input.
+
+Every field and value must match the fixed band vocabularies above, including `source_size` power-of-two bands. Extra fields, missing fields, seeded identifiers, free text, paths, and source names are rejected as invalid fields or bands. Before schema checks, keys and string values are also screened for common credential patterns such as authorization headers, private-key markers, URL user info, JWT shapes, key assignments, and token prefixes; a match returns `credential detected`. This fixed pattern screen is a gate, not a complete secret detector, and acceptance does not establish isolation or authorize generation. The sanitizer is separate from the #63 manifest gate below and writes no generation inputs.
+
 ## Check a synthetic counterpart manifest locally
 
 The #63 gate checks a bounded JSON manifest, not a repository or benchmark artifact. Prepare the manifest from approved coarse workload bands and already-collected synthetic evidence. Do not put source, prompts, test code, paths, project or reviewer names, hashes, secrets, logs, or free text in it. The gate rejects extra fields; it does not redact or sanitize a manifest for reuse.
