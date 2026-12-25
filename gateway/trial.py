@@ -202,11 +202,101 @@ def validate_trial(root, url):
             raise ValueError("trial configuration has changed")
 
 
+def validate_existing_trial(parent, url):
+    root = os.open("trial", DIR_FLAGS, dir_fd=parent)
+    try:
+        validate_trial(root, url)
+    finally:
+        os.close(root)
+
+
+def existing_trial_parent(home):
+    """Return an owned trial parent without creating any path components."""
+    fd = open_home(home)
+    try:
+        check_owned(os.fstat(fd))
+        for part in TRIAL_PARENT:
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                os.close(fd)
+                fd = None
+                return None
+            os.close(fd)
+            fd = child
+            check_owned(os.fstat(fd))
+        parent = fd
+        fd = None
+        return parent
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def preflight_trial(home, url):
+    """Check trial conflicts and verified staging without changing the home."""
+    parent = existing_trial_parent(home)
+    if parent is None:
+        return {"state": "fresh", "verified_interrupted_staging": []}
+    try:
+        check_owned(os.fstat(parent))
+        if entry_info(parent, LOCK) is not None:
+            with trial_lock(parent, create=False):
+                pass
+        has_trial = entry_info(parent, "trial") is not None
+        if has_trial:
+            validate_existing_trial(parent, url)
+        staging = staging_snapshots(parent, url)
+        state = "existing" if has_trial else "staging" if staging else "fresh"
+        return {"state": state, "verified_interrupted_staging": sorted(staging)}
+    finally:
+        os.close(parent)
+
+
+def preflight_report(home, url):
+    state = preflight_trial(home, url)
+    key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
+    overrides = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+                 "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+    return {
+        "mode": "preflight",
+        "gateway_url": url,
+        "gateway_key": "present" if key.strip() else "missing",
+        "trial_state": state["state"],
+        "verified_interrupted_staging": state["verified_interrupted_staging"],
+        "isolation": {
+            "trial_home": ".local/share/opencode-stack/trial",
+            "trial_config": ".local/share/opencode-stack/trial/config/opencode/opencode.json",
+            "trial_data": ".local/share/opencode-stack/trial/data",
+            "trial_cache": ".local/share/opencode-stack/trial/cache",
+            "trial_state": ".local/share/opencode-stack/trial/state",
+            "trial_npm_cache": ".local/share/opencode-stack/trial/cache/npm",
+            "ordinary_paths": [".config/opencode", ".local/state/opencode", ".config/rex/gateway"],
+            "ignored_client_overrides": sorted(name for name in overrides if os.environ.get(name)),
+            "same_os_account_limit": (
+                "Trial isolation keeps private paths under the current OS account; "
+                "same-account tools can still access other files and working directories."
+            ),
+            "separate_services": (
+                "The trial uses a dedicated, already-running LiteLLM endpoint and does not provision "
+                "or share LiteLLM, Engram memory, MCP grants, plugins, or logs."
+            ),
+            "not_imported": (
+                "Existing OpenCode configuration, accounts, sessions, grants, plugins, and memory "
+                "are not imported."
+            ),
+        },
+    }
+
+
 def prepare_trial(home, url):
+    preflight_trial(home, url)
     base = home.joinpath(*TRIAL_PARENT)
     path = base / "trial"
     raw = config_bytes(url)
     with trial_parent(home, create=True) as parent, trial_lock(parent, create=True):
+        if entry_info(parent, "trial") is not None:
+            validate_existing_trial(parent, url)
         cleanup_staging(parent, url)
         if entry_info(parent, "trial") is None:
             temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
@@ -219,11 +309,7 @@ def prepare_trial(home, url):
             finally:
                 if temp.exists():
                     shutil.rmtree(temp)
-        fd = os.open("trial", DIR_FLAGS, dir_fd=parent)
-        try:
-            validate_trial(fd, url)
-        finally:
-            os.close(fd)
+        validate_existing_trial(parent, url)
     return path
 
 
@@ -708,12 +794,16 @@ def main(argv=None):
     actions.add_argument("--discard", action="store_true", help="preview and quarantine the trial")
     actions.add_argument("--adopt", action="store_true", help="preview and confirm ordinary profile adoption")
     actions.add_argument("--rollback-adoption", action="store_true", help="restore the pre-adoption profile")
+    actions.add_argument("--preflight", action="store_true",
+                         help="check trial conflicts and isolation without changing the home")
     parser.add_argument("--ordinary-gateway-url", help=f"ordinary loopback gateway for --adopt (default: {ORDINARY_URL})")
     args = parser.parse_args(argv)
-    if (args.discard or args.adopt or args.rollback_adoption) and (
+    if (args.discard or args.adopt or args.rollback_adoption or args.preflight) and (
         args.resume or args.prompt is not None or args.binary is not None
     ):
-        parser.error("discard, adoption and rollback cannot be combined with --continue, --prompt or --binary")
+        parser.error(
+            "discard, adoption, rollback and preflight cannot be combined with --continue, --prompt or --binary"
+        )
     if args.ordinary_gateway_url is not None and not args.adopt:
         parser.error("--ordinary-gateway-url requires --adopt")
     try:
@@ -728,6 +818,10 @@ def main(argv=None):
             return 0
         if args.rollback_adoption:
             rollback_adoption(home)
+            return 0
+        if args.preflight:
+            url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
+            print(json.dumps(preflight_report(home, url), indent=2, sort_keys=True))
             return 0
         url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
         key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
