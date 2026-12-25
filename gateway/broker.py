@@ -7,13 +7,14 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from decimal import Decimal, DecimalException
 from pathlib import Path
 import re
 import sqlite3
 from threading import Lock
 from time import monotonic
 
-from policy import PaidBudget, Route, Work, choose, decision_payload, decision_rank
+from policy import MICRODOLLARS_PER_DOLLAR, SQLITE_INTEGER_MAX, PaidBudget, Route, Work, choose, decision_payload, decision_rank
 
 ALIAS = "work"
 MAX_BODY = 512 * 1024
@@ -265,6 +266,23 @@ class Handler(BaseHTTPRequestHandler):
             connection.close()
 
 
+def monthly_budget(environ=None):
+    environ = os.environ if environ is None else environ
+    raw = environ.get("OPENCODE_BROKER_MONTHLY_BUDGET_USD")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("OPENCODE_BROKER_MONTHLY_BUDGET_USD is required")
+    try:
+        amount = Decimal(raw.strip()) * MICRODOLLARS_PER_DOLLAR
+        if not amount.is_finite() or amount != amount.to_integral_value():
+            raise ValueError("invalid OPENCODE_BROKER_MONTHLY_BUDGET_USD")
+        limit = int(amount)
+    except (DecimalException, ValueError):
+        raise ValueError("invalid OPENCODE_BROKER_MONTHLY_BUDGET_USD") from None
+    if not 0 < limit <= SQLITE_INTEGER_MAX:
+        raise ValueError("invalid OPENCODE_BROKER_MONTHLY_BUDGET_USD")
+    return limit
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("routes", type=Path)
@@ -274,6 +292,10 @@ def main():
     data_class = os.environ.get("OPENCODE_GATEWAY_DATA_CLASS")
     if not key or not data_class:
         parser.error("gateway key or trusted data classification is unavailable")
+    try:
+        budget_limit = monthly_budget()
+    except ValueError as exc:
+        parser.error(str(exc))
     deployments = []
     ids = set()
     for row in json.loads(args.routes.read_text()):
@@ -287,7 +309,7 @@ def main():
         deployments.append(Deployment(Route(**route), row["key_env"], row["hard_quota_upstream"] is True))
     os.umask(0o077)
     args.runtime.mkdir(parents=True, exist_ok=True)
-    budget = PaidBudget(args.runtime / "budget.sqlite")
+    budget = PaidBudget(args.runtime / "budget.sqlite", budget_limit)
     broker = Broker(deployments, budget, args.runtime / "catalog.json", data_class)
     with ThreadingHTTPServer(("127.0.0.1", 4411), partial(Handler, broker=broker, key=key)) as server:
         server.serve_forever()

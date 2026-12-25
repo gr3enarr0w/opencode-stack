@@ -9,7 +9,7 @@ import sqlite3
 import sys
 
 MICRODOLLARS_PER_DOLLAR = 1_000_000
-MONTHLY_LIMIT = 285 * MICRODOLLARS_PER_DOLLAR
+SQLITE_INTEGER_MAX = 2**63 - 1
 TASKS = ("debug", "feature", "long_context", "review")
 # Uncached input, cache reads, separately billed cache writes, output.
 TOKEN_MIX = {
@@ -127,8 +127,8 @@ class PaidBudget:
     of delayed LiteLLM accounting. Use a single persistent ledger for every paid route.
     """
 
-    def __init__(self, path, limit=MONTHLY_LIMIT):
-        if not 0 < limit <= MONTHLY_LIMIT:
+    def __init__(self, path, limit):
+        if type(limit) is not int or not 0 < limit <= SQLITE_INTEGER_MAX:
             raise ValueError("invalid budget")
         self.path = path
         self.limit = limit

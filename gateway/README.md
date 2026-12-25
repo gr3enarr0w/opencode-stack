@@ -17,7 +17,7 @@ OpenCode defaults to `local-gateway/auto` on port 4412. The existing production 
 
 `litellm-enmaas.json` records the earlier EnMaaS validation profile. The running gateway uses `litellm.json`, with the three approved free models and five paid presets enabled through `work`. Luna is scoped to the Simple outage path. The shared registry retains other validated model entries in a paused state. The input and output rates are the supplied EnMaaS company rates. Separately billed cache rates and invoice reconciliation remain open.
 
-Production uses the installed LiteLLM budget windows, PostgreSQL spend records, and per-attempt reservations for paid deployments. The previous broker’s SQLite reservations and $285 cap belong to the rollback stack. Use the [reference](../docs/reference.md) for the current tiers and [explanation](../docs/explanation.md) for the budget and recovery behavior.
+Production uses the installed LiteLLM budget windows, PostgreSQL spend records, and per-attempt reservations for paid deployments. The previous broker’s SQLite reservations belong to the rollback stack and require an explicit `OPENCODE_BROKER_MONTHLY_BUDGET_USD` limit with `OPENCODE_STACK_LEGACY=1`. Use the [reference](../docs/reference.md) for the current tiers and [explanation](../docs/explanation.md) for the budget and recovery behavior.
 
 ## EnMaaS client configuration
 

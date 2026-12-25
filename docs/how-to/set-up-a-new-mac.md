@@ -189,7 +189,7 @@ Set up the device-local secret references before enabling LiteLLM. The launcher 
 Set exactly one selector in the LiteLLM **service** environment before starting or restarting the updated launcher:
 
 - **Generated profile (recommended):** Set `OPENCODE_STACK_PROFILE` to the absolute path of your private provider input JSON and leave `OPENCODE_STACK_LEGACY` unset. Startup regenerates `runtime/profile-litellm.json` and `runtime/profile-opencode.json` with no-paid preflight and account recovery enabled. Use verified local or included routes only; paid routes are not supported in this mode ([admission follow-up #5](https://github.com/gr3enarr0w/opencode-stack/issues/5)). An inactive setup bundle is not automatically used by the service.
-- **Legacy compatibility (EnMaaS example):** Set `OPENCODE_STACK_LEGACY=1` and leave `OPENCODE_STACK_PROFILE` unset to use the tracked `litellm.json` with its existing policy and credential checks. Do not use this as a generic provider template.
+- **Legacy compatibility (EnMaaS example):** Set `OPENCODE_STACK_LEGACY=1` and leave `OPENCODE_STACK_PROFILE` unset to use the tracked `litellm.json` with its existing policy and credential checks. Do not use this as a generic provider template. The rollback broker also requires `OPENCODE_STACK_LEGACY=1` and an explicit `OPENCODE_BROKER_MONTHLY_BUDGET_USD` in its service environment.
 
 The launcher refuses to start if both selectors are unset, both are set, or the selected value is invalid. An empty value is not unset. Failed generated preflight does not fall back to legacy or start with old generated output. See [launcher modes](provider-profiles.md#choose-a-mode-for-the-installed-gateway).
 
