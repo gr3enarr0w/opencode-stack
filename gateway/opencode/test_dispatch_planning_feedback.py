@@ -67,6 +67,41 @@ class DispatchPlanningFeedbackTest(unittest.TestCase):
         self.assertEqual(second["decisions"], ["seed decision", "ruling one", "ruling two"])
         self.assertEqual(second["evidence"], ["seed evidence", "something", "proof one", "something", "proof two"])
 
+    def test_new_evidence_reopens_the_same_settled_question(self):
+        question = "which format?"
+        deliver = Mock(side_effect=[
+            event("new_competing", question, "two formats"),
+            event("contradiction", question, "reader rejects first"),
+            "delivered",
+        ])
+        consult = Mock(side_effect=[
+            ruling("use first", "approved dependency"),
+            ruling("use second", "reader compatibility"),
+        ])
+        self.assertEqual(self.run_assignment(make_item(), deliver, consult), "delivered")
+        self.assertEqual((deliver.call_count, consult.call_count), (3, 2))
+        prior, blocker, tier = consult.call_args.args
+        self.assertEqual(prior["decisions"], ["seed decision", "use first"])
+        self.assertEqual(blocker["evidence"], "reader rejects first")
+        self.assertIsNone(tier)
+        resumed = deliver.call_args.args[0]
+        self.assertEqual(resumed["decisions"], ["seed decision", "use first", "use second"])
+        self.assertEqual(resumed["evidence"], [
+            "seed evidence", "two formats", "approved dependency",
+            "reader rejects first", "reader compatibility",
+        ])
+
+    def test_relabeling_the_same_evidence_does_not_reopen_a_question(self):
+        deliver = Mock(side_effect=[
+            event("new_competing", "which format?", "two formats"),
+            event("contradiction", " Which   Format? ", "two formats"),
+            "unexpected delivery",
+        ])
+        consult = Mock(return_value=ruling())
+        with self.assertRaisesRegex(ValueError, "repeated or unresolved blocker"):
+            self.run_assignment(make_item(), deliver, consult)
+        consult.assert_called_once()
+
     def test_contradiction_consults_without_tier(self):
         deliver = Mock(side_effect=[event("contradiction", "conflict?"), "resolved"])
         consult = Mock(return_value=ruling())
