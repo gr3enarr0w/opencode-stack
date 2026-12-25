@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from reconcile_tracker import Reconciliation, Tracker, issue_snapshot
+from reconcile_tracker import ReconcileError, Reconciliation, Tracker, issue_snapshot
 
 
 CLI = Path(__file__).with_name("reconcile_tracker.py").resolve()
@@ -40,11 +40,16 @@ assert ("--paginate" in args) == ("per_page=" in endpoint)
 assert ("--slurp" in args) == ("--paginate" in args)
 key = method + " " + endpoint
 log = root / "requests.jsonl"
-count = sum(json.loads(line)["key"] == key for line in log.read_text().splitlines())
+previous = [json.loads(line)["key"] for line in log.read_text().splitlines()]
+count = previous.count(key)
 with log.open("a") as stream:
     stream.write(json.dumps({"key": key, "data": data}) + "\\n")
-responses = json.loads((root / "routes.json").read_text())[key]
-print(json.dumps(responses[min(count, len(responses) - 1)]))
+edit = root / "issue-after-main-recheck.json"
+if key == "GET issues/91" and previous.count("GET git/ref/heads/main") >= 2 and edit.exists():
+    print(edit.read_text())
+else:
+    responses = json.loads((root / "routes.json").read_text())[key]
+    print(json.dumps(responses[min(count, len(responses) - 1)]))
 '''
 
 
@@ -84,6 +89,34 @@ class CriterionPreviewTests(unittest.TestCase):
                 self.assertEqual(len(unfinished), len(criteria))
         tracker.successful_checks.assert_not_called()
         tracker.git.assert_not_called()
+
+
+class ApplyRaceTests(unittest.TestCase):
+    def test_issue_edit_during_main_recheck_blocks_patch(self):
+        commit = "1" * 40
+        issue = {"number": 91, "title": "Reconcile tracker", "state": "open",
+                 "updated_at": "2026-12-01T00:00:00Z", "body": "Reviewed criteria"}
+        tracker = Mock(spec=Tracker, repo=REPO)
+        current = issue
+
+        def verify_main(expected):
+            nonlocal current
+            self.assertEqual(expected, commit)
+            current = dict(issue, body="New criterion added during main verification")
+            return commit
+
+        def api(endpoint, *, patch=None):
+            self.assertEqual(endpoint, "issues/91")
+            return current if patch is None else dict(current, state="closed")
+
+        tracker.verify_main.side_effect = verify_main
+        tracker.api.side_effect = api
+        review = Reconciliation(tracker, commit, None, {})
+        with patch.object(review, "assess", return_value=([], [], None, [])):
+            with self.assertRaisesRegex(ReconcileError, "issue changed"):
+                review.apply(91)
+        tracker.verify_main.assert_called_once_with(commit)
+        self.assertTrue(all("patch" not in call.kwargs for call in tracker.api.call_args_list))
 
 
 class ReconcileTrackerTests(unittest.TestCase):
@@ -260,7 +293,7 @@ class ReconcileTrackerTests(unittest.TestCase):
     def test_valid_closed_write_then_idempotent_noop(self):
         self.assertEqual(self.invoke("--apply", "91")["result"], "closed")
         self.assertEqual(self.requests[-3:], [
-            {"key": "GET issues/91", "data": None}, {"key": f"GET {REF}", "data": None},
+            {"key": f"GET {REF}", "data": None}, {"key": "GET issues/91", "data": None},
             {"key": "PATCH issues/91", "data": {"state": "closed", "state_reason": "completed"}},
         ])
         self.routes["GET issues/91"] = [self.closed]
@@ -292,6 +325,11 @@ class ReconcileTrackerTests(unittest.TestCase):
         self.routes["GET issues/91"] = [self.issue]
         self.routes[f"GET {REF}"] = [self.main_ref(self.commit), self.main_ref("3" * 40)]
         self.assertIn("main moved", self.invoke("--apply", "91", ok=False))
+
+    def test_apply_rejects_issue_edit_during_final_main_check(self):
+        edited = dict(self.issue, body="Acceptance criteria changed during the main recheck")
+        (self.root / "issue-after-main-recheck.json").write_text(json.dumps(edited), encoding="utf-8")
+        self.assertIn("issue changed", self.invoke("--apply", "91", ok=False))
 
     def test_rejects_dirty_or_wrong_checkout_and_duplicates_in_inventory(self):
         self.routes[f"GET {REF}"] = [self.main_ref("3" * 40)]

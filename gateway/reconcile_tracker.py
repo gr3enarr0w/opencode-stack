@@ -360,10 +360,12 @@ class Reconciliation:
         blockers, unfinished, _, _ = self.assess(issue)
         require(not blockers and not unfinished,
                 f"issue #{issue_id} cannot close; run the read-only report for evidence blockers")
-        # Refresh both mutable inputs before the single write. GitHub has no CAS here.
+        # Verify main before the final issue read so an edit during that check is
+        # observed. GitHub has no CAS covering both inputs; changes after the final
+        # reads and before the write still remain possible.
+        self.tracker.verify_main(self.main)
         current = issue_snapshot(self.tracker.api(endpoint))
         require(current == issue, "issue changed during reconciliation; review again")
-        self.tracker.verify_main(self.main)
         result = issue_snapshot(self.tracker.api(endpoint, patch={"state": "closed", "state_reason": "completed"}))
         require(result["number"] == issue_id and result["state"] == "closed",
                 "GitHub did not confirm the closure; inspect the issue before retrying")
