@@ -6,6 +6,16 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
 case "$1" in
     broker)
+        if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
+            printf '%s\n' 'The rollback broker does not use OPENCODE_STACK_PROFILE. Unset it and set OPENCODE_STACK_LEGACY=1 to use the tracked broker routes.' >&2
+            exit 1
+        fi
+        if [ "${OPENCODE_STACK_LEGACY+x}" != x ] || [ "$OPENCODE_STACK_LEGACY" != 1 ]; then
+            printf '%s\n' 'Set OPENCODE_STACK_LEGACY=1 to run the rollback broker with the tracked routes.' >&2
+            exit 1
+        fi
+        : "${OPENCODE_BROKER_MONTHLY_BUDGET_USD:?Set OPENCODE_BROKER_MONTHLY_BUDGET_USD to the rollback broker monthly budget in USD}"
+        export OPENCODE_BROKER_MONTHLY_BUDGET_USD
         python=$(/bin/sh "$root/resolve-python.sh")
         ;;
     litellm)

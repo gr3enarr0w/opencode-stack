@@ -5,11 +5,13 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from broker import Broker, Deployment, Handler, classify, response_chunks
+from broker import Broker, Deployment, Handler, classify, monthly_budget, response_chunks
 from catalog import CatalogError, CODING, MODELS, PROVIDERS, TierRestriction, refresh
 from policy import PaidBudget, Route, TOKEN_MIX, Work, choose, task_cost, validate_litellm_models
 
@@ -144,6 +146,45 @@ class GatewayTests(unittest.TestCase):
             self.assertFalse(budget.reserve(1, now=DATE))
             self.assertTrue(budget.reserve(0, now=DATE))
             self.assertTrue(budget.reserve(1000, now=datetime(2027, 1, 1, tzinfo=UTC)))
+
+    def test_budget_limit_is_explicit_without_deployment_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spend"
+            with self.assertRaises(TypeError):
+                PaidBudget(path)
+            for limit in (None, 0, -1, True, 1.5, "1000", 2**63):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "invalid budget"):
+                    PaidBudget(path, limit)
+            self.assertFalse(path.exists())
+            self.assertTrue(PaidBudget(path, limit=10**9).reserve(10**9, now=DATE))
+
+    def test_broker_monthly_budget_requires_explicit_usd(self):
+        self.assertEqual(monthly_budget({"OPENCODE_BROKER_MONTHLY_BUDGET_USD": "285"}), 285_000_000)
+        self.assertEqual(monthly_budget({"OPENCODE_BROKER_MONTHLY_BUDGET_USD": "0.50"}), 500_000)
+        for value in (None, "", " ", "0", "-1", "abc", "NaN", "Infinity", "1e1000", "0.0000001"):
+            env = {} if value is None else {"OPENCODE_BROKER_MONTHLY_BUDGET_USD": value}
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "OPENCODE_BROKER_MONTHLY_BUDGET_USD"):
+                monthly_budget(env)
+
+    def test_broker_cli_refuses_missing_or_invalid_budget_before_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            routes = root / "routes.json"
+            routes.write_text("[]")
+            runtime = root / "runtime"
+            base = {"PATH": os.defpath, "HOME": str(root), "OPENCODE_GATEWAY_KEY": "fixture-key",
+                    "OPENCODE_GATEWAY_DATA_CLASS": "fixture"}
+            command = [sys.executable, "-B", str(Path(__file__).with_name("broker.py")),
+                       str(routes), str(runtime)]
+            for budget in (None, "", "abc", "0"):
+                env = dict(base)
+                if budget is not None:
+                    env["OPENCODE_BROKER_MONTHLY_BUDGET_USD"] = budget
+                with self.subTest(budget=budget):
+                    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("OPENCODE_BROKER_MONTHLY_BUDGET_USD", result.stderr)
+                    self.assertFalse(runtime.exists())
 
     def test_broker_streaming_tool_delta_escalation_and_pin(self):
         calls = []

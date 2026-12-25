@@ -51,8 +51,8 @@ class ProfileLaunchTests(unittest.TestCase):
         self.env = dict(PATH=os.defpath, HOME=str(home), LITELLM_MASTER_KEY="fixture-master",
                         DATABASE_URL="fixture-database", TEST_PROVIDER_KEY="fixture-provider")
 
-    def launch(self, **settings):
-        return subprocess.run(["/bin/sh", str(self.root / "run-service.sh"), "litellm"],
+    def launch(self, service="litellm", **settings):
+        return subprocess.run(["/bin/sh", str(self.root / "run-service.sh"), service],
                               cwd=self.root, env={**self.env, **settings},
                               capture_output=True, text=True, timeout=15)
 
@@ -69,6 +69,26 @@ class ProfileLaunchTests(unittest.TestCase):
         del self.env["LITELLM_MASTER_KEY"], self.env["DATABASE_URL"]
         self.assert_refused(self.launch(), "Set OPENCODE_STACK_PROFILE")
         self.assertFalse(self.checked.exists())
+
+    def test_broker_requires_legacy_selection_and_explicit_budget(self):
+        for settings, message in (
+            ({}, "OPENCODE_STACK_LEGACY=1"),
+            ({"OPENCODE_STACK_LEGACY": ""}, "OPENCODE_STACK_LEGACY=1"),
+            ({"OPENCODE_STACK_LEGACY": "0"}, "OPENCODE_STACK_LEGACY=1"),
+            ({"OPENCODE_STACK_LEGACY": "fixture-do-not-echo"}, "OPENCODE_STACK_LEGACY=1"),
+            ({"OPENCODE_STACK_PROFILE": ""}, "OPENCODE_STACK_PROFILE"),
+            ({"OPENCODE_STACK_PROFILE": str(self.profile)}, "OPENCODE_STACK_PROFILE"),
+            ({"OPENCODE_STACK_PROFILE": str(self.profile), "OPENCODE_STACK_LEGACY": "1"},
+             "OPENCODE_STACK_PROFILE"),
+            ({"OPENCODE_STACK_LEGACY": "1"}, "OPENCODE_BROKER_MONTHLY_BUDGET_USD"),
+            ({"OPENCODE_STACK_LEGACY": "1", "OPENCODE_BROKER_MONTHLY_BUDGET_USD": ""},
+             "OPENCODE_BROKER_MONTHLY_BUDGET_USD"),
+        ):
+            with self.subTest(settings=settings):
+                result = self.launch("broker", **settings)
+                self.assert_refused(result, message)
+                self.assertNotIn("fixture-do-not-echo", result.stderr)
+                self.assertFalse(self.checked.exists())
 
     def test_rejects_invalid_and_mixed_selectors(self):
         for settings, message in (

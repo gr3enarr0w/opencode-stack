@@ -85,6 +85,8 @@ class RuntimeTests(unittest.TestCase):
 
     def test_launchers_refuse_missing_python_before_changes_and_use_override(self):
         self.env["OPENCODE_STACK_PYTHON"] = str(self.root / "missing")
+        self.env["OPENCODE_STACK_LEGACY"] = "1"
+        self.env["OPENCODE_BROKER_MONTHLY_BUDGET_USD"] = "1"
         for name, args in (
             ("prepare-local.sh", []),
             ("run-catalog.sh", []),
