@@ -1,8 +1,9 @@
 """Reduce redacted compaction receipts and TaskMeter usage into a trace.
 
-The reducer never reads prompts, paths, credentials, or raw identifiers. Receipt
+The reducer never emits prompts, paths, credentials, or raw identifiers. Receipt
 rows contain only opaque session/request/dispatch tokens and structural counts.
-TaskMeter rows are correlated by a digest of their dispatch identifier.
+TaskMeter rows are correlated by a digest of their dispatch identifier, and
+deployment names and IDs are emitted only as opaque references.
 
 Structural message/tool matches are reported separately from measured cache
 reads. A structural match never implies a cache hit, and a missing counter
@@ -22,13 +23,6 @@ import re
 VERSION = 1
 HEX64 = re.compile(r"[a-f0-9]{64}")
 DISPATCH = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
-SAFE_DEPLOYMENT = re.compile(r"[A-Za-z0-9_.:/-]{1,160}")
-CREDENTIAL_LIKE = re.compile(
-    r"(?i)(?:bearer|sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[baprs]-|"
-    r"api[_-]?key|secret|password|private[_-]?key|token|credential|authorization)"
-)
-PATH_LIKE = re.compile(r"(?i)(?:^[~./]|^[a-z]:[\\/]|[\\]|//)")
-OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,}")
 KNOWN_KINDS = {
     "primary", "compaction", "background", "summary", "title", "generate",
     "helper", "resume", "ordinary", "next_ordinary", "last_ordinary",
@@ -73,13 +67,18 @@ def _stage(value):
 
 
 def _deployment(value):
-    if not isinstance(value, str) or not SAFE_DEPLOYMENT.fullmatch(value):
+    """Return one opaque reference for any untrusted deployment label.
+
+    Names and IDs can contain paths, tokens, or other private identifiers.
+    Hashing the whole bounded value preserves equality and difference without
+    emitting it, and null stays null. Do not hash an already-derived reference
+    a second time: callers keep the value returned here.
+    """
+    if value is None:
         return None
-    if CREDENTIAL_LIKE.search(value) or PATH_LIKE.search(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 256:
         return None
-    # Keep the ability to detect deployment changes without emitting a
-    # token, UUID or content digest from the private ledger.
-    return digest("deployment-ref", value) if OPAQUE_TOKEN.fullmatch(value) else value
+    return digest("deployment-ref", value)
 
 
 def _deployment_ref(value):
@@ -315,10 +314,15 @@ def _measured_cache_hit(reads):
     return None if reads is None else reads > 0
 
 
-def _attempt(request, stage, usage, response, background, retried, unused=None):
+def _attempt(request, stage, usage, response, background, retried, unused=None,
+             shared_response=False):
     latency = usage["response_time_seconds"] if usage else None
     latency_source = "task_meter" if latency is not None else "missing"
-    if latency is None and response is not None and response["latency_ms"] is not None:
+    # The HTTP hook measures the whole request. One request with several
+    # TaskMeter attempts may include retries or client fallback, so do not copy
+    # that duration onto attempts that did not report their own latency.
+    if (latency is None and not shared_response
+            and response is not None and response["latency_ms"] is not None):
         latency = round(response["latency_ms"] / 1000, 6)
         latency_source = "http_hook"
     if usage:
@@ -370,14 +374,14 @@ def _deployment_transition(previous, current):
         return None
     p_name, c_name = previous["deployment"], current["deployment"]
     p_id, c_id = previous["deployment_id"], current["deployment_id"]
-    if p_name is not None and c_name is not None:
-        if p_name != c_name:
-            return True
-        if p_id is not None and c_id is not None:
-            return p_id != c_id
+    # Any differing known evidence is a switch, even when another field is
+    # absent. Absence never proves the deployment stayed the same.
+    if p_name is not None and c_name is not None and p_name != c_name:
+        return True
+    if p_id is not None and c_id is not None and p_id != c_id:
+        return True
+    if p_id is not None and c_id is not None:
         return False
-    if p_name is None and c_name is None and p_id is not None and c_id is not None:
-        return p_id != c_id
     return None
 
 
@@ -411,7 +415,7 @@ def _expand_cycle(cycle, responses, usage_by_dispatch, number):
                 # unused marker is proven rather than inferred.
                 unused = True
             attempts.append(_attempt(request, stage, usage, response, background,
-                                     retried, unused=unused))
+                                     retried, unused=unused, shared_response=multiple))
 
     for index, attempt in enumerate(attempts):
         if not attempt["failed"]:
@@ -424,17 +428,19 @@ def _expand_cycle(cycle, responses, usage_by_dispatch, number):
 
     previous = None
     for attempt in attempts:
-        # Compare only the safe projected deployment fields so raw
-        # identifiers never enter the trace.
+        # Compare only the opaque deployment references so raw identifiers
+        # never enter the trace. A missing observation breaks the comparison
+        # chain rather than implying the same deployment held across the gap.
         current = {
             "deployment": attempt["usage"]["deployment"],
             "deployment_id": attempt["usage"]["deployment_id"],
         }
-        if current["deployment"] is not None or current["deployment_id"] is not None:
-            changed = _deployment_transition(previous, current)
-            if changed is not None:
-                attempt["usage"]["model_changed"] = changed
-            previous = current
+        changed = _deployment_transition(previous, current)
+        if changed is not None:
+            attempt["usage"]["model_changed"] = changed
+        previous = current if (
+            current["deployment"] is not None or current["deployment_id"] is not None
+        ) else None
 
     deployments = sorted({
         attempt["usage"]["deployment"] for attempt in attempts
@@ -448,8 +454,9 @@ def _expand_cycle(cycle, responses, usage_by_dispatch, number):
                    if attempt["usage"]["model_changed"] is not None]
     if any(changed is True for changed in transitions) or len(deployments) > 1 or len(deployment_ids) > 1:
         model_switched = True
-    elif any(attempt["usage"]["deployment"] is not None or attempt["usage"]["deployment_id"] is not None
-             for attempt in attempts):
+    elif (len(attempts) >= 2
+          and all(attempt["usage"]["deployment_id"] is not None for attempt in attempts)
+          and len(deployment_ids) == 1):
         model_switched = False
     else:
         model_switched = None
