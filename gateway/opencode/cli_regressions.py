@@ -52,7 +52,7 @@ def run(binary, *, live=False):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "delegation", "development_agents", "trial", "mcp",
-                 "allowance", "paid_fallback", "decision_review", "engram_form"):
+                 "allowance", "paid_fallback", "decision_review", "prompt_prefix", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
