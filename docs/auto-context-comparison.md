@@ -1,0 +1,35 @@
+# Auto context and prefix reuse: matched comparison design (#214)
+
+Design only. **No measurements before #215 tracing** can link a delivery to every dispatch, retry, compaction, handoff and fallback, including the actual destination and request fit. Paid runs require separate explicit opt-in and never belong in automated tests.
+
+The [offline replay](how-to/context-replay.md) already checks scripted retention and overflow with synthetic counts. It cannot establish provider cache behavior or model delivery quality. The [Auto template](../gateway/opencode/opencode.json#L51) advertises 65,536 total, 57,344 input and 8,192 output tokens. It does not expose the proposed 256,000 baseline. Do not treat today's alias as a baseline observation.
+
+## Matched matrix
+
+Freeze a manifest per project, commit, task and repeat: goal, starting state, scripted follow-ups, tools and versions, provider deployment, model, effort, output allowance, acceptance checks and order seed. Restore independent workspaces between arms. Counterbalance arm order within each pair. Record the manifest ID, arm and trace ID together.
+
+| Contrast | Reference | Alternatives (one per pair) | Hold fixed |
+| --- | --- | --- | --- |
+| Available total tokens | 256,000 | 200,000; 128,000; 96,000; 64,000 | Cold prefix, stable history, no elective compaction |
+| Prefix reuse | Cold | Warm exact; partial; expired or invalidated | One supported window, identical measured request and history policy |
+| History | Stable history | Targeted rereads; batched compaction | Window, cold prefix and common absolute intervention point |
+| Compaction trigger | Batched at 179,200 (30% buffer) | Same batching at 204,800 (20% buffer) | 256,000 window, cold prefix and summary policy |
+
+Repeat the prefix and history contrasts within each supported window. For history, use 70% of that window as the common point; stable history takes no action. Never infer a capacity effect by comparing different triggers. Leave spare space empty. Select tasks with naturally long histories that cross each threshold and report unreached thresholds separately.
+
+Include code and versioned documentation reading, debugging, broad mechanical edits and cross-module design across multiple projects. Label scenarios for same-session follow-up, compaction, resume, planner-to-worker handoff and smaller-model fallback. Match destination sequences for planned transitions; report unexpected reroutes separately without dropping failed deliveries.
+
+## Eligibility and observations
+
+- Record verified input and total limits at each hop, including alias restrictions. For window `W`, total limit `T`, input limit `I` and reserved output `O`, require serialized input (tools, history, current message and attachments) to fit `min(I, min(W, T) - O)`. Check again after transformation and at the actual destination. A trigger never overrides fit.
+- Exclude unsupported or unverified capacities before pairing; never relabel a capped route as 256,000. If the baseline is unsupported, report no baseline contrast. A smaller fallback must respect its own limits. Count runtime overflows in eligible arms rather than excluding them.
+- Disable [local response caching](explanation/evidence-and-cost.md#how-caches-affect-the-comparison). Isolate provider cache keys per arm and repeat where possible; serialize and flag uncertain isolation otherwise. Change preparation, not the scored input: fresh namespace, prime the exact prefix, prime only a declared leading segment, or prime then verify expiry/invalidation. Record preparation work separately, prefix length, elapsed time and invalidation mechanism.
+- Keep assigned cache condition separate from observed reuse. Join #195 counters by attempt: read, write, uncached input and output tokens, with explicit missing fields. A missing read is not a miss. Report contamination and unknown reuse; do not select pairs by observed hits.
+
+## Decision rule for the future study
+
+Before collection freeze projects, repeat counts, seeds and checks. Score executable delivery first: all checks pass, exclusions retained, no repeated side effects or silent truncation. An overflow preventing completion is unsuccessful. Any safety invariant violation vetoes a recommendation.
+
+For each prespecified contrast report eligible pairs, exclusions, discordant outcomes and the paired success-rate difference (candidate minus reference). Require the lower 95% confidence bound to be at least -2 percentage points. Resample projects then tasks within projects, keeping paired repeats together; report uncertainty as insufficient when replication cannot support it.
+
+Report paired overflow rates, rereads, tool calls and latency, then total tokens across all attempts divided by successful deliveries per arm (undefined at zero successes). Use the same paired resamples for work differences. Recommend a smaller setting only for a covered scenario that clears quality and whose upper 95% bound for the token difference is below zero. Missing token coverage blocks that claim. Model cost under #6 only with complete counters and applicable rates for every attempt; infer no subscription savings.
