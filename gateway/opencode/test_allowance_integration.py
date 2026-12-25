@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,8 +28,24 @@ def run(root, server, url):
     ledger.configure("shared", "included", limit_units=1, source="fixture",
                      observed_at=time.time(), remaining_kind="observed")
     path = root/"policy.json"
+    gateway = Path(__file__).resolve().parents[1]
+    env = dict(PYTHONPATH=str(gateway), OPENCODE_ALLOWANCE_POLICY=str(path))
+
+    # Contradictory terms for fixed copies of one generated route must block staging.
+    generated = root/"generated-litellm.json"
+    generated.write_text(json.dumps(config))
+    guarded = root/"allowance-litellm.json"
+    conflicting = {**policies, "work": dict(policies["work"], terms="unlimited")}
+    path.write_text(json.dumps(dict(ledger=str(root/"ledger"), deployments=conflicting)))
+    result = subprocess.run([sys.executable, "-B", gateway/"allowance_profile.py", generated, guarded],
+                            cwd=root, env=dict(env, HOME=str(root), LITELLM_LOCAL_MODEL_COST_MAP="True"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0, "Staged a generated profile with conflicting terms for one account"
+    assert "ValueError:" in result.stderr and "terms" in result.stderr, result.stderr
+    assert not guarded.exists() and not server.steps
+    assert ledger.status("shared")["used"] == 0
+
     path.write_text(json.dumps(dict(ledger=str(root/"ledger"), deployments=policies)))
-    env = dict(PYTHONPATH=str(Path(__file__).resolve().parents[1]), OPENCODE_ALLOWANCE_POLICY=str(path))
     with proxy(root, profile_config(config, policies), url, extra_env=env) as (port, master):
         status, body = request(port, "/key/generate", master, {"models": list(policies)})
         assert status == 200

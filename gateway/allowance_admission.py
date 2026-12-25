@@ -6,7 +6,8 @@ policy is operator-verified: `units` bounds the *entire* charge for any request
 within max_bytes and max_tokens, including all provider fees. For metered
 accounts units are integer currency subunits; included accounts use their own
 provider units. An explicit additional_meters list adds overlapping balances to
-the same attempt. Group entries list equivalent included deployment IDs. Holds
+the same attempt. Group entries list equivalent included deployment IDs. Every
+meter naming one ledger account must declare the same terms. Holds
 are never auto-released: reconcile actual charges after confirmation.
 """
 import asyncio
@@ -55,12 +56,19 @@ def _meter_spec(entry):
 
 def _validate_policies(policies, *, paid_guard=False):
     meters, multi, paid = {}, set(), set()
+    account_terms = {}
+
+    def bind_terms(account, terms):
+        if account_terms.setdefault(account, terms) != terms:
+            raise ValueError('conflicting terms for shared allowance account')
+
     for ident, policy in policies.items():
         if (not _nonempty(ident) or not isinstance(policy, Mapping)
                 or not all(_nonempty(policy.get(k)) for k in ('alias', 'evidence'))
                 or not all(type(policy.get(k)) is int and policy[k] > 0 for k in ('max_bytes', 'max_tokens'))):
             raise ValueError('invalid allowance policy')
         account, spec = _meter_spec(policy)
+        bind_terms(account, spec[1])
         route = meters[ident] = {account: spec}
         extra = policy.get('additional_meters', [])
         if not isinstance(extra, list):
@@ -77,6 +85,7 @@ def _validate_policies(policies, *, paid_guard=False):
             account, spec = _meter_spec(entry)
             if account in route:
                 raise ValueError('duplicate allowance meter account')
+            bind_terms(account, spec[1])
             route[account] = spec
         if any(terms == 'metered' for _, terms, _ in route.values()):
             paid.add(ident)

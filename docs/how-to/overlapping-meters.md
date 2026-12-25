@@ -30,9 +30,13 @@ could be:
 }
 ```
 
-Each meter has a distinct ledger account, expected terms, positive integer
-whole-attempt bound in that meter's own units, and positive integer freshness
-limit in seconds. An additional meter may carry its own `evidence` string.
+Within one deployment, the primary and additional meters use distinct ledger
+accounts. Each meter declares expected terms, a positive integer whole-attempt
+bound in that meter's own units, and a positive integer freshness limit in
+seconds. An additional meter may carry its own `evidence` string.
+A ledger account has one set of terms: every deployment and additional meter
+that names the same account must declare the same terms, or profile staging and
+guard startup are rejected. Different accounts may use different terms.
 `max_bytes` and `max_tokens` still constrain the entire deployment attempt.
 Configure the full meter list for every concrete deployment ID, including alias
 copies that spend the same balances. Existing deployment, endpoint, and scoped
