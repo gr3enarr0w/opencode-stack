@@ -19,6 +19,10 @@ def dispatch(value):
     return sha256(f"dispatch-seed:{value}".encode()).hexdigest()[:32]
 
 
+def deployment_ref(value):
+    return sha256(f"deployment-ref:{value}".encode()).hexdigest()
+
+
 def request_row(session, request_id, raw_dispatch, *, kind="primary", alias="auto",
                 messages=None, tools=None, shared=None, reference=None,
                 tools_match=None, stage=None, background=None, **extra):
@@ -137,8 +141,14 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertEqual(cycle["attempt_count"], 5)
         self.assertEqual(cycle["request_count"], 5)
         self.assertEqual(cycle["aliases"], ["auto"])
-        self.assertEqual(cycle["deployments"], ["model-alpha", "model-beta"])
-        self.assertEqual(cycle["deployment_ids"], ["deploy-alpha", "deploy-beta"])
+        self.assertEqual(
+            cycle["deployments"],
+            sorted([deployment_ref("model-alpha"), deployment_ref("model-beta")]),
+        )
+        self.assertEqual(
+            cycle["deployment_ids"],
+            sorted([deployment_ref("deploy-alpha"), deployment_ref("deploy-beta")]),
+        )
         self.assertTrue(cycle["model_switch_detected"])
         self.assertEqual(cycle["missing_stages"], [])
         self.assertTrue(cycle["complete"])
@@ -255,6 +265,121 @@ class CompactionTraceTests(unittest.TestCase):
         # Extra fields are ignored and the cycle remains structurally complete.
         self.assertTrue(report["complete"])
         self.assertEqual(report["sessions"][0]["cycles"][0]["attempt_count"], 5)
+
+    def test_deployment_names_ids_and_relative_paths_emit_only_single_opaque_digests(self):
+        receipts, usage, _ = standard_cycle("ses_opaque", "opaque")
+        usage[0]["deployment"] = "project/file"
+        usage[0]["deployment_id"] = "raw-alpha"
+        report = trace(receipts, usage)
+        text = json.dumps(report, sort_keys=True)
+        for raw in ("project/file", "raw-alpha", "model-alpha", "deploy-alpha",
+                    "model-beta", "deploy-beta"):
+            self.assertNotIn(raw, text)
+        cycle = report["sessions"][0]["cycles"][0]
+        first = cycle["attempts"][0]["usage"]
+        self.assertEqual(first["deployment"], deployment_ref("project/file"))
+        self.assertEqual(first["deployment_id"], deployment_ref("raw-alpha"))
+        # Each untrusted label is hashed exactly once.
+        self.assertNotEqual(first["deployment_id"], deployment_ref(deployment_ref("raw-alpha")))
+        self.assertIn(deployment_ref("project/file"), cycle["deployments"])
+        self.assertIn(deployment_ref("raw-alpha"), cycle["deployment_ids"])
+
+        receipts, usage, _ = standard_cycle("ses_nulls", "nulls")
+        usage[0]["deployment"] = None
+        usage[0]["deployment_id"] = None
+        report = trace(receipts, usage)
+        first = report["sessions"][0]["cycles"][0]["attempts"][0]["usage"]
+        self.assertIsNone(first["deployment"])
+        self.assertIsNone(first["deployment_id"])
+
+    def test_insufficient_deployment_evidence_never_claims_no_switch(self):
+        receipts, usage, _ = standard_cycle()
+        for row in usage:
+            row["deployment"] = "model-alpha"
+        for row in usage[1:]:
+            row["deployment_id"] = None
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertEqual(cycle["deployments"], [deployment_ref("model-alpha")])
+        self.assertEqual(cycle["deployment_ids"], [deployment_ref("deploy-alpha")])
+        self.assertIsNone(cycle["model_switch_detected"])
+        self.assertTrue(all(attempt["usage"]["model_changed"] is not False
+                            for attempt in cycle["attempts"]))
+
+        receipts, usage, _ = standard_cycle()
+        for row in usage[1:]:
+            row["deployment"] = None
+            row["deployment_id"] = None
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertIsNone(cycle["model_switch_detected"])
+
+        receipts, usage, _ = standard_cycle()
+        for row in usage:
+            row["deployment"] = "model-alpha"
+            row["deployment_id"] = "deploy-alpha"
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertIs(cycle["model_switch_detected"], False)
+        self.assertEqual(
+            [attempt["usage"]["model_changed"] for attempt in cycle["attempts"]],
+            [None, False, False, False, False],
+        )
+
+    def test_differing_deployment_evidence_stays_detectable(self):
+        receipts, usage, _ = standard_cycle()
+        for row in usage:
+            row["deployment"] = "raw-alpha"
+        usage[3]["deployment_id"] = "raw-beta"
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertIs(cycle["model_switch_detected"], True)
+        self.assertIs(cycle["attempts"][3]["usage"]["model_changed"], True)
+        self.assertNotIn("raw-alpha", json.dumps(report))
+        self.assertNotIn("raw-beta", json.dumps(report))
+
+        # A differing name still proves a switch when IDs are absent.
+        receipts, usage, _ = standard_cycle()
+        for row in usage:
+            row["deployment_id"] = None
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertIs(cycle["model_switch_detected"], True)
+        self.assertIs(cycle["attempts"][3]["usage"]["model_changed"], True)
+
+    def test_shared_http_latency_is_not_copied_to_multiple_attempts(self):
+        session = "ses_shared_latency"
+        raw_dispatch = dispatch("shared-latency")
+        request_id = "shared-latency"
+        receipts = [
+            request_row(session, request_id, raw_dispatch, kind="compaction",
+                        messages=6, tools=2, shared=6, reference=6, tools_match=True),
+            response_row(session, request_id, latency_ms=900.0),
+        ]
+        usage = [
+            usage_row(raw_dispatch, attempt_id("shared-1"), kind="compaction",
+                      status="attempt_failed", prompt_tokens=10,
+                      retry_index=0, fallback_depth=0),
+            usage_row(raw_dispatch, attempt_id("shared-2"), kind="compaction",
+                      status="succeeded", prompt_tokens=10,
+                      retry_index=1, fallback_depth=0),
+        ]
+        report = trace(receipts, usage)
+        attempts = report["sessions"][0]["cycles"][0]["attempts"]
+        self.assertEqual(len(attempts), 2)
+        for attempt in attempts:
+            self.assertIsNone(attempt["usage"]["latency_seconds"])
+            self.assertEqual(attempt["usage"]["latency_source"], "missing")
+            self.assertTrue(attempt["response_recorded"])
+            self.assertEqual(attempt["http_status"], 200)
+
+        usage[0]["response_time_seconds"] = 0.2
+        report = trace(receipts, usage)
+        attempts = report["sessions"][0]["cycles"][0]["attempts"]
+        self.assertEqual(attempts[0]["usage"]["latency_seconds"], 0.2)
+        self.assertEqual(attempts[0]["usage"]["latency_source"], "task_meter")
+        self.assertIsNone(attempts[1]["usage"]["latency_seconds"])
+        self.assertEqual(attempts[1]["usage"]["latency_source"], "missing")
 
     def test_retry_marks_failed_retried_and_recovered(self):
         receipts, usage = [], []
@@ -551,7 +676,10 @@ class CompactionTraceTests(unittest.TestCase):
             self.assertEqual(cycle["markers"]["unused_summaries"], [])
             self.assertIsNone(cycle["markers"]["background"])
             self.assertIsNone(cycle["markers"]["unused_summary"])
-            self.assertEqual(cycle["deployments"], ["model-alpha", "model-beta"])
+            self.assertEqual(
+                cycle["deployments"],
+                sorted([deployment_ref("model-alpha"), deployment_ref("model-beta")]),
+            )
 
     def test_explicit_unused_and_background_evidence_are_preserved(self):
         receipts, usage, _ = standard_cycle()
