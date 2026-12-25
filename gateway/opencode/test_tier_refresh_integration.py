@@ -14,10 +14,15 @@ from test_recovery_integration import Accounts, cli_turn
 from refresh_routing import generate
 from refresh_tiers import decode, refresh, replay
 from test_refresh_routing import CAPTURED, fixture
+from test_replay_tiers import RENEWAL, route
 
 
 def regression(root, upstream):
     evidence, profiles = fixture()
+    evidence["roster"].append(route("paid", "model-c-3", "paid", 0.25))
+    evidence["aa"]["scores"]["model-c-3"] = 90
+    evidence["paid_budget"] = {"remaining_usd": 0.25, "valid_until": RENEWAL,
+                               "source": "fixture budget"}
     evidence["roster"][1]["price"]["usd_per_task"] = 0.10
     # Exercise distinct winners for the two labels emitted by the fixture classifier.
     for score in range(53, 91):
@@ -36,11 +41,18 @@ def regression(root, upstream):
     source, assignments = root / "snapshot.json", root / "assignments.json"
     source.write_text(json.dumps(evidence))
 
+    report = replay(decode(json.dumps(evidence)), CAPTURED)
+    assert report["pool"] == "nonpaid" and report["paid_held_in_reserve"] == ["paid"], report
     for stage in ("dynamic", "after-outage"):
         result = refresh(source, assignments, CAPTURED)
         assert result["status"] == "updated", result
+        assert result["pool"] == "nonpaid" and "paid" not in result["excluded"], result
         tiers = result["tiers"]
         config, client = generate(profiles, source, assignments, at=CAPTURED, environ={})
+        assert "paid" not in {row["model_name"] for row in config["model_list"]}
+        assert "paid" not in client["providers"]["local-gateway"]["models"]
+        assert not any(row["litellm_params"].get("model") == "openai/model-c-3"
+                       for row in config["model_list"])
         config["general_settings"].pop("database_url")
         config["router_settings"].update(num_retries=0, disable_cooldowns=True)
         assert config["router_settings"]["fallbacks"] == []
@@ -98,7 +110,8 @@ def main():
             regression(Path(folder), upstream)
         finally:
             upstream.shutdown()
-    print("Verified native auto and work through LiteLLM before and after a non-paid refresh outage.")
+    print("Verified native auto and work through LiteLLM before and after a non-paid refresh outage; "
+          "budgeted paid reserve excluded from routing.")
 
 
 if __name__ == "__main__":

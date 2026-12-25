@@ -31,6 +31,7 @@ class ToolingChangeTests(unittest.TestCase):
     def test_operational_tool_changes_select_cli_regressions(self):
         for path in ("gateway/service_lifecycle.py", "gateway/setup_mac.py",
                      "gateway/managed_jobs.py", "gateway/refresh_tiers.py",
+                     "gateway/refresh_routing.py", "gateway/replay_tiers.py",
                      "gateway/review_after_merge.py", "gateway/verification_record.py",
                      "gateway/check_merge_queue.py"):
             with self.subTest(path=path):
@@ -99,3 +100,4 @@ class CandidateChecks(unittest.TestCase):
                          ["test_allowance_integration.py", "test_paid_fallback_integration.py"])
         self.assertIn("test_recovery_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])
+        self.assertIn("test_tier_refresh_integration.py", scenarios)

@@ -9,11 +9,11 @@ from unittest.mock import patch
 if __package__:
     from . import refresh_routing
     from .refresh_tiers import refresh
-    from .test_replay_tiers import CAPTURED, RENEWAL, snapshot
+    from .test_replay_tiers import CAPTURED, RENEWAL, route, snapshot
 else:
     import refresh_routing
     from refresh_tiers import refresh
-    from test_replay_tiers import CAPTURED, RENEWAL, snapshot
+    from test_replay_tiers import CAPTURED, RENEWAL, route, snapshot
 
 
 def fixture():
@@ -145,6 +145,22 @@ class RoutingTests(unittest.TestCase):
         self.profile["routes"][0]["model"] = "openai/model-a-2"
         gateway, _ = self.generate()
         self.assertEqual({row["litellm_params"]["model"] for row in gateway["model_list"]}, {"openai/model-a-2"})
+
+    def test_budgeted_paid_reserve_is_not_generated(self):
+        self.evidence["roster"].append(route("paid", "model-c-3", "paid", 0.25))
+        self.evidence["aa"]["scores"]["model-c-3"] = 90
+        self.evidence["paid_budget"] = {"remaining_usd": 0.25, "valid_until": RENEWAL,
+                                        "source": "fixture budget"}
+        result = self.deliver()
+        self.assertEqual(result["pool"], "nonpaid")
+        self.assertNotIn("paid", result["excluded"])
+        gateway, client = self.generate()
+        self.assertEqual({row["model_name"] for row in gateway["model_list"]},
+                         {"unlimited", "auto", "work"})
+        self.assertEqual(set(client["providers"]["local-gateway"]["models"]),
+                         {"unlimited", "auto", "work"})
+        self.assertNotIn("openai/model-c-3",
+                         {row["litellm_params"]["model"] for row in gateway["model_list"]})
 
     def test_rejects_paid_and_empty_tiers(self):
         self.evidence = snapshot()
