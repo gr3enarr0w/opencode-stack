@@ -1,6 +1,7 @@
 """Live OpenCode CLI smoke test with a disposable terminal and loopback provider."""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import errno
 import fcntl
@@ -26,6 +27,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MANAGED = Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode"
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
+MINI_READ_TAIL = 8
+PTY_READ_SIZE = 65536
 
 
 # Tokens are per process so a different concurrent session cannot satisfy this one.
@@ -211,6 +214,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
         deadline = start + 45
         offset = len(raw)
         reads = 0
+        read_tail = deque(maxlen=MINI_READ_TAIL) if "mini" in command and turns is None else None
         eof = False
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.2)[0]:
@@ -218,7 +222,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                     break
                 continue
             try:
-                chunk = os.read(master, 65536)
+                chunk = os.read(master, PTY_READ_SIZE)
             except OSError as exc:
                 if exc.errno != errno.EIO or "mini" not in command:
                     raise
@@ -228,6 +232,8 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                 eof = True
                 break
             reads += 1
+            if read_tail is not None:
+                read_tail.append((int((time.monotonic() - start) * 1000), len(chunk)))
             raw.extend(chunk)
             while True:
                 request = raw.find(b"\x1b[6n", cursor_scan)
@@ -250,7 +256,8 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
         if isinstance(calls, Path):
             observed = [line for line in calls.read_text().splitlines() if line in (ALPHA, BETA)]
         if "mini" in command:
-            # Keep only counts and timing. A trace commit alone can never pass.
+            # Keep only counts and timing, not the bytes read from the PTY.
+            # A trace commit alone can never pass.
             turn = raw[offset:]
             stripped = ANSI.sub(b"", turn)
             before, found, after = stripped.rpartition(marker)
@@ -260,7 +267,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                          raw_hits=turn.count(marker), stripped_hits=stripped.count(marker),
                          prior_summaries=len(re.findall(summary, before if found else stripped)),
                          later_summaries=len(re.findall(summary, after)) if found else 0,
-                         rows=36, columns=120, turn=turn_number)
+                         rows=36, columns=120, turn=turn_number, read_tail=list(read_tail))
             print("MINI_FRAME " + json.dumps(frame), flush=True)
             missing = "turn summary after" if found else "visible reply"
             raise AssertionError(f"Missing {missing} {marker!r}; exit={child.poll()}; calls={observed}; {trace}")
@@ -417,7 +424,12 @@ def run_client(binary, mode, generated, gateway):
         if generated:
             home = root / "home"
             target = home / ".config/opencode/opencode.json"
-            original = b'{"enabled_providers":["local-gateway"]}\n' if mode == "tui" else None
+            if mode == "tui":
+                original = b'{"enabled_providers":["local-gateway"]}\n'
+            elif mode == "run":
+                original = b'{"enabled_providers":["local-gateway"],"custom":{"keep":true}}\n'
+            else:
+                original = None
             if original:
                 target.parent.mkdir(parents=True)
                 denied = [
@@ -442,6 +454,30 @@ def run_client(binary, mode, generated, gateway):
                         assert result.returncode != 0 and reason in result.stderr, (action, result.stderr)
                         assert target.read_bytes() == denied_config
                         assert not (target.parent / ".opencode-stack-migration.json").exists()
+                if mode == "run":
+                    conflicting = json.dumps({
+                        "compaction": {"auto": False, "buffer": "20%"},
+                        "providers": {"local-gateway": {"models": {
+                            "auto": {"name": "Auto", "limit": {"context": 999999}},
+                            "work": {"name": "Work"},
+                        }}},
+                    }).encode()
+                    target.write_bytes(conflicting)
+                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                             "apply", "--home", home, "--profile", directory / "opencode.json"],
+                                            capture_output=True, timeout=15)
+                    assert result.returncode == 0, result.stderr
+                    for path in (b"compaction.auto", b"compaction.buffer",
+                                 b"providers.local-gateway.models.auto.limit.context"):
+                        assert b"Conflict retained: " + path in result.stdout, result.stdout
+                    retained = json.loads(target.read_text())
+                    assert retained["compaction"]["auto"] is False
+                    assert retained["compaction"]["buffer"] == "20%"
+                    assert retained["providers"]["local-gateway"]["models"]["auto"]["limit"]["context"] == 999999
+                    result = subprocess.run([sys.executable, "-B", HERE.parent / "migrate_profile.py",
+                                             "rollback", "--home", home], capture_output=True, timeout=15)
+                    assert result.returncode == 0, result.stderr
+                    assert target.read_bytes() == conflicting
                 target.write_bytes(original)
 
             def migrate(action):
@@ -532,6 +568,11 @@ def run_client(binary, mode, generated, gateway):
                      display_model=provider["models"][alias]["name"])
         if generated and mode == "run":
             models = provider["models"]
+            assert config.get("custom") == {"keep": True}
+            assert config["compaction"]["buffer"] == "30%"
+            assert config["compaction"]["auto"] is True
+            assert models["auto"]["limit"] == {"context": 256000, "input": 256000, "output": 32000}
+            assert models["work"]["limit"] == models["auto"]["limit"]
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
             assert (directory / (ALPHA + ".effort")).read_text() == "None"
             for level in ("low", "high"):

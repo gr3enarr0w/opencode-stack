@@ -74,6 +74,40 @@ def validate_access(config):
         validate_variants(model, alias)
 
 
+def budget_conflicts(defaults, result):
+    """Report generated budget fields that an existing profile retains instead."""
+    conflicts = []
+    default_compaction = defaults.get("compaction")
+    result_compaction = result.get("compaction")
+    if isinstance(default_compaction, dict):
+        for field in ("auto", "buffer"):
+            if field not in default_compaction:
+                continue
+            current = result_compaction.get(field) if isinstance(result_compaction, dict) else None
+            expected = default_compaction[field]
+            if current != expected:
+                conflicts.append((f"compaction.{field}", current, expected))
+    default_models = defaults.get("providers", {}).get("local-gateway", {}).get("models")
+    result_models = result.get("providers", {}).get("local-gateway", {}).get("models")
+    if isinstance(default_models, dict):
+        for alias, model in default_models.items():
+            limit = model.get("limit") if isinstance(model, dict) else None
+            if not isinstance(limit, dict):
+                continue
+            effective_model = result_models.get(alias) if isinstance(result_models, dict) else None
+            effective_limit = effective_model.get("limit") if isinstance(effective_model, dict) else None
+            for field in ("context", "input", "output"):
+                if field not in limit:
+                    continue
+                current = effective_limit.get(field) if isinstance(effective_limit, dict) else None
+                expected = limit[field]
+                if current != expected:
+                    conflicts.append(
+                        (f"providers.local-gateway.models.{alias}.limit.{field}", current, expected)
+                    )
+    return conflicts
+
+
 def atomic(path, data):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".profile-")
     try:
@@ -188,6 +222,11 @@ def migrate(args, directory):
     validate_access(result)
     if provider.get("package") != defaults["providers"]["local-gateway"].get("package"):
         raise ValueError("Resolve gateway adapter before migration")
+    for path, current, expected in budget_conflicts(defaults, result):
+        print(
+            f"Conflict retained: {path} (existing {json.dumps(current)}, "
+            f"generated {json.dumps(expected)})"
+        )
     after = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode()
     if args.action == "preview":
 
