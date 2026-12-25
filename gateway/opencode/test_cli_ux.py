@@ -584,11 +584,25 @@ def run_client(binary, mode, generated, gateway):
             assert models["auto"]["limit"] == {"context": 256000, "input": 256000, "output": 32000}
             assert models["work"]["limit"] == models["auto"]["limit"]
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
+            # Both reachable deployments keep the provider default when no
+            # variant is selected.
             assert (directory / (ALPHA + ".effort")).read_text() == "None"
+            assert (directory / (BETA + ".effort")).read_text() == "None"
             for level in ("low", "high"):
                 result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/auto#" + level, ALPHA], **opts)
                 assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
                 assert (directory / (ALPHA + ".effort")).read_text() == level
+            # Medium is supported only by the deep deployment, so the shared
+            # Auto alias excludes and rejects it before any upstream request.
+            before = len(requests.read_text().splitlines())
+            (directory / (ALPHA + ".effort")).unlink()
+            rejected = subprocess.run(
+                cmd + ["run", "--standalone", "-m", "local-gateway/auto#medium", ALPHA], **opts)
+            rejected_output = rejected.stdout + rejected.stderr
+            assert rejected.returncode != 0, rejected_output
+            assert b"medium" in rejected_output.lower(), rejected_output
+            assert not (directory / (ALPHA + ".effort")).exists()
+            assert len(requests.read_text().splitlines()) == before
         observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
         if observed != [ALPHA, BETA] + ([ALPHA, ALPHA] if generated and mode == "run" else []):
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
