@@ -93,6 +93,17 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertEqual(variants[1]['body'], {'reasoning_effort': 'low'})
         with self.assertRaises(ValueError):
             generate(self.profiles, [dict(route, effort='ultra')], environ=self.env)
+        levels_only = copy.deepcopy(route)
+        levels_only['capabilities']['efforts'] = ['low', 'high']
+        levels_only['effort'] = 'high'
+        config, client = generate(self.profiles, [levels_only], environ=self.env)
+        self.assertEqual(config['model_list'][0]['litellm_params']['reasoning_effort'], 'high')
+        self.assertEqual([v['id'] for v in client['providers']['local-gateway']['models']['auto']['variants']],
+                         ['low', 'high'])
+        mixed_default = copy.deepcopy(route)
+        mixed_default['effort'] = 'high'
+        with self.assertRaisesRegex(ValueError, 'mixed DeepSeek'):
+            generate(self.profiles, [mixed_default], environ=self.env)
 
     def test_reasoning_variants_cover_indirect_fallbacks_and_unknown(self):
         routes = [
@@ -148,6 +159,10 @@ class ProviderProfilesTest(unittest.TestCase):
         route['effort'] = 'high'
         config, _ = generate(self.profiles, [route], environ=self.env)
         self.assertEqual(config['model_list'][0]['litellm_params']['reasoning_effort'], 'high')
+        route['effort'] = 'medium'
+        with self.assertRaises(ValueError):
+            generate(self.profiles, [route], environ=self.env)
+        route['effort'] = 'high'
         for mode in ('fixed', 'unknown'):
             fixed = copy.deepcopy(route)
             fixed.pop('effort')
