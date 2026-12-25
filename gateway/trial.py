@@ -27,6 +27,17 @@ LOCK = ".trial.lock"
 TRIAL_PARENT = (".local", "share", "opencode-stack")
 STORAGE = ("data", "cache", "state")
 TRIAL_ENTRIES = {"trial.json", "config", *STORAGE}
+STAGE_NAME = re.compile(r"\.trial-[A-Za-z0-9_-]+")
+STAGE_TEMP_NAME = re.compile(r"\.trial-[a-z0-9_]{8}")
+STAGE_LAYOUT = {
+    (): {"config", "data", "cache", "state", "trial.json"},
+    ("config",): {"opencode"},
+    ("config", "opencode"): {"opencode.json"},
+    ("data",): set(),
+    ("cache",): set(),
+    ("state",): set(),
+}
+STAGE_FILES = {(): {"trial.json"}, ("config", "opencode"): {"opencode.json"}}
 NPM_CACHE = "npm"
 DISCARD_LAYOUT = {
     (): TRIAL_ENTRIES,
@@ -196,6 +207,7 @@ def prepare_trial(home, url):
     path = base / "trial"
     raw = config_bytes(url)
     with trial_parent(home, create=True) as parent, trial_lock(parent, create=True):
+        cleanup_staging(parent, url)
         if entry_info(parent, "trial") is None:
             temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
             try:
@@ -262,31 +274,201 @@ def discard_snapshot(parent, url):
         os.close(root)
 
 
+def snapshot_token(info):
+    return (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def staging_snapshot(parent, name, url):
+    """Verify an interrupted staging directory and fingerprint its partial tree."""
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("unknown interrupted trial staging")
+    check_owned(info)
+    device = os.fstat(parent).st_dev
+    root = os.open(name, DIR_FLAGS, dir_fd=parent)
+    snapshot = {}
+    contents = {}
+    config = config_bytes(url)
+    manifest = (json.dumps(ownership_record(config)) + "\n").encode()
+
+    def fingerprint(info):
+        check_owned(info)
+        if info.st_dev != device or not (
+            stat.S_ISDIR(info.st_mode)
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        ):
+            raise ValueError("unknown interrupted trial staging")
+        return snapshot_token(info)
+
+    def read_staged_file(fd, filename):
+        staged = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(staged, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            check_owned(opened)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise ValueError("unknown interrupted trial staging")
+            raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("unknown interrupted trial staging")
+            current = entry_info(fd, filename)
+            if current is None or file_token(opened) != file_token(current):
+                raise ValueError("trial staging changed during inspection")
+            return raw
+
+    def walk(fd, path):
+        snapshot[path] = fingerprint(os.fstat(fd))
+        names = set(os.listdir(fd))
+        if names - STAGE_LAYOUT.get(path, set()):
+            raise ValueError("unknown interrupted trial staging")
+        for item in sorted(names):
+            child = (*path, item)
+            current = os.stat(item, dir_fd=fd, follow_symlinks=False)
+            if item in STAGE_FILES.get(path, set()):
+                if not stat.S_ISREG(current.st_mode):
+                    raise ValueError("unknown interrupted trial staging")
+                raw = read_staged_file(fd, item)
+                expected = manifest if child == ("trial.json",) else config
+                if not expected.startswith(raw):
+                    raise ValueError("unknown interrupted trial staging")
+                contents[child] = raw
+            elif not stat.S_ISDIR(current.st_mode) or child not in STAGE_LAYOUT:
+                raise ValueError("unknown interrupted trial staging")
+            snapshot[child] = fingerprint(current)
+            if stat.S_ISDIR(current.st_mode):
+                child_fd = os.open(item, DIR_FLAGS, dir_fd=fd)
+                try:
+                    walk(child_fd, child)
+                finally:
+                    os.close(child_fd)
+
+    try:
+        walk(root, ())
+        if (("trial.json",) in snapshot
+                and contents.get(("config", "opencode", "opencode.json")) != config):
+            raise ValueError("unknown interrupted trial staging")
+        current = entry_info(parent, name)
+        if current is None or snapshot[()] != fingerprint(current):
+            raise ValueError("trial staging changed during inspection")
+        return snapshot
+    except OSError:
+        raise ValueError("unknown interrupted trial staging") from None
+    finally:
+        os.close(root)
+
+
+def looks_like_staging(parent, name):
+    if not STAGE_NAME.fullmatch(name):
+        return False
+    info = entry_info(parent, name)
+    if info is None:
+        return False
+    exact = STAGE_TEMP_NAME.fullmatch(name) is not None
+    if not stat.S_ISDIR(info.st_mode):
+        return exact
+    if exact:
+        return True
+    root = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        names = set(os.listdir(root))
+    finally:
+        os.close(root)
+    return bool(names & STAGE_LAYOUT[()])
+
+
+def staging_snapshots(parent, url):
+    snapshots = {}
+    for name in sorted(os.listdir(parent)):
+        if looks_like_staging(parent, name):
+            snapshots[name] = staging_snapshot(parent, name, url)
+    return snapshots
+
+
+def remove_staging(parent, name, url, expected):
+    if staging_snapshot(parent, name, url) != expected:
+        raise ValueError("trial staging changed after preview")
+    root = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        root_info = os.fstat(root)
+        if snapshot_token(root_info) != expected[()]:
+            raise ValueError("trial staging changed after preview")
+
+        def remove(fd, path):
+            for item in sorted(os.listdir(fd)):
+                child = (*path, item)
+                current = os.stat(item, dir_fd=fd, follow_symlinks=False)
+                if snapshot_token(current) != expected.get(child):
+                    raise ValueError("trial staging changed after preview")
+                if stat.S_ISDIR(current.st_mode):
+                    child_fd = os.open(item, DIR_FLAGS, dir_fd=fd)
+                    try:
+                        remove(child_fd, child)
+                        observed = os.stat(item, dir_fd=fd, follow_symlinks=False)
+                        if not os.path.samestat(observed, os.fstat(child_fd)):
+                            raise ValueError("trial staging changed after preview")
+                        os.fsync(child_fd)
+                    finally:
+                        os.close(child_fd)
+                    os.rmdir(item, dir_fd=fd)
+                else:
+                    os.unlink(item, dir_fd=fd)
+
+        remove(root, ())
+        os.fsync(root)
+    finally:
+        os.close(root)
+    current = entry_info(parent, name)
+    if current is None or not os.path.samestat(current, root_info):
+        raise ValueError("trial staging changed after preview")
+    os.rmdir(name, dir_fd=parent)
+
+
+def cleanup_staging(parent, url):
+    snapshots = staging_snapshots(parent, url)
+    for name, snapshot in snapshots.items():
+        remove_staging(parent, name, url, snapshot)
+
+
 def discard_trial(home):
+    base = home.joinpath(*TRIAL_PARENT)
     with ExitStack() as stack:
         try:
             parent = stack.enter_context(trial_parent(home, create=False))
         except FileNotFoundError:
             raise ValueError("no trial to discard") from None
-        if entry_info(parent, "trial") is None:
-            raise ValueError("no trial to discard")
+        has_trial = entry_info(parent, "trial") is not None
+        if not has_trial:
+            # Keep the missing-parent refusal above, but allow cleanup after an
+            # interrupted first launch that left only a stage directory.
+            if not any(looks_like_staging(parent, name) for name in os.listdir(parent)):
+                raise ValueError("no trial to discard")
         if os.fstat(parent).st_mode & 0o077:
             raise ValueError("trial parent is not private")
-        lock = stack.enter_context(trial_lock(parent, create=False))
+        lock = stack.enter_context(trial_lock(
+            parent, create=not has_trial and entry_info(parent, LOCK) is None
+        ))
         url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
-        before = discard_snapshot(parent, url)
-        if entry_info(parent, QUARANTINE) is not None:
+        staging = staging_snapshots(parent, url)
+        if not has_trial and not staging:
+            raise ValueError("no trial to discard")
+        before = discard_snapshot(parent, url) if has_trial else None
+        if has_trial and entry_info(parent, QUARANTINE) is not None:
             raise ValueError("trial quarantine already exists")
-        path = home.joinpath(*TRIAL_PARENT, "trial")
+        path = base / "trial"
         destination = path.with_name(QUARANTINE) / "trial"
-        print(f"Discard preview: move {str(path)!r} to {str(destination)!r}.")
-        print("Trial settings and sessions will be retained there; nothing will be deleted.")
+        if has_trial:
+            print(f"Discard preview: move {str(path)!r} to {str(destination)!r}.")
+            print("Trial settings and sessions will be retained there; nothing will be deleted.")
+        for name in staging:
+            print(f"Interrupted trial staging preview: remove {str(base / name)!r}.")
+        if not has_trial:
+            print("No completed trial exists; only verified interrupted staging will be removed.")
         try:
             answer = input("Type discard to confirm: ")
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if answer != "discard":
-            print("Discard cancelled; trial unchanged.")
+            print("Discard cancelled; trial unchanged." if has_trial
+                  else "Discard cancelled; trial staging unchanged.")
             return
         current = stack.enter_context(trial_parent(home, create=False))
         current_info = os.fstat(current)
@@ -297,25 +479,32 @@ def discard_trial(home):
             or current_lock is None
             or not os.path.samestat(current_lock, lock)
             or current_lock.st_nlink != 1
-            or discard_snapshot(parent, url) != before
+            or staging_snapshots(parent, url) != staging
+            or (has_trial and discard_snapshot(parent, url) != before)
         ):
             raise ValueError("trial changed after preview")
         check_owned(current_lock)
-        # Reserve the destination atomically, including collisions after the preview.
-        try:
-            os.mkdir(QUARANTINE, mode=0o700, dir_fd=parent)
-        except FileExistsError:
-            raise ValueError("trial quarantine already exists") from None
-        try:
-            quarantine = os.open(QUARANTINE, DIR_FLAGS, dir_fd=parent)
+        if has_trial:
+            # Reserve the destination atomically, including collisions after the preview.
             try:
-                os.rename("trial", "trial", src_dir_fd=parent, dst_dir_fd=quarantine)
-            finally:
-                os.close(quarantine)
-        except OSError:
-            os.rmdir(QUARANTINE, dir_fd=parent)
-            raise
-        print(f"Trial quarantined at {str(destination)!r}.")
+                os.mkdir(QUARANTINE, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                raise ValueError("trial quarantine already exists") from None
+            try:
+                quarantine = os.open(QUARANTINE, DIR_FLAGS, dir_fd=parent)
+                try:
+                    os.rename("trial", "trial", src_dir_fd=parent, dst_dir_fd=quarantine)
+                finally:
+                    os.close(quarantine)
+            except OSError:
+                os.rmdir(QUARANTINE, dir_fd=parent)
+                raise
+        for name, snapshot in staging.items():
+            remove_staging(parent, name, url, snapshot)
+        if has_trial:
+            print(f"Trial quarantined at {str(destination)!r}.")
+        if staging:
+            print("Interrupted trial staging removed.")
 
 
 @contextmanager
