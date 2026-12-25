@@ -20,6 +20,7 @@ except PackageNotFoundError:
 SUITE_MODES = ("interactive",) * 4 + ("mini", "mini-stream")
 FRAME_FIELDS = ("started_ms", "elapsed_ms", "reads", "eof", "raw_bytes", "stripped_bytes",
                 "raw_hits", "stripped_hits", "prior_summaries", "later_summaries", "rows", "columns", "turn")
+GIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 VERSION = re.compile(
     r"(?:(?:Python|opencode|engram)(?: version)?\s+)?v?(\d{1,6}(?:\.\d{1,6}){1,3}"
     r"(?:(?:a|b|rc|\.post|\.dev|-alpha\.?|-beta\.?|-rc\.?)\d{1,6})?)",
@@ -53,6 +54,26 @@ def finished(result, reason="command_failed"):
     if result.returncode:
         return outcome("failed", code=result.returncode, reason=reason)
     return outcome("passed", code=0)
+
+
+def zero(value):
+    return type(value) is int and value == 0
+
+
+def session_evidence_gap(sessions):
+    indexes = set()
+    if not isinstance(sessions, list) or len(sessions) != len(SUITE_MODES):
+        return "incomplete_session_evidence"
+    for session in sessions:
+        index = session.get("session") if isinstance(session, dict) else None
+        if (type(index) is not int or not 1 <= index <= len(SUITE_MODES)
+                or index in indexes or session.get("mode") != SUITE_MODES[index - 1]):
+            return "incomplete_session_evidence"
+        indexes.add(index)
+    if not all(zero(s.get("exit_code")) and s.get("visible_turns_verified") is True
+               and s.get("missing_reply") is False and s.get("missing_summary") is False for s in sessions):
+        return "session_not_verified"
+    return None
 
 
 def overlap_runs(output):
@@ -109,14 +130,10 @@ def overlap_runs(output):
             result = outcome("failed", reason="missing_suite_exit")
         elif code or worker_timeout:
             result = outcome("failed", code=code, reason="worker_timeout" if worker_timeout else "suite_failed")
-        elif (len(sessions) != len(reported) or
-              sorted(s["session"] for s in sessions) != list(range(1, len(SUITE_MODES) + 1))):
-            result = outcome("failed", code=code, reason="incomplete_session_evidence")
-        elif not all(s["exit_code"] == 0 and s["visible_turns_verified"]
-                     and not (s["missing_reply"] or s["missing_summary"]) for s in sessions):
-            result = outcome("failed", code=code, reason="session_not_verified")
         else:
-            result = outcome("passed", code=0)
+            gap = ("incomplete_session_evidence" if len(sessions) != len(reported)
+                   else session_evidence_gap(sessions))
+            result = outcome("failed", code=code, reason=gap) if gap else outcome("passed", code=0)
         elapsed = row.get("elapsed_s")
         runs.append(dict(result, suite=number, sessions=sessions, elapsed_ms=(
             round(elapsed * 1000) if type(elapsed) in (int, float) and 0 <= elapsed <= 3600 else None
@@ -163,7 +180,7 @@ def record(root, environ, *, hosted=False, overlap_suites=False):
         if identity.returncode:
             return finished(identity, "git_identity_failed")
         ids = identity.stdout.decode("ascii", "replace").splitlines()
-        if len(ids) != 2 or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item) for item in ids):
+        if len(ids) != 2 or not all(GIT_ID.fullmatch(item) for item in ids):
             return outcome("failed", reason="invalid_git_identity")
         status = command([git, "status", "--porcelain=v1", "--untracked-files=normal",
                           "--ignore-submodules=none"], capture=True)
@@ -309,14 +326,78 @@ def record(root, environ, *, hosted=False, overlap_suites=False):
     }
 
 
+def check_overlap_record(report):
+    """Check saved diagnostic evidence, not its provenance or release readiness."""
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    def passed(stage):
+        return mapping(stage).get("status") == "passed" and zero(stage.get("exit_code"))
+
+    schema = mapping(report).get("schema_version")
+    if type(schema) is not int or schema != 1:
+        raise ValueError("unsupported verification record schema")
+
+    gaps = []
+    stages = mapping(report.get("stages"))
+    if not (zero(report.get("exit_code")) and "first_failure" in report and report["first_failure"] is None):
+        gaps.append("record_not_passed")
+    if not all(passed(stages.get(name)) for name in ("tree", "tree_check")):
+        gaps.append("tree_check_not_passed")
+    tree = mapping(report.get("tree"))
+    before, after = (mapping(tree.get(label)) for label in ("before", "after"))
+    identities = [tuple(snapshot.get(key) for key in ("head", "head_tree")) for snapshot in (before, after)]
+    if not all(isinstance(value, str) and GIT_ID.fullmatch(value) for ids in identities for value in ids):
+        gaps.append("tree_identity_unrecorded")
+    if any(snapshot.get("dirty") is True for snapshot in (before, after)):
+        gaps.append("tree_dirty")
+    if any(type(snapshot.get("dirty")) is not bool for snapshot in (before, after)):
+        gaps.append("tree_dirty_state_unrecorded")
+    if "tree_identity_unrecorded" not in gaps and identities[0] != identities[1]:
+        gaps.append("tree_identity_changed")
+
+    version = mapping(report.get("versions")).get("opencode")
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
+    if not match or match[1] != version:
+        gaps.append("opencode_version_unrecorded")
+
+    overlap = mapping(stages.get("cli_overlap"))
+    runs = overlap.get("runs")
+    if not (passed(overlap) and "first_failed_suite" in overlap and overlap["first_failed_suite"] is None
+            and isinstance(runs, list) and len(runs) == 2
+            and all(passed(run) and type(run.get("suite")) is int
+                    and session_evidence_gap(run.get("sessions")) is None for run in runs)
+            and {run["suite"] for run in runs} == {1, 2}):
+        gaps.append("overlap_suites_not_verified")
+
+    return {
+        "schema_version": 1,
+        "scope": "diagnostic_cli_overlap",
+        "gaps": gaps,
+        "not_established": [
+            "full_suite_live_overlap", "hosted_provider", "intermittent_failure_cause", "release_signoff",
+        ],
+        "exit_code": int(bool(gaps)),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hosted", action="store_true", help="authorize the potentially billable hosted probe")
     mode.add_argument("--overlap-suites", action="store_true",
                       help="record only two isolated native CLI suites running in parallel")
+    mode.add_argument("--check-overlap-record", type=Path, metavar="FILE",
+                      help="report gaps in a saved diagnostic overlap record without running any suites")
     args = parser.parse_args()
-    report = record(ROOT, os.environ, hosted=args.hosted, overlap_suites=args.overlap_suites)
+    if args.check_overlap_record is not None:
+        try:
+            with args.check_overlap_record.open(encoding="utf-8") as source:
+                report = check_overlap_record(json.load(source))
+        except (OSError, ValueError, RecursionError):
+            parser.error("expected a readable schema-version 1 verification record")
+    else:
+        report = record(ROOT, os.environ, hosted=args.hosted, overlap_suites=args.overlap_suites)
     print(json.dumps(report, indent=2))
     return report["exit_code"]
 

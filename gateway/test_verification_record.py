@@ -100,6 +100,76 @@ if stage == os.getenv("FAKE_FAIL"):
 '''
 
 
+class OverlapRecordCheckTest(unittest.TestCase):
+    def setUp(self):
+        snapshot = {"head": "a" * 40, "head_tree": "b" * 40, "dirty": False}
+        passed = verification_record.outcome("passed", code=0)
+        self.report = {
+            "schema_version": 1, "exit_code": 0, "first_failure": None,
+            "tree": {"before": dict(snapshot), "after": dict(snapshot)},
+            "versions": {"opencode": "2.6.7"},
+            "stages": {"tree": passed, "tree_check": passed, "cli_overlap": {
+                **passed, "first_failed_suite": None,
+                "runs": [dict(passed, suite=i, sessions=[
+                    {"session": j, "mode": mode, "exit_code": 0, "visible_turns_verified": True,
+                     "missing_reply": False, "missing_summary": False}
+                    for j, mode in enumerate(verification_record.SUITE_MODES, 1)
+                ]) for i in (1, 2)],
+            }},
+        }
+
+    def test_complete_record_is_limited_to_diagnostic_overlap(self):
+        result = verification_record.check_overlap_record(self.report)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["not_established"], [
+            "full_suite_live_overlap", "hosted_provider", "intermittent_failure_cause", "release_signoff",
+        ])
+
+    def test_successful_suites_do_not_fill_missing_metadata(self):
+        self.report["versions"]["opencode"] = None
+        self.report["tree"]["after"].pop("head_tree")
+        result = verification_record.check_overlap_record(self.report)
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["gaps"], ["tree_identity_unrecorded", "opencode_version_unrecorded"])
+
+    def test_dirty_or_changed_tree_is_not_bound_to_a_revision(self):
+        self.report["tree"]["before"]["dirty"] = True
+        self.report["tree"]["after"]["dirty"] = True
+        self.report["tree"]["after"]["head"] = "c" * 40
+        self.assertEqual(verification_record.check_overlap_record(self.report)["gaps"],
+                         ["tree_dirty", "tree_identity_changed"])
+
+    def test_passing_status_alone_does_not_establish_both_suite_outcomes(self):
+        stage = self.report["stages"]["cli_overlap"]
+        stage["runs"][1]["suite"] = 1
+        self.assertEqual(verification_record.check_overlap_record(self.report)["gaps"],
+                         ["overlap_suites_not_verified"])
+
+    def test_non_overlap_record_is_not_upgraded_by_live_or_hosted_outcomes(self):
+        stages = self.report["stages"]
+        stages["cli_concurrent"] = stages.pop("cli_overlap")
+        stages["live_engram_strands"] = stages["hosted"] = verification_record.outcome("passed", code=0)
+        self.assertEqual(verification_record.check_overlap_record(self.report)["gaps"],
+                         ["overlap_suites_not_verified"])
+
+    def test_session_evidence_cannot_be_omitted_from_a_passing_suite(self):
+        sessions = self.report["stages"]["cli_overlap"]["runs"][0]["sessions"]
+        sessions[-1]["visible_turns_verified"] = False
+        self.assertEqual(verification_record.check_overlap_record(self.report)["gaps"],
+                         ["overlap_suites_not_verified"])
+
+    def test_failed_record_is_not_upgraded_by_passing_suite_rows(self):
+        self.report["exit_code"] = 17
+        self.assertEqual(verification_record.check_overlap_record(self.report)["gaps"],
+                         ["record_not_passed"])
+
+    def test_unsupported_schema_is_an_input_error(self):
+        for value in (None, [], {"schema_version": True}, {"schema_version": 2}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                verification_record.check_overlap_record(value)
+
+
 class VerificationRecordTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -233,6 +303,26 @@ class VerificationRecordTest(unittest.TestCase):
             self.assertTrue(all(s["visible_turns_verified"] for s in run["sessions"]))
         for private in (str(self.root), self.env["OPENCODE_TEST_KEY"], "private child output"):
             self.assertNotIn(private, result.stdout)
+
+        saved = self.root / "overlap.json"
+        check = [sys.executable, "-B", script, "--check-overlap-record", saved]
+        for expected, gaps in ((0, []), (1, ["opencode_version_unrecorded"])):
+            with self.subTest(exit_code=expected):
+                saved.write_text(json.dumps(report), encoding="utf-8")
+                result = subprocess.run(check, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stderr, "")
+                checked = json.loads(result.stdout)
+                self.assertEqual(checked["exit_code"], expected)
+                self.assertEqual(checked["gaps"], gaps)
+                self.assertIn("release_signoff", checked["not_established"])
+                report["versions"]["opencode"] = None
+        saved.write_text("malformed private input", encoding="utf-8")
+        result = subprocess.run(check, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("malformed private input", result.stderr)
+        self.assertEqual(self.calls(), ["overlap"])
 
     def test_overlap_rejects_missing_duplicate_or_skipped_evidence_even_on_zero_exit(self):
         for case, reason in (("missing", "missing_suite_evidence"), ("duplicate", "incomplete_session_evidence"),
