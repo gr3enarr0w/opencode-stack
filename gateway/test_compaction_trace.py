@@ -691,6 +691,62 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertIn("inconsistent_cache", cycle["incomplete_reasons"])
         self.assertFalse(report["complete"])
 
+    def test_explicit_fresh_input_with_unknown_total_and_incomplete_writes(self):
+        for fresh in (37, 0):
+            with self.subTest(fresh=fresh):
+                receipts, usage, _ = standard_cycle()
+                row = usage[1]
+                row.pop("prompt_tokens")
+                row.pop("cache_write_input_tokens")
+                row["cache_read_input_tokens"] = 120
+                row["fresh_input_tokens"] = fresh
+                report = trace(receipts, usage)
+                attempt = report["sessions"][0]["cycles"][0]["attempts"][1]
+                self.assertEqual(attempt["stage"], "summary")
+                self.assertEqual(attempt["usage"]["fresh_input_tokens"], fresh)
+                self.assertEqual(attempt["usage"]["cache_read_input_tokens"], 120)
+                self.assertIsNone(attempt["usage"]["prompt_tokens"])
+                self.assertIsNone(attempt["usage"]["cache_write_input_tokens"])
+                self.assertIsNone(attempt["usage"]["cache_consistent"])
+
+        receipts, usage, _ = standard_cycle()
+        row = usage[1]
+        row.pop("cache_write_input_tokens")
+        row["cache_read_input_tokens"] = 40
+        report = trace(receipts, usage)
+        attempt = report["sessions"][0]["cycles"][0]["attempts"][1]
+        self.assertIsNone(attempt["usage"]["fresh_input_tokens"])
+        self.assertIsNone(attempt["usage"]["cache_consistent"])
+
+    def test_explicit_fresh_input_rejects_inconsistent_combinations(self):
+        receipts, usage, _ = standard_cycle()
+        usage[0]["fresh_input_tokens"] = 50
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        attempt = cycle["attempts"][0]
+        self.assertIsNone(attempt["usage"]["fresh_input_tokens"])
+        self.assertIs(attempt["usage"]["cache_consistent"], False)
+        self.assertIn("inconsistent_cache", cycle["incomplete_reasons"])
+        self.assertFalse(report["complete"])
+
+        receipts, usage, _ = standard_cycle()
+        row = usage[1]
+        row["cache_read_input_tokens"] = 80
+        row.pop("cache_write_input_tokens")
+        row["fresh_input_tokens"] = 37
+        report = trace(receipts, usage)
+        attempt = report["sessions"][0]["cycles"][0]["attempts"][1]
+        self.assertIsNone(attempt["usage"]["fresh_input_tokens"])
+        self.assertIs(attempt["usage"]["cache_consistent"], False)
+
+    def test_matching_explicit_fresh_input_agrees_with_derived(self):
+        receipts, usage, _ = standard_cycle()
+        usage[0]["fresh_input_tokens"] = 100
+        report = trace(receipts, usage)
+        attempt = report["sessions"][0]["cycles"][0]["attempts"][0]
+        self.assertEqual(attempt["usage"]["fresh_input_tokens"], 100)
+        self.assertIs(attempt["usage"]["cache_consistent"], True)
+
     def test_zero_and_absent_usage_stay_distinct(self):
         session = "ses_zero"
         receipts, usage = [], []

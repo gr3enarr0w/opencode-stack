@@ -260,9 +260,15 @@ def metering_fields(kwargs, response):
     read = usage.get("cache_read_input_tokens")
     created = usage.get("cache_creation_input_tokens")
     raw = usage.get("input_tokens")
-    # Anthropic excludes cached reads and writes. Responses and normalized
-    # prompt totals already include them.
-    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+    # Anthropic excludes cached reads and writes from input_tokens. Responses
+    # and normalized prompt totals already include them, and a generic cache
+    # miss can include cache writes, so neither proves fresh input. An
+    # incomplete write bucket still leaves the total unknown, not the fresh
+    # count that the provider reported explicitly.
+    anthropic = any(count(usage.get(key)) is not None
+                    for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+    fresh = first(tokens.get("input"), raw if anthropic else None)
+    if anthropic:
         raw = total(raw, read, created)
     native = total(tokens.get("input"), tokens.get("cache_read"), writes)
     return {
@@ -272,6 +278,7 @@ def metering_fields(kwargs, response):
                                          mapping(usage.get("input_tokens_details")).get("cached_tokens"),
                                          read, hit),
         "cache_write_input_tokens": first(writes, prompting.get("cache_creation_tokens"), created),
+        "fresh_input_tokens": fresh,
         "output_tokens": first(usage.get("completion_tokens"), usage.get("output_tokens"),
                                tokens.get("output"), standard.get("completion_tokens")),
         "reasoning_tokens": first(completion.get("reasoning_tokens"),
