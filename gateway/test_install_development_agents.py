@@ -173,6 +173,9 @@ class ProjectRoles(unittest.TestCase):
         self.assertNotIn("model", auto)
         self.assertEqual(auto["steps"], 12)
         self.assertTrue(auto["system"].startswith("Role: stack-auto."))
+        self.assertIn("Launch independent source and test children concurrently", auto["system"])
+        self.assertIn("do not wait for source implementation before assigning test edits", auto["system"])
+        self.assertIn("Do not re-dispatch or resume a role for an already-successful edit", auto["system"])
         permissions = auto["permissions"]
         self.assertEqual(permissions[0], dict(action="*", resource="*", effect="deny"))
         for path in ("src/main.py", "test.py"):

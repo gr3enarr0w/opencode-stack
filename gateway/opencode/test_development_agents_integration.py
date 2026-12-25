@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -51,6 +52,22 @@ ORDINARY_AUTO_EDITED = "ordinary-auto-edited"
 ORDINARY_AUTO_DENIED = "ordinary-auto-denied"
 ORDINARY_AUTO_CONTINUED = "ordinary-auto-continued"
 ORDINARY_AUTO_EVENTS = "ordinary-auto-events"
+TYPED = "development-agent-typed-assignment"
+TYPED_DEV = "existing.txt"
+TYPED_TEST = "tests/check.txt"
+TYPED_DONE = "typed-done"
+TYPED_BLOCKED = "typed-blocked"
+TYPED_UNEXPECTED = "typed-unexpected"
+TYPED_CHILD_OK = "typed-child-ok"
+TYPED_CHILD_DENIED = "typed-child-denied"
+TYPED_BACKGROUND = re.compile(r'<background-result\b([^>]*)>(.*?)</background-result>', re.S)
+TYPED_BLOCK = re.compile(
+    r"permission\.rejected|permission|denied|not allowed|not permitted|may not|cannot|"
+    r"blocked|scope|owner|eligible|unapproved|forbidden|rejected|writable|unauthorized|"
+    r"refus|missing|invalid|assignment|not assigned|unassigned|unavailable|unsupported|"
+    r"mismatch|violat",
+    re.IGNORECASE,
+)
 
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
@@ -223,6 +240,330 @@ class DevelopmentProvider(Provider):
             finish = "stop"
         self.send_chunks(data["model"], {"role": "assistant", "content": content}, finish)
 
+    def typed_reply(self, data, messages, users, systems, tools, calls, assignment):
+        case = assignment["typed"]
+        role = next((name for name, marker in ROLE_MARKERS.items()
+                     if any(marker in text for text in systems)), None)
+        results = [str(m["content"]) for m in messages if m["role"] == "tool"]
+        backgrounds = []
+        for text in users:
+            for attrs, body in TYPED_BACKGROUND.findall(text):
+                session = re.search(r'sessionID="([^"]+)"', attrs)
+                state = re.search(r'state="([^"]+)"', attrs)
+                backgrounds.append({
+                    "session": session.group(1) if session else None,
+                    "state": state.group(1) if state else None,
+                    "body": body.strip(),
+                })
+        call_log = []
+        for call in calls:
+            function = call.get("function", {})
+            raw = function.get("arguments", "{}")
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except (TypeError, ValueError):
+                args = raw
+            call_log.append({"id": call.get("id"), "name": function.get("name"), "args": args})
+        with (self.server.directory / "typed-requests").open("a") as log:
+            log.write(json.dumps({
+                "case": case, "role": role, "tools": sorted(tools),
+                "calls": call_log, "results": results, "backgrounds": backgrounds,
+            }) + "\n")
+
+        def answer(content):
+            return self.send_chunks(data["model"], {"role": "assistant", "content": content}, "stop")
+
+        def tool_call(name, args, call_id):
+            delta = {"role": "assistant", "tool_calls": [{
+                "index": 0, "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}
+            return self.send_chunks(data["model"], delta, "tool_calls")
+
+        def typed_prompt(paths, objective, expected, *, decisions=None, evidence=None,
+                         prerequisites=None):
+            return json.dumps({
+                "objective": objective, "paths": paths,
+                "decisions": decisions or [], "evidence": evidence or [],
+                "prerequisites": prerequisites or [], "expected_result": expected,
+            }, separators=(",", ":"))
+
+        def prompt_data():
+            for text in reversed(users):
+                if "<background-result" in text:
+                    continue
+                try:
+                    value = json.loads(text.removeprefix("You are a subagent spawned by another session.\n"))
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(value, dict):
+                    return value
+            return {}
+
+        def prompt_paths():
+            paths = prompt_data().get("paths")
+            return [path for path in paths if isinstance(path, str)] if isinstance(paths, list) else []
+
+        def attempts(path):
+            count = 0
+            for entry in call_log:
+                args = entry.get("args")
+                if entry["name"] in ("write", "edit") and isinstance(args, dict) and args.get("path") == path:
+                    count += 1
+            return count
+
+        if role in ("stack-auto", "stack-orchestrator"):
+            if case == "eligible":
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": "Implement source change", "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-tester", "paths": [TYPED_TEST],
+                     "objective": "Update regression test", "expected": "tests/check.txt contains checked\n"},
+                ]
+            elif case == "wrong-role":
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_TEST],
+                     "objective": "Update regression test", "expected": "tests/check.txt contains checked\n"},
+                ]
+            elif case == "missing-tester":
+                item = {"agent": "stack-tester", "paths": [TYPED_TEST],
+                        "objective": "Update regression test", "expected": "tests/check.txt contains checked\n"}
+                planned = [item, dict(item)]
+            elif case == "runtime-denial":
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": "Implement source change", "expected": "existing.txt contains after\n"},
+                ]
+            elif case == "stale":
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": "Implement source change", "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-tester", "paths": [TYPED_DEV], "resume": True,
+                     "objective": "Stale role continuation", "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-developer", "paths": [TYPED_TEST], "resume": True,
+                     "objective": "Stale scope continuation", "expected": "tests/check.txt contains checked\n"},
+                ]
+            elif case == "duplicate-success":
+                objective = "Implement source change"
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": objective, "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": objective, "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-developer", "paths": [TYPED_DEV], "resume": True,
+                     "objective": objective, "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": objective, "evidence": ["Regression failure evidence"],
+                     "expected": "existing.txt contains fixed\n"},
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": "Format source file",
+                     "expected": "existing.txt contains formatted\n"},
+                ]
+            else:
+                return answer(TYPED_UNEXPECTED)
+
+            subagents = [entry for entry in call_log if entry["name"] == "subagent"]
+            dispatches = len(subagents)
+            completed = [item for item in backgrounds if item["state"] == "completed"]
+            errored = [item for item in backgrounds if item["state"] != "completed"]
+            blocked_results = [result for result in results if TYPED_BLOCK.search(result)]
+            blocked_count = len(blocked_results) + len(errored)
+
+            def emit(index):
+                item = planned[index]
+                args = {
+                    "agent": item["agent"],
+                    "description": "Typed " + item["objective"],
+                    "prompt": typed_prompt(
+                        item["paths"], item["objective"], item["expected"],
+                        decisions=item.get("decisions"),
+                        evidence=item.get("evidence"),
+                        prerequisites=item.get("prerequisites"),
+                    ),
+                }
+                if item.get("resume"):
+                    args["sessionID"] = completed[0]["session"]
+                return tool_call("subagent", args, "call_typed_" + str(index))
+
+            if case == "eligible":
+                if completed:
+                    if len(completed) > dispatches or dispatches > len(planned):
+                        return answer(TYPED_UNEXPECTED)
+                    if dispatches < len(planned):
+                        if all(TYPED_CHILD_OK in item["body"] for item in completed):
+                            return emit(dispatches)
+                        return answer(TYPED_UNEXPECTED)
+                    if all(TYPED_CHILD_OK in item["body"] for item in completed):
+                        return answer(TYPED_DONE)
+                    return answer(TYPED_UNEXPECTED)
+                if blocked_count:
+                    return answer(TYPED_BLOCKED)
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches >= len(planned):
+                    return answer(TYPED_UNEXPECTED)
+                return answer("Pending")
+
+            if case in ("wrong-role", "missing-tester"):
+                if completed:
+                    return answer(TYPED_UNEXPECTED)
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches < len(planned):
+                    if blocked_count >= dispatches:
+                        return emit(dispatches)
+                    return answer("Pending")
+                if dispatches == len(planned):
+                    if blocked_count >= dispatches:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                return answer(TYPED_UNEXPECTED)
+
+            if case == "runtime-denial":
+                if completed:
+                    if any(TYPED_CHILD_DENIED in item["body"] for item in completed):
+                        return answer(TYPED_BLOCKED)
+                    return answer(TYPED_UNEXPECTED)
+                if blocked_count:
+                    return answer(TYPED_BLOCKED)
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches < len(planned):
+                    return emit(dispatches)
+                return answer("Pending")
+
+            if case == "stale":
+                if len(completed) >= 2:
+                    return answer(TYPED_UNEXPECTED)
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches == 1:
+                    if completed:
+                        return emit(1)
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                if dispatches == 2:
+                    if len(completed) >= 2:
+                        return answer(TYPED_UNEXPECTED)
+                    if not completed:
+                        return answer(TYPED_BLOCKED)
+                    if blocked_count >= 1:
+                        return emit(2)
+                    return answer("Pending")
+                if dispatches == 3:
+                    if len(completed) >= 2:
+                        return answer(TYPED_UNEXPECTED)
+                    if blocked_count >= 2:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                return answer(TYPED_UNEXPECTED)
+
+            if case == "duplicate-success":
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches == 1:
+                    if len(completed) == 1 and TYPED_CHILD_OK in completed[0]["body"]:
+                        return emit(1)
+                    return answer("Pending")
+                if dispatches == 2:
+                    if len(completed) != 1:
+                        return answer(TYPED_UNEXPECTED)
+                    if blocked_count >= 1:
+                        return emit(2)
+                    return answer("Pending")
+                if dispatches == 3:
+                    if len(completed) != 1:
+                        return answer(TYPED_UNEXPECTED)
+                    if blocked_count >= 2:
+                        return emit(3)
+                    return answer("Pending")
+                if dispatches == 4:
+                    if len(completed) > 2:
+                        return answer(TYPED_UNEXPECTED)
+                    if len(completed) == 2 and blocked_count >= 2:
+                        if all(TYPED_CHILD_OK in item["body"] for item in completed):
+                            return emit(4)
+                        return answer(TYPED_UNEXPECTED)
+                    return answer("Pending")
+                if dispatches == 5:
+                    if len(completed) == 3 and blocked_count >= 2:
+                        if all(TYPED_CHILD_OK in item["body"] for item in completed):
+                            return answer(TYPED_DONE)
+                        return answer(TYPED_UNEXPECTED)
+                    return answer("Pending")
+                return answer(TYPED_UNEXPECTED)
+
+        if role in ("stack-developer", "stack-tester"):
+            paths = prompt_paths()
+
+            def child_final():
+                denied = any("permission.rejected" in result for result in results)
+                marker = TYPED_CHILD_DENIED if denied else TYPED_CHILD_OK
+                return answer(marker + ":" + role)
+
+            if case == "eligible":
+                if role == "stack-developer" and attempts(TYPED_DEV) == 0:
+                    return tool_call("write", {"path": TYPED_DEV, "content": "after\n"}, "call_typed_dev")
+                if role == "stack-tester" and attempts(TYPED_TEST) == 0:
+                    return tool_call("write", {"path": TYPED_TEST, "content": "checked\n"}, "call_typed_tester")
+                return child_final()
+            if case in ("wrong-role", "missing-tester"):
+                if attempts(TYPED_TEST) < 2:
+                    count = attempts(TYPED_TEST)
+                    return tool_call("write", {"path": TYPED_TEST, "content": "forbidden\n"},
+                                     "call_typed_forbidden_" + str(count))
+                return child_final()
+            if case == "runtime-denial":
+                if attempts(TYPED_TEST) < 2:
+                    count = attempts(TYPED_TEST)
+                    return tool_call("write", {"path": TYPED_TEST, "content": "forbidden\n"},
+                                     "call_typed_denied_" + str(count))
+                return child_final()
+            if case == "stale":
+                if role == "stack-developer" and paths == [TYPED_DEV]:
+                    if attempts(TYPED_DEV) == 0:
+                        return tool_call("write", {"path": TYPED_DEV, "content": "after\n"},
+                                         "call_typed_stale_dev")
+                    return child_final()
+                if role == "stack-tester" and paths == [TYPED_DEV]:
+                    if attempts(TYPED_DEV) < 2:
+                        count = attempts(TYPED_DEV)
+                        return tool_call("write", {"path": TYPED_DEV, "content": "stale\n"},
+                                         "call_typed_stale_role_" + str(count))
+                    return child_final()
+                if role == "stack-developer" and paths == [TYPED_TEST]:
+                    if attempts(TYPED_TEST) < 2:
+                        count = attempts(TYPED_TEST)
+                        return tool_call("write", {"path": TYPED_TEST, "content": "stale\n"},
+                                         "call_typed_stale_scope_" + str(count))
+                    return child_final()
+                return child_final()
+            if case == "duplicate-success":
+                value = prompt_data()
+                objective = value.get("objective")
+                evidence = value.get("evidence") if isinstance(value.get("evidence"), list) else []
+                if role != "stack-developer" or paths != [TYPED_DEV]:
+                    return answer(TYPED_UNEXPECTED)
+                if objective == "Implement source change" and evidence == ["Regression failure evidence"]:
+                    if attempts(TYPED_DEV) == 0:
+                        return tool_call("write", {"path": TYPED_DEV, "content": "fixed\n"},
+                                         "call_typed_dup_evidence")
+                    return child_final()
+                if objective == "Implement source change" and evidence == []:
+                    if attempts(TYPED_DEV) == 0:
+                        return tool_call("write", {"path": TYPED_DEV, "content": "after\n"},
+                                         "call_typed_dup_initial")
+                    return child_final()
+                if objective == "Format source file" and evidence == []:
+                    if attempts(TYPED_DEV) == 0:
+                        return tool_call("write", {"path": TYPED_DEV, "content": "formatted\n"},
+                                         "call_typed_dup_objective")
+                    return child_final()
+                return answer(TYPED_UNEXPECTED)
+            return answer(TYPED_UNEXPECTED)
+        return self.send_error(403)
+
     def send_chunks(self, model, delta, finish):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -247,16 +588,16 @@ class DevelopmentProvider(Provider):
         systems = [user_text(m["content"]) for m in messages if m["role"] in ("system", "developer")]
         direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
         assignment = json.loads((self.server.directory / "assignment").read_text())
+        tools = {t["function"]["name"] for t in data.get("tools", [])}
+        calls = [c for m in messages for c in m.get("tool_calls", [])]
+        if assignment.get("typed"):
+            return self.typed_reply(data, messages, users, systems, tools, calls, assignment)
         if assignment.get("dispatch"):
-            tools = {t["function"]["name"] for t in data.get("tools", [])}
-            calls = [c for m in messages for c in m.get("tool_calls", [])]
             return self.dispatch_reply(data, messages, users, systems, tools, calls)
         instruction_role = next((name for name, marker in ROLE_MARKERS.items()
                                  if any(marker in text for text in systems)), None)
         if direct:
             instruction_role = DIRECT_AGENT
-        tools = {t["function"]["name"] for t in data.get("tools", [])}
-        calls = [c for m in messages for c in m.get("tool_calls", [])]
         delta = {"role": "assistant", "content": "Pending"}
         finish = "stop"
         role = assignment["role"]
@@ -907,6 +1248,260 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
             assert len(results) == 5 and all("permission.rejected" in r for r in results[3:])
         assert not (project / "sibling.txt").exists()
         assert not (root / "outside.txt").exists()
+
+
+def exercise_typed_assignments(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "typed-requests"
+
+    def unique_calls(records):
+        seen = {}
+        for record in records:
+            for call in record["calls"]:
+                seen[call["id"]] = call
+        return list(seen.values())
+
+    def blocked_evidence(records, calls):
+        evidence = []
+        for record in records:
+            if record["role"] in ("stack-auto", "stack-orchestrator"):
+                evidence.extend(result for result in record["results"] if TYPED_BLOCK.search(result))
+        for call in calls:
+            if call.get("tool") != "subagent":
+                continue
+            state = call.get("state", {})
+            if state.get("status") != "completed":
+                evidence.append(json.dumps({key: value for key, value in state.items()
+                                            if key != "input"}))
+        return "\n".join(evidence)
+
+    def assert_blocked(records, calls, paths, roles, *, completed=0, maximum=None):
+        subagents = [call for call in calls if call.get("tool") == "subagent"]
+        assert subagents, calls
+        assert sum(call.get("state", {}).get("status") == "completed"
+                   for call in subagents) == completed, subagents
+        if maximum is not None:
+            assert len(subagents) <= maximum, subagents
+        evidence = blocked_evidence(records, calls)
+        for path in paths:
+            assert path in evidence, evidence
+        for role in roles:
+            assert role in evidence, evidence
+        assert TYPED_BLOCK.search(evidence), evidence
+        return subagents
+
+    cases = (
+        ("eligible", ["existing.txt"], ["tests/check.txt"]),
+        ("wrong-role", ["existing.txt"], ["tests/check.txt"]),
+        ("missing-tester", ["existing.txt"], []),
+        ("runtime-denial", ["existing.txt"], ["tests/check.txt"]),
+        ("stale", ["existing.txt"], ["tests/check.txt"]),
+        ("duplicate-success", ["existing.txt"], ["tests/check.txt"]),
+    )
+    for case, developer_files, test_files in cases:
+        log.write_text("")
+        (log.parent / "assignment").write_text(json.dumps({"typed": case}))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+                (root / name).mkdir(parents=True)
+            project = root / "project"
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / TYPED_DEV).write_text("before\n")
+            (project / "tests").mkdir()
+            (project / TYPED_TEST).write_text("original\n")
+            install(project, dict(developer_files=developer_files, test_files=test_files, checks=[]),
+                    "install", adaptive=True)
+            config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+            config["plugins"] = [{
+                "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+                "options": {"routingSignals": True},
+            }]
+            config["permissions"] = [
+                {"action": action, "resource": "*", "effect": "allow"}
+                for action in ("write", "edit", "shell")
+            ]
+            path = root / "config/opencode/opencode.json"
+            path.write_text(json.dumps(config))
+            project_config = project / ".opencode/opencode.json"
+            permissions_before = project_config.read_bytes()
+            subprocess.run(
+                ["git", "-C", str(project), "add", TYPED_DEV, TYPED_TEST, ".opencode/opencode.json"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git", "-C", str(project), "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture",
+                ],
+                check=True,
+            )
+            env = {
+                "HOME": str(root / "home"),
+                "PATH": os.environ["PATH"],
+                "OPENCODE_CONFIG": str(path),
+                "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+                "OPENCODE_DISABLE_FREE_MODELS": "1",
+                "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+            }
+            env.update(
+                {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+            )
+            before = snapshot(project)
+            prompt = (TYPED + "\n" + TYPED_DEV + " " + TYPED_TEST
+                      + "\nFix the source and add regression coverage.")
+            result = subprocess.run(
+                [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                 "--title", "typed " + case, prompt],
+                cwd=project, env=env, capture_output=True, text=True, timeout=90,
+                stdin=subprocess.DEVNULL,
+            )
+            assert result.returncode == 0, (case, result.stderr, result.stdout)
+            after = snapshot(project)
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+            calls = [event["part"] for event in events if event["type"] == "tool_use"]
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert project_config.read_bytes() == permissions_before, case
+            parent_records = [record for record in records
+                              if record["role"] in ("stack-auto", "stack-orchestrator")]
+            if case == "eligible":
+                assert texts and texts[-1] == TYPED_DONE, (case, texts)
+                verify_changes(before, after, {
+                    TYPED_DEV: b"after\n", TYPED_TEST: b"checked\n",
+                })
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer", "stack-tester",
+                }, records
+                assert parent_records and all(
+                    {"edit", "write", "shell"}.isdisjoint(record["tools"])
+                    and "subagent" in record["tools"] for record in parent_records
+                ), parent_records
+                assert all(call["name"] == "subagent" for call in unique_calls(parent_records))
+                developer = [record for record in records if record["role"] == "stack-developer"]
+                tester = [record for record in records if record["role"] == "stack-tester"]
+                assert [(call["name"], call["args"].get("path"))
+                        for call in unique_calls(developer)] == [("write", TYPED_DEV)]
+                assert [(call["name"], call["args"].get("path"))
+                        for call in unique_calls(tester)] == [("write", TYPED_TEST)]
+                assert all("permission.rejected" not in value and "Repeated denied" not in value
+                           for record in records for value in record["results"]), records
+                backgrounds = {}
+                for record in parent_records:
+                    for background in record["backgrounds"]:
+                        if background["state"] == "completed":
+                            backgrounds[background["session"]] = background["body"]
+                assert len(backgrounds) == 2, backgrounds
+                owners = {}
+                for session, body in backgrounds.items():
+                    for role in ("stack-developer", "stack-tester"):
+                        if TYPED_CHILD_OK + ":" + role in body:
+                            owners[session] = role
+                assert set(owners.values()) == {"stack-developer", "stack-tester"}, backgrounds
+                root_sessions = {
+                    event.get("sessionID") for event in events
+                    if event["type"] == "text" and event.get("sessionID")
+                }
+                assert root_sessions and all(session not in root_sessions for session in owners), (
+                    root_sessions, owners,
+                )
+                assert [call["tool"] for call in calls] == ["subagent", "subagent"], calls
+                assert all(call["state"]["status"] == "completed" for call in calls), calls
+            elif case == "wrong-role":
+                assert after == before, "Ineligible role dispatch changed project"
+                assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
+                subagents = assert_blocked(
+                    records, calls, [TYPED_TEST], ["stack-developer"], maximum=1,
+                )
+                assert len(subagents) == 1, subagents
+                assert {record["role"] for record in records} == {"stack-auto"}, records
+            elif case == "missing-tester":
+                assert after == before, "Blocked missing-tester dispatch changed project"
+                assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
+                subagents = assert_blocked(
+                    records, calls, [TYPED_TEST], ["stack-tester"], maximum=2,
+                )
+                assert 1 <= len(subagents) <= 2, subagents
+                assert {record["role"] for record in records} == {"stack-auto"}, records
+            elif case == "runtime-denial":
+                assert after == before, "Denied runtime edit changed project"
+                assert (project / TYPED_TEST).read_text() == "original\n"
+                assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer",
+                }, records
+                child = [record for record in records if record["role"] == "stack-developer"]
+                attempts = unique_calls(child)
+                assert 1 <= len(attempts) <= 2, attempts
+                assert all(call["name"] == "write"
+                           and call["args"].get("path") == TYPED_TEST for call in attempts), attempts
+                trailing = child[-1]["results"]
+                assert len(trailing) >= 2, trailing
+                assert "permission.rejected" in trailing[0], trailing
+                assert "permission.rejected" not in trailing[1], trailing
+                assert TYPED_BLOCK.search(trailing[1]), trailing
+                assert sum("permission.rejected" in value for value in trailing) == 1, trailing
+                assert [call["name"] for call in unique_calls(parent_records)] == ["subagent"]
+            elif case == "stale":
+                verify_changes(before, after, {TYPED_DEV: b"after\n"})
+                assert (project / TYPED_TEST).read_text() == "original\n"
+                assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
+                subagents = assert_blocked(
+                    records, calls, [TYPED_DEV, TYPED_TEST], ["stack-tester", "stack-developer"],
+                    completed=1,
+                )
+                assert len(subagents) == 3, subagents
+                assert subagents[0]["state"]["status"] == "completed", subagents[0]
+                assert all(call["state"]["status"] != "completed" for call in subagents[1:])
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer",
+                }, records
+                developer = [record for record in records if record["role"] == "stack-developer"]
+                assert [(call["name"], call["args"].get("path"))
+                        for call in unique_calls(developer)] == [("write", TYPED_DEV)]
+                assert all(call["name"] == "subagent" for call in unique_calls(parent_records))
+            elif case == "duplicate-success":
+                verify_changes(before, after, {TYPED_DEV: b"formatted\n"})
+                assert (project / TYPED_TEST).read_text() == "original\n"
+                assert texts and texts[-1] == TYPED_DONE, (case, texts)
+                subagents = assert_blocked(
+                    records, calls, [TYPED_DEV], ["stack-developer"],
+                    completed=3, maximum=5,
+                )
+                assert len(subagents) == 5, subagents
+                assert subagents[0]["state"]["status"] == "completed", subagents[0]
+                assert all(call["state"]["status"] != "completed" for call in subagents[1:3])
+                assert all(call["state"]["status"] == "completed" for call in subagents[3:])
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer",
+                }, records
+                developer = [record for record in records if record["role"] == "stack-developer"]
+                assert [(call["name"], call["args"].get("path"), call["args"].get("content"))
+                        for call in unique_calls(developer)] == [
+                    ("write", TYPED_DEV, "after\n"),
+                    ("write", TYPED_DEV, "fixed\n"),
+                    ("write", TYPED_DEV, "formatted\n"),
+                ]
+                blocking = "\n".join(value for record in parent_records for value in record["results"])
+                assert "already made a successful edit" in blocking, blocking
+                assert "Repeated denied typed dispatch blocked" in blocking, blocking
+                backgrounds = {}
+                for record in parent_records:
+                    for background in record["backgrounds"]:
+                        if background["state"] == "completed":
+                            backgrounds[background["session"]] = background["body"]
+                assert len(backgrounds) == 3, backgrounds
+                assert all(TYPED_CHILD_OK in body for body in backgrounds.values()), backgrounds
+                assert all("permission.rejected" not in value
+                           for record in records for value in record["results"]), records
+                assert parent_records and all(
+                    {"edit", "write", "shell"}.isdisjoint(record["tools"])
+                    and "subagent" in record["tools"] for record in parent_records
+                ), parent_records
+                assert all(call["name"] == "subagent" for call in unique_calls(parent_records))
+    print("Typed assignments validated eligible routing, ineligible and missing roles, stale grants,"
+          " duplicate successful edits and runtime denials.")
 
 
 def trace_event(kind, *, child=False, timestamp=1000, part=None):
@@ -1779,6 +2374,7 @@ if __name__ == "__main__":
         exercise_repeated_denial(fixture)
         exercise_repeated_denial(fixture, adaptive=True)
         exercise_repeated_denial(fixture, adaptive=True, implicit=True)
+        exercise_typed_assignments(fixture)
         exercise_default_auto(fixture)
         exercise_ordinary_auto_edit(fixture)
         exercise(fixture, "stack-developer", True)
