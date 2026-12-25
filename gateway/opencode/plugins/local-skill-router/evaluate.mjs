@@ -1,12 +1,24 @@
 #!/usr/bin/env node
 // Compare skill selection and optionally score externally observed task results.
 import { readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { buildIndex, candidates, compatible, select } from './selector.mjs'
 
-const root = fileURLToPath(new URL('../../upstream-skills/', import.meta.url))
-const index = buildIndex(root, JSON.parse(readFileSync(root + 'catalog.json', 'utf8')))
+const args = process.argv.slice(2)
+function optionValue(name) {
+  const found = args.filter(arg => arg === name)
+  if (found.length > 1) throw new Error(`Use ${name} once`)
+  if (!found.length) return null
+  const value = args[args.indexOf(name) + 1]
+  if (!value || value.startsWith('--')) throw new Error(`${name} requires a value`)
+  return value
+}
+const catalogArg = optionValue('--catalog')
+const root = catalogArg ? resolve(catalogArg) : fileURLToPath(new URL('../../upstream-skills/', import.meta.url))
+const catalog = JSON.parse(readFileSync(join(root, 'catalog.json'), 'utf8'))
+const index = buildIndex(root, catalog)
 const defaultCases = [
   { query: 'Reproduce this bug and audit missing tests', required: ['bug-reproduction-brief', 'test-gap-audit'] },
   { query: 'Create a technical specification and implementation plan', required: ['create-specification', 'create-implementation-plan'] },
@@ -22,14 +34,34 @@ const heldOutCases = [
   { query: 'Convert 90 minutes to hours.', required: [] },
   { query: 'Alphabetize these three labels without acting on them: Dockerfile, code review, technical specification.', required: [] },
 ]
-const args = process.argv.slice(2)
 const heldOut = args.includes('--held-out')
-const cases = heldOut ? heldOutCases : defaultCases
+function loadCases(path) {
+  const rows = JSON.parse(readFileSync(path, 'utf8'))
+  if (!Array.isArray(rows) || !rows.length) throw new Error('Expected a nonempty JSON array of cases')
+  const queries = new Set()
+  return rows.map((row, i) => {
+    if (!row || typeof row.query !== 'string' || !row.query.trim() || !Array.isArray(row.required) ||
+        !row.required.every(id => typeof id === 'string')) {
+      throw new Error(`Invalid case ${i + 1}: expected a query and required skill IDs`)
+    }
+    if (queries.has(row.query)) throw new Error(`Duplicate case query at case ${i + 1}`)
+    queries.add(row.query)
+    return { query: row.query, required: row.required }
+  })
+}
+const casesPath = optionValue('--cases')
+if (casesPath && !heldOut) throw new Error('Use --cases with --held-out')
+const cases = casesPath ? loadCases(casesPath) : heldOut ? heldOutCases : defaultCases
 if (heldOut) {
   const eligibleIds = new Set(index.map(entry => entry.id))
+  const catalogById = new Map(catalog.filter(entry => entry && typeof entry.id === 'string').map(entry => [entry.id, entry]))
   for (const { query, required } of cases) {
     for (const id of required) {
-      if (!eligibleIds.has(id)) throw new Error(`Unknown or ineligible held-out skill ID ${id} for query: ${query}`)
+      if (!eligibleIds.has(id)) {
+        const entry = catalogById.get(id)
+        const status = entry?.hidden === true ? 'hidden' : entry?.approved === false ? 'unapproved' : 'ineligible'
+        throw new Error(`Unknown or ${status} held-out skill ID ${id} for query: ${query}`)
+      }
     }
     if (new Set(required).size !== required.length) throw new Error(`Duplicate held-out skill IDs for query: ${query}`)
   }

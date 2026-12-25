@@ -97,6 +97,85 @@ test('evaluate CLI runs the synthetic held-out cases only when requested', () =>
   assert.equal(heldOut.trigger_baseline.selected, heldOut.detail.reduce((sum, row) => sum + row.previous.length, 0))
 })
 
+test('evaluate CLI exercises compound, hidden, unapproved and no-match fixture cases', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-eval-'))
+  try {
+    const catalog = [
+      { id: 'alpha', triggers: ['database corruption', 'inspect database'] },
+      { id: 'beta', triggers: ['database corruption', 'repair database'] },
+      { id: 'hidden-skill', hidden: true, triggers: ['secret hidden workflow'] },
+      { id: 'unapproved-skill', approved: false, triggers: ['proposed unapproved workflow'] },
+    ]
+    for (const [id, text] of [
+      ['alpha', 'Inspect database corruption safely.'],
+      ['beta', 'Repair database corruption quickly.'],
+      ['hidden-skill', 'Run the secret hidden workflow.'],
+      ['unapproved-skill', 'Run the proposed unapproved workflow.'],
+    ]) {
+      mkdirSync(join(root, id))
+      writeFileSync(join(root, id, 'SKILL.md'), text)
+    }
+    writeFileSync(join(root, 'catalog.json'), JSON.stringify(catalog))
+    const casesPath = join(root, 'cases.json')
+    writeFileSync(casesPath, JSON.stringify([
+      { query: 'Inspect database corruption and repair the corruption.', required: ['alpha', 'beta'] },
+      { query: 'Run the secret hidden workflow.', required: [] },
+      { query: 'Run the proposed unapproved workflow.', required: [] },
+      { query: 'Convert ninety minutes to hours.', required: [] },
+    ]))
+
+    const report = runEvaluation(['--held-out', '--catalog', root, '--cases', casesPath])
+    assert.equal(report.cases, 4)
+    assert.deepEqual(report.detail.map(row => row.class), ['compound', 'abstention', 'abstention', 'abstention'])
+    const [compound, hidden, unapproved, noMatch] = report.detail
+    assert.deepEqual(compound.chosen, ['alpha', 'beta'])
+    assert.deepEqual(compound.shortlist, ['alpha', 'beta'])
+    for (const row of [hidden, unapproved, noMatch]) {
+      assert.deepEqual(row.chosen, [])
+      assert.deepEqual(row.shortlist, [])
+    }
+    assert.deepEqual(report.selector, {
+      required: 2, selected: 2, correct: 2, exact: 4, compatible: 4,
+      recall: 1, precision: 1, exact_set_rate: 1, compatible_set_rate: 1,
+    })
+    assert.deepEqual(report.trigger_baseline, {
+      required: 2, selected: 1, correct: 1, exact: 3, compatible: 4,
+      recall: 0.5, precision: 1, exact_set_rate: 0.75, compatible_set_rate: 1,
+    })
+
+    for (const [id, error] of [['hidden-skill', /hidden held-out skill ID hidden-skill/],
+                               ['unapproved-skill', /unapproved held-out skill ID unapproved-skill/]]) {
+      const invalid = join(root, `${id}.json`)
+      writeFileSync(invalid, JSON.stringify([{ query: `Use ${id}.`, required: [id] }]))
+      const result = evaluate(['--held-out', '--catalog', root, '--cases', invalid])
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, error)
+      assert.equal(result.stdout, '')
+    }
+    for (const args of [
+      ['--held-out', '--catalog'],
+      ['--held-out', '--catalog', root, '--catalog', root],
+      ['--cases', casesPath],
+    ]) {
+      const result = evaluate(args)
+      assert.notEqual(result.status, 0)
+      assert.equal(result.stdout, '')
+    }
+    for (const [rows, error] of [
+      [[], /nonempty JSON array/],
+      [[{ query: 'q' }], /Invalid case/],
+      [[{ query: 'q', required: [] }, { query: 'q', required: [] }], /Duplicate case query/],
+    ]) {
+      const invalid = join(root, 'invalid-cases.json')
+      writeFileSync(invalid, JSON.stringify(rows))
+      const result = evaluate(['--held-out', '--catalog', root, '--cases', invalid])
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, error)
+      assert.equal(result.stdout, '')
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('evaluate CLI joins task evidence by exact query and selection for every strategy', () => {
   const root = mkdtempSync(join(tmpdir(), 'skill-task-results-'))
   const path = join(root, 'results.json')
