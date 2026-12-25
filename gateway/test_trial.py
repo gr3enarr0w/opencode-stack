@@ -360,6 +360,50 @@ class TrialTest(unittest.TestCase):
         self.assertIn("ARGS:run --standalone hello", result.stdout)
         self.assertNotEqual(self.call("--", "run", "hello").returncode, 0)
 
+    def test_launch_reports_effective_delegation_preflight_before_exec(self):
+        self.binary.write_text(
+            f"#!{sys.executable}\n"
+            "print('BINARY_STARTED', flush=True)\n"
+        )
+        self.binary.chmod(0o700)
+        command, env = self.command()
+        result = subprocess.run(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        report, marker, _ = result.stdout.partition("BINARY_STARTED")
+        self.assertEqual(marker, "BINARY_STARTED", result.stdout)
+        self.assertTrue(report.strip(), "trial launch omitted its effective delegation preflight")
+        normalized = "".join(character for character in report.lower()
+                             if character.isalnum() or character == "/")
+        for label in ("agent", "roles", "permission", "tool"):
+            self.assertIn(label, normalized)
+        self.assertIn("local-gateway/auto", report.lower())
+        self.assertIn("build", normalized)
+        self.assertIn("subagent", normalized)
+        self.assertIn("delegation", normalized)
+        self.assertTrue(
+            any(term in normalized for term in
+                ("unavailable", "disabled", "notavailable", "nodelegation")),
+            report,
+        )
+        self.assertIn("project", normalized)
+        self.assertTrue(
+            any(term in normalized for term in ("disabled", "ignored", "isolated")),
+            report,
+        )
+        self.assertNotIn("trial-key", report)
+        self.assertNotIn("ambient-secret", report)
+        config = json.loads((self.path / "config/opencode/opencode.json").read_text())
+        for key in ("agents", "plugins", "permissions"):
+            self.assertNotIn(key, config, "preflight must not install roles or change permissions")
+
     def test_npm_cache_is_private_and_discardable(self):
         # Use labels that remain distinct on case-insensitive filesystems.
         labels = {"npm_config_cache": "lowercase", "NPM_CONFIG_CACHE": "uppercase"}

@@ -90,6 +90,18 @@ def config_bytes(url):
     return (json.dumps(client_config(url), indent=2) + "\n").encode()
 
 
+def delegation_preflight(url):
+    """Describe the effective trial launch without reading or changing user secrets."""
+    return (
+        "Delegation preflight: "
+        f"agent=build; model={client_config(url)['model']}; "
+        "roles=none (no project roles loaded); "
+        "permissions=default trial profile (no permission overrides); "
+        "tools=default native tools; subagent=unavailable; delegation=disabled; "
+        "project configuration=disabled and isolated."
+    )
+
+
 def ownership_record(raw):
     return {"version": 1, "digest": hashlib.sha256(raw).hexdigest()}
 
@@ -563,6 +575,7 @@ def main(argv=None):
         for name in ("TERM", "LANG"):
             if name in os.environ:
                 env[name] = os.environ[name]
+        print(delegation_preflight(url), flush=True)
         os.execve(str(binary), [str(binary), *extra], env)
     except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
         print(f"trial: {exc}", file=sys.stderr)

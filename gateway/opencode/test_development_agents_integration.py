@@ -441,6 +441,14 @@ class DevelopmentProvider(Provider):
                 ],
             }
             finish = "tool_calls"
+        delegation_notices = [
+            line for text in systems for line in text.splitlines()
+            if "auto delivery" in line.lower() or (
+                "delegation" in line.lower()
+                and any(term in line.lower() for term in
+                        ("unavailable", "disabled", "not available", "not enabled", "no "))
+            )
+        ]
         with (self.server.directory / "development-requests").open("a") as log:
             log.write(
                 json.dumps({
@@ -450,6 +458,7 @@ class DevelopmentProvider(Provider):
                     "tools": sorted(tools),
                     "results": results,
                     "instruction_role": instruction_role,
+                    "delegation_notices": delegation_notices,
                 }) + "\n"
             )
         self.send_response(200)
@@ -1026,36 +1035,46 @@ def exercise_default_auto(gateway):
         cases = (
             (
                 "Fix add and add a regression", {"routingSignals": True}, [],
-                "build-auto", "subagent", {"edit", "write", "shell", "execute"},
+                "build-auto", "subagent", {"edit", "write", "shell", "execute"}, None,
             ),
             (
                 "Fix add", {"routingSignals": True}, [],
-                "build-auto", "edit", set(),
+                "build-auto", "edit", set(), None,
             ),
             (
                 "Fix add and add a regression", {"routingSignals": True, "adaptiveDelivery": False}, [],
-                None, "edit", set(),
+                None, "edit", set(), None,
             ),
             (
                 "Fix add and add a regression", {"routingSignals": True}, ["--agent", "plan"],
-                None, "edit", set(),  # native plan exposes edit for plan-only paths
+                None, "edit", set(), None,  # native plan exposes edit for plan-only paths
             ),
             (
                 "Fix add and add a regression", {"routingSignals": True}, ["--agent", "build"],
-                None, "edit", set(),
+                None, "edit", set(), ("differ", "mismatch", "not equal", "not identical"),
             ),
             (
                 "Fix add and add a regression", {"routingSignals": True}, [],
-                None, "edit", {"subagent"},
+                None, "edit", {"subagent"}, ("subagent",),
+            ),
+            (
+                "Fix add and add a regression", {"routingSignals": True}, [],
+                None, "subagent", {"edit"}, ("edit",),
             ),
         )
-        for title, options, agent_args, expected_role, expected_tool, excluded_tools in cases:
+        for (title, options, agent_args, expected_role, expected_tool,
+             excluded_tools, expected_reason) in cases:
             log.write_text("")
             case_config = dict(config)
             case_config["plugins"] = [{"package": plugin, "options": options}]
-            if "subagent" in excluded_tools:
+            denied_tools = (
+                [action for action in ("subagent", "edit") if action in excluded_tools]
+                if expected_role is None else []
+            )
+            if denied_tools:
                 case_config["permissions"] = [
-                    {"action": "subagent", "resource": "*", "effect": "deny"}
+                    {"action": action, "resource": "*", "effect": "deny"}
+                    for action in denied_tools
                 ]
             if agent_args == ["--agent", "build"]:
                 case_config["agents"] = {
@@ -1079,6 +1098,12 @@ def exercise_default_auto(gateway):
             if expected_tool is not None:
                 assert all(expected_tool in r["tools"] for r in records), records
             assert all(excluded_tools.isdisjoint(r["tools"]) for r in records), records
+            if expected_reason is not None:
+                notices = [line.lower() for record in records
+                           for line in record["delegation_notices"]]
+                assert any(
+                    any(term in notice for term in expected_reason) for notice in notices
+                ), (title, expected_reason, notices, records)
             events = [json.loads(line) for line in result.stdout.splitlines()]
             texts = [event["part"]["text"] for event in events if event["type"] == "text"]
             assert texts and texts[-1] == SUCCESS, (title, options, texts)
@@ -1086,7 +1111,7 @@ def exercise_default_auto(gateway):
         assert not (project / ".opencode").exists(), "Project config created without install()"
         (log.parent / "assignment").unlink(missing_ok=True)
     print("Default auto fixture exposed build-auto, edit, and subagent tools without a project config;")
-    print("plan and permission-denied subagent cases omitted Auto delivery, and no fixture executed project edits.")
+    print("plan and permission-denied cases omitted Auto delivery with explicit availability reasons, and no fixture executed project edits.")
 
 
 class ConsultErrorFixture(BaseHTTPRequestHandler):

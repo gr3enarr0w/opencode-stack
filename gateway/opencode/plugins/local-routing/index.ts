@@ -276,8 +276,21 @@ export default Plugin.define({
             delete event.tools.write
           }
         }
-        if (event.agent === "build" && event.model.id === "auto" && options.adaptiveDelivery !== false
-            && event.tools.subagent && event.tools.edit) {
+        const adaptiveCandidate = event.agent === "build" && event.model.id === "auto"
+          && options.adaptiveDelivery !== false
+        const missingAdaptiveTools = adaptiveCandidate
+          ? ([
+              !event.tools.subagent ? "subagent tool denied or unavailable" : "",
+              !event.tools.edit ? "edit tool denied or unavailable" : "",
+            ].filter(Boolean))
+          : []
+        if (missingAdaptiveTools.length > 0) {
+          event.system.push({
+            type: "text",
+            text: `Auto delivery unavailable: delegation disabled (${missingAdaptiveTools.join("; ")}); direct delivery remains active. Respect existing permissions.`,
+          })
+        }
+        if (adaptiveCandidate && missingAdaptiveTools.length === 0) {
           // Native build and general share permissions except question; skip if they diverge or lookup fails.
           try {
             const [buildAgent, generalAgent] = await Promise.all([
@@ -288,8 +301,18 @@ export default Plugin.define({
               .filter((permission) => permission.action !== "question")
               .map((permission) => [permission.action, permission.resource, permission.effect])
             if (JSON.stringify(comparablePermissions(buildAgent))
-                !== JSON.stringify(comparablePermissions(generalAgent))) return
+                !== JSON.stringify(comparablePermissions(generalAgent))) {
+              event.system.push({
+                type: "text",
+                text: "Auto delivery unavailable: delegation disabled because native build and general permissions differ (not equal); direct delivery remains active. Respect existing permissions.",
+              })
+              return
+            }
           } catch {
+            event.system.push({
+              type: "text",
+              text: "Auto delivery unavailable: delegation disabled because native build and general permission comparison failed; direct delivery remains active. Respect existing permissions.",
+            })
             return
           }
           const readOnlyParent = requestsTestChanges(latestUserText())
