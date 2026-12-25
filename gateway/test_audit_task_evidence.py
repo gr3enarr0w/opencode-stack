@@ -96,6 +96,29 @@ class AuditTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(roster, evidence, rows + [dict(rows[0], task_hash='another')], outcomes=outcomes)
 
+    def test_response_times_group_by_captured_endpoint_path(self):
+        roster = [{'id': 'm'}]
+        evidence = {'intelligence': {'m': {'index': 25}}}
+        base = dict(task_hash='owner', kind='primary', status='succeeded', backend='m',
+                    reasoning_effort='high', prompt_tokens=100)
+        rows = [
+            dict(base, task='a', endpoint='/v1/chat/completions', response_time_seconds=1.0,
+                 at='2026-01-01T00:00:00Z'),
+            dict(base, task='b', endpoint='/v1/chat/completions', response_time_seconds=3.0,
+                 at='2026-01-01T00:01:00Z'),
+            dict(base, task='c', endpoint='/v1/responses', response_time_seconds=2.0,
+                 at='2026-01-01T00:02:00Z'),
+        ]
+        data = report(roster, evidence, rows)
+        groups = {(g['endpoint'], g['model']): g for g in data['response_times']}
+        self.assertEqual(set(groups), {('/v1/chat/completions', 'm'), ('/v1/responses', 'm')})
+        chat = groups[('/v1/chat/completions', 'm')]
+        self.assertEqual((chat['sample_count'], chat['mean_seconds']), (2, 2.0))
+        self.assertEqual((chat['window_start'], chat['window_end']),
+                         ('2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'))
+        self.assertEqual(groups[('/v1/responses', 'm')]['sample_count'], 1)
+        self.assertEqual(data['ungrouped_timing_count'], 0)
+
     def test_missing_identity_rejected(self):
         with self.assertRaises(ValueError):
             report(['m'], {'intelligence': {}}, [{'task': 'a'}])
