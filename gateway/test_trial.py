@@ -34,18 +34,18 @@ class TrialTest(unittest.TestCase):
         self.path = self.home / ".local/share/opencode-stack/trial"
 
     def command(self, *args):
-        maintenance = {"--discard", "--adopt", "--rollback-adoption"}.intersection(args)
+        maintenance = {"--discard", "--adopt", "--rollback-adoption", "--preflight"}.intersection(args)
         binary = [] if maintenance else ["--binary", str(self.binary)]
         env = self.env if not maintenance else {
             "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]
         }
         return [sys.executable, "-B", str(SCRIPT), "--home", str(self.home), *binary, *args], env
 
-    def call(self, *args, answer=""):
-        command, env = self.command(*args)
+    def call(self, *args, answer="", env=None):
+        command, default_env = self.command(*args)
         return subprocess.run(
             command,
-            env=env,
+            env=default_env if env is None else env,
             capture_output=True,
             text=True,
             input=answer,
@@ -463,6 +463,123 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ARGS:run --standalone hello", result.stdout)
         self.assertNotEqual(self.call("--", "run", "hello").returncode, 0)
+
+    def test_preflight_reports_isolation_without_changing_existing_installation(self):
+        target = self.ordinary_profile()
+        history = self.home / ".local/state/opencode/session"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"ordinary session history")
+        gateway = self.home / ".config/rex/gateway/runtime"
+        gateway.mkdir(parents=True)
+        (gateway / "profile-litellm.json").write_bytes(b'{"credential":"ordinary-secret"}')
+        before = {
+            str(path.relative_to(self.home)): (path.stat().st_mode & 0o777,
+                                               path.read_bytes() if path.is_file() else None)
+            for path in self.home.rglob("*")
+        }
+        overrides = {
+            "OPENCODE_CONFIG": str(self.home / "private-config.json"),
+            "XDG_DATA_HOME": str(self.home / "private-data"),
+            "OPENAI_API_KEY": "ambient-secret",
+        }
+        env = {
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"],
+            "OPENCODE_TRIAL_GATEWAY_KEY": self.env["OPENCODE_TRIAL_GATEWAY_KEY"],
+            **overrides,
+        }
+        result = self.call("--preflight", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["mode"], "preflight")
+        self.assertEqual(report["gateway_url"], self.env["OPENCODE_TRIAL_GATEWAY_URL"])
+        self.assertEqual(report["gateway_key"], "present")
+        self.assertEqual(report["trial_state"], "fresh")
+        self.assertEqual(report["verified_interrupted_staging"], [])
+        isolation = report["isolation"]
+        self.assertEqual(isolation["trial_home"], ".local/share/opencode-stack/trial")
+        self.assertEqual(isolation["ordinary_paths"],
+                         [".config/opencode", ".local/state/opencode", ".config/rex/gateway"])
+        self.assertEqual(isolation["ignored_client_overrides"],
+                         ["OPENCODE_CONFIG", "XDG_DATA_HOME"])
+        for phrase in ("current OS account", "working directories", "Engram memory",
+                       "MCP grants", "plugins", "not imported"):
+            self.assertIn(phrase, "\n".join(str(value) for value in isolation.values()))
+        transcript = result.stdout + result.stderr
+        for secret in ("ordinary-secret", "ordinary session history", "ambient-secret",
+                       "private-config.json", self.env["OPENCODE_TRIAL_GATEWAY_KEY"]):
+            self.assertNotIn(secret, transcript)
+        after = {
+            str(path.relative_to(self.home)): (path.stat().st_mode & 0o777,
+                                               path.read_bytes() if path.is_file() else None)
+            for path in self.home.rglob("*")
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(target.read_bytes(),
+                         b'{"model":"old/model","custom":"ordinary-secret","providers":{"old":{}}}\n')
+
+    def test_preflight_reports_verified_staging_without_cleaning_it(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config[:25])
+        (stage / "data").mkdir(mode=0o700)
+        before = sorted(str(path.relative_to(stage)) for path in stage.rglob("*"))
+        result = self.call("--preflight", env={
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"],
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["trial_state"], "staging")
+        self.assertEqual(report["verified_interrupted_staging"], [".trial-deadbeef"])
+        self.assertEqual(report["gateway_key"], "missing")
+        self.assertEqual(sorted(str(path.relative_to(stage)) for path in stage.rglob("*")), before)
+        self.assertFalse(self.path.exists())
+
+    def test_preflight_and_launch_refuse_conflicts_before_cleaning_staging(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+
+        def snapshot():
+            return {
+                str(path.relative_to(self.home)): (path.stat().st_mode & 0o777,
+                                                   path.read_bytes() if path.is_file() else None)
+                for path in self.home.rglob("*")
+            }
+
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config[:25])
+        (stage / "data").mkdir(mode=0o700)
+        before = snapshot()
+        self.env["OPENCODE_TRIAL_GATEWAY_URL"] = "http://127.0.0.1:4002/v1"
+        preflight = self.call("--preflight", env={
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"],
+        })
+        self.assertEqual(preflight.returncode, 2)
+        self.assertIn("trial configuration has changed", preflight.stderr)
+        self.assertEqual(snapshot(), before)
+        self.env["OPENCODE_TRIAL_GATEWAY_URL"] = "http://127.0.0.1:4001/v1"
+
+        trial_config = self.path / "config/opencode/opencode.json"
+        trial_config.write_bytes(b"{}")
+        before = snapshot()
+        for args in (("--preflight",), ()):
+            result = self.call(*args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("trial configuration has changed", result.stderr)
+            self.assertEqual(snapshot(), before)
+            self.assertTrue(stage.is_dir(), "conflict refused after changing staging")
+        trial_config.write_bytes(config)
+        (stage / "unexpected").write_text("preserve")
+        before = snapshot()
+        for args in (("--preflight",), ()):
+            result = self.call(*args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unknown interrupted trial staging", result.stderr)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual((stage / "unexpected").read_text(), "preserve")
 
     def test_launch_reports_effective_delegation_preflight_before_exec(self):
         self.binary.write_text(

@@ -17,6 +17,8 @@ python3 gateway/trial.py
 
 Exit normally and run `opencode` to return to your existing setup. To resume the last trial conversation, run `python3 gateway/trial.py --continue`. Neither action migrates the original installation.
 
+To inspect conflicts and isolation without writing anything, run `python3 gateway/trial.py --preflight`. It reports fresh, existing-trial or interrupted-staging state, verified staging that launch would clear, whether a gateway key is present, the ignored client override names, and the separate trial paths and limits below. It never prints key values, configuration contents or ordinary file data. Launch refuses conflicting trial configuration, ownership or staging before changing any trial state. The preflight endpoint must still be the dedicated loopback URL, and it does not test whether the gateway is reachable or whether the port belongs to the intended service.
+
 ## What stays separate
 
 The launcher runs the existing binary with a private server and stores trial settings, sessions, state and caches under `~/.local/share/opencode-stack/trial`. It ignores ambient provider keys and client configuration. It refuses to take over an unrecognized trial directory. If a check fails, inspect the directory and gateway settings before proceeding.
