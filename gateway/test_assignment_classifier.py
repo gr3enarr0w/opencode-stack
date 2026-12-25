@@ -459,3 +459,43 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.evaluate.await_count, 1)
         self.assertEqual(self.evaluate.await_args.args[0].state, background_result(session))
         self.assertEqual(self.context.raw_messages, transcript)
+
+    async def test_ordinary_assignment_after_higher_planning_chooses_current_tier(self):
+        owner, session = "owner-after-plan", "ses_after_plan"
+        self.context.metadata = {"trace_id": "trace-after-plan", "auto_call_id": "call-after-plan",
+                                 "user_api_key_hash": owner,
+                                 "headers": {"x-opencode-session-id": session}}
+        plan = {"role": "user",
+                "content": "Decide the export retention strategy under competing requirements."}
+        ordinary = {"role": "user",
+                    "content": "In test_export.py replace only the expected header 'date' with 'utc_date'."}
+        self.answer.choice = "REASONING"
+        self.context.raw_messages = [plan]
+        self.assertEqual(await classifier.classify(self.context), "REASONING")
+        self.evaluate.reset_mock()
+        self.answer.choice = "SIMPLE"
+        self.context.raw_messages = [
+            plan,
+            {"role": "assistant", "content": "Use the approved plan."},
+            ordinary,
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_read", "type": "function",
+                 "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_read", "content": "fixture"},
+        ]
+        self.assertEqual(await classifier.classify(self.context), "SIMPLE")
+        self.evaluate.assert_awaited_once()
+        self.assertEqual(self.evaluate.await_args.args[0].state, ordinary["content"])
+        self.evaluate.reset_mock()
+        call, tool = subagent_history(session=session)
+        wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
+        self.context.raw_messages = [
+            plan,
+            {"role": "assistant", "content": "Use the approved plan."},
+            ordinary,
+            call,
+            tool,
+            wrapper,
+        ]
+        self.assertEqual(await classifier.classify(self.context), "SIMPLE")
+        self.evaluate.assert_not_awaited()
