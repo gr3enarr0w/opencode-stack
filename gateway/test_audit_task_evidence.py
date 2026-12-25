@@ -84,7 +84,8 @@ class AuditTest(unittest.TestCase):
         evidence = {'intelligence': {'m': {'index': 25, 'variant': 'high'}}}
         roster = [{'id': 'm', 'variant': 'low'}]
         rows = [dict(task=t, task_hash='owner', recorded_cost_usd=0.25, response_time_seconds=2,
-                     endpoint=t, backend='m', status='succeeded') for t in ('a', 'b')]
+                     endpoint=endpoint, backend='m', status='succeeded')
+                for t, endpoint in (('a', '/v1/chat/completions'), ('b', '/v1/responses'))]
         outcomes = [dict(task='a', execution='succeeded', observed_check='passed'),
                     dict(task='b', execution='succeeded', observed_check='failed')]
         data = report(roster, evidence, rows, outcomes=outcomes)
@@ -118,6 +119,79 @@ class AuditTest(unittest.TestCase):
                          ('2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'))
         self.assertEqual(groups[('/v1/responses', 'm')]['sample_count'], 1)
         self.assertEqual(data['ungrouped_timing_count'], 0)
+
+    def test_response_times_break_down_by_deployment_and_unknowns(self):
+        roster = [{'id': 'm'}]
+        evidence = {'intelligence': {'m': {'index': 25}}}
+        base = dict(task_hash='owner', kind='primary', status='succeeded', backend='m')
+        rows = [
+            dict(base, task='a', endpoint='/v1/chat/completions', deployment='dep-a',
+                 reasoning_effort='high', prompt_tokens=100, response_time_seconds=1.0,
+                 at='2026-01-01T00:00:00Z'),
+            dict(base, task='b', endpoint='/v1/chat/completions', deployment='dep-a',
+                 reasoning_effort='high', prompt_tokens=100, response_time_seconds=3.0,
+                 at='2026-01-01T00:01:00Z'),
+            dict(base, task='c', endpoint='/v1/chat/completions', deployment='dep-b',
+                 reasoning_effort='low', prompt_tokens=200, response_time_seconds=2.0,
+                 at='2026-01-02T00:00:00Z'),
+            dict(base, task='d', endpoint='/v1/responses', response_time_seconds=0.5),
+            dict(base, task='e', endpoint='/v1/responses', deployment='dep-a',
+                 response_time_seconds=1.5, at='2026-01-03T00:00:00Z'),
+            dict(base, task='f', endpoint='/v1/responses', deployment='dep-a',
+                 response_time_seconds=None),
+            dict(base, task='g', backend=None, endpoint='/v1/responses',
+                 deployment='dep-a', response_time_seconds=4.0),
+            dict(base, task='h', endpoint='https://gateway.invalid/private',
+                 deployment='dep-a', response_time_seconds=5.0),
+        ]
+        data = report(roster, evidence, rows)
+        groups = {(g['endpoint'], g['model'], g['deployment'], g['effort'], g['input_tokens']): g
+                  for g in data['response_times']}
+        self.assertEqual(set(groups), {
+            ('/v1/chat/completions', 'm', 'dep-a', 'high', 100),
+            ('/v1/chat/completions', 'm', 'dep-b', 'low', 200),
+            ('/v1/responses', 'm', None, None, None),
+            ('/v1/responses', 'm', 'dep-a', None, None),
+        })
+        dep_a = groups[('/v1/chat/completions', 'm', 'dep-a', 'high', 100)]
+        self.assertEqual((dep_a['sample_count'], dep_a['mean_seconds']), (2, 2.0))
+        self.assertEqual((dep_a['window_start'], dep_a['window_end'], dep_a['missing_timestamps']),
+                         ('2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 0))
+        unknown = groups[('/v1/responses', 'm', None, None, None)]
+        self.assertEqual((unknown['sample_count'], unknown['mean_seconds']), (1, 0.5))
+        self.assertIsNone(unknown['window_start'])
+        self.assertIsNone(unknown['window_end'])
+        self.assertEqual(unknown['missing_timestamps'], 1)
+        self.assertEqual((data['ungrouped_timing_count'], data['missing_response_time_count']), (2, 1))
+
+    def test_response_time_privacy_keeps_hosts_and_extra_fields_out(self):
+        roster = [{'id': 'm'}]
+        evidence = {'intelligence': {'m': {'index': 25}}}
+        base = dict(task_hash='owner', kind='primary', status='succeeded', backend='m',
+                    deployment='work-complex-glm-max', reasoning_effort='high', prompt_tokens=10,
+                    response_time_seconds=1.5, at='2026-01-01T00:00:00Z')
+        rows = [
+            dict(base, task='a',
+                 endpoint='https://gateway.invalid:4412/v1/chat/completions?credential=private#private',
+                 messages='private prompt', authorization='Bearer private', deployment_id='secret-deployment-id'),
+            dict(base, task='b', endpoint='https://gateway.invalid/auto_router/private?credential=private',
+                 backend='https://gateway.invalid/private', deployment='https://gateway.invalid/private'),
+            dict(base, task='c', endpoint='/v1/responses', deployment='https://gateway.invalid/private'),
+        ]
+        data = report(roster, evidence, rows)
+        text = json.dumps(data)
+        for private in ('gateway.invalid', 'credential=private', 'private prompt',
+                        'Bearer private', 'secret-deployment-id', 'auto_router'):
+            self.assertNotIn(private, text)
+        groups = {(g['endpoint'], g['deployment']): g for g in data['response_times']}
+        self.assertEqual(set(groups), {('/v1/chat/completions', 'work-complex-glm-max'),
+                                       ('/v1/responses', None)})
+        self.assertEqual(groups[('/v1/responses', None)]['sample_count'], 1)
+        self.assertEqual(data['ungrouped_timing_count'], 1)
+        observation = data['tasks'][0]['observations'][0]
+        self.assertEqual(observation['endpoint'], '/v1/chat/completions')
+        self.assertEqual(observation['deployment'], 'work-complex-glm-max')
+        self.assertNotIn('deployment_id', observation)
 
     def test_missing_identity_rejected(self):
         with self.assertRaises(ValueError):

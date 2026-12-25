@@ -2,14 +2,39 @@
 import argparse
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlsplit
 from score_personal_usage import compare
 
 FIELDS = ('prompt_tokens', 'output_tokens', 'cache_read_input_tokens',
           'cache_write_input_tokens', 'reasoning_tokens', 'recorded_cost_usd')
 FAILURE_SIGNALS = {'repeated_tool_failure', 'check_failed_after_repair'}
+INFERENCE_PATHS = {
+    '/chat/completions', '/responses', '/messages',
+    '/v1/chat/completions', '/v1/responses', '/v1/messages',
+}
+SAFE_LABEL = re.compile(r'[A-Za-z0-9_.:/-]{1,160}')
+
+
+def endpoint_path(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        path = urlsplit(value).path
+    except ValueError:
+        return None
+    return path if path in INFERENCE_PATHS else None
+
+
+def safe_label(value):
+    if not isinstance(value, str) or not SAFE_LABEL.fullmatch(value):
+        return None
+    if value.startswith('/') or '//' in value or ':/' in value:
+        return None
+    return value
 
 
 def measure(rows):
@@ -67,9 +92,11 @@ def report(roster, evidence, attempts, token_mix=None, outcomes=()):
             if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
                 raise ValueError('Invalid response_time_seconds')
             # Never pool measurements across unknown hosts or model identities.
-            if not row.get('endpoint') or not row.get('backend'):
+            endpoint, model = endpoint_path(row.get('endpoint')), safe_label(row.get('backend'))
+            if not endpoint or not model:
                 continue
-            key = tuple(row.get(k) for k in ('endpoint', 'backend', 'reasoning_effort', 'prompt_tokens'))
+            key = (endpoint, model, safe_label(row.get('deployment')),
+                   safe_label(row.get('reasoning_effort')), row.get('prompt_tokens'))
             timings[key].append((row.get('at'), seconds))
     result = []
     task_counts = Counter(task for _, task in tasks)
@@ -90,13 +117,20 @@ def report(roster, evidence, attempts, token_mix=None, outcomes=()):
         result.append({'task_hash': owner, 'task': task, 'attempts': len(rows), 'totals': measure(rows),
                        'outcome': outcome, 'outcome_signals': signals,
                        'statuses': [r.get('status') for r in rows],
-                       'observations': [{k: r.get(k) for k in ('at', 'kind', 'status', 'model', 'backend',
-                           'reasoning_effort', 'fallback_depth', 'prompt_tokens', 'response_time_seconds', 'endpoint')}
-                           for r in rows]})
+                       'observations': [{
+                           'at': r.get('at'), 'kind': r.get('kind'), 'status': r.get('status'),
+                           'model': safe_label(r.get('model')),
+                           'backend': safe_label(r.get('backend')),
+                           'deployment': safe_label(r.get('deployment')),
+                           'reasoning_effort': safe_label(r.get('reasoning_effort')),
+                           'fallback_depth': r.get('fallback_depth'),
+                           'prompt_tokens': r.get('prompt_tokens'),
+                           'response_time_seconds': r.get('response_time_seconds'),
+                           'endpoint': endpoint_path(r.get('endpoint'))} for r in rows]})
     latency = []
     for key, samples in timings.items():
         dates = sorted(at for at, _ in samples if isinstance(at, str))
-        latency.append(dict(zip(('endpoint', 'model', 'effort', 'input_tokens'), key),
+        latency.append(dict(zip(('endpoint', 'model', 'deployment', 'effort', 'input_tokens'), key),
                             sample_count=len(samples), window_start=dates[0] if dates else None,
                             window_end=dates[-1] if dates else None,
                             missing_timestamps=len(samples)-len(dates),
@@ -111,13 +145,16 @@ def report(roster, evidence, attempts, token_mix=None, outcomes=()):
             'verified_tasks': passed, 'unmatched_outcomes': unmatched_outcomes,
             'recorded_usd_per_verified_task': cost['known_sum'] / passed if complete else None,
             'ungrouped_timing_count': sum(r.get('response_time_seconds') is not None and
-                                          (not r.get('endpoint') or not r.get('backend')) for r in attempts),
+                                          (not endpoint_path(r.get('endpoint')) or not safe_label(r.get('backend')))
+                                          for r in attempts),
             'response_times': latency, 'missing_response_time_count': sum(r.get('response_time_seconds') is None for r in attempts),
             'note': ('Known sums exclude missing measurements. Cost per verified task requires at least one verified task, '
                      'usage for every outcome, a recorded cost for every attempt, and a verified success or failure '
                      'for every task with usage. Recorded amounts are not confirmed provider debits. '
                      'Outcome signals are client-reported; HTTP success is not task verification. '
-                     'Cross-host latency and outcome rates are not scored. No route scoring is performed.')}
+                     'Response-time groups keep only validated endpoint paths and safe labels, with missing '
+                     'deployment, effort, input size or timestamps left null. Cross-host latency and outcome '
+                     'rates are not scored. No route scoring is performed.')}
 
 
 def main():
