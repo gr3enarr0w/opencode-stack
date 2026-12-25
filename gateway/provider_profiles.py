@@ -63,20 +63,33 @@ def effort_options(route):
     return (body(default) if default else {}), {level: body(level) for level in levels}
 
 
-def configure_variants(client_models, options, fallbacks, targets):
+def configure_variants(client_models, options, fallbacks, targets, clones=None):
     """Resolve a safe intersection across every reachable deployment."""
+    clones = clones or {}
     graph = {}
     for group in fallbacks:
         for name, values in group.items():
             graph.setdefault(name, []).extend(values)
+    destinations = {}
     for alias, client in client_models.items():
         reachable = set()
-        pending = list(targets.get(alias, [alias]))
+        expanded = set()
+        if alias in clones:
+            # A cloned alias inherits its primary deployment directly, not the
+            # primary alias's fallback chain. Only this alias's own configured
+            # fallback edges are traversable.
+            reachable.add(clones[alias])
+            pending = list(graph.get(alias, []))
+        else:
+            pending = list(targets.get(alias, [alias]))
         while pending:
             name = pending.pop()
-            if name not in reachable:
-                reachable.add(name)
-                pending.extend(graph.get(name, []))
+            reachable.add(name)
+            if name in expanded:
+                continue
+            expanded.add(name)
+            pending.extend(graph.get(name, []))
+        destinations[alias] = sorted(reachable)
         common = []
         for level in VARIANT_ORDER:
             bodies = [options.get(name, {}).get(level) for name in sorted(reachable)]
@@ -84,6 +97,7 @@ def configure_variants(client_models, options, fallbacks, targets):
                 common.append({'id': level, 'body': bodies[0]})
         if common:
             client['variants'] = common
+    return destinations
 
 
 def configure_auto(config, tiers, classifier, default, *, assignment_routing=False):
@@ -165,6 +179,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     models, client_models, active = [], {}, {}
     options = {}
     variant_targets = {}
+    variant_clones = {}
     for route in routes:
         if type(route.get('enabled', True)) is not bool:
             raise ValueError('enabled must be a boolean')
@@ -269,6 +284,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             raise ValueError(f'{kind} helper fallback lacks tools capability')
         alias = kind + '-helper'
         variant_targets[alias] = targets
+        variant_clones[alias] = targets[0]
         primary = active[targets[0]][1]
         models.append({**primary, 'model_name': alias})
         accounts[alias] = accounts.get(targets[0])
@@ -324,7 +340,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             if row['litellm_params']['model'].startswith('anthropic/claude-')}
         filtered_fallbacks, _ = filter_fallback_entries(fallbacks, subscription_names)
         fallbacks[:] = filtered_fallbacks
-    configure_variants(client_models, options, fallbacks, variant_targets)
+    destinations = configure_variants(client_models, options, fallbacks, variant_targets, variant_clones)
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'local-gateway/auto',
@@ -340,6 +356,19 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             {'action': 'provider.use', 'resource': 'local-gateway', 'effect': 'allow'},
         ],
     }
+    # The client cannot see a gateway-internal fallback. Use the narrowest
+    # declared limits reachable from each alias, including helpers and Auto.
+    declared = {name: route.get('capabilities', {}).get('limit')
+                for name, (route, _) in active.items() if name in client_models}
+    if any('limit' in active[name][0].get('capabilities', {}) for name in declared):
+        if __package__:
+            from .context_budget import apply
+        else:
+            from context_budget import apply
+        opencode = apply(opencode, {
+            alias: [declared.get(name) for name in names]
+            for alias, names in destinations.items()
+        })
     if agents:
         opencode['agents'] = agents
     gateway['general_settings'] = {

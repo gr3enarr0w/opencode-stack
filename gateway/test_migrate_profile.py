@@ -199,6 +199,49 @@ class ProfileMigrationTest(unittest.TestCase):
         self.run_tool("rollback")
         self.assertFalse(self.target.exists())
 
+    def test_existing_budget_conflicts_are_reported_and_preserved(self):
+        defaults = json.loads(self.profile.read_text())
+        defaults["compaction"] = {"auto": True, "buffer": "30%"}
+        limits = {"context": 256000, "input": 256000, "output": 32000}
+        for alias in ("auto", "work"):
+            defaults["providers"]["local-gateway"]["models"][alias]["limit"] = dict(limits)
+        self.profile.write_text(json.dumps(defaults))
+        self.target.parent.mkdir(parents=True)
+        existing = {
+            "custom": {"keep": True},
+            "compaction": {"auto": False, "buffer": "20%", "keep": {"tokens": 1234}},
+            "providers": {"local-gateway": {"models": {
+                "auto": {"name": "Personal", "limit": {"context": 999999}},
+                "work": {"name": "Work"},
+            }}},
+        }
+        original = json.dumps(existing).encode()
+        self.target.write_bytes(original)
+        for action in ("preview", "apply"):
+            result = self.run_tool(action)
+            for path in ("compaction.auto", "compaction.buffer",
+                         "providers.local-gateway.models.auto.limit.context"):
+                self.assertIn(f"Conflict retained: {path}", result.stdout)
+            self.assertIn("999999", result.stdout)
+            if action == "preview":
+                self.assertEqual(self.target.read_bytes(), original)
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["custom"], {"keep": True})
+        self.assertIs(migrated["compaction"]["auto"], False)
+        self.assertEqual(migrated["compaction"]["buffer"], "20%")
+        self.assertEqual(migrated["compaction"]["keep"], {"tokens": 1234})
+        self.assertEqual(migrated["providers"]["local-gateway"]["models"]["auto"]["name"], "Personal")
+        self.assertEqual(
+            migrated["providers"]["local-gateway"]["models"]["auto"]["limit"],
+            {"context": 999999, "input": 256000, "output": 32000},
+        )
+        self.assertEqual(
+            migrated["providers"]["local-gateway"]["models"]["work"]["limit"],
+            {"context": 256000, "input": 256000, "output": 32000},
+        )
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)
         original = b'{ "model": "mine" }\n'

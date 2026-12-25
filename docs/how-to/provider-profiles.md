@@ -20,6 +20,21 @@ For example:
 
 Each connected profile explicitly identifies its operator, account and endpoint. Routes independently specify the LiteLLM model identifier, stable client alias, effort and capabilities, so two accounts can expose the same upstream model with different settings. OpenCode defaults to `local-gateway/auto`. Without a routing policy the generator creates a fixed profile. Both names point to the explicit `work` backend or the first enabled deployment and inherit its fallbacks. Set `enabled` to false to remove a route; disconnected profiles cannot be used by enabled routes. Paid profiles require a populated credential environment variable.
 
+To set context budgets, include a verified `limit` inside each generation
+route's `capabilities`, for example `{"context": 256000, "output": 32000}`.
+Include `input` if the provider has a separate input limit. Declaring one
+route requires limits for all reachable generation routes. Profiles without
+capacity metadata retain their existing behavior.
+
+Each client alias uses the lowest applicable limits across its tiers and
+fallbacks, capped at 256,000 context tokens and 32,000 output tokens.
+Automatic compaction reserves 30% by default, leaving a nominal 179,200
+input tokens at 256K. OpenCode shares this buffer across models. An input
+limit below 180,000 raises the reserve to at least 40%, and a larger
+relative reply allowance can raise it further. Rebuild the profile when
+changing destinations. These settings do not set a prompt cache size.
+
+
 Optional `helpers.text` and `helpers.image` arrays list enabled route aliases in preference order. The generator creates corresponding OpenCode subagents and stable LiteLLM aliases, with the remaining entries as fallbacks. Image helpers require image-capable routes. Routes can also specify `fallbacks` as an ordered list of enabled aliases; image-capable routes require image-capable fallbacks, and tool-capable routes require tool-capable fallbacks. Cycles are rejected. Remove references when disabling routes. No fallback to an unlisted paid route is added.
 
 Generation validates all enabled routes and references before writing either output. Use `--no-paid` to require `paid: false` on enabled remote profiles and reject profiles marked paid. A loopback profile can omit the field. Preflight relies on the configured account and capability information and runs without contacting providers.
