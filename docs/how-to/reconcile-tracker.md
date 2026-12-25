@@ -225,11 +225,12 @@ send another write. The read-only report is the place to diagnose blockers.
 python3 gateway/reconcile_tracker.py --repo "$repo" --evidence /path/to/review.json --apply 91
 ```
 
-The CLI re-reads the issue and verifies main again before writing. GitHub's
-issue update API has no atomic precondition covering both inputs, so an edit
-or merge between the final verification and the write remains possible. Avoid
-concurrent edits/merges during apply. If the write response is lost, inspect
-the issue before retrying. API and validation errors exit nonzero.
+The CLI verifies main and then re-reads the issue immediately before writing,
+refusing if the issue changed since it was assessed. GitHub's issue update API
+has no atomic precondition covering both inputs, so an issue edit or merge
+after those final reads and before GitHub processes the write remains possible.
+Avoid concurrent edits/merges during apply. If the write response is lost,
+inspect the issue before retrying. API and validation errors exit nonzero.
 
 ## Verify locally and know the limits
 
