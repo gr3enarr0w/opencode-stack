@@ -17,7 +17,8 @@ from xml.parsers.expat import ExpatError
 
 from install_inventory import PATHS
 
-JOBS = {Path(path).name for path in PATHS if path.startswith('Library/LaunchAgents/')}
+JOBS = {Path(path).name for path in PATHS
+        if path.startswith('Library/LaunchAgents/') and path.endswith('.plist')}
 BACKUP = '.opencode-stack-managed-jobs'
 PHASES = ('ready', 'applied', 'rollback', 'rolled-back')
 JOB_LIMIT = 256 * 1024

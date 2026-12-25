@@ -15,6 +15,8 @@ BINARIES = [
     ".opencode/bin/opencode",
     ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode",
 ]
+MANAGED_JOBS_BACKUP = "Library/LaunchAgents/.opencode-stack-managed-jobs"
+SERVICE_JOURNAL = "Library/LaunchAgents/.opencode-stack-service-lifecycle.json"
 PATHS = (
     BINARIES
     + [
@@ -32,6 +34,7 @@ PATHS = (
         "Library/LaunchAgents/local.opencodestack." + name + ".plist"
         for name in ("broker", "catalog", "cli-update", "laya", "litellm", "model-discovery", "postgres")
     ]
+    + [MANAGED_JOBS_BACKUP, SERVICE_JOURNAL]
 )
 
 
@@ -191,7 +194,7 @@ def inventory(home):
         )
     return {
         "possible_duplicates": duplicates,
-        "schema_version": 1,
+        "schema_version": 2,
         "profile_status": status,
         "paths": entries,
         "next_action": actions[status],
