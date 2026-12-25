@@ -15,6 +15,7 @@ GATEWAY_FILES = {
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
     "assignment_classifier.py", "assignment_rubric.py", "select_classifier.py", "compare_local_classifiers.py",
     "service_lifecycle.py", "setup_mac.py", "managed_jobs.py", "refresh_tiers.py",
+    "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py",
 }
 
