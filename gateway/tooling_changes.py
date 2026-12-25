@@ -7,7 +7,7 @@ GATEWAY_FILES = {
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "paid_fallback.py",
     "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
-    "check_install.py", "install_inventory.py", "migrate_profile.py", "account_recovery.py", "recover_account.py", "recovery_evidence.py", "handoff_verification.py", "delivery_revision.py", "development_agents.py", "install_development_agents.py", "trial.py", "personal_calibration.py", "claude_session.py", "resolve-python.sh", "run-catalog.sh",
+    "check_install.py", "install_inventory.py", "preview_install.py", "migrate_profile.py", "account_recovery.py", "recover_account.py", "recovery_evidence.py", "handoff_verification.py", "delivery_revision.py", "development_agents.py", "install_development_agents.py", "trial.py", "personal_calibration.py", "claude_session.py", "resolve-python.sh", "run-catalog.sh",
     "context_budget.py", "provider_profiles.py", "mcp_profile.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
     "subscription_routes.py",
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
