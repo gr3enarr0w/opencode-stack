@@ -130,6 +130,34 @@ class MiniTerminalTests(unittest.TestCase):
         frame["reads"] = "private-value"
         self.assertIsNone(evidence(b"MINI_FRAME " + json.dumps(frame).encode())["frame"])
 
+    def test_failed_mini_turn_retains_only_recent_pty_read_metadata(self):
+        from contextlib import redirect_stdout
+        from itertools import count
+        from opencode.diagnose_mini import suite_evidence
+        from opencode.test_parallel_cli import report_worker
+
+        first = ux.FIRST.encode() + " Work · 14ms".encode()
+        # Distinct sizes make it possible to check chronology and truncation.
+        reads = [b"private-value" + b"x" * i for i in range(12)]
+        worker = io.StringIO()
+        clock = count(0, 0.125)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                patch.object(ux.select, "select", return_value=([1], [], [])), \
+                patch.object(ux.os, "read", side_effect=[first, *reads, b""]), \
+                patch.object(ux.os, "write"), patch.object(ux.time, "sleep"), \
+                patch.object(ux.time, "monotonic", side_effect=lambda: next(clock)), redirect_stdout(worker):
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(AssertionError, "Missing visible reply"):
+                ux.terminal(["cli", *ux.terminal_flags("mini-stream")], Path(tmp), {}, [])
+
+        report = io.StringIO()
+        with redirect_stdout(report):
+            report_worker(6, 1, "exited", worker.getvalue().encode())
+        row = suite_evidence(report.getvalue().encode())["sessions"][0]
+        self.assertEqual((row["exit"], row["frame"]["turn"], row["frame"]["reads"]), (1, 2, 12))
+        self.assertEqual(row["frame"]["read_tail"], [[250 * i, len(reads[i - 1])] for i in range(5, 13)])
+        self.assertNotIn("private-value", worker.getvalue() + report.getvalue())
+
     def test_both_mini_modes_require_two_visible_replies_and_two_summaries(self):
         summary = " Work · 14ms".encode()
         for mode in ("mini", "mini-stream"):
@@ -271,6 +299,25 @@ class DecisionReviewDiagnosticsTest(unittest.TestCase):
 
 
 class MiniDiagnosticsTest(unittest.TestCase):
+    def test_frame_keeps_only_valid_read_metadata_without_requiring_it(self):
+        from opencode.diagnose_mini import frame_counts
+
+        frame = dict(started_ms=1, elapsed_ms=100, reads=2, eof=0, raw_bytes=12,
+                     stripped_bytes=12, raw_hits=0, stripped_hits=0, prior_summaries=0,
+                     later_summaries=0, rows=36, columns=120, turn=1)
+
+        def parse(**extras):
+            return frame_counts(b"MINI_FRAME " + json.dumps(dict(frame, **extras)).encode())
+
+        self.assertEqual(parse(), frame)
+        valid = [[0, 5], [100, 7]]
+        self.assertEqual(parse(read_tail=valid), dict(frame, read_tail=valid))
+        for tail in ([[0, 5], [100, "private"]], [[0, 5], [100, 7, "private"]],
+                     [[100, 5], [99, 7]], [[0, 5], [101, 7]], [[0, 5], [100, 0]],
+                     [[0, 5], [100, 8]], [[False, 5], [100, 7]], [valid[0]], valid * 5):
+            with self.subTest(tail=tail):
+                self.assertEqual(parse(read_tail=tail), frame)
+
     def test_parallel_runner_reports_capture_and_worker_failures_separately(self):
         from contextlib import redirect_stdout
         from opencode import diagnose_mini as driver, test_parallel_cli as runner

@@ -273,7 +273,9 @@ class VerificationRecordTest(unittest.TestCase):
         ready_dir = self.root / "suite-readiness"
         ready_dir.mkdir()
         self.addCleanup(shutil.rmtree, ready_dir)
-        (self.root / "test_cli_ux.py").write_text("def gateway_session(): pass\n")
+        (self.root / "test_cli_ux.py").write_text(
+            "MINI_READ_TAIL = 8\nPTY_READ_SIZE = 65536\ndef gateway_session(): pass\n"
+        )
         (self.root / "test_parallel_cli.py").write_text('''
 import os
 from pathlib import Path

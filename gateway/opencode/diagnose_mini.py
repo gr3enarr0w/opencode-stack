@@ -15,9 +15,9 @@ from threading import Barrier
 from time import monotonic
 
 if __package__:
-    from .test_cli_ux import gateway_session
+    from .test_cli_ux import MINI_READ_TAIL, PTY_READ_SIZE, gateway_session
 else:
-    from test_cli_ux import gateway_session
+    from test_cli_ux import MINI_READ_TAIL, PTY_READ_SIZE, gateway_session
 
 MODES = ("mini", "mini-stream")
 # Match the session order in test_parallel_cli.py and the PTY wait in test_cli_ux.py.
@@ -36,8 +36,30 @@ def frame_counts(output):
         except ValueError:
             continue
         if isinstance(frame, dict) and all(type(frame.get(k)) is int for k in fields):
-            return {k: frame[k] for k in fields}
+            result = {k: frame[k] for k in fields}
+            tail = frame.get("read_tail")
+            if valid_read_tail(tail, result):
+                result["read_tail"] = tail
+            return result
     return None
+
+
+def valid_read_tail(tail, frame):
+    if not isinstance(tail, list) or len(tail) != min(frame["reads"], MINI_READ_TAIL):
+        return False
+    previous_ms = 0
+    total_bytes = 0
+    for entry in tail:
+        if not isinstance(entry, list) or len(entry) != 2 or any(type(v) is not int for v in entry):
+            return False
+        elapsed_ms, size = entry
+        if not previous_ms <= elapsed_ms <= frame["elapsed_ms"] or not 0 < size <= PTY_READ_SIZE:
+            return False
+        previous_ms = elapsed_ms
+        total_bytes += size
+    if frame["reads"] <= MINI_READ_TAIL:
+        return total_bytes == frame["raw_bytes"]
+    return total_bytes < frame["raw_bytes"]
 
 
 def evidence(output):
