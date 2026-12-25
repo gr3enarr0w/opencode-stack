@@ -118,7 +118,7 @@ For a separate manual check, set the same scoped gateway, alias and key as above
 | Engram records | [preference regressions](../../gateway/opencode/test_engram_preference_feedback.py), [decision regressions](../../gateway/opencode/test_decision_feedback.py) | Defer versus dismissal, preservation of approved memory, migration, combined export, deduplication, and exclusion of raw tool arguments |
 | OpenCode client guards | [task signals](../../gateway/opencode/task-signals.test.ts), [budget recovery](../../gateway/opencode/free-budget-fallback.test.ts) | Stable acknowledgment IDs, qualifying failure detection, helper isolation, and one free retry at the native cap |
 | Public Harbor manifest | [harbor manifest](../../gateway/test_harbor_manifest.py) | Frozen release, IDs, selection rule, image digests and replay command; identical reference-pass and baseline-fail replays; refusal of a changed image digest before an injected task runner. Fixtures only; live Harbor replay remains separate. |
-| Public Harbor replay | [harbor replay](../../gateway/test_harbor_replay.py) | Replays a pinned task twice in fresh disposable fixture directories, retains inputs, seeds, tool revisions, workspace hashes, verdicts and frozen replay commands, rejects changed digests before any attempt, and probes hidden answers, dummy host credentials and a loopback simulated paid endpoint for leaks or requests. The CLI refuses without `--trusted-local-fixtures` because supplied tests run with host permissions; temporary directories are not security isolation. Fixtures only; live Harbor containers remain separate. |
+| Public Harbor replay | [harbor replay](../../gateway/test_harbor_replay.py) | Replays a pinned task twice in clean isolated fixture sandboxes, retains inputs, seeds, tool revisions, workspace hashes, verdicts and frozen replay commands, rejects changed digests before any attempt, and probes hidden answers, dummy host credentials and a loopback simulated paid endpoint for leaks or requests. Fixtures only; live Harbor containers remain separate. |
 
 The fixtures covering the previous broker exercise that historical code path. The separate native routing and paid-admission suites target the active LiteLLM design. A loopback fixture can establish request and state behavior without establishing upstream availability.
 
@@ -321,6 +321,9 @@ the corresponding model names and IDs in a private
 configuration synchronized. Set `STACK_RECOVERY_DIR` to that runtime
 directory and register `account_recovery.guard` as a LiteLLM callback with
 the gateway modules on the Python path. A local callback module can also
-construct `Guard(Accounts(runtime))` directly. Preserve the existing
-admission checks and authorized fallback policy. Back up the configuration,
-restart the service and compare the visible model roster before probing.
+construct `Guard(Accounts(runtime))` directly. The offline audit only accepts the
+standard `account_recovery.guard` callback name; a custom callback name fails
+closed as unverified. Follow [manual evidence for custom recovery callbacks](../how-to/audit-auto.md#audit-existing-artifacts)
+before accepting one. Preserve the existing admission checks and authorized
+fallback policy. Back up the configuration, restart the service and compare the
+visible model roster before probing.

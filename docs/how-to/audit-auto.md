@@ -91,6 +91,35 @@ settings, access groups and fallback policies. The model selection need not be `
 a selected gateway model must be defined in the client and visible in the
 roster. Choices from other providers are not validated against that roster.
 
+Configured recovery ownership is checked offline as well. A `stack.<account>.<alias>`
+deployment ID must match its row's model name, must not be assigned to `auto` or
+`work`, and cannot repeat an alias. A configured credential reference (or
+ChatGPT OAuth) must belong to one account across bound rows. Other deployment IDs
+remain allowed as unmapped. Diagnostics never include account IDs, credential
+values, paths, or callback names.
+
+When any row has a recovery binding, `litellm_settings.callbacks` must contain
+`account_recovery.guard` exactly once:
+
+- A missing guard (no recovery callback configured) fails.
+- More than one guard fails as a duplicate.
+- Another callback name is treated as a custom callback. The audit fails closed
+  without whitelisting, importing, or executing callback modules or launcher
+  wrappers. Its diagnostic asks for manual confirmation instead.
+
+Before accepting a configuration whose recovery callback has a different name,
+check the running service's loaded callback manually. Compare its implementation
+with the repository's `account_recovery.guard` and confirm it constructs the same
+`Guard(Accounts(runtime))` against the intended private runtime directory.
+Confirm the callback is registered once, is on the service's Python import path,
+and preserves the same provider-auth blocking and local state behavior. Record
+the reviewed implementation's fingerprint and how the running service was
+observed loading it in private operator notes; do not put credentials, raw logs,
+personal paths, or wrapper names into shared notes or the repository. The
+offline audit cannot establish these facts and continues to exit `1` while the
+callback is not the expected guard. Registering a new alias or trusted callback
+name is not a substitute for the manual evidence.
+
 The `--before-*` inputs are optional. Use them to check retention of an explicit
 model choice, existing OpenCode provider and permission settings, and the exact
 set of concrete scoped model grants. Compare rosters captured with the same
