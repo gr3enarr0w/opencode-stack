@@ -82,6 +82,11 @@ CONFIRMATIONS = tuple(
 VARIED = tuple(case._replace(id=f"v{i}", prompt=p) for i, (case, p) in enumerate(zip(CONFIRMATIONS, PHRASES)))
 ORIGINAL = BASE + CHANGES + CONFIRMATIONS + VARIED
 
+# Isolated matched panel under one parent: a routine correction with and without
+# a long traceback, a settled multi-file fix, and a real hard case.
+MATCHED = tuple({case.id: case for case in CASES}[case_id]
+                for case_id in ("header", "trace", "column", "review"))
+
 # Fixed before replay. A reference to a prior task can also introduce new work.
 FRESH = (
     Assignment("document", "x7", "deliver", "SIMPLE",

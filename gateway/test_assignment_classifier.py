@@ -460,6 +460,43 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.evaluate.await_args.args[0].state, background_result(session))
         self.assertEqual(self.context.raw_messages, transcript)
 
+    async def test_matched_routine_traceback_and_hard_case_assignment_states(self):
+        from assignment_cases import MATCHED
+        routine, trace, multi_file, hard = MATCHED
+        for case in (routine, multi_file, hard):
+            self.evaluate.reset_mock()
+            self.context.raw_messages = [{"role": "user", "content": case.prompt}]
+            self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+            self.assertEqual(self.evaluate.await_args.args[0].state, case.prompt)
+        self.evaluate.reset_mock()
+        self.context.raw_messages = [{"role": "user", "content": trace.prompt}]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        state = self.evaluate.await_args.args[0].state
+        self.assertLessEqual(len(state), 2400)
+        self.assertTrue(state.startswith(routine.prompt))
+        self.assertIn("\n…\n", state)
+        self.assertTrue(state.endswith("AssertionError: utc_date != date"))
+        self.assertNotEqual(state, trace.prompt)
+
+    async def test_trace_correction_stays_current_after_tool_continuation(self):
+        from assignment_cases import MATCHED
+        routine, trace, _, _ = MATCHED
+        self.context.raw_messages = [
+            {"role": "user", "content": routine.prompt},
+            {"role": "assistant", "content": "Applying the correction."},
+            {"role": "user", "content": trace.prompt},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_read", "type": "function",
+                 "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_read", "content": "fixture"},
+        ]
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.assert_awaited_once()
+        state = self.evaluate.await_args.args[0].state
+        self.assertLessEqual(len(state), 2400)
+        self.assertTrue(state.startswith(routine.prompt))
+        self.assertTrue(state.endswith("AssertionError: utc_date != date"))
+
     async def test_ordinary_assignment_after_higher_planning_chooses_current_tier(self):
         owner, session = "owner-after-plan", "ses_after_plan"
         self.context.metadata = {"trace_id": "trace-after-plan", "auto_call_id": "call-after-plan",
