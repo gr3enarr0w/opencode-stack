@@ -189,7 +189,7 @@ def main():
               file=sys.stderr)
         return 1
     existing = (preflight['profile_status'] != 'fresh' or bool(preflight['retained_unverified'])
-                or bool(preflight['managed_candidates']))
+                or bool(preflight['managed_candidates']) or preflight['blocked'])
     overrides = [name for name in CLIENT_OVERRIDES if os.environ.get(name)]
     existing = existing or bool(overrides)
     report = {'mode': 'preview', 'installation': 'existing' if existing else 'fresh',

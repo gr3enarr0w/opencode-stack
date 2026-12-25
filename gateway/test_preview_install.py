@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -8,9 +9,26 @@ import tempfile
 import unittest
 
 import managed_jobs
+import service_lifecycle
 import stage_launchagents
 
 SCRIPT = Path(__file__).with_name('preview_install.py')
+
+
+class FakeLaunchctl:
+    def __init__(self):
+        self.domain = f'gui/{os.getuid()}'
+        self.loaded_paths = set()
+
+    def loaded(self, path):
+        return str(path) in self.loaded_paths
+
+    def change(self, path, active):
+        if active:
+            self.loaded_paths.add(str(path))
+        else:
+            self.loaded_paths.discard(str(path))
+
 
 class PreviewTest(unittest.TestCase):
     def managed_fixture(self, root):
@@ -136,6 +154,133 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(report['managed_candidates'], [])
             for name in names:
                 self.assertFalse((home / 'Library/LaunchAgents' / name).exists())
+
+    def test_lifecycle_journal_is_reported_and_drift_blocks_without_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            names, stage, home = self.managed_fixture(root)
+            managed_jobs.manage(home, stage, 'apply')
+            service_lifecycle.manage(home, FakeLaunchctl(), apply=True)
+            journal = home / 'Library/LaunchAgents' / service_lifecycle.STATE
+
+            def run():
+                return subprocess.run([sys.executable, str(SCRIPT), '--home', str(home)],
+                                      capture_output=True, text=True)
+
+            def snapshot():
+                return {str(path.relative_to(home)): (
+                    path.lstat().st_ino, path.lstat().st_mode,
+                    path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+                    for path in sorted(home.rglob('*'))}
+
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report['blocked'])
+            self.assertEqual(report['managed_lifecycle'],
+                             {'status': 'valid', 'active': True, 'pending': []})
+            self.assertEqual(report['managed_launchagents'],
+                             {'status': 'applied', 'jobs': sorted(names), 'live_jobs': sorted(names)})
+            retained = {entry['path'] for entry in report['retained_unverified']}
+            self.assertNotIn('Library/LaunchAgents/' + service_lifecycle.STATE, retained)
+            self.assertNotIn('Library/LaunchAgents/' + managed_jobs.BACKUP, retained)
+            self.assertEqual(snapshot(), before)
+
+            valid = json.loads(journal.read_text())
+            pending = json.loads(journal.read_text())
+            pending['pending'] = sorted(names)[:1]
+            journal.write_text(json.dumps(pending))
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 1)
+            report = json.loads(result.stdout)
+            self.assertTrue(report['blocked'])
+            self.assertEqual(report['managed_lifecycle'],
+                             {'status': 'interrupted', 'active': True, 'pending': sorted(names)[:1]})
+            self.assertEqual(snapshot(), before)
+
+            drift = json.loads(journal.read_text())
+            drift['binding'][1] = 'gui/other'
+            journal.write_text(json.dumps(drift))
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 1)
+            report = json.loads(result.stdout)
+            self.assertEqual(report['managed_lifecycle'],
+                             {'status': 'drift', 'active': False, 'pending': []})
+            self.assertTrue(report['blocked'])
+            self.assertEqual(snapshot(), before)
+
+            journal.write_text('not json')
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)['managed_lifecycle']['status'], 'drift')
+            self.assertEqual(snapshot(), before)
+
+            journal.write_text(json.dumps(valid))
+            journal.chmod(0o644)
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)['managed_lifecycle']['status'], 'unverified')
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(journal.stat().st_mode & 0o777, 0o644)
+
+            sentinel = root / 'sentinel'
+            sentinel.write_bytes(b'private sentinel')
+            journal.unlink()
+            journal.symlink_to(sentinel)
+            before = snapshot()
+            result = run()
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(json.loads(result.stdout)['blocked'])
+            self.assertEqual(json.loads(result.stdout)['managed_lifecycle']['status'], 'unverified')
+            self.assertNotIn('private sentinel', result.stdout)
+            self.assertEqual(sentinel.read_bytes(), b'private sentinel')
+            self.assertTrue(journal.is_symlink())
+            self.assertEqual(snapshot(), before)
+
+    def test_orphaned_lifecycle_journal_is_unverified_and_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            agents = home / 'Library/LaunchAgents'
+            agents.mkdir(parents=True)
+            journal = agents / service_lifecycle.STATE
+            journal.write_text('{"binding":[],"active":false,"pending":[]}')
+            journal.chmod(0o600)
+            before = journal.read_bytes()
+            result = subprocess.run([sys.executable, str(SCRIPT), '--home', tmp],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            report = json.loads(result.stdout)
+            self.assertTrue(report['blocked'])
+            self.assertEqual(report['managed_lifecycle'],
+                             {'status': 'unverified', 'active': False, 'pending': []})
+            self.assertEqual(report['managed_launchagents'],
+                             {'status': 'absent', 'jobs': [], 'live_jobs': []})
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertFalse((agents / managed_jobs.BACKUP).exists())
+
+    def test_uninstalled_batch_reports_inactive_journal_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            names, stage, home = self.managed_fixture(root)
+            managed_jobs.manage(home, stage, 'apply')
+            launchctl = FakeLaunchctl()
+            service_lifecycle.manage(home, launchctl, apply=True)
+            service_lifecycle.manage(home, launchctl, 'uninstall', True)
+            result = subprocess.run([sys.executable, str(SCRIPT), '--home', str(home)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report['blocked'])
+            self.assertEqual(report['managed_lifecycle'],
+                             {'status': 'valid', 'active': False, 'pending': []})
+            self.assertEqual(report['managed_launchagents'],
+                             {'status': 'rolled-back', 'jobs': sorted(names), 'live_jobs': []})
+            self.assertEqual(report['managed_candidates'], [])
 
     def test_managed_and_drift_are_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:

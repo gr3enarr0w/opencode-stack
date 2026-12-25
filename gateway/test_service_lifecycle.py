@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import managed_jobs
-from service_lifecycle import Launchctl, STATE, manage
+from service_lifecycle import Launchctl, STATE, inspect_lifecycle, manage
 
 
 FAKE = '''\
@@ -136,6 +136,39 @@ class ServiceLifecycleTests(unittest.TestCase):
         before = self.mutations()
         self.assertIn('already uninstalled', manage(self.home, self.launchctl, 'uninstall', True))
         self.assertEqual(before, self.mutations())
+
+    def test_inspect_lifecycle_reports_journal_state_without_writing(self):
+        domain = self.launchctl.domain
+        self.assertEqual(inspect_lifecycle(self.home, domain),
+                         {'status': 'absent', 'active': False, 'pending': []})
+        managed_jobs.manage(self.home, self.stage, 'apply')
+        manage(self.home, self.launchctl, apply=True)
+        before = {str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()
+            if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}
+        self.assertEqual(inspect_lifecycle(self.home, domain),
+                         {'status': 'valid', 'active': True, 'pending': []})
+        self.assertEqual({str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()
+            if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}, before)
+        journal = self.target / STATE
+        state = json.loads(journal.read_text())
+        state['pending'] = self.names[:1]
+        journal.write_text(json.dumps(state))
+        self.assertEqual(inspect_lifecycle(self.home, domain),
+                         {'status': 'interrupted', 'active': True, 'pending': self.names[:1]})
+        state['pending'] = []
+        state['binding'][1] = 'gui/other'
+        journal.write_text(json.dumps(state))
+        self.assertEqual(inspect_lifecycle(self.home, domain),
+                         {'status': 'drift', 'active': False, 'pending': []})
+        journal.write_text('not json')
+        self.assertEqual(inspect_lifecycle(self.home, domain)['status'], 'drift')
+        journal.chmod(0o644)
+        self.assertEqual(inspect_lifecycle(self.home, domain)['status'], 'unverified')
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o644)
 
     def test_unconfirmed_bootout_keeps_recovery_journal(self):
         managed_jobs.manage(self.home, self.stage, 'apply')

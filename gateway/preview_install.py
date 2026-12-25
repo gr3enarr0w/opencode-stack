@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import sys
 
-from install_inventory import inventory
+from install_inventory import MANAGED_JOBS_BACKUP, SERVICE_JOURNAL, inventory
 from managed_jobs import inspect_batch
+from service_lifecycle import inspect_lifecycle
 
 
 def preview(home):
@@ -20,9 +21,15 @@ def preview(home):
         unsafe = True
     if launchagents['status'] == 'applied':
         managed.extend('Library/LaunchAgents/' + name for name in launchagents['live_jobs'])
-    retained = [entry for entry in report['paths'] if entry['kind'] != 'absent' and entry['path'] not in managed]
+    lifecycle = inspect_lifecycle(home)
+    if lifecycle['status'] in ('drift', 'unverified', 'interrupted'):
+        unsafe = True
+    records = {MANAGED_JOBS_BACKUP, SERVICE_JOURNAL}
+    retained = [entry for entry in report['paths']
+                if entry['kind'] != 'absent' and entry['path'] not in managed
+                and entry['path'] not in records]
     return {'profile_status': status, 'managed_candidates': managed, 'retained_unverified': retained,
-            'managed_launchagents': launchagents, 'blocked': unsafe,
+            'managed_launchagents': launchagents, 'managed_lifecycle': lifecycle, 'blocked': unsafe,
             'note': 'Preview only; ownership of other paths is not established. No changes are made.'}
 
 

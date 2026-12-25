@@ -59,17 +59,95 @@ class Launchctl:
                 f'(exit {result.returncode})')
 
 
-def read_state(target, binding, names):
-    if file_at(target, STATE, RECORD_LIMIT, optional=True) is None:
-        return {'binding': binding, 'active': False, 'pending': []}
-    require(STATE in os.listdir(target), 'lifecycle journal spelling changed')
-    state = read_json(private_file(target, STATE, RECORD_LIMIT))
+def validate_state(state, binding, names):
     require(type(state) is dict and state.keys() == {'binding', 'active', 'pending'}
             and state['binding'] == binding and type(state['active']) is bool
             and type(state['pending']) is list
             and state['pending'] == names[:len(state['pending'])],
             'invalid lifecycle journal or journal belongs to another batch/domain')
     return state
+
+
+def read_state(target, binding, names):
+    if file_at(target, STATE, RECORD_LIMIT, optional=True) is None:
+        return {'binding': binding, 'active': False, 'pending': []}
+    require(STATE in os.listdir(target), 'lifecycle journal spelling changed')
+    state = read_json(private_file(target, STATE, RECORD_LIMIT))
+    return validate_state(state, binding, names)
+
+
+def lifecycle_directory(home):
+    directory_path = home / 'Library' / 'LaunchAgents'
+    # Normalize only the standard aliases accepted by managed_jobs.
+    first = directory_path.parts[1]
+    alias = Path('/') / first
+    if sys.platform == 'darwin' and first in ('tmp', 'var') and alias.is_symlink():
+        require(os.readlink(alias) == f'private/{first}', f'unexpected system alias: {alias}')
+        directory_path = Path('/private').joinpath(*directory_path.parts[1:])
+    return directory_path
+
+
+def lifecycle_binding(directory_path, domain, target, backup, entries):
+    target_id = identity(os.fstat(target))
+    backup_id = identity(os.fstat(backup))
+    return [1, domain, str(directory_path), list(backup_id),
+            [list(inode) for inode, _ in entries.values()]]
+
+
+def inspect_lifecycle(home, domain=None):
+    """Return a read-only summary of the retained lifecycle journal for a batch."""
+    if domain is None:
+        domain = f'gui/{os.getuid()}'
+    absent = {'status': 'absent', 'active': False, 'pending': []}
+    unverified = {'status': 'unverified', 'active': False, 'pending': []}
+    try:
+        with ExitStack() as stack:
+            home_fd = absolute_directory(stack, home)
+            fcntl.flock(home_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            library = directory(stack, home_fd, 'Library', optional=True)
+            target = None if library is None else directory(
+                stack, library, 'LaunchAgents', optional=True)
+            if target is None:
+                return absent
+            try:
+                os.stat(STATE, dir_fd=target, follow_symlinks=False)
+            except FileNotFoundError:
+                return absent
+            except OSError:
+                return unverified
+            backup = directory(stack, target, BACKUP, private=True, optional=True)
+            if backup is None:
+                return unverified
+            entries, phases = read_backup(stack, backup, target)
+            directory_path = lifecycle_directory(home)
+            binding = lifecycle_binding(directory_path, domain, target, backup, entries)
+            names = list(entries)
+            try:
+                raw = private_file(target, STATE, RECORD_LIMIT)
+            except (OSError, ValueError):
+                return unverified
+            try:
+                state = validate_state(read_json(raw), binding, names)
+            except (ValueError, TypeError, RecursionError):
+                return {'status': 'drift', 'active': False, 'pending': []}
+            try:
+                for name, entry in entries.items():
+                    inspect_job(target, backup, name, entry, phases)
+            except (OSError, ValueError, RecursionError):
+                return {'status': 'drift', 'active': False, 'pending': []}
+            active, pending = state['active'], state['pending']
+            inconsistent = (
+                ('rolled-back' in phases and (active or pending))
+                or ('rollback' in phases and active)
+                or ('applied' not in phases and 'rollback' not in phases)
+            )
+            if inconsistent:
+                return {'status': 'drift', 'active': active, 'pending': pending}
+            if pending:
+                return {'status': 'interrupted', 'active': active, 'pending': pending}
+            return {'status': 'valid', 'active': active, 'pending': []}
+    except (OSError, ValueError, RecursionError):
+        return unverified
 
 
 def save_state(target, state):
@@ -100,17 +178,10 @@ def manage(home, launchctl, action='activate', apply=False):
         require('applied' in phases or 'rollback' in phases,
                 'finish provisioning with managed_jobs.py before changing registrations')
         names = list(entries)
-        directory_path = home / 'Library' / 'LaunchAgents'
-        # Normalize only the standard aliases accepted by managed_jobs.
-        first = directory_path.parts[1]
-        alias = Path('/') / first
-        if sys.platform == 'darwin' and first in ('tmp', 'var') and alias.is_symlink():
-            require(os.readlink(alias) == f'private/{first}', f'unexpected system alias: {alias}')
-            directory_path = Path('/private').joinpath(*directory_path.parts[1:])
+        directory_path = lifecycle_directory(home)
         target_id = identity(os.fstat(target))
         backup_id = identity(os.fstat(backup))
-        binding = [1, launchctl.domain, str(directory_path), list(backup_id),
-                   [list(inode) for inode, _ in entries.values()]]
+        binding = lifecycle_binding(directory_path, launchctl.domain, target, backup, entries)
         state = read_state(target, binding, names)
         active, pending = state['active'], state['pending']
 

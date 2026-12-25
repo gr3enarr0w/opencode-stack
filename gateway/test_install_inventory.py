@@ -24,6 +24,32 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertFalse(result.stdout)
 
+    def test_reports_managed_artifact_records_without_reading_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            agents = home / "Library/LaunchAgents"
+            backup = agents / ".opencode-stack-managed-jobs"
+            backup.mkdir(parents=True)
+            journal = agents / ".opencode-stack-service-lifecycle.json"
+            journal.write_text('{"private":"do-not-print"}')
+            result = subprocess.run([sys.executable, str(SCRIPT), "--home", tmp],
+                                    capture_output=True, text=True, check=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["schema_version"], 2)
+            kinds = {entry["path"]: entry["kind"] for entry in report["paths"]}
+            self.assertEqual(kinds["Library/LaunchAgents/.opencode-stack-managed-jobs"], "directory")
+            self.assertEqual(kinds["Library/LaunchAgents/.opencode-stack-service-lifecycle.json"], "file")
+            self.assertNotIn("do-not-print", result.stdout)
+            journal.unlink()
+            journal.symlink_to("/etc/passwd")
+            report = json.loads(subprocess.run([sys.executable, str(SCRIPT), "--home", tmp],
+                                               capture_output=True, text=True, check=True).stdout)
+            kinds = {entry["path"]: entry["kind"] for entry in report["paths"]}
+            self.assertEqual(
+                kinds["Library/LaunchAgents/.opencode-stack-service-lifecycle.json"],
+                "symlink",
+            )
+
     def test_rejects_inconsistent_record_and_linked_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / ".config/opencode"
