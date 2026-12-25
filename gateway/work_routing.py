@@ -69,6 +69,7 @@ class Task(NamedTuple):
     key_alias: str
     kind: str
     outcome: str | None
+    endpoint: str
 
 
 def request_task(metadata):
@@ -82,7 +83,8 @@ def request_task(metadata):
             and isinstance(endpoint, str) and isinstance(headers, Mapping)):
         return None
     try:
-        if urlsplit(endpoint).path not in INFERENCE_PATHS:
+        path = urlsplit(endpoint).path
+        if path not in INFERENCE_PATHS:
             return None
     except ValueError:
         return None
@@ -97,7 +99,8 @@ def request_task(metadata):
     # Child sessions carry the parent's durable task UUID. Keep their token
     # usage joinable while scoping the key by authenticated owner.
     identity = sha256(json.dumps((owner, task.replace("-", ""))).encode()).hexdigest()
-    return Task(identity, task, alias, kind, outcome if isinstance(outcome, str) and outcome in OUTCOMES else None)
+    return Task(identity, task, alias, kind,
+                outcome if isinstance(outcome, str) and outcome in OUTCOMES else None, path)
 
 
 _outcome_acks = OrderedDict()
@@ -562,7 +565,8 @@ class TaskMeter(CustomLogger):
         row = {
             "at": datetime.now(timezone.utc).isoformat(), "task": task.uuid, "task_hash": task.id,
             "kind": "classifier" if classifier_call else task.kind,
-            "outcome_signal": task.outcome, "status": status, "model": requested,
+            "outcome_signal": task.outcome, "status": status, "endpoint": task.endpoint,
+            "model": requested,
             "deployment_id": deployment_id, "deployment": safe_model(deployment.get("model_name")),
             "selected_model": safe_model(decision.get("routed_model")), "backend": backend,
             "classified_tier": classified_tier,

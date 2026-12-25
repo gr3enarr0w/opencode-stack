@@ -399,6 +399,27 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", text)
         self.assertNotIn("fixture-key", text)
 
+    async def test_meter_records_only_validated_endpoint_path(self):
+        path = self.path / "events.jsonl"
+        meter = TaskMeter(path)
+        host = "https://gateway.invalid:4412"
+        metadata = context([MUSE]).metadata
+        metadata["endpoint"] = host + "/v1/chat/completions?credential=private#private"
+        kwargs = {"litellm_params": {"metadata": metadata},
+                  "standard_logging_object": {"model_group": "auto"}}
+        await meter.async_log_success_event(kwargs, {}, None, None)
+        for endpoint in (host + "/auto_router/test_routing?credential=private",
+                         host + "/v1/chat/completions/../private#private"):
+            metadata["endpoint"] = endpoint
+            await meter.async_log_success_event(kwargs, {}, None, None)
+        lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        row = json.loads(lines[0])
+        self.assertEqual(row["endpoint"], "/v1/chat/completions")
+        text = path.read_text()
+        for private in ("gateway.invalid", "credential", "private"):
+            self.assertNotIn(private, text)
+
 
 from work_routing import simple_provider_cooldowns
 
