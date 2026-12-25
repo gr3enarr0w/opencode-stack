@@ -190,7 +190,29 @@ class DevelopmentProvider(Provider):
                 if tools & {"write", "edit", "shell", "subagent"}:
                     return self.send_error(403)
                 request = json.loads(users[-1])
-                if request["blocker"]["kind"] == "contradiction":
+                if assignment.get("progression"):
+                    blocker = request["blocker"]
+                    assert request["assignment"] == "a1"
+                    if blocker["kind"] == "new_interaction":
+                        assert request["request"] == "Investigate the unresolved interaction across components."
+                        assert request["prior"] == []
+                        assert blocker["question"] == "which interaction?"
+                        assert blocker["evidence"] == "interaction failed"
+                        content = json.dumps({"decision": "use first", "evidence": "approved dependency"})
+                    elif blocker["kind"] == "new_competing":
+                        assert request["request"] == "Resolve the design tradeoff between competing requirements."
+                        assert request["prior"] == ["use first"]
+                        assert blocker["question"] == "which format?"
+                        assert blocker["evidence"] == "two formats"
+                        content = json.dumps({"decision": "use second", "evidence": "tradeoff resolved"})
+                    else:
+                        assert blocker["kind"] == "contradiction"
+                        assert request["request"] == "Reassess the prior decision against the contradictory evidence."
+                        assert request["prior"] == ["use first", "use second"]
+                        assert blocker["question"] == "which storage?"
+                        assert blocker["evidence"] == "storage rejected"
+                        content = json.dumps({"decision": "use third", "evidence": "reader compatibility"})
+                elif request["blocker"]["kind"] == "contradiction":
                     assert assignment.get("reopen") and request["assignment"] == "a1"
                     assert request["prior"] == ["use first"]
                     assert request["blocker"]["evidence"] == "reader rejects first"
@@ -203,7 +225,34 @@ class DevelopmentProvider(Provider):
             finish = "stop"
         elif direct:
             prompt = json.loads(users[-1])
-            if prompt["id"] == "a1" and assignment.get("replan"):
+            if prompt["id"] == "a1" and assignment.get("progression"):
+                if not prompt["decisions"]:
+                    assert prompt["evidence"] == []
+                    blocker = {"kind": "new_interaction", "question": "which interaction?",
+                               "evidence": "interaction failed"}
+                elif prompt["decisions"] == ["use first"]:
+                    assert prompt["evidence"] == ["interaction failed", "approved dependency"]
+                    blocker = {"kind": "new_competing", "question": "which format?",
+                               "evidence": "two formats"}
+                elif prompt["decisions"] == ["use first", "use second"]:
+                    assert prompt["evidence"] == [
+                        "interaction failed", "approved dependency",
+                        "two formats", "tradeoff resolved",
+                    ]
+                    blocker = {"kind": "contradiction", "question": "which storage?",
+                               "evidence": "storage rejected"}
+                else:
+                    assert prompt["decisions"] == ["use first", "use second", "use third"]
+                    assert prompt["evidence"] == [
+                        "interaction failed", "approved dependency",
+                        "two formats", "tradeoff resolved",
+                        "storage rejected", "reader compatibility",
+                    ]
+                    blocker = None
+                if blocker is not None:
+                    return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
+                        {"planning_event": blocker})}, "stop")
+            elif prompt["id"] == "a1" and assignment.get("replan"):
                 if not prompt["decisions"]:
                     blocker = {"kind": "new_competing", "question": "which format?", "evidence": "two formats"}
                     return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
@@ -2319,10 +2368,10 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
-def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False):
+def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False):
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject,
-        "reopen": reopen,
+        "reopen": reopen, "progression": progression,
         "deny_review": deny_review,
         "entries": [
             {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
@@ -2609,6 +2658,7 @@ if __name__ == "__main__":
         exercise_dispatch(fixture, reject=True)
         exercise_dispatch(fixture, deny_review=True)
         exercise_dispatch(fixture, reopen=True)
+        exercise_dispatch(fixture, progression=True)
     exercise_consult_fallback()
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")
