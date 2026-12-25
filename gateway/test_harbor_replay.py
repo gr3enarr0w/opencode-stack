@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from urllib.request import urlopen
@@ -17,6 +18,7 @@ else:
     import harbor_replay
 
 SCRIPT = Path(__file__).with_name("harbor_replay.py")
+TRUSTED = "--trusted-local-fixtures"
 MARKER = "SYNTHETIC_MARKER_210"
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
@@ -67,8 +69,8 @@ class HarborReplayTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(SCRIPT), *args], input=raw,
                               capture_output=True, timeout=30, check=False)
 
-    def rejected(self, value, reason, status=1, forbidden=()):
-        result = self.cli(value)
+    def rejected(self, value, reason, *args, status=1, forbidden=()):
+        result = self.cli(value, *args)
         self.assertEqual(result.returncode, status)
         self.assertEqual(result.stdout, b"")
         self.assertIn(reason, result.stderr)
@@ -313,7 +315,7 @@ class HarborReplayTest(unittest.TestCase):
     def test_cli_replays_and_rejects_changed_digest_and_bad_inputs(self):
         manifest = frozen()
         target = fixture()
-        result = self.cli(payload(manifest, [target]))
+        result = self.cli(payload(manifest, [target]), TRUSTED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, b"")
         report = json.loads(result.stdout)
@@ -322,29 +324,33 @@ class HarborReplayTest(unittest.TestCase):
         self.assertEqual(report["replay_command"], manifest["replay_command"])
         self.assertEqual(len(report["artifacts"]), 4)
 
-        changed = self.cli(payload(manifest, [fixture(digest=DIGEST_C)]))
+        changed = self.cli(payload(manifest, [fixture(digest=DIGEST_C)]), TRUSTED)
         self.assertEqual(changed.returncode, 1)
         self.assertEqual(changed.stdout, b"")
         self.assertIn(f"rejected: image digest mismatch for {TASK_A}".encode(), changed.stderr)
         self.assertNotIn(b"return a + b", changed.stderr)
 
         bad_reference = self.cli(payload(
-            manifest, [fixture(reference_patch={"solution.py": SOLUTION})]))
+            manifest, [fixture(reference_patch={"solution.py": SOLUTION})]), TRUSTED)
         self.assertEqual(bad_reference.returncode, 1)
         self.assertEqual(bad_reference.stdout, b"")
         self.assertIn(f"rejected: reference did not pass for {TASK_A}".encode(),
                       bad_reference.stderr)
 
         marker_fixture = fixture(task_id=f"../{MARKER}")
-        self.rejected(payload(manifest, [marker_fixture]), b"unknown fixture task ID")
-        self.rejected({"manifest": manifest, MARKER: []}, b"invalid replay request fields")
-        self.rejected(f'{{"manifest":0,"manifest":1}}'.encode(), b"duplicate JSON field")
-        self.rejected(f'{{"manifest":NaN}}'.encode(), b"non-finite JSON number")
-        self.rejected(f'{{"{MARKER}"'.encode(), b"unreadable or invalid JSON")
-        self.rejected(b"\xff", b"unreadable or invalid JSON")
+        self.rejected(payload(manifest, [marker_fixture]), b"unknown fixture task ID", TRUSTED)
+        self.rejected({"manifest": manifest, MARKER: []},
+                      b"invalid replay request fields", TRUSTED)
+        self.rejected(f'{{"manifest":0,"manifest":1}}'.encode(),
+                      b"duplicate JSON field", TRUSTED)
+        self.rejected(f'{{"manifest":NaN}}'.encode(),
+                      b"non-finite JSON number", TRUSTED)
+        self.rejected(f'{{"{MARKER}"'.encode(),
+                      b"unreadable or invalid JSON", TRUSTED)
+        self.rejected(b"\xff", b"unreadable or invalid JSON", TRUSTED)
         self.rejected(json.dumps(payload(manifest, [target])).encode()
                       + b" " * harbor_replay.MAX_REQUEST_BYTES,
-                      b"input exceeds size limit")
+                      b"input exceeds size limit", TRUSTED)
 
         result = self.cli(b"", "extra")
         self.assertEqual(result.returncode, 2)
@@ -352,6 +358,37 @@ class HarborReplayTest(unittest.TestCase):
         result = self.cli(b"", "--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn(b"usage:", result.stdout)
+        self.assertIn(TRUSTED.encode(), result.stdout)
+        self.assertIn(b"host permissions", result.stdout)
+        self.assertIn(b"not security isolation", result.stdout)
+
+    def test_cli_refuses_untrusted_fixtures_before_reading_or_running_tests(self):
+        manifest = frozen()
+        unreadable = self.cli(b'{"manifest"')
+        self.assertEqual(unreadable.returncode, 2)
+        self.assertEqual(unreadable.stdout, b"")
+        self.assertIn(TRUSTED.encode(), unreadable.stderr)
+        self.assertIn(b"host permissions", unreadable.stderr)
+        self.assertIn(b"not security isolation", unreadable.stderr)
+        self.assertNotIn(b"unreadable or invalid JSON", unreadable.stderr)
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "tests-ran.txt"
+            target = fixture(tests=(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                + TESTS
+            ))
+            refused = self.cli(payload(manifest, [target]))
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, b"")
+            self.assertIn(TRUSTED.encode(), refused.stderr)
+            self.assertFalse(marker.exists())
+
+            accepted = self.cli(payload(manifest, [target]), TRUSTED)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(json.loads(accepted.stdout)["status"], "verified")
+            self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

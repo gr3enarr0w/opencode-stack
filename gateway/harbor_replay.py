@@ -1,4 +1,9 @@
-"""Replay pinned public SWE-bench Verified tasks twice in isolated local fixture sandboxes offline."""
+"""Replay pinned public SWE-bench Verified tasks twice in disposable local fixture directories offline.
+
+The CLI executes supplied fixture tests with host permissions only when passed
+--trusted-local-fixtures before reading or running the payload. Temporary
+directories are not security isolation; never supply untrusted fixtures.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -30,7 +35,13 @@ FIXTURE_FIELDS = (
     "files", "reference_patch", "baseline_patch", "tests",
 )
 PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
-USAGE = "usage: harbor_replay.py < replay-request.json"
+TRUSTED_FLAG = "--trusted-local-fixtures"
+USAGE = f"usage: harbor_replay.py {TRUSTED_FLAG} < replay-request.json"
+TRUSTED_WARNING = (
+    f"warning: {TRUSTED_FLAG} executes supplied fixture tests with host permissions "
+    "in temporary directories that are not security isolation. Use only trusted "
+    "local fixtures; never supply untrusted inputs."
+)
 
 
 class ReplayError(ValueError):
@@ -305,7 +316,7 @@ def _attempt(fixture, run_number, variant, agent, canaries):
 
 
 def run_replay(manifest, fixtures, *, agent=None, host_env=None):
-    """Run each fixture twice in clean sandboxes and verify identical replay verdicts."""
+    """Run each fixture twice in fresh disposable directories and verify identical verdicts."""
     frozen = harbor_manifest.validate_manifest(manifest)
     validated = _fixtures(fixtures, frozen["task_ids"])
     if agent is not None:
@@ -384,8 +395,11 @@ def main():
     if args in (["-h"], ["--help"]):
         print(__doc__)
         print(USAGE)
+        print(TRUSTED_WARNING)
         return 0
-    if args:
+    if args != [TRUSTED_FLAG]:
+        if TRUSTED_FLAG not in args:
+            print(TRUSTED_WARNING, file=sys.stderr)
         print(USAGE, file=sys.stderr)
         return 2
     try:
