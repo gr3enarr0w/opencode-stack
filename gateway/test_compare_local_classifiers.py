@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import compare_local_classifiers
 import select_classifier
 
 SCRIPT = Path(__file__).with_name("compare_local_classifiers.py")
@@ -70,7 +71,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(results[0]["coverage"], 1)
         self.assertEqual(results[0]["correct"], 4)
         self.assertTrue(results[0]["compatible"])
-        self.assertEqual(results[0]["cases"], 13)
+        self.assertEqual(results[0]["cases"], 15)
         self.assertFalse(results[1]["compatible"])
         self.assertEqual(results[2]["cases"], 0)
         self.assertEqual(results[1]["errors"], 1)
@@ -78,6 +79,29 @@ class ComparisonTests(unittest.TestCase):
 
         self.assertEqual(results[2]["errors"], 1)
         self.assertEqual(results[3]["coverage"], 1)
+
+    def test_settled_delivery_is_not_rewarded_as_complex(self):
+        routing = {
+            state: expected
+            for domain, state, expected, _ in compare_local_classifiers.CASES
+            if domain == "routing"
+        }
+        settled = [
+            state for state in routing if "settled multi-file feature" in state
+        ]
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(routing[settled[0]], "medium")
+        self.assertEqual(
+            routing[compare_local_classifiers.calibration["visible-adjustments"]], "medium"
+        )
+        self.assertEqual(
+            next(v for k, v in routing.items() if "concurrent cleanup" in k), "complex"
+        )
+        self.assertEqual(
+            next(v for k, v in routing.items() if k.startswith("Choose between dual writes")),
+            "reasoning",
+        )
+        self.assertNotIn("Implement and test a multi-file feature.", routing)
 
     def test_select_and_rollback(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as root:
@@ -100,7 +124,7 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(profile.read_bytes(), original)
             result = run("--select", "ok")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["cases"], 13)
+            self.assertEqual(json.loads(result.stdout)["cases"], 15)
             selected = profile.read_bytes()
             previous["routes"][0]["model"] = "strands_decider/ok"
             self.assertEqual(json.loads(selected), previous)
