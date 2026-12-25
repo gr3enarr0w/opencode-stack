@@ -82,11 +82,12 @@ def standard_cycle(session="ses_fixture", prefix="fixture"):
     raw_dispatches = []
 
     def add(number, kind, structure, *, deployment, deployment_id, latency_ms=100.0,
-            **usage_fields):
+            stage=None, **usage_fields):
         raw_dispatch = dispatch(f"{prefix}-{number}")
         request_id = f"req-{prefix}-{number}"
         raw_dispatches.append(raw_dispatch)
-        receipts.append(request_row(session, request_id, raw_dispatch, kind=kind, **structure))
+        receipts.append(request_row(session, request_id, raw_dispatch, kind=kind,
+                                   stage=stage, **structure))
         receipts.append(response_row(session, request_id, latency_ms=latency_ms))
         usage.append(usage_row(raw_dispatch, attempt_id(f"{prefix}-{number}"),
                                deployment=deployment, deployment_id=deployment_id, **usage_fields))
@@ -109,12 +110,12 @@ def standard_cycle(session="ses_fixture", prefix="fixture"):
         output_tokens=25, retry_index=0, fallback_depth=0)
     add(4, "primary",
         {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
-        deployment="model-beta", deployment_id="deploy-beta",
+        deployment="model-beta", deployment_id="deploy-beta", stage="first_resumed",
         prompt_tokens=180, cache_read_input_tokens=60, cache_write_input_tokens=0,
         output_tokens=10, response_time_seconds=0.4, retry_index=0, fallback_depth=0)
     add(5, "primary",
         {"messages": 4, "tools": 2, "shared": 3, "reference": 3, "tools_match": True},
-        deployment="model-beta", deployment_id="deploy-beta",
+        deployment="model-beta", deployment_id="deploy-beta", stage="next_ordinary",
         prompt_tokens=200, cache_read_input_tokens=180, cache_write_input_tokens=0,
         output_tokens=12, response_time_seconds=0.45, retry_index=0, fallback_depth=0)
     return receipts, usage, raw_dispatches
@@ -385,10 +386,12 @@ class CompactionTraceTests(unittest.TestCase):
         receipts, usage = [], []
         session = "ses_retry"
 
-        def add(number, kind, structure, *, deployment, deployment_id, latency_ms=100.0):
+        def add(number, kind, structure, *, deployment, deployment_id, latency_ms=100.0,
+                stage=None):
             raw_dispatch = dispatch(f"retry-{number}")
             request_id = f"retry-{number}"
-            receipts.append(request_row(session, request_id, raw_dispatch, kind=kind, **structure))
+            receipts.append(request_row(session, request_id, raw_dispatch, kind=kind,
+                                       stage=stage, **structure))
             receipts.append(response_row(session, request_id, latency_ms=latency_ms))
             return raw_dispatch
 
@@ -423,7 +426,7 @@ class CompactionTraceTests(unittest.TestCase):
         resumed_dispatch = add(
             3, "primary",
             {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
-            deployment="model-beta", deployment_id="deploy-beta",
+            deployment="model-beta", deployment_id="deploy-beta", stage="first_resumed",
         )
         usage.append(usage_row(
             resumed_dispatch, attempt_id("retry-3"), deployment="model-beta",
@@ -434,7 +437,7 @@ class CompactionTraceTests(unittest.TestCase):
         next_dispatch = add(
             4, "primary",
             {"messages": 4, "tools": 2, "shared": 3, "reference": 3, "tools_match": True},
-            deployment="model-beta", deployment_id="deploy-beta",
+            deployment="model-beta", deployment_id="deploy-beta", stage="next_ordinary",
         )
         usage.append(usage_row(
             next_dispatch, attempt_id("retry-4"), deployment="model-beta",
@@ -524,6 +527,126 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertFalse(unknown["stage_known"])
         self.assertFalse(cycle["complete"])
 
+    def test_ambiguous_post_compaction_continuation_is_not_guessed_from_position(self):
+        session = "ses_post_compaction_ambiguity"
+        receipts, usage = [], []
+
+        def add(number, kind, structure, *, stage=None, prompt_tokens,
+                cache_read=None, cache_write=None, output_tokens):
+            raw_dispatch = dispatch(f"post-compaction-{number}")
+            request_id = f"post-compaction-{number}"
+            receipts.append(request_row(
+                session, request_id, raw_dispatch, kind=kind, stage=stage, **structure,
+            ))
+            receipts.append(response_row(session, request_id, latency_ms=100.0))
+            usage.append(usage_row(
+                raw_dispatch, attempt_id(f"post-compaction-{number}"),
+                kind=kind, deployment="model-alpha", deployment_id="deploy-alpha",
+                prompt_tokens=prompt_tokens,
+                cache_read_input_tokens=cache_read,
+                cache_write_input_tokens=cache_write,
+                output_tokens=output_tokens,
+                response_time_seconds=0.1, retry_index=0, fallback_depth=0,
+            ))
+
+        add(1, "primary",
+            {"messages": 6, "tools": 2, "shared": None, "reference": None, "tools_match": None},
+            prompt_tokens=100, cache_read=0, cache_write=0, output_tokens=5)
+        add(2, "compaction",
+            {"messages": 6, "tools": 2, "shared": 6, "reference": 6, "tools_match": True},
+            prompt_tokens=100, cache_write=0, output_tokens=20)
+        # Without a stage marker this request could be either the first resumed
+        # continuation of the compacted turn or a new user turn. Its structure
+        # (only the system message shared with the pre-compaction reference) does
+        # not distinguish them, so position alone must not choose a stage.
+        add(3, "primary",
+            {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
+            prompt_tokens=180, cache_read=60, cache_write=0, output_tokens=10)
+
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        ambiguous = cycle["attempts"][-1]
+        self.assertEqual(ambiguous["stage"], "unknown")
+        self.assertIs(ambiguous["stage_known"], False)
+        self.assertIn("stage_metadata", cycle["missing_stages"])
+        self.assertIn("stage_metadata", cycle["markers"]["missing_stages"])
+        self.assertFalse(cycle["complete"])
+        self.assertFalse(report["complete"])
+        self.assertIsNone(ambiguous["background"])
+        self.assertIsNone(cycle["markers"]["unused_summary"])
+        # Measured reuse stays separate from the structural comparison and is
+        # still reported even when the stage is ambiguous.
+        self.assertFalse(ambiguous["structural_match"])
+        self.assertIs(ambiguous["measured_cache_hit"], True)
+        self.assertEqual(ambiguous["usage"]["cache_read_input_tokens"], 60)
+
+    def test_explicit_post_compaction_stages_distinguish_continuation_from_new_user_turn(self):
+        session = "ses_explicit_post_compaction"
+        base_receipts, base_usage = [], []
+
+        def base(number, kind, structure):
+            raw_dispatch = dispatch(f"explicit-{number}")
+            request_id = f"explicit-{number}"
+            base_receipts.append(request_row(
+                session, request_id, raw_dispatch, kind=kind, **structure,
+            ))
+            base_receipts.append(response_row(session, request_id, latency_ms=100.0))
+            base_usage.append(usage_row(
+                raw_dispatch, attempt_id(f"explicit-{number}"), kind=kind,
+                deployment="model-alpha", deployment_id="deploy-alpha",
+                prompt_tokens=100, cache_read_input_tokens=0,
+                cache_write_input_tokens=0, output_tokens=10,
+                response_time_seconds=0.1, retry_index=0, fallback_depth=0,
+            ))
+            return raw_dispatch, request_id
+
+        base(1, "primary",
+             {"messages": 6, "tools": 2, "shared": None, "reference": None, "tools_match": None})
+        base(2, "compaction",
+             {"messages": 6, "tools": 2, "shared": 6, "reference": 6, "tools_match": True})
+        _, resumed_id = base(
+            3, "primary",
+            {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
+        )
+        _, next_id = base(
+            4, "primary",
+            {"messages": 4, "tools": 2, "shared": 3, "reference": 3, "tools_match": True},
+        )
+
+        receipts = copy.deepcopy(base_receipts)
+        usage = copy.deepcopy(base_usage)
+        for row in receipts:
+            if row.get("event") != "request":
+                continue
+            if row["id"] == resumed_id:
+                row["stage"] = "first_resumed"
+            elif row["id"] == next_id:
+                row["stage"] = "next_ordinary"
+        report = trace(receipts, usage)
+        self.assertTrue(report["complete"])
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertEqual(
+            [attempt["stage"] for attempt in cycle["attempts"]],
+            ["last_ordinary", "summary", "first_resumed", "next_ordinary"],
+        )
+
+        # An explicit next_ordinary call directly after the summary is a new
+        # user turn: the compacted continuation stage stays missing rather than
+        # being borrowed from position.
+        new_turn_receipts = copy.deepcopy(base_receipts[:-2])
+        new_turn_usage = copy.deepcopy(base_usage[:-1])
+        for row in new_turn_receipts:
+            if row.get("event") == "request" and row["id"] == resumed_id:
+                row["stage"] = "next_ordinary"
+        report = trace(new_turn_receipts, new_turn_usage)
+        self.assertFalse(report["complete"])
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertEqual(cycle["missing_stages"], ["first_resumed"])
+        self.assertEqual(
+            [attempt["stage"] for attempt in cycle["attempts"]],
+            ["last_ordinary", "summary", "next_ordinary"],
+        )
+
     def test_missing_next_ordinary_and_unknown_stage_status_are_reported(self):
         receipts, usage, raw_dispatches = standard_cycle()
         # Removing the whole final request yields an open cycle with a missing
@@ -573,10 +696,11 @@ class CompactionTraceTests(unittest.TestCase):
         receipts, usage = [], []
 
         def add(number, kind, structure, *, deployment, deployment_id,
-                request_latency=500.0, **usage_fields):
+                request_latency=500.0, stage=None, **usage_fields):
             raw_dispatch = dispatch(f"zero-{number}")
             request_id = f"zero-{number}"
-            receipts.append(request_row(session, request_id, raw_dispatch, kind=kind, **structure))
+            receipts.append(request_row(session, request_id, raw_dispatch, kind=kind,
+                                       stage=stage, **structure))
             receipts.append(response_row(session, request_id, latency_ms=request_latency))
             usage.append(usage_row(raw_dispatch, attempt_id(f"zero-{number}"),
                                    deployment=deployment, deployment_id=deployment_id,
@@ -593,12 +717,12 @@ class CompactionTraceTests(unittest.TestCase):
             prompt_tokens=50)
         add(3, "primary",
             {"messages": 2, "tools": 1, "shared": 0, "reference": 1, "tools_match": True},
-            deployment="model-next", deployment_id="deploy-next",
+            deployment="model-next", deployment_id="deploy-next", stage="first_resumed",
             prompt_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0,
             output_tokens=0, response_time_seconds=0.0, retry_index=0, fallback_depth=0)
         add(4, "primary",
             {"messages": 2, "tools": 1, "shared": 1, "reference": 1, "tools_match": True},
-            deployment="model-next", deployment_id="deploy-next",
+            deployment="model-next", deployment_id="deploy-next", stage="next_ordinary",
             prompt_tokens=10, cache_write_input_tokens=0, output_tokens=1,
             response_time_seconds=0.1, retry_index=0, fallback_depth=0)
 
@@ -795,6 +919,37 @@ class CompactionTraceTests(unittest.TestCase):
             self.assertEqual(status, 1)
             report = json.loads(output.getvalue())
             self.assertFalse(report["complete"])
+
+    def test_cli_reports_ambiguous_post_compaction_stages_as_incomplete(self):
+        receipts, usage, _ = standard_cycle("ses_cli_ambiguous", "cli-ambiguous")
+        for row in receipts:
+            if (row.get("event") == "request"
+                    and row["id"] in ("req-cli-ambiguous-4", "req-cli-ambiguous-5")):
+                row.pop("stage", None)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt_path = root / "compaction.jsonl"
+            usage_path = root / "usage.jsonl"
+            receipt_path.write_text("".join(json.dumps(row) + "\n" for row in receipts),
+                                    encoding="utf-8")
+            usage_path.write_text("".join(json.dumps(row) + "\n" for row in usage),
+                                  encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = main([str(receipt_path), str(usage_path)])
+            self.assertEqual(status, 1)
+            text = output.getvalue()
+            report = json.loads(text)
+            self.assertFalse(report["complete"])
+            self.assertTrue(report["redacted"])
+            cycle = report["sessions"][0]["cycles"][0]
+            self.assertIn("stage_metadata", cycle["missing_stages"])
+            self.assertEqual(
+                [attempt["stage"] for attempt in cycle["attempts"]],
+                ["last_ordinary", "summary", "summary", "unknown", "unknown"],
+            )
+            self.assertNotIn("ses_cli_ambiguous", text)
+            self.assertNotIn("req-cli-ambiguous-", text)
 
 
 if __name__ == "__main__":

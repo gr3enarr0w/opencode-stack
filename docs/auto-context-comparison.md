@@ -49,3 +49,7 @@ Add `--outcomes FILE` to the manifest check to produce `window_analysis`. Supply
 ```
 
 `overflow` records any overflow, even after recovery; `completed` distinguishes a blocked delivery. Use all attempts including failures for `total_tokens`, or `null` for incomplete coverage. Missing totals or zero successes leave that role's tokens per success undefined (`null`). Comparisons group by candidate window and report candidate minus reference success in percentage points. One manifest cannot establish replicated uncertainty or support recommendations. Matching synthetic trace IDs does not verify dispatches or unblock live measurements.
+
+## Compaction trace
+
+`gateway/compaction_trace.py RECEIPTS USAGE` reduces redacted compaction receipts and private TaskMeter JSONL into a redacted report, exiting 0 only when every observed compaction cycle is complete. It keeps structural message/tool matches separate from measured cache reads and keeps absent counters null rather than zero. Only explicit stage metadata or unambiguous kinds assign post-compaction `first_resumed` and `next_ordinary` stages. An ordinary request after compaction without that metadata is reported as `unknown` with missing `stage_metadata`, because its position alone cannot distinguish a resumed continuation from a new user turn. If the installed client does not expose reliable stage metadata for those transitions, they remain unsupported and the trace stays incomplete rather than guessing.
