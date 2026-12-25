@@ -38,6 +38,16 @@ The command works offline. Exit 0 means the observed dispatches have matched att
 - Repeated copies of an attempt count once. `additional_attempts` counts extra non-classifier attempts under the same dispatch. A new HTTP request has a new ID. An exhausted request appears in `failed_dispatches`, while an absent callback appears in `missing_dispatches`. Missing retry evidence can be detected when a retry index or fallback depth is available. A request absent from both sources is unobservable.
 - With incomplete coverage, counts are known subtotals. Shares and cost totals are withheld. `unknown_fields` counts missing or invalid counters by field. A missing optional amount suppresses its own total. Recorded cost, allowance and billed amounts have distinct meanings. This report makes no savings claim.
 
+## Validate matched delivery comparison evidence
+
+`gateway/validate_delivery_comparison.py` is an offline structural gate for matched direct/orchestrated Auto delivery evidence ([#163](https://github.com/gr3enarr0w/opencode-stack/issues/163)). It does not run comparisons, send inference, change routing or claim readiness. It requires paired outcomes with identical task, starting-file, outcome-only prompt and independent acceptance digests. Acceptance criteria and held-out examples must be non-empty and separate from development examples and other tasks.
+
+```sh
+python3 -B gateway/validate_delivery_comparison.py evidence.json
+```
+
+The command exits 0 for structurally valid evidence, 1 for rejection and 2 for input usage errors. It reuses `delivery_accounting.reconcile` for each arm's receipts and usage, including tier, retry, output and unknown-field accounting, and reports latency by responsibility from matched usage rows. Scripted fixtures, live local services and hosted coding observations stay in separate summaries by scenario. Missing outcomes, failed checks, missed defects and incomplete or missing accounting remain in `retained_cases` with the affected conclusions listed in `unsupported`. This check covers only supplied fixture structure; it establishes no model quality, cost or live-service result.
+
 ## Replay Auto tier decisions
 
 Use the pinned LiteLLM 1.113.4 Python environment and a local SystemOne service with an installed tag.
