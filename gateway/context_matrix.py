@@ -314,7 +314,79 @@ def evaluate_arm(arm):
     return "eligible", None, fit_limit
 
 
-def run(manifest_path):
+OUTCOME_FLAGS = {
+    "completed", "checks_passed", "exclusions_retained", "repeated_side_effects",
+    "silent_truncation", "overflow",
+}
+
+
+def score_outcome(row, arm):
+    label = arm["id"]
+    if (not exact_fields(row, OUTCOME_FLAGS | {"trace_id", "total_tokens"})
+            or row["trace_id"] != arm["trace_id"]):
+        raise ValueError(f"{label}: invalid outcome fields or trace_id")
+    if any(type(row[key]) is not bool for key in OUTCOME_FLAGS):
+        raise ValueError(f"{label}: outcome flags must be booleans")
+    if row["total_tokens"] is not None and not nonnegative_int(row["total_tokens"]):
+        raise ValueError(f"{label}: invalid total_tokens")
+    unsafe = (not row["exclusions_retained"] or row["repeated_side_effects"]
+              or row["silent_truncation"])
+    success = row["completed"] and row["checks_passed"] and not unsafe
+    return {**row, "unsafe": unsafe, "success": success}
+
+
+def summarize_role(rows):
+    successes = sum(row["success"] for row in rows)
+    tokens = [row["total_tokens"] for row in rows if row["total_tokens"] is not None]
+    missing = len(rows) - len(tokens)
+    return {
+        "successes": successes,
+        "overflow_rate": sum(row["overflow"] for row in rows) / len(rows),
+        "missing_tokens": missing,
+        "tokens_per_success": sum(tokens) / successes if successes and not missing else None,
+    }
+
+
+def summarize_window(window, matched):
+    wins = sum(c["success"] and not r["success"] for r, c in matched)
+    losses = sum(r["success"] and not c["success"] for r, c in matched)
+    return {
+        "candidate_window": window,
+        "eligible_pairs": len(matched),
+        "reference_only_success": losses,
+        "candidate_only_success": wins,
+        "success_difference_pp": 100 * (wins - losses) / len(matched),
+        "safety_veto": any(r["unsafe"] or c["unsafe"] for r, c in matched),
+        "reference": summarize_role([r for r, c in matched]),
+        "candidate": summarize_role([c for r, c in matched]),
+    }
+
+
+def analyze_windows(report, outcomes):
+    if (not exact_fields(outcomes, {"manifest_id", "arms"})
+            or outcomes["manifest_id"] != report["manifest_id"]):
+        raise ValueError("Expected outcomes for this manifest_id")
+    pairs = report["baseline"]["capacity_pairs"] or []
+    expected = {pair[role] for pair in pairs for role in ("reference", "candidate")}
+    if not exact_fields(outcomes["arms"], expected):
+        raise ValueError("Expected outcomes for exactly the eligible window arms")
+    arms = {arm["id"]: arm for arm in report["arms"]}
+    groups = {}
+    for pair in pairs:
+        ref, cand = pair["reference"], pair["candidate"]
+        groups.setdefault(pair["candidate_window"], []).append((
+            score_outcome(outcomes["arms"][ref], arms[ref]),
+            score_outcome(outcomes["arms"][cand], arms[cand]),
+        ))
+    return {
+        "uncertainty": "insufficient",  # One manifest covers only one task repeat.
+        "excluded_pairs": sum(p["contrast"] == "window" and not p["eligible"]
+                              for p in report["pairs"]),
+        "comparisons": [summarize_window(w, groups[w]) for w in WINDOW_ALTERNATIVES if w in groups],
+    }
+
+
+def run(manifest_path, outcomes_path=None):
     path = Path(manifest_path)
     root = path.parent
     manifest = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
@@ -415,7 +487,7 @@ def run(manifest_path):
     supported_windows = sorted({arm["window"] for arm in eligible_arms}, reverse=True)
     present_windows = {arm["window"] for arm in arms_list}
 
-    return {
+    report = {
         "manifest_id": manifest["manifest_id"],
         "version": VERSION,
         "pins": pins,
@@ -444,6 +516,10 @@ def run(manifest_path):
             "serialized_uncertain": len(serialized_uncertain),
         },
     }
+    if outcomes_path is not None:
+        outcomes = json.loads(Path(outcomes_path).read_bytes(), object_pairs_hook=unique_object)
+        report["window_analysis"] = analyze_windows(report, outcomes)
+    return report
 
 
 def main():
@@ -452,9 +528,11 @@ def main():
         "--manifest", required=True,
         help="Trusted version 1 context matrix manifest with local SHA-256 pins",
     )
+    parser.add_argument("--outcomes", help="Local synthetic outcomes for eligible window pairs")
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.manifest), indent=2, sort_keys=True, allow_nan=False))
+        report = run(args.manifest, args.outcomes)
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     except (ValueError, OSError, OverflowError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
 
