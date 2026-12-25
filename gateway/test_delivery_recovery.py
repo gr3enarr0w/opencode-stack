@@ -97,6 +97,39 @@ class JournalTests(unittest.TestCase):
         (self.root / "untracked.txt").write_text("changed")
         self.assertEqual(self.action(Journal(self.db)), "reconcile")
 
+    def test_restart_after_completion_can_verify_without_reclaiming_edit(self):
+        token = self.claim()
+        target = self.root / "one.txt"
+        target.write_text("edited before restart")
+        completion = self.complete(token)
+
+        self.journal = Journal(self.db)
+        self.assertEqual(self.action(), "ready_for_verification")
+        with self.assertRaises(RecoveryConflict):
+            self.claim()
+        self.assertEqual(self.journal.read(self.aid, owner="alice", authorized=True), completion)
+        self.assertEqual(self.accept(token).state, "accepted")
+        self.assertEqual(self.action(Journal(self.db)), "reuse")
+        self.assertEqual(target.read_text(), "edited before restart")
+
+    def test_completed_recovery_only_offers_verification_for_current_binding(self):
+        token = self.claim()
+        (self.root / "one.txt").write_text("edited")
+        self.complete(token)
+        restarted = Journal(self.db)
+
+        for owner, authorized in (("alice", False), ("mallory", True)):
+            with self.subTest(owner=owner, authorized=authorized), self.assertRaises(PermissionError):
+                self.action(restarted, owner=owner, authorized=authorized)
+        self.assertEqual(restarted.recovery_action(
+            self.aid, owner="alice", authorized=True, root=self.root, approved_paths=["one.txt"]),
+            "reconcile")
+        (self.root / "untracked.txt").write_text("changed after completion")
+        self.assertEqual(self.action(restarted), "reconcile")
+        restarted.cancel(self.aid, owner="alice", authorized=True)
+        (self.root / "untracked.txt").unlink()
+        self.assertEqual(self.action(Journal(self.db)), "cancelled")
+
     def test_acceptance_requires_verified_resulting_revision(self):
         token = self.claim()
         (self.root / "one.txt").write_text("edited")
