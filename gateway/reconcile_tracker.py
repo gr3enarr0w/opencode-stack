@@ -275,6 +275,7 @@ class Reconciliation:
         elif not entry["complete"] or not entry["criteria"]:
             blockers.append("review has not enumerated all acceptance criteria")
         unfinished = []
+        verified = []
         for criterion in entry["criteria"] if entry else []:
             reasons = []
             if not fresh:
@@ -294,7 +295,9 @@ class Reconciliation:
             if reasons:
                 unfinished.append({"id": criterion["id"], "description": criterion["description"],
                                    "note": criterion["note"], "reasons": reasons})
-        return blockers, unfinished, entry if fresh else None
+            else:
+                verified.append(criterion)
+        return blockers, unfinished, entry if fresh else None, verified
 
     def report(self, proposed_title):
         issues = self.tracker.issues()
@@ -311,7 +314,7 @@ class Reconciliation:
             issue = issues[issue_id]
             if issue["state"] != "open":
                 continue
-            blockers, unfinished, entry = self.assess(issue)
+            blockers, unfinished, entry, verified = self.assess(issue)
             refs = self.tracker.cross_references(issue_id, merges)
             reviewed_prs = set(entry.get("related_prs", [])) if entry else set()
             reviewed_duplicates = set(entry.get("duplicate_candidates", [])) if entry else set()
@@ -336,8 +339,8 @@ class Reconciliation:
             if blockers:
                 roadmap["needs_review"].append(issue_id)
             open_issues.append(dict(issue, blockers=blockers, unfinished_criteria=unfinished,
-                                    related_merged_prs=related, duplicate_candidates=duplicates,
-                                    unresolved_review_links=unresolved))
+                                    verified_criteria=verified, related_merged_prs=related,
+                                    duplicate_candidates=duplicates, unresolved_review_links=unresolved))
         self.tracker.verify_main(self.main)
         return {"repo": self.tracker.repo, "main_sha": self.main, "roadmap": roadmap,
                 "issue_count": len(issues), "open_issues": open_issues,
@@ -354,7 +357,7 @@ class Reconciliation:
         require(issue["number"] == issue_id, "GitHub returned a different issue")
         if issue["state"] == "closed":
             return "already_closed"
-        blockers, unfinished, _ = self.assess(issue)
+        blockers, unfinished, _, _ = self.assess(issue)
         require(not blockers and not unfinished,
                 f"issue #{issue_id} cannot close; run the read-only report for evidence blockers")
         # Refresh both mutable inputs before the single write. GitHub has no CAS here.
