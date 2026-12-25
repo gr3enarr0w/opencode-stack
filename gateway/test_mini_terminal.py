@@ -356,6 +356,35 @@ class MiniDiagnosticsTest(unittest.TestCase):
         self.assertTrue(parsed["worker_timeout"])
         self.assertEqual({row["session"]: row["exit"] for row in parsed["sessions"]},
                          {1: 0, 2: 0, 3: 0, 4: 0, 5: 1, 6: 124})
+        sessions = {row["mode"]: row for row in parsed["sessions"]}
+        self.assertEqual((sessions["mini"]["worker"], sessions["mini"]["opencode_exit"]), ("exited", 3))
+        self.assertEqual((sessions["mini-stream"]["worker"], sessions["mini-stream"]["opencode_exit"]),
+                         ("timeout", None))
+
+    def test_overlap_accepts_only_fixed_worker_fields_for_the_reported_mode(self):
+        from opencode.diagnose_mini import suite_evidence
+
+        worker = dict(mode="mini", worker="exited", opencode_exit=-15, extra="private-value")
+
+        def parse(report):
+            output = b"Session 5: exit 1\nCLI_WORKER " + report + b"\nSession 6: exit 124\n"
+            return suite_evidence(output)["sessions"]
+
+        first, second = parse(json.dumps(worker).encode())
+        self.assertEqual((first["worker"], first["opencode_exit"]), ("exited", -15))
+        self.assertNotIn("private-value", json.dumps(first))
+        self.assertNotIn("worker", second)
+        self.assertNotIn("opencode_exit", second)
+        invalid = [b"{", b"[]", b'{"mode":"mini","worker":"exited"}']
+        invalid.extend(json.dumps(dict(worker, **updates)).encode() for updates in (
+            {"mode": "mini-stream"}, {"worker": "private-value"}, {"opencode_exit": True},
+            {"opencode_exit": "private-value"},
+        ))
+        for report in invalid:
+            with self.subTest(report=report):
+                first, _ = parse(report)
+                self.assertNotIn("worker", first)
+                self.assertNotIn("opencode_exit", first)
 
     def test_internal_commit_is_not_visible_and_diagnostic_is_redacted(self):
         from opencode.diagnose_mini import evidence
@@ -406,7 +435,8 @@ class MiniDiagnosticsTest(unittest.TestCase):
         passed = b"PASS: LiteLLM light and deep tiers\n"
         pending = [
             b"".join(b"Session %d: exit 0\n" % index + passed for index in range(1, 5))
-            + b"Session 5: exit 1\nopencode v2.6.6 mini\nMINI_FRAME " + json.dumps(frame).encode()
+            + b'Session 5: exit 1\nCLI_WORKER {"mode":"mini","worker":"exited","opencode_exit":3}\n'
+            + b"opencode v2.6.6 mini\nMINI_FRAME " + json.dumps(frame).encode()
             + b"\nMissing turn summary\n" + private + b"\nSession 6: exit 0\n" + passed,
             b"Session 6: exit 1\nopencode v2.6.6 mini-stream\nMissing visible reply\n"
             b"mini text received=True, assistant UI commit=False\n" + private,
@@ -467,7 +497,9 @@ class MiniDiagnosticsTest(unittest.TestCase):
         self.assertEqual((failed["session"], failed["exit"], failed["frame"]["turn"]), (5, 1, 2))
         self.assertTrue(failed["missing_summary"])
         self.assertEqual((failed["failure"], failed["pty_stop"]), ("incomplete-turn-summary", "eof"))
+        self.assertEqual((failed["worker"], failed["opencode_exit"]), ("exited", 3))
         self.assertEqual(timed_out["session"], 6)
+        self.assertNotIn("worker", timed_out)
         self.assertTrue(timed_out["missing_reply"] and timed_out["received"])
         self.assertEqual(timed_out["failure"], "no-capture")
         self.assertIsNone(timed_out["frame"])

@@ -135,8 +135,27 @@ def mini_failure(frame):
     return dict(failure=failure, pty_stop=stop)
 
 
+def worker_evidence(output, mode):
+    prefix = b"CLI_WORKER "
+    for line in output.splitlines():
+        if not line.startswith(prefix):
+            continue
+        try:
+            report = json.loads(line[len(prefix):])
+        except ValueError:
+            continue
+        if not isinstance(report, dict) or report.get("mode") != mode:
+            continue
+        worker = report.get("worker")
+        if worker not in ("exited", "timeout", "launch-error") or "opencode_exit" not in report:
+            continue
+        status = report["opencode_exit"]
+        if status is None or type(status) is int:
+            return dict(worker=worker, opencode_exit=status)
+    return {}
+
+
 def suite_evidence(output):
-    # The runner reports sessions only after collecting all worker results.
     # A runner timeout or crash may leave some or all sessions unreported.
     sections = re.split(rb"(?m)^Session ([1-6]): exit (-?[0-9]{1,3})\r?$", output)
     sessions = []
@@ -144,6 +163,7 @@ def suite_evidence(output):
         session, status = int(number), int(code)
         mode = SUITE_MODES[session - 1]
         row = dict(evidence(body), session=session, exit=status, mode=mode)
+        row.update(worker_evidence(body, mode))
         if status != 0 and mode in MODES:
             row.update(mini_failure(row["frame"]))
         sessions.append(row)
