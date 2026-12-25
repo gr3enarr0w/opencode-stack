@@ -137,6 +137,12 @@ Use the `roadmap` groups to decide what to do next:
 | `finish_criteria` | Use the criterion descriptions, notes and blockers to plan remaining work or repair evidence. |
 | `needs_review` | Review missing, stale or incomplete evidence before treating the issue as done. |
 
+Each open issue's `verified_criteria` lists criteria whose reviewed evidence
+matches the issue snapshot and report SHA, including the implementation and
+test paths, check run IDs, and review notes. A partial issue can have both
+verified and unfinished criteria. This preview does not update checkboxes or
+certify that the checks ran live rather than against fixtures.
+
 An issue can appear in more than one group. Related merged PRs come only from
 same-repository GitHub timeline cross-references or explicit review links to
 PRs merged into main. A related merge is not proof that a criterion was met.

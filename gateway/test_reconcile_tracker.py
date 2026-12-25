@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from reconcile_tracker import issue_snapshot
+from reconcile_tracker import Reconciliation, Tracker, issue_snapshot
 
 
 CLI = Path(__file__).with_name("reconcile_tracker.py").resolve()
@@ -45,6 +46,44 @@ with log.open("a") as stream:
 responses = json.loads((root / "routes.json").read_text())[key]
 print(json.dumps(responses[min(count, len(responses) - 1)]))
 '''
+
+
+class CriterionPreviewTests(unittest.TestCase):
+    def test_only_fresh_criteria_with_matching_blobs_and_checks_are_verified(self):
+        commit = "1" * 40
+        oid = "2" * 40
+        snapshot = "3" * 64
+        issue = {"number": 91, "snapshot": snapshot}
+        criterion = {"id": "verified", "description": "Review evidence", "status": "met",
+                     "note": "Reviewed fixture results", "implementation": {"feature.py": oid},
+                     "tests": {"test_feature.py": oid}, "checks": [42]}
+        criteria = [criterion, dict(criterion, id="wrong-blob", tests={"test_feature.py": "4" * 40}),
+                    dict(criterion, id="wrong-check", checks=[43])]
+        entry = {"number": 91, "snapshot": snapshot, "complete": True, "criteria": criteria}
+        tracker = Mock(spec=Tracker, repo=REPO)
+        tracker.successful_checks.return_value = {42}
+        header = {"repo": REPO, "main_sha": commit}
+
+        fresh = Reconciliation(tracker, commit, header, {91: entry})
+        with patch.object(fresh, "blob", return_value=oid):
+            blockers, unfinished, _, verified = fresh.assess(issue)
+        self.assertEqual(blockers, [])
+        self.assertEqual(verified, [criterion])
+        self.assertEqual([row["id"] for row in unfinished], ["wrong-blob", "wrong-check"])
+        tracker.successful_checks.assert_called_once_with(commit)
+
+        tracker.reset_mock()
+        for current_issue, review in ((dict(issue, snapshot="5" * 64), header),
+                                      (issue, dict(header, main_sha="6" * 40))):
+            with self.subTest(issue=current_issue, review=review):
+                stale = Reconciliation(tracker, commit, review, {91: entry})
+                blockers, unfinished, _, verified = stale.assess(current_issue)
+                self.assertTrue(blockers)
+                self.assertEqual(verified, [])
+                self.assertTrue(all(row["reasons"] == ["criterion evidence is stale"] for row in unfinished))
+                self.assertEqual(len(unfinished), len(criteria))
+        tracker.successful_checks.assert_not_called()
+        tracker.git.assert_not_called()
 
 
 class ReconcileTrackerTests(unittest.TestCase):
@@ -158,6 +197,7 @@ class ReconcileTrackerTests(unittest.TestCase):
         self.assertEqual(result["roadmap"]["review_missed_merges"], [91])
         self.assertEqual(result["roadmap"]["needs_review"], [91])
         self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assertEqual(issue["verified_criteria"], [])
         self.assertEqual([item["number"] for item in issue["duplicate_candidates"]], [15])
         self.assertEqual([item["number"] for item in result["proposed_title_candidates"]], [15, 91])
         self.assert_no_write()
@@ -194,9 +234,14 @@ class ReconcileTrackerTests(unittest.TestCase):
         self.entry["criteria"].append(dict(id="second", description="Support another case",
                                            status="unfinished", note="Add its regression"))
         result = self.invoke()
-        unfinished, = result["open_issues"][0]["unfinished_criteria"]
+        self.assertEqual(result["main_sha"], self.commit)
+        issue, = result["open_issues"]
+        self.assertEqual(issue["verified_criteria"], [self.criterion])
+        unfinished, = issue["unfinished_criteria"]
         self.assertEqual(unfinished["id"], "second")
         self.assertEqual(result["roadmap"]["finish_criteria"], [91])
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assert_no_write()
         self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
 
     def test_proof_requires_exact_tree_and_successful_check(self):
