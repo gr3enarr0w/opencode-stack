@@ -82,7 +82,7 @@ class AuditAutoTest(unittest.TestCase):
     def write_settings(self, config):
         self.settings.write_text(yaml.safe_dump(config))
 
-    def run_audit(self, *extra, status=0, diagnostic="Audit passed"):
+    def run_audit(self, *extra, status=0, diagnostic="Audit passed", forbidden=()):
         argv = ["--plist", str(self.plist), "--client", str(self.client),
                 "--settings", str(self.settings), "--roster", str(self.roster), *extra]
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
@@ -91,7 +91,7 @@ class AuditAutoTest(unittest.TestCase):
             self.assertEqual(main(argv), status)
         self.assertIn(diagnostic, out.getvalue() if status == 0 else err.getvalue())
         self.assertEqual(err.getvalue() if status == 0 else out.getvalue(), "")
-        for value in (SECRET, str(self.root), "fixture-classifier", "fixture-base"):
+        for value in (SECRET, str(self.root), "fixture-classifier", "fixture-base", *forbidden):
             self.assertNotIn(value, out.getvalue() + err.getvalue())
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
 
@@ -212,6 +212,118 @@ class AuditAutoTest(unittest.TestCase):
         self.dynamic["router_settings"]["context_window_fallbacks"] = [{"work": ["fixture-base"]}]
         self.write_settings(self.dynamic)
         self.run_audit(status=1, diagnostic="fallback policy")
+
+    def test_recovery_alias_and_credential_ownership(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        config = copy.deepcopy(self.dynamic)
+        rows = {row["model_name"]: row for row in config["model_list"]}
+        rows["fixture-base"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-base",
+        }
+        rows["fixture-second"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-second",
+        }
+        config["litellm_settings"] = {"callbacks": [
+            "existing.callback", "account_recovery.guard",
+        ]}
+        self.write_settings(config)
+        self.run_audit()
+
+        for name, row in rows.items():
+            if name not in ("fixture-base", "fixture-second"):
+                continue
+            for deployment in (
+                "stack.fixture-account.other",
+                "stack.only-two",
+                "stack..fixture-base",
+            ):
+                original = row["model_info"]
+                row["model_info"] = {"id": deployment}
+                self.write_settings(config)
+                self.run_audit(status=1,
+                               diagnostic="Invalid LiteLLM recovery alias ownership.")
+                row["model_info"] = original
+        auto = rows["auto"]
+        auto["model_info"] = {"id": "stack.fixture-account.auto"}
+        self.write_settings(config)
+        self.run_audit(status=1, diagnostic="Invalid LiteLLM recovery alias ownership.")
+        auto.pop("model_info")
+
+        rows["fixture-base"]["model_info"] = {"id": "custom-deployment"}
+        rows["fixture-second"]["model_info"] = {"id": "custom-deployment-2"}
+        config["litellm_settings"] = {}
+        self.write_settings(config)
+        self.run_audit()
+        rows["fixture-base"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-base",
+        }
+        rows["fixture-second"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-second",
+        }
+        config["litellm_settings"] = {"callbacks": ["account_recovery.guard"]}
+
+        helper = {
+            "model_name": "helper-alias",
+            "litellm_params": {"model": "openai/helper", "api_key": SECRET},
+            "model_info": {"id": "stack.fixture-account.helper-alias"},
+        }
+        config["model_list"].extend([helper, copy.deepcopy(helper)])
+        self.write_settings(config)
+        self.run_audit(status=1, diagnostic="Ambiguous LiteLLM recovery alias ownership.")
+        config["model_list"].pop()
+        self.write_settings(config)
+        self.run_audit()
+
+        rows["fixture-second"]["model_info"] = {
+            "id": "stack.other-account.fixture-second",
+        }
+        for credential in (SECRET, "os.environ/SHARED_GATEWAY_KEY"):
+            for name in ("fixture-base", "fixture-second"):
+                rows[name]["litellm_params"]["api_key"] = credential
+            self.write_settings(config)
+            self.run_audit(status=1, diagnostic="Ambiguous LiteLLM recovery credential ownership.")
+        for name in ("fixture-base", "fixture-second"):
+            rows[name]["litellm_params"]["model"] = "chatgpt/fixture"
+        self.write_settings(config)
+        self.run_audit(status=1, diagnostic="Ambiguous LiteLLM recovery credential ownership.")
+        rows["fixture-second"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-second",
+        }
+
+        for callbacks, diagnostic in (
+            ([], "Account recovery guard callback is absent"),
+            (["account_recovery.guard", "account_recovery.guard"],
+             "Duplicate account recovery guard callbacks"),
+        ):
+            config["litellm_settings"] = {"callbacks": callbacks}
+            self.write_settings(config)
+            self.run_audit(status=1, diagnostic=diagnostic)
+
+    def test_custom_recovery_callback_fails_closed_as_unverified(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        config = copy.deepcopy(self.dynamic)
+        rows = {row["model_name"]: row for row in config["model_list"]}
+        rows["fixture-base"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-base",
+        }
+        rows["fixture-second"]["model_info"] = {
+            "id": "stack.fixture-account.fixture-second",
+        }
+        custom_callback = "offline_fixture_recovery.callback"
+        for callbacks in ([custom_callback], ["existing.callback", custom_callback]):
+            with self.subTest(callbacks=callbacks):
+                config["litellm_settings"] = {"callbacks": callbacks}
+                self.write_settings(config)
+                self.run_audit(
+                    status=1,
+                    diagnostic="custom callbacks are unverified and require manual confirmation.",
+                    forbidden=(custom_callback,),
+                )
+        config["litellm_settings"] = {"callbacks": [
+            "existing.callback", "account_recovery.guard",
+        ]}
+        self.write_settings(config)
+        self.run_audit()
 
     def test_invalid_usage_does_not_echo_arguments(self):
         err = io.StringIO()

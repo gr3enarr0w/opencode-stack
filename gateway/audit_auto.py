@@ -20,6 +20,7 @@ from provider_profiles import configure_auto
 
 ALIASES = {"auto", "work"}
 FALLBACK_FIELDS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+RECOVERY_CALLBACK = "account_recovery.guard"
 
 
 class AuditError(ValueError):
@@ -262,6 +263,67 @@ def check_routes(settings):
             ):
                 raise AuditError("Invalid LiteLLM alias fallback targets.")
             seen = True
+    check_recovery_ownership(rows, settings)
+
+
+def check_recovery_callback(callbacks):
+    """Require the known guard, or fail closed on custom or duplicate callbacks."""
+    if callbacks is None:
+        callbacks = []
+    elif not isinstance(callbacks, list):
+        raise AuditError("Invalid LiteLLM recovery callback settings.")
+    guards = callbacks.count(RECOVERY_CALLBACK)
+    if guards > 1:
+        raise AuditError(
+            "Duplicate account recovery guard callbacks are not allowed in LiteLLM recovery alias ownership.")
+    if guards == 1:
+        return
+    if callbacks:
+        raise AuditError(
+            "LiteLLM recovery callback is not the expected account recovery guard; "
+            "custom callbacks are unverified and require manual confirmation.")
+    raise AuditError(
+        "Account recovery guard callback is absent from LiteLLM recovery alias ownership.")
+
+
+def check_recovery_ownership(rows, settings):
+    """Check configured recovery bindings without exposing account or key data."""
+    owners = {}
+    aliases = set()
+    mapped = False
+    for row in rows:
+        info = row.get("model_info", {})
+        deployment = info.get("id", "") if isinstance(info, dict) else ""
+        if not isinstance(deployment, str) or not deployment.startswith("stack."):
+            continue
+        name = row["model_name"]
+        parts = deployment.split(".", 2)
+        if (name in ALIASES or len(parts) != 3 or parts[0] != "stack"
+                or not parts[1] or parts[2] != name):
+            raise AuditError("Invalid LiteLLM recovery alias ownership.")
+        account, alias = parts[1], parts[2]
+        if alias in aliases:
+            raise AuditError("Ambiguous LiteLLM recovery alias ownership.")
+        aliases.add(alias)
+        mapped = True
+        params = row.get("litellm_params")
+        params = params if isinstance(params, dict) else {}
+        model = params.get("model")
+        credential = params.get("api_key")
+        if isinstance(model, str) and model.startswith("chatgpt/"):
+            slots = [("oauth", "chatgpt")]
+        elif credential:
+            slots = [("env" if isinstance(credential, str)
+                      and credential.startswith("os.environ/") else "key", credential)]
+        else:
+            slots = []
+        for slot in slots:
+            if owners.setdefault(slot, account) != account:
+                raise AuditError("Ambiguous LiteLLM recovery credential ownership.")
+    if mapped:
+        settings_block = settings.get("litellm_settings", {})
+        callbacks = settings_block.get("callbacks") if isinstance(settings_block, dict) else None
+        check_recovery_callback(callbacks)
 
 
 def audit(plist, client, settings, roster, before_client=None, before_roster=None):

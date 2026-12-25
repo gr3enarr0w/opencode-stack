@@ -322,6 +322,9 @@ the corresponding model names and IDs in a private
 configuration synchronized. Set `STACK_RECOVERY_DIR` to that runtime
 directory and register `account_recovery.guard` as a LiteLLM callback with
 the gateway modules on the Python path. A local callback module can also
-construct `Guard(Accounts(runtime))` directly. Preserve the existing
-admission checks and authorized fallback policy. Back up the configuration,
-restart the service and compare the visible model roster before probing.
+construct `Guard(Accounts(runtime))` directly. The offline audit only accepts the
+standard `account_recovery.guard` callback name; a custom callback name fails
+closed as unverified. Follow [manual evidence for custom recovery callbacks](../how-to/audit-auto.md#audit-existing-artifacts)
+before accepting one. Preserve the existing admission checks and authorized
+fallback policy. Back up the configuration, restart the service and compare the
+visible model roster before probing.
