@@ -339,10 +339,37 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertEqual(policy['classification_mode'], 'user_turn')
         self.assertEqual(policy['conversation_header'], 'x-stack-assignment')
         self.assertFalse(policy['session_affinity'])
-        self.assertEqual(opted['litellm_settings']['callbacks'], ['assignment_classifier.stamp'])
+        self.assertEqual(opted['litellm_settings']['callbacks'],
+                         ['assignment_classifier.stamp', 'work_routing.task_meter'])
         opted['litellm_settings']['callbacks'].clear()
         with self.assertRaises(AuditError):
             check_routes(opted)
+        for callbacks in (['assignment_classifier.stamp'],
+                          ['assignment_classifier.stamp', 'work_routing.task_meter',
+                           'work_routing.task_meter']):
+            opted['litellm_settings']['callbacks'][:] = callbacks
+            with self.assertRaises(AuditError):
+                check_routes(opted)
+        opted['litellm_settings']['callbacks'][:] = [
+            'existing.callback', 'assignment_classifier.stamp', 'work_routing.task_meter']
+        check_routes(opted)
+        preserved = {
+            'model_list': copy.deepcopy([row for row in opted['model_list']
+                                         if row['model_name'] in ('backend', 'classifier', 'second')]),
+            'litellm_settings': {'callbacks': [
+                'existing.callback', 'work_routing.task_meter', 'work_routing.task_meter']},
+        }
+        configure_auto(preserved, tiers, 'classifier', 'backend', assignment_routing=True)
+        self.assertEqual(preserved['litellm_settings']['callbacks'],
+                         ['existing.callback', 'work_routing.task_meter', 'assignment_classifier.stamp'])
+        self.assertEqual(preserved['litellm_settings']['callbacks'].count('work_routing.task_meter'), 1)
+        invalid_callbacks = {
+            'model_list': copy.deepcopy([row for row in opted['model_list']
+                                         if row['model_name'] in ('backend', 'classifier', 'second')]),
+            'litellm_settings': {'callbacks': 'bad'},
+        }
+        with self.assertRaises(ValueError):
+            configure_auto(invalid_callbacks, tiers, 'classifier', 'backend', assignment_routing=True)
         for invalid in (dict(routing, assignment_routing='true'), dict(routing, classifier='missing'), dict(routing, default='missing'),
                         dict(routing, tiers={'SIMPLE': ['backend']})):
             with self.assertRaises(ValueError):

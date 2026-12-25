@@ -86,6 +86,28 @@ def configure_variants(client_models, options, fallbacks, targets):
             client['variants'] = common
 
 
+def register_callbacks(config, names):
+    """Keep existing callbacks, adding each required callback exactly once."""
+    settings = config.setdefault('litellm_settings', {})
+    if not isinstance(settings, dict):
+        raise ValueError('invalid LiteLLM settings')
+    callbacks = settings.setdefault('callbacks', [])
+    if not isinstance(callbacks, list):
+        raise ValueError('invalid callback list')
+    for name in names:
+        kept = []
+        found = False
+        for callback in callbacks:
+            if callback == name:
+                if found:
+                    continue
+                found = True
+            kept.append(callback)
+        if not found:
+            kept.append(name)
+        callbacks[:] = kept
+
+
 def configure_auto(config, tiers, classifier, default, *, assignment_routing=False):
     """Install one dynamic Auto route and a compatibility alias."""
     models = config['model_list']
@@ -133,7 +155,7 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
                       classifier_plugin_timeout_ms=10000, classification_mode='user_turn',
                       conversation_header='x-stack-assignment')
         auto['model_info'] = {'assignment_classifier': classifier}
-        config.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('assignment_classifier.stamp')
+        register_callbacks(config, ['assignment_classifier.stamp', 'work_routing.task_meter'])
     models.append(auto)
     config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 

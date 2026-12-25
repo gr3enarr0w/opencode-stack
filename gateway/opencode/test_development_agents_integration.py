@@ -533,7 +533,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         plugin_source = Path(__file__).resolve().parent / "plugins/local-routing"
         plugin_dir = root / "plugin"
         plugin_dir.mkdir()
-        for name in ("free-budget-fallback.ts", "index.ts", "task-signals.ts"):
+        for name in ("compaction-receipt.ts", "free-budget-fallback.ts", "index.ts", "task-signals.ts"):
             (plugin_dir / name).write_text((plugin_source / name).read_text())
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(gateway["OPENCODE_FIXTURE_GATEWAY"]))
         signals = plugin_dir / "task-signals.ts"
