@@ -209,6 +209,21 @@ def _is_primary(request):
             or request["stage"] in ("first_resumed", "last_ordinary", "next_ordinary"))
 
 
+def _declared_stage(request):
+    """Return only stage metadata, never a stage inferred from position."""
+    stage = request["stage"]
+    if stage in STAGES:
+        return stage
+    kind = request["kind"]
+    if kind in ("first_resumed", "resume"):
+        return "first_resumed"
+    if kind in ("next_ordinary", "last_ordinary"):
+        return kind
+    if kind in ("summary", "compaction"):
+        return "summary"
+    return None
+
+
 def _classify_session(requests):
     cycles = []
     active = None
@@ -223,7 +238,7 @@ def _classify_session(requests):
 
     for request in requests:
         background = request["background"]
-        stage = request["stage"]
+        stage = _declared_stage(request)
         compaction = _is_compaction(request)
         primary = _is_primary(request)
 
@@ -269,15 +284,15 @@ def _classify_session(requests):
             last_primary = request
             cycles.append(active)
             active = None
-        elif primary or background:
-            if not active["first_resumed"]:
-                add(request, "first_resumed", background=background)
-                active["first_resumed"] = True
-            else:
-                add(request, "next_ordinary", background=background)
-                last_primary = request
-                cycles.append(active)
-                active = None
+        elif stage == "last_ordinary":
+            active["unknown_stage"] = True
+            add(request, "unknown", background=background)
+        elif primary or request["kind"] == "background":
+            # Without an explicit post-compaction stage, an ordinary request
+            # could be the resumed continuation or a new user turn. Structure
+            # and position cannot distinguish them, so the stage stays unknown.
+            active["unknown_stage"] = True
+            add(request, "unknown", background=background)
         elif request["kind"] is None and request["stage"] is None:
             active["unknown_stage"] = True
             add(request, "unknown", background=background)
