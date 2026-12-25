@@ -135,8 +135,11 @@ retains those counts in `frame` on failure. Compare `started_ms` (Unix time)
 and `elapsed_ms` across runs. Turn 0 is startup. For each reply, counts cover
 only bytes read while waiting for that turn. Compare marker hits before and
 after ANSI removal, summaries before and after the last marker, and PTY
-closure (`eof`) versus a timeout. These are capture diagnostics, not proof
-of a rendering bug. The report omits raw terminal contents.
+closure (`eof`) versus a timeout. `read_tail` preserves up to the last eight
+nonempty PTY reads for the failed wait as `[elapsed_ms, byte_count]` pairs.
+Compare the last read time with `elapsed_ms` to tell whether bytes were still
+arriving near the timeout or the PTY had gone quiet. These are capture
+diagnostics, not proof of a rendering bug. The report omits raw terminal contents.
 
 Each round runs immediate and streamed replies separately, then launches both
 clients together with independent local gateways. Each client checks two visible
