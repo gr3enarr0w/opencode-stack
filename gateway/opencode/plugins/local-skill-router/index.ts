@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { buildIndex, candidates, select } from "./selector.mjs"
+import { buildIndex, candidates, selectWithStatus } from "./selector.mjs"
 
 const root = fileURLToPath(new URL("../../upstream-skills/", import.meta.url))
 const credentials = /\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic)\s+\S+|-----BEGIN [^-]+PRIVATE KEY-----|(?:bearer|api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*\S{8,}|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,}/i
@@ -13,7 +13,7 @@ export default Plugin.define({
     const entries = JSON.parse(readFileSync(root + "catalog.json", "utf8"))
     const catalog = buildIndex(root, entries)
     let index: typeof catalog = []
-    const cache = new Map<string, { query: string; decision: Promise<string[]> }>()
+    const cache = new Map<string, { query: string; decision: Promise<{ skills: string[]; available: boolean }> }>()
     // Keep bodies out of the system inventory while preserving native skill permissions.
     await ctx.skill.transform((editor) => {
       cache.clear()
@@ -39,10 +39,13 @@ export default Plugin.define({
       let current = cache.get(event.sessionID)
       if (!current || current.query !== query) {
         if (cache.size >= 128 && !current) { const oldest = cache.keys().next(); if (!oldest.done) cache.delete(oldest.value) }
-        current = { query, decision: select(query, candidates(index, query), process.env.OPENCODE_SKILL_CLASSIFIER_URL || "http://127.0.0.1:11434/v1/systemone") }
+        current = { query, decision: selectWithStatus(query, candidates(index, query), process.env.OPENCODE_SKILL_CLASSIFIER_URL || "http://127.0.0.1:11434/v1/systemone") }
         cache.set(event.sessionID, current)
       }
-      const skills = await current.decision
+      const decision = await current.decision
+      // Retry unavailable classifier calls on the next turn instead of caching an empty decision.
+      if (!decision.available && cache.get(event.sessionID) === current) cache.delete(event.sessionID)
+      const skills = decision.skills
       if (skills.length) event.system.push({ type: "text", text: "Local skill selector recommendations: " + skills.join(", ") + ". Load each exact ID using the native skill tool before following its workflow, unless already loaded or the task now has different requirements. Respect permission denials and explicit user choices." })
     })
   },
