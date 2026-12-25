@@ -650,6 +650,9 @@ class DevelopmentProvider(Provider):
                 "instruction_role": instruction_role,
                 "tools": sorted(tools),
                 "planner": any("Role: " + PLANNER + "." in line for line in systems),
+                "respects_existing_permissions": any(
+                    "Respect existing permissions." in text for text in systems
+                ),
             }
 
             def record_ordinary(stage, **fields):
@@ -1826,12 +1829,14 @@ def exercise_ordinary_auto_edit(gateway):
                 "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
                 "options": {"routingSignals": True},
             }]
-            config["permissions"] = [
+            permissions = [
                 {"action": "edit", "resource": "approved.txt", "effect": "allow"},
                 {"action": "edit", "resource": "denied.txt", "effect": "deny"},
             ]
+            config["permissions"] = permissions
             path = root / "config/opencode/opencode.json"
             path.write_text(json.dumps(config))
+            global_config = path.read_bytes()
             env = {
                 "HOME": str(root / "home"),
                 "PATH": os.environ["PATH"],
@@ -1884,6 +1889,8 @@ def exercise_ordinary_auto_edit(gateway):
             assert approved.read_text() == "value = 3\n"
             assert denied.read_text() == "value = 1\n"
             assert not (project / ".opencode").exists(), "Ordinary Auto created a project role config"
+            assert path.read_bytes() == global_config, "Ordinary Auto changed explicit settings"
+            assert json.loads(global_config)["permissions"] == permissions
 
             records = [json.loads(line) for line in log.read_text().splitlines()]
             assert len(records) == 6, records
@@ -1906,12 +1913,124 @@ def exercise_ordinary_auto_edit(gateway):
             assert all(event["instruction_role"] == "build-auto" for event in observed), observed
             assert all(event["planner"] is False for event in observed), observed
             assert all(event["model"] in ("fixture-light", "fixture-deep") for event in observed), observed
+            assert all("edit" in event["tools"] for event in observed), observed
+            assert all(event["respects_existing_permissions"] for event in observed), observed
+            assert observed[0]["path"] == "approved.txt", observed[0]
+            assert observed[1]["result"] == "applied", observed[1]
             assert observed[2]["path"] == "denied.txt", observed[2]
             assert observed[3]["result"] == "permission.rejected", observed[3]
-        print("Ordinary Auto made one approved file edit directly, denied a second path without changing it,")
-        print("and kept the same session usable for a follow-up edit with zero planner turns.")
+            assert observed[5]["result"] == "applied", observed[5]
+        print("Ordinary Auto applied only the configured allowed edit, denied the configured denied path,")
+        print("preserved explicit settings, and kept the same session usable with zero planner turns.")
     finally:
         (log.parent / "assignment").unlink(missing_ok=True)
+
+
+def exercise_ordinary_auto_opt_out(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
+    history = Path(gateway["OPENCODE_FIXTURE_DIR"]) / ORDINARY_AUTO_EVENTS
+    assignment_path = log.parent / "assignment"
+    assignment_path.write_text(json.dumps({"role": ORDINARY_AUTO}))
+    try:
+        for alias, expected_model in (("auto", None), ("deep", "fixture-deep")):
+            log.write_text("")
+            history.write_text("")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+                    (root / name).mkdir(parents=True)
+                project = root / "project"
+                subprocess.run(["git", "init", "-q", str(project)], check=True)
+                approved = project / "approved.txt"
+                denied = project / "denied.txt"
+                approved.write_text("value = 1\n")
+                denied.write_text("value = 1\n")
+                install(project, dict(developer_files=["approved.txt"], test_files=[], checks=[]),
+                        "install", adaptive=True)
+                project_config = project / ".opencode/opencode.json"
+                installed = project_config.read_bytes()
+                installed_data = json.loads(installed)
+                assert installed_data["default_agent"] == "stack-auto", installed_data
+                assert set(installed_data["agents"]) == {
+                    "stack-orchestrator", "stack-auto", "stack-developer", "stack-tester",
+                    "stack-reviewer",
+                }, installed_data["agents"]
+                config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+                models = config["providers"]["local-gateway"]["models"]
+                models["deep"] = {**models["auto"], "name": "Deep"}
+                config["plugins"] = [{
+                    "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+                    "options": {"routingSignals": True, "adaptiveDelivery": False},
+                }]
+                permissions = [
+                    {"action": "edit", "resource": "approved.txt", "effect": "allow"},
+                    {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+                ]
+                config["permissions"] = permissions
+                path = root / "config/opencode/opencode.json"
+                path.write_text(json.dumps(config))
+                global_config = path.read_bytes()
+                env = {
+                    "HOME": str(root / "home"),
+                    "PATH": os.environ["PATH"],
+                    "OPENCODE_CONFIG": str(path),
+                    "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+                    "OPENCODE_DISABLE_FREE_MODELS": "1",
+                    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                    "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                }
+                env.update(
+                    {f"XDG_{x.upper()}_HOME": str(root / x)
+                     for x in ("config", "data", "state", "cache")}
+                )
+                before = snapshot(project)
+                result = subprocess.run(
+                    [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                     "--title", "Ordinary Auto opt-out " + alias, "--agent", "build",
+                     "--model", "local-gateway/" + alias, ORDINARY_AUTO_EDIT],
+                    cwd=project, env=env, capture_output=True, text=True, timeout=60,
+                    stdin=subprocess.DEVNULL,
+                )
+                assert result.returncode == 0, (alias, result.stderr, result.stdout)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                texts = [event["part"] for event in events if event["type"] == "text"]
+                calls = [event["part"] for event in events if event["type"] == "tool_use"]
+                assert texts and texts[-1]["text"] == ORDINARY_AUTO_EDITED, (alias, texts)
+                assert [call["tool"] for call in calls] == ["edit"], (alias, calls)
+                verify_changes(before, snapshot(project), {"approved.txt": b"value = 2\n"})
+                assert denied.read_text() == "value = 1\n"
+                assert path.read_bytes() == global_config, "Opt-out changed explicit settings"
+                assert project_config.read_bytes() == installed, "Opt-out changed installed roles"
+                assert json.loads(global_config)["permissions"] == permissions
+                assert not (project / ".opencode/development-source-offers.json").exists()
+                records = [json.loads(line) for line in log.read_text().splitlines()]
+                assert len(records) == 2, (alias, records)
+                assert all(record["instruction_role"] is None for record in records), (alias, records)
+                assert all(not record["parent"] and record["child_role"] is None and not record["nested"]
+                           for record in records), (alias, records)
+                assert all("edit" in record["tools"] for record in records), (alias, records)
+                assert all(not any("auto delivery" in line.lower()
+                                   for line in record["delegation_notices"])
+                           for record in records), (alias, records)
+                assert "permission.rejected" not in records[1]["results"][-1], (alias, records[1])
+                observed = [json.loads(line) for line in history.read_text().splitlines()]
+                assert [event["stage"] for event in observed] == [
+                    "approved-edit-request", "approved-edit-complete",
+                ], (alias, observed)
+                assert all(event["instruction_role"] is None for event in observed), observed
+                assert all(not event["respects_existing_permissions"] for event in observed), observed
+                assert all(event["planner"] is False for event in observed), observed
+                if expected_model is None:
+                    assert all(event["model"] in ("fixture-light", "fixture-deep")
+                               for event in observed), (alias, observed)
+                else:
+                    assert all(event["model"] == expected_model for event in observed), (
+                        alias, observed)
+                assert observed[1]["result"] == "applied", observed
+        print("Opting out kept native Auto behavior, explicit model and agent choices, explicit edit")
+        print("permissions, and installed project roles unchanged.")
+    finally:
+        assignment_path.unlink(missing_ok=True)
 
 
 class ConsultErrorFixture(BaseHTTPRequestHandler):
@@ -2468,6 +2587,7 @@ if __name__ == "__main__":
         exercise_typed_assignments(fixture)
         exercise_default_auto(fixture)
         exercise_ordinary_auto_edit(fixture)
+        exercise_ordinary_auto_opt_out(fixture)
         exercise(fixture, "stack-developer", True)
         # Distinct proxies and random file contents prevent one worker from
         # satisfying the other worker's checks, even with identical file names.
