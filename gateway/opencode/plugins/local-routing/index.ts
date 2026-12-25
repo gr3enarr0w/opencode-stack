@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
-import { access, appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
@@ -267,9 +267,10 @@ export default Plugin.define({
         signals.activate(event.sessionID, event.messages)
         const latestUserText = () => {
           const message = [...event.messages].reverse().find((item) =>
-            item?.role === "user" && !(Array.isArray(item.content)
-              && item.content.some((part) => part?.type === "text"
-                && typeof part.text === "string" && part.text.startsWith("<background-result"))))
+            item?.role === "user"
+              && !(Array.isArray(item.content)
+                && item.content.some((part) => part?.type === "text"
+                  && typeof part.text === "string" && part.text.startsWith("<background-result"))))
           return (Array.isArray(message?.content) ? message.content : [])
             .filter((part) => part?.type === "text" && typeof part.text === "string")
             .map((part) => part.text as string).join("\n")
@@ -308,7 +309,8 @@ export default Plugin.define({
           if (readOnlyParent) {
             if (!trustedDispatch) {
               const assignment = [...event.messages].reverse().find((item) =>
-                item?.role === "user" && !(item.metadata as Record<string, unknown> | undefined)?.childID)
+                item?.role === "user"
+                  && !(item.metadata as Record<string, unknown> | undefined)?.childID)
               const taskID = (assignment?.metadata as Record<string, unknown> | undefined)?.[TASK_FIELD]
               if (typeof taskID !== "string") throw new Error("Worker scope missing task")
               workers.begin(event.sessionID, taskID)
@@ -676,26 +678,13 @@ export default Plugin.define({
         text: "In OpenCode’s required checkpoint template, preserve the objective, acceptance criteria, decisions, exact test commands and outcomes, unresolved issues, next action, and path to any existing sprint note. Omit credentials, secret values, verbatim tool logs, and raw transcripts.",
       })
     }, { providerID: "local-gateway" })
-    await ctx.session.hook("context", async (event) => {
+    await ctx.session.hook("context", (event) => {
       const path = sprintCheckpointPath(event.sessionID)
       if (!path) return
-      let exists = true
-      try {
-        await access(path)
-      } catch {
-        exists = false
-        try {
-          await mkdir(dirname(path), { mode: 0o700, recursive: true })
-        } catch {
-          return
-        }
-      }
-      const location = JSON.stringify(path)
+      // Keep per-session guidance in the final system block, after the shared prefix.
       event.system.push({
         type: "text",
-        text: exists
-          ? `The local sprint handoff for this session is at ${location}. Consult it when resuming or when you need the objective, decisions, test results, or unresolved work. Keep milestone notes outside the marked native checkpoint block.`
-          : `For substantial work, use ${location} for the sprint handoff unless the user designated another local path. Update it at meaningful milestones and before initiating DCP compression. Keep credentials and raw logs out of the note.`,
+        text: `The local sprint handoff for this session is at ${JSON.stringify(path)}, unless the user designated another local path. Consult it if present when resuming or when you need the objective, decisions, test results, or unresolved work; for substantial work, create or update it when appropriate, at meaningful milestones and before initiating DCP compression. Keep milestone notes outside the marked native checkpoint block and keep credentials and raw logs out of the note.`,
       })
     }, { providerID: "local-gateway" })
 
