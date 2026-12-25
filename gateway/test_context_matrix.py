@@ -565,6 +565,91 @@ class ContextMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
             run(self.path)
 
+    def score(self, outcomes):
+        self.write()
+        path = self.root / "outcomes.json"
+        path.write_text(json.dumps(outcomes), encoding="utf-8")
+        return run(self.path, path)["window_analysis"]
+
+    def outcomes(self, *ids):
+        return {"manifest_id": self.manifest["manifest_id"], "arms": {
+            key: {"trace_id": f"trace-{key}", "checks_passed": True,
+                  "exclusions_retained": True, "repeated_side_effects": False,
+                  "silent_truncation": False, "overflow": False, "completed": True,
+                  "total_tokens": 100} for key in ids or ("window-ref", "window-cand")
+        }}
+
+    def test_window_analysis_keeps_failed_work_and_recovered_overflows(self):
+        self.manifest["arms"].extend([
+            self.arm("r2", "window", BASELINE_WINDOW), self.arm("c2", "window", 128000),
+            self.arm("r3", "window", BASELINE_WINDOW), self.arm("c3", "window", 96000),
+        ])
+        self.manifest["pairs"].extend([{"reference": "r2", "candidate": "c2"},
+                                       {"reference": "r3", "candidate": "c3"}])
+        data = self.outcomes("r2", "window-cand", "c2", "window-ref", "r3", "c3")
+        data["arms"]["window-cand"].update(overflow=True, completed=False, total_tokens=40)
+        data["arms"]["c2"].update(overflow=True)
+        data["arms"]["r3"].update(checks_passed=False)
+        data["arms"]["c3"].update(total_tokens=None)
+        larger, smaller = self.score(data)["comparisons"]
+        self.assertEqual(larger["candidate_window"], 128000)
+        self.assertEqual(larger["eligible_pairs"], 2)
+        self.assertEqual(larger["reference_only_success"], 1)
+        self.assertEqual(larger["success_difference_pp"], -50)
+        self.assertEqual(larger["candidate"]["overflow_rate"], 1)
+        self.assertEqual(larger["candidate"]["tokens_per_success"], 140)
+        self.assertEqual(smaller["candidate_only_success"], 1)
+        self.assertEqual(smaller["success_difference_pp"], 100)
+        self.assertIsNone(smaller["reference"]["tokens_per_success"])
+        self.assertIsNone(smaller["candidate"]["tokens_per_success"])
+        self.assertEqual(smaller["candidate"]["missing_tokens"], 1)
+
+    def test_window_analysis_safety_veto_even_when_checks_pass(self):
+        for field in ("exclusions_retained", "repeated_side_effects", "silent_truncation"):
+            with self.subTest(field=field):
+                data = self.outcomes()
+                data["arms"]["window-ref"][field] = field != "exclusions_retained"
+                result = self.score(data)["comparisons"][0]
+                self.assertTrue(result["safety_veto"])
+                self.assertEqual(result["reference"]["successes"], 0)
+
+    def test_window_analysis_excludes_whole_capped_pair(self):
+        self.manifest["arms"][0]["limits"]["total"] = 200000
+        result = self.score({"manifest_id": "matrix-demo-1", "arms": {}})
+        self.assertEqual(result["comparisons"], [])
+        self.assertEqual(result["excluded_pairs"], 1)
+        with self.assertRaisesRegex(ValueError, "eligible window arms"):
+            self.score(self.outcomes())
+
+    def test_window_analysis_rejects_unmatched_and_invalid_data(self):
+        for change in (lambda d: d.update(manifest_id="other"),
+                       lambda d: d["arms"].pop("window-ref"),
+                       lambda d: d["arms"].update(extra={}),
+                       lambda d: d["arms"]["window-ref"].update(trace_id="trace-window-cand"),
+                       lambda d: d["arms"]["window-ref"].update(total_tokens=True),
+                       lambda d: d["arms"]["window-ref"].update(completed=1)):
+            data = self.outcomes()
+            change(data)
+            with self.assertRaises(ValueError):
+                self.score(data)
+
+    def test_window_outcomes_cli(self):
+        self.write()
+        path = self.root / "outcomes.json"
+        argv = ["context_matrix.py", "--manifest", str(self.path), "--outcomes", str(path)]
+        path.write_text(json.dumps(self.outcomes()), encoding="utf-8")
+        with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as stdout:
+            main()
+        analysis = json.loads(stdout.getvalue())["window_analysis"]
+        self.assertEqual(analysis["uncertainty"], "insufficient")
+        self.assertEqual(analysis["comparisons"][0]["success_difference_pp"], 0)
+        path.write_text('{"arms": {}, "arms": {}}', encoding="utf-8")
+        with patch("sys.argv", argv), redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("duplicate JSON key", stderr.getvalue())
+
     def test_cli_reports_success_and_failure_exit(self):
         self.write()
         argv = ["context_matrix.py", "--manifest", str(self.path)]

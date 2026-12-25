@@ -39,3 +39,13 @@ Report paired overflow rates, rereads, tool calls and latency, then total tokens
 `gateway/context_matrix.py --manifest FILE` validates the version 1 manifest contract without calling a model, gateway, OpenCode or provider. Run its tests with `python3 -m unittest discover -s gateway -p test_context_matrix.py`.
 
 The manifest pins `goal`, `starting_state`, `follow_ups`, `tools` and `acceptance` with local lowercase SHA-256 digests, freezes project/commit/task/repeat/order seed/provider/model/effort/output allowance, and requires `local_response_cache` to be `disabled` plus a predeclared `-2` percentage point, `0.95` confidence tolerance. Each arm has unique arm, trace and cache keys plus verified `input`/`total`/`output` limits and serialized input. Excluded arms are reported as `unverified`, `unsupported` (window outside the five-cell matrix) or `capped` (verified total limit below the requested window); fit uses `min(I, min(W, T) - O)` and history triggers must not exceed it. Pairs must be matched for each contrast: cold/stable/no-compaction window pairs against the 256,000 baseline, one-window cold-prefix/history pairs with identical requests, 70%-of-window history intervention, and 256,000-window cold compaction pairs at 179,200 versus 204,800 with an identical summary policy. Prefix metadata records preparation, prefix length, elapsed time, invalidation mechanism and isolation; `serialized_uncertain` arms are reported. If no 256,000 arm is eligible, the report marks the baseline unsupported and no baseline capacity contrast is reported.
+
+## Offline window scoring (synthetic only)
+
+Add `--outcomes FILE` to the manifest check to produce `window_analysis`. Supply a JSON object with the matching `manifest_id` and an `arms` object keyed by arm ID. Include exactly both arms of every eligible `baseline.capacity_pairs` entry and no others. Each value has this shape:
+
+```json
+{"trace_id":"trace-window-ref","completed":true,"checks_passed":true,"exclusions_retained":true,"repeated_side_effects":false,"silent_truncation":false,"overflow":false,"total_tokens":100}
+```
+
+`overflow` records any overflow, even after recovery; `completed` distinguishes a blocked delivery. Use all attempts including failures for `total_tokens`, or `null` for incomplete coverage. Missing totals or zero successes leave that role's tokens per success undefined (`null`). Comparisons group by candidate window and report candidate minus reference success in percentage points. One manifest cannot establish replicated uncertainty or support recommendations. Matching synthetic trace IDs does not verify dispatches or unblock live measurements.
