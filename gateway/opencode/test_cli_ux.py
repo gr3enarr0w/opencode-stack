@@ -506,6 +506,9 @@ def run_client(binary, mode, generated, gateway):
                      display_model=provider["models"][alias]["name"])
         if generated and mode == "run":
             models = provider["models"]
+            assert config["compaction"]["buffer"] == "30%"
+            assert models["auto"]["limit"] == {"context": 256000, "input": 256000, "output": 32000}
+            assert models["work"]["limit"] == models["auto"]["limit"]
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
             assert (directory / (ALPHA + ".effort")).read_text() == "None"
             for level in ("low", "high"):

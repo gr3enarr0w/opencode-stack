@@ -21,6 +21,16 @@ class ProviderProfilesTest(unittest.TestCase):
         ]
         self.env = {'ALPHA': 'secret-a', 'BETA': 'secret-b'}
 
+    def test_context_budget_follows_all_fallbacks(self):
+        self.routes[0]['capabilities']['limit'] = dict(context=1000000, output=65536)
+        with self.assertRaises(ValueError):
+            generate(self.profiles, self.routes, environ=self.env)
+        self.routes[1]['capabilities']['limit'] = dict(context=128000, input=120000, output=8000)
+        _, client = generate(self.profiles, self.routes, {'text': ['work', 'backup']}, self.env)
+        for model in client['providers']['local-gateway']['models'].values():
+            self.assertEqual(model['limit'], dict(context=128000, input=120000, output=8000))
+        self.assertEqual(client['compaction']['buffer'], '40%')
+
     def test_efforts_follow_fallback_and_helper(self):
         self.routes[0]['capabilities']['efforts'] = ['none', 'low', 'high']
         self.routes[1]['capabilities']['efforts'] = ['low', 'medium']
