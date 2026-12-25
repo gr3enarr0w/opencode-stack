@@ -17,7 +17,7 @@ From the checkout, preview known paths without writing or starting services:
 python3 gateway/setup_mac.py
 ```
 
-This inventories the current home. It does not search `PATH`, establish file ownership, or inspect running jobs. See [setup preview](setup-mac.md#preview-first) for profile validation and disposable-home options.
+This inventories the current home. It does not search `PATH`, establish file ownership, or inspect running jobs. See [setup preview](setup-mac.md#preview-and-check-prerequisites) for profile validation and disposable-home options.
 
 ## Gather the prerequisites
 
@@ -270,7 +270,7 @@ This read-only inventory identifies the migration-verified client profile and re
 
 - **Client settings:** Use the [profile rollback](#preview-a-reversible-profile-migration) for a recorded migration, or restore your own reviewed backup for manual edits. For an [Auto YAML migration](provider-profiles.md#migrate-an-installed-profile), restore each matching settings and client backup before restarting.
 - **Gateway mode:** Restore the prior input and matching client configuration. If returning to the tracked config, explicitly unset `OPENCODE_STACK_PROFILE`, set `OPENCODE_STACK_LEGACY=1` in the service environment, and restart. If returning to a generated profile, unset legacy and select the prior private input. Recheck the running service and scoped roster after either change.
-- **LaunchAgent files:** Stop any jobs you started before removing their files. Use [managed rollback](managed-jobs.md#backup-and-recovery) only for a recorded managed batch; it refuses drift and does not unload anything. Manually installed files, runtime state, databases, and grants are not covered.
+- **LaunchAgent files:** Stop any jobs you started before removing their files. Use [managed rollback](managed-jobs.md#file-backup-and-recovery) only for a recorded managed batch; it refuses drift and does not unload anything. Manually installed files, runtime state, databases, and grants are not covered.
 - **Trial:** Use [trial discard](trial.md#discard-the-trial) to move trial state aside without changing the ordinary client or stopping a gateway.
 
 [All how-to guides](../how-to.md)
