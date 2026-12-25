@@ -166,6 +166,224 @@ export default Plugin.define({
         if (key.startsWith(`${sessionID}\u0000`)) deniedWrites.delete(key)
       }
     }
+    type TypedAssignment = {
+      parentSession: string; agent: string; paths: string[]
+      objective: string; variationKey: string; turn: string; startSequence: number
+    }
+    const typedAssignments = new Map<string, TypedAssignment>()
+    const pendingTypedDispatches = new Map<string, TypedAssignment & { resumeSession?: string }>()
+    const deniedTypedDispatches = new Map<string, string>()
+    const parentTurns = new Map<string, string>()
+    const successfulEdits = new Map<string, { sequence: number; agent: string; path: string }[]>()
+    const typedSuccesses = new Map<string, { parentSession: string; variations: Set<string> }>()
+    let successfulEditSequence = 0
+    const typedPathSet = (paths: string[]) => [...new Set(paths)].sort().join("\u0000")
+    const typedDenialKey = (sessionID: string, agent: string, paths: string[]) =>
+      JSON.stringify([sessionID, agent, typedPathSet(paths)])
+    const normalizeTypedText = (value: unknown) =>
+      typeof value === "string" ? value.trim().replace(/\s+/g, " ") : ""
+    const typedVariationKey = (decisions: unknown, evidence: unknown, expectedResult: unknown) =>
+      JSON.stringify([
+        decisions === undefined ? [] : decisions,
+        evidence === undefined ? [] : evidence,
+        expectedResult === undefined ? "" : expectedResult,
+      ])
+    const typedWorkKey = (record: {
+      parentSession: string; turn: string; agent: string; objective: string
+    }, path: string) => JSON.stringify([
+      record.parentSession, record.turn, record.agent, path, record.objective,
+    ])
+    const rememberTypedSuccess = (record: TypedAssignment, paths: string[]) => {
+      for (const path of paths) {
+        const key = typedWorkKey(record, path)
+        let entry = typedSuccesses.get(key)
+        if (!entry) {
+          if (typedSuccesses.size >= 4096) {
+            const oldest = typedSuccesses.keys().next().value
+            if (oldest !== undefined) typedSuccesses.delete(oldest)
+          }
+          entry = { parentSession: record.parentSession, variations: new Set<string>() }
+          typedSuccesses.set(key, entry)
+        }
+        entry.variations.add(record.variationKey)
+        while (entry.variations.size > 64) {
+          const oldest = entry.variations.values().next().value
+          if (oldest === undefined) break
+          entry.variations.delete(oldest)
+        }
+      }
+    }
+    const rememberTypedSuccessIfEdited = (childSession: string, record: TypedAssignment) => {
+      const edits = successfulEdits.get(childSession)
+      if (!edits) return
+      const paths = new Set(record.paths)
+      const edited = new Set<string>()
+      for (const edit of edits) {
+        if (edit.sequence > record.startSequence
+            && edit.agent === record.agent && paths.has(edit.path)) {
+          edited.add(edit.path)
+        }
+      }
+      if (edited.size) rememberTypedSuccess(record, [...edited])
+    }
+    const workspaceRelativePath = (raw: string) => {
+      if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) return undefined
+      const candidate = isAbsolute(raw) ? normalize(raw) : normalize(resolve(ctx.location.directory, raw))
+      const rel = relative(ctx.location.directory, candidate)
+      const parts = rel.split(/[\\/]+/).filter((part) => part.length > 0 && part !== ".")
+      if (!parts.length || parts.includes("..") || isAbsolute(rel)) return undefined
+      return parts.join("/")
+    }
+    const permissionActionMatches = (action: unknown) =>
+      action === "*" || action === "edit" || action === "write"
+    const permissionResourceMatches = (resource: unknown, path: string) => {
+      if (typeof resource !== "string" || resource.length === 0) return false
+      if (resource === "*") return true
+      const normalized = resource.replace(/\\/g, "/").replace(/^\.\//, "")
+      if (normalized === path) return true
+      if (!/[*?]/.test(normalized)) return false
+      const pattern = normalized.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*\*/g, "\u0001").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")
+        .replace(/\u0001/g, ".*")
+      try {
+        return new RegExp(`^${pattern}$`).test(path)
+      } catch {
+        return false
+      }
+    }
+    const rolePermissionsFor = async (agentID: string) => {
+      const agent = await ctx.agent.get({ agentID })
+      const permissions = agent?.data?.permissions
+      if (!Array.isArray(permissions)) throw new Error("permissions unavailable")
+      return permissions
+    }
+    const roleCanEdit = (permissions: readonly unknown[], path: string) => {
+      let allowed = false
+      for (const item of permissions) {
+        if (!item || typeof item !== "object") continue
+        const rule = item as Record<string, unknown>
+        if (!permissionActionMatches(rule.action) || !permissionResourceMatches(rule.resource, path)) continue
+        if (rule.effect === "allow" || rule.effect === "ask") allowed = true
+        else if (rule.effect === "deny") allowed = false
+      }
+      return allowed
+    }
+    const typedContractKeys = ["paths", "objective", "decisions", "evidence", "prerequisites", "expected_result"]
+    const parseTypedAssignment = (prompt: unknown) => {
+      if (typeof prompt !== "string") return undefined
+      const trimmed = prompt.trim()
+      if (!trimmed.startsWith("{")) return undefined
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        return undefined
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+      const value = parsed as Record<string, unknown>
+      if (!typedContractKeys.some((key) => key in value)) return undefined
+      const rawPaths = value.paths
+      if (!Array.isArray(rawPaths)) return { invalid: "assignment paths must be a list" as const }
+      const paths: string[] = []
+      for (const raw of rawPaths) {
+        if (typeof raw !== "string") return { invalid: "assignment paths must be workspace-relative strings" as const }
+        const normalized = workspaceRelativePath(raw)
+        if (normalized === undefined) return { invalid: `invalid workspace path ${raw}` as const }
+        paths.push(normalized)
+      }
+      return {
+        paths,
+        objective: normalizeTypedText(value.objective),
+        variationKey: typedVariationKey(value.decisions, value.evidence, value.expected_result),
+      }
+    }
+    const validateTypedDispatch = async (event: {
+      sessionID: string; agent: string; tool: string; id: unknown; input: unknown
+    }) => {
+      if (event.tool !== "subagent") return undefined
+      if (event.agent !== "stack-auto" && event.agent !== "stack-orchestrator") return undefined
+      const input = event.input
+      if (!input || typeof input !== "object") return undefined
+      const fields = input as Record<string, unknown>
+      const target = fields.agent
+      if (typeof target !== "string" || !target) return undefined
+      const parsed = parseTypedAssignment(fields.prompt)
+      if (!parsed) return undefined
+      const rawResume = fields.sessionID
+      let resumeSession: string | undefined
+      if (rawResume !== undefined && rawResume !== null) {
+        if (typeof rawResume !== "string" || !rawResume.trim() || rawResume.includes("\0")) {
+          throw new Error(`Typed assignment blocked: role ${target} has an invalid continuation session`)
+        }
+        resumeSession = rawResume
+      }
+      if ("invalid" in parsed) {
+        throw new Error(`Typed assignment blocked: role ${target} requires approved edit scope: ${parsed.invalid}`)
+      }
+      const paths = parsed.paths
+      const pathList = paths.length ? paths.join(", ") : "(no paths)"
+      const denialKey = typedDenialKey(event.sessionID, target, paths)
+      const deny = (message: string): never => {
+        if (deniedTypedDispatches.has(denialKey)) {
+          throw new Error(`Repeated denied typed dispatch blocked: ${message}`)
+        }
+        deniedTypedDispatches.set(denialKey, message)
+        while (deniedTypedDispatches.size > 256) {
+          const oldest = deniedTypedDispatches.keys().next().value
+          if (oldest === undefined) break
+          deniedTypedDispatches.delete(oldest)
+        }
+        throw new Error(message)
+      }
+      if (resumeSession !== undefined) {
+        const original = typedAssignments.get(resumeSession)
+        if (!original) {
+          return deny(`Typed assignment blocked: stale or unknown session cannot authorize role ${target} for ${pathList}`)
+        }
+        if (original.parentSession !== event.sessionID) {
+          return deny(`Typed assignment blocked: stale session belongs to another parent; role ${target} cannot continue ${pathList}`)
+        }
+        if (original.agent !== target || typedPathSet(original.paths) !== typedPathSet(paths)) {
+          return deny(
+            `Typed assignment blocked: stale session was assigned to ${original.agent} for `
+            + `${original.paths.length ? original.paths.join(", ") : "(no paths)"}; `
+            + `role ${target} cannot continue ${pathList}`,
+          )
+        }
+      }
+      let permissions: readonly unknown[]
+      try {
+        permissions = await rolePermissionsFor(target)
+      } catch {
+        return deny(`Typed assignment blocked: role ${target} permission grants are unavailable for ${pathList}`)
+      }
+      const missing = paths.filter((path) => !roleCanEdit(permissions, path))
+      if (missing.length) {
+        return deny(
+          `Typed assignment blocked: role ${target} is not allowed to edit ${missing.join(", ")}; `
+          + `no approved role grant for ${pathList}`,
+        )
+      }
+      const assignment: TypedAssignment = {
+        parentSession: event.sessionID,
+        agent: target,
+        paths,
+        objective: parsed.objective,
+        variationKey: parsed.variationKey,
+        turn: parentTurns.get(event.sessionID) ?? "",
+        startSequence: successfulEditSequence,
+      }
+      const alreadyEdited = paths.some((path) => typedSuccesses
+        .get(typedWorkKey(assignment, path))?.variations.has(assignment.variationKey))
+      if (alreadyEdited) {
+        return deny(
+          `Typed assignment blocked: role ${target} already made a successful edit for ${pathList}; `
+          + `prerequisite completion does not authorize reassigning the same objective in this turn`,
+        )
+      }
+      deniedTypedDispatches.delete(denialKey)
+      return { ...assignment, resumeSession }
+    }
     const options = ctx.options && typeof ctx.options === "object"
       ? ctx.options as unknown as Record<string, unknown> : {}
     const routingSignals = options.routingSignals === true
@@ -231,11 +449,19 @@ export default Plugin.define({
         freshWorkerContexts.delete(event.sessionID)
         forgetDeniedWrites(event.sessionID)
         workers.forget(event.sessionID)
+        const details = event as unknown as { messageID?: unknown }
+        const promptMessage = typeof details.messageID === "string" && details.messageID.trim()
+          ? details.messageID.trim() : undefined
+        parentTurns.set(event.sessionID, promptMessage ?? randomUUID())
+        while (parentTurns.size > 4096) {
+          const oldest = parentTurns.keys().next().value
+          if (oldest === undefined) break
+          parentTurns.delete(oldest)
+        }
         if (!trustedDispatch) {
           event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
           return
         }
-        const details = event as unknown as { messageID?: unknown }
         const parentAssignment = signals.parentAssignmentFor(event.sessionID)
         const dispatched = signals.dispatchAssignment({
           ownerSession: event.sessionID,
@@ -395,6 +621,16 @@ export default Plugin.define({
             freshWorkerContexts.delete(event.data.sessionID)
             forgetDeniedWrites(event.data.sessionID)
             forgetVerifierReads(event.data.sessionID)
+            parentTurns.delete(event.data.sessionID)
+            successfulEdits.delete(event.data.sessionID)
+            for (const [key, entry] of typedSuccesses) {
+              if (entry.parentSession === event.data.sessionID) typedSuccesses.delete(key)
+            }
+            for (const [childSession, record] of typedAssignments) {
+              if (childSession === event.data.sessionID || record.parentSession === event.data.sessionID) {
+                typedAssignments.delete(childSession)
+              }
+            }
             workers.forget(event.data.sessionID)
             workers.removeOwner(event.data.sessionID)
             acceptedWorkerResults.delete(event.data.sessionID)
@@ -423,7 +659,7 @@ export default Plugin.define({
         if (!subscription.signal.aborted) console.warn("The local routing outcome subscription ended unexpectedly.")
       })
     }
-    await ctx.tool.hook("execute.before", (event) => {
+    await ctx.tool.hook("execute.before", async (event) => {
       if (routingSignals && typeof event.sessionID === "string") {
         // Native plugin reload can drop worker guards between context and tool execution.
         if (options.adaptiveDelivery !== false && !trustedDispatch
@@ -434,6 +670,23 @@ export default Plugin.define({
         const path = normalizedWritePath(event.input)
         if (path !== undefined && isRepeatedDeniedWrite(event.sessionID, event.agent, event.tool, path)) {
           throw new Error("Repeated denied write blocked")
+        }
+        const typed = await validateTypedDispatch({
+          sessionID: event.sessionID,
+          agent: event.agent,
+          tool: event.tool,
+          id: event.id,
+          input: event.input,
+        })
+        if (typed) {
+          const key = JSON.stringify([event.sessionID, event.id])
+          pendingTypedDispatches.delete(key)
+          pendingTypedDispatches.set(key, typed)
+          while (pendingTypedDispatches.size > 256) {
+            const oldest = pendingTypedDispatches.keys().next().value
+            if (oldest === undefined) break
+            pendingTypedDispatches.delete(oldest)
+          }
         }
         if (workers.isParent(event.sessionID)) {
           const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
@@ -520,6 +773,61 @@ export default Plugin.define({
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
+      if (routingSignals && event.status === "completed"
+          && (event.tool === "write" || event.tool === "edit")
+          && (event.agent === "stack-developer" || event.agent === "stack-tester")) {
+        const input = event.input
+        const rawPath = input && typeof input === "object"
+          ? (input as { path?: unknown }).path : undefined
+        const path = typeof rawPath === "string" ? workspaceRelativePath(rawPath) : undefined
+        if (path !== undefined) {
+          successfulEditSequence += 1
+          const edits = successfulEdits.get(event.sessionID) ?? []
+          edits.push({ sequence: successfulEditSequence, agent: event.agent, path })
+          successfulEdits.delete(event.sessionID)
+          successfulEdits.set(event.sessionID, edits.slice(-256))
+          // A background subagent can return before its child edits.
+          const assignment = typedAssignments.get(event.sessionID)
+          if (assignment) rememberTypedSuccessIfEdited(event.sessionID, assignment)
+          while (successfulEdits.size > 4096) {
+            const oldest = successfulEdits.keys().next().value
+            if (oldest === undefined) break
+            successfulEdits.delete(oldest)
+          }
+        }
+      }
+      if (event.tool === "subagent") {
+        const key = JSON.stringify([event.sessionID, event.id])
+        const pending = pendingTypedDispatches.get(key)
+        if (pending) {
+          pendingTypedDispatches.delete(key)
+          if (event.status === "completed") {
+            const childSession = (event.result as { metadata?: { sessionID?: unknown } } | undefined)
+              ?.metadata?.sessionID
+            if (typeof childSession === "string" && childSession.length > 0
+                && childSession !== pending.parentSession
+                && (pending.resumeSession === undefined || pending.resumeSession === childSession)) {
+              const assignment: TypedAssignment = {
+                parentSession: pending.parentSession,
+                agent: pending.agent,
+                paths: pending.paths,
+                objective: pending.objective,
+                variationKey: pending.variationKey,
+                turn: pending.turn,
+                startSequence: pending.startSequence,
+              }
+              rememberTypedSuccessIfEdited(childSession, assignment)
+              typedAssignments.delete(childSession)
+              typedAssignments.set(childSession, assignment)
+              while (typedAssignments.size > 4096) {
+                const oldest = typedAssignments.keys().next().value
+                if (oldest === undefined) break
+                typedAssignments.delete(oldest)
+              }
+            }
+          }
+        }
+      }
       if (event.tool === "read") {
         const key = verifierReadKey(event.sessionID, event.id)
         const pending = verifierReads.get(key)
