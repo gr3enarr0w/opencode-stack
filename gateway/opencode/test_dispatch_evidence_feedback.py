@@ -39,9 +39,11 @@ class VerifyAssignmentTest(unittest.TestCase):
         self.output.write_text("ready result")
         self.raw = "task-1 completed: output.txt contains the verified ready result."
         self.item = {
-            "id": "task-1", "decisions": ["use 7"], "depends_on": [],
+            "id": "task-1", "objective": "update output.txt to the ready result",
+            "decisions": ["use 7"], "depends_on": [],
             "reads": ["input.txt"],
             "writes": ["output.txt"],
+            "prerequisites": [],
             "expected_result": "output.txt must contain the ready result",
             "evidence": ["output.txt previously contained LIMIT = 4"],
             "criteria": ["output.txt exists", "output.txt contains ready result",

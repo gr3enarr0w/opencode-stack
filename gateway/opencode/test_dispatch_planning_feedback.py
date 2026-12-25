@@ -1,9 +1,10 @@
 import json
 import sys
+import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -209,3 +210,63 @@ class DispatchPlanningFeedbackTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_assignment(make_item(depends_on=["missing"]), deliver, consult)
         consult.assert_not_called()
+
+    def test_scoped_brief_accepts_review_and_denies_out_of_scope_or_malformed(self):
+        review_plan = [{"id": "task", "reads": ["src.py"], "writes": [], "depends_on": []}]
+        deliver, consult = Mock(return_value="reviewed"), Mock()
+        result = self.run_assignment(
+            make_item(reads=["src.py"], writes=[]), deliver, consult,
+            plan=review_plan, approved={"src.py"},
+        )
+        self.assertEqual(result, "reviewed")
+
+        deliver, consult = Mock(), Mock()
+        for bad in (
+            make_item(writes=["outside.py"]),
+            make_item(reads=["outside.py"], writes=[]),
+            make_item(objective=""),
+            make_item(decisions=None),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.run_assignment(bad, deliver, consult)
+        deliver.assert_not_called()
+        consult.assert_not_called()
+
+    def test_dependent_work_stays_serialized_with_scoped_permissions(self):
+        import dispatch
+
+        base = make_item(id="base", reads=[], writes=["one.txt"])
+        child = make_item(id="child", reads=[], writes=["two.txt"], depends_on=["base"])
+        plan = [base, child]
+        approved = {"one.txt", "two.txt"}
+        delivered = []
+
+        def deliver(project, item, gateway_alias, approved_paths):
+            delivered.append(item["id"])
+            return "done"
+
+        with patch.object(dispatch, "_deliver", side_effect=deliver), \
+                patch.object(dispatch, "_accept", return_value=None):
+            accepted = dispatch._dispatch(Path("."), plan, approved, None, None)
+        self.assertEqual(accepted, {"base", "child"})
+        self.assertEqual(delivered, ["base", "child"])
+
+        delivered.clear()
+        with patch.object(dispatch, "_deliver", side_effect=deliver):
+            with self.assertRaisesRegex(ValueError, "delivery must match a ready assignment"):
+                dispatch._execute(Path("."), child, plan, approved, set(), None)
+            self.assertEqual(delivered, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            (project / "two.txt").write_text("in scope\n")
+            with patch.object(dispatch, "_run", return_value="done") as run, \
+                    patch.object(dispatch, "_choose", return_value=None):
+                self.assertEqual(
+                    dispatch._deliver(project, child, "auto", approved), "done",
+                )
+        config = run.call_args.args[3]
+        permissions = config["agents"][dispatch.DELIVERY]["permissions"]
+        self.assertIn(dict(action="edit", resource="two.txt", effect="allow"), permissions)
+        self.assertNotIn(dict(action="edit", resource="one.txt", effect="allow"), permissions)
+        self.assertFalse(any(rule["action"] == "shell" for rule in permissions))
