@@ -1,6 +1,7 @@
 """Offline regression tests for the post-migration audit."""
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
+import copy
 import io
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import yaml
 from audit_auto import main
 from migrate_auto import plan
 from migrate_profile import migrate
+from provider_profiles import configure_auto
 
 
 SECRET = "fixture-value-not-for-diagnostics"
@@ -95,6 +97,35 @@ class AuditAutoTest(unittest.TestCase):
 
     def test_generated_default_profile(self):
         self.client.write_bytes(self.profile.read_bytes())
+        self.run_audit()
+
+    def test_assignment_routing_requires_one_task_meter_callback(self):
+        self.client.write_bytes(self.profile.read_bytes())
+        config = copy.deepcopy(self.dynamic)
+        config["model_list"] = [row for row in config["model_list"]
+                                if row["model_name"] != "auto"]
+        configure_auto(
+            config,
+            {"SIMPLE": ["fixture-base"], "MEDIUM": ["fixture-base"],
+             "COMPLEX": ["fixture-second"], "REASONING": ["fixture-second"]},
+            "fixture-classifier", "fixture-base", assignment_routing=True,
+        )
+        self.assertEqual(config["litellm_settings"]["callbacks"],
+                         ["assignment_classifier.stamp", "work_routing.task_meter"])
+        self.write_settings(config)
+        self.run_audit()
+        for callbacks in (
+            ["assignment_classifier.stamp"],
+            ["assignment_classifier.stamp", "work_routing.task_meter", "work_routing.task_meter"],
+            ["work_routing.task_meter"],
+        ):
+            with self.subTest(callbacks=callbacks):
+                config["litellm_settings"]["callbacks"] = callbacks
+                self.write_settings(config)
+                self.run_audit(status=1, diagnostic="Invalid LiteLLM classifier")
+        config["litellm_settings"]["callbacks"] = [
+            "existing.callback", "assignment_classifier.stamp", "work_routing.task_meter"]
+        self.write_settings(config)
         self.run_audit()
 
     def test_explicit_other_provider_and_work_selections(self):

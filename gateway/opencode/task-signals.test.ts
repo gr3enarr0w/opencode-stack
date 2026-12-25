@@ -435,6 +435,65 @@ test("auxiliary, helper, retired, and nonlocal requests never consume a quality 
   assert.equal(outcome(signals), "repeated_tool_failure")
 })
 
+test("untrusted missing-task primary and compaction requests receive fresh telemetry-only correlation", () => {
+  const signals = createTaskSignals()
+  signals.activate(session, [])
+  const primary = signals.telemetryRequest(turn)
+  assert.ok(primary)
+  assert.deepEqual(Object.keys(primary).sort(), ["kind", "session", "task"])
+  assert.equal(primary.session, session)
+  assert.equal(primary.kind, "primary")
+  assert.match(primary.task, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(primary.task, firstTask)
+  assert.equal(signals.request(turn), undefined)
+  const compaction = signals.telemetryRequest({ ...turn, kind: "compaction", model: "auto" })
+  assert.ok(compaction)
+  assert.deepEqual(Object.keys(compaction).sort(), ["kind", "session", "task"])
+  assert.equal(compaction.session, session)
+  assert.equal(compaction.kind, "compaction")
+  assert.notEqual(compaction.task, primary.task)
+  const repeated = signals.telemetryRequest({ ...turn, model: "work" })
+  assert.notEqual(repeated?.task, primary.task)
+  assert.equal(signals.request(turn), undefined)
+})
+
+test("telemetry fallback is restricted to untrusted local work/auto primary and compaction requests", () => {
+  const untrusted = createTaskSignals()
+  const disabled = createTaskSignals({ trustedAssignments: false })
+  for (const model of ["work", "auto"]) {
+    for (const kind of ["primary", "compaction"]) {
+      for (const signals of [untrusted, disabled]) {
+        const metadata = signals.telemetryRequest({ ...turn, model, kind })
+        assert.ok(metadata)
+        assert.equal(metadata.session, session)
+        assert.equal(metadata.kind, kind)
+      }
+    }
+  }
+  for (const input of [
+    { ...turn, url: "http://127.0.0.1:4411/v1/chat/completions" },
+    { ...turn, url: "https://example.org/v1/chat/completions" },
+    { ...turn, url: "http://127.0.0.1:4412/chat/completions" },
+    { ...turn, url: "http://127.0.0.1:4412/v1" },
+    { ...turn, url: "not a url" },
+    { ...turn, sessionID: "bad" },
+    { ...turn, sessionID: "ses_" },
+    { ...turn, model: FREE_REPO_MODEL },
+    { ...turn, model: "secondary" },
+    { ...turn, kind: "secondary" },
+    { ...turn, kind: "helper" },
+    { ...turn, kind: "resume" },
+  ]) {
+    assert.equal(untrusted.telemetryRequest(input), undefined, JSON.stringify(input))
+  }
+  const trusted = createTaskSignals({ trustedAssignments: { scopeRevision: scope, criteria: ["tests"] } })
+  const trustedTrue = createTaskSignals({ trustedAssignments: true })
+  assert.equal(trusted.telemetryRequest(turn), undefined)
+  assert.equal(trusted.telemetryRequest({ ...turn, kind: "compaction", model: "auto" }), undefined)
+  assert.equal(trustedTrue.telemetryRequest(turn), undefined)
+  assert.equal(untrusted.request(turn), undefined)
+})
+
 test("task IDs follow the active prompt and only bounded metadata is retained", () => {
   const signals = createTaskSignals()
   signals.activate(session, prompt())

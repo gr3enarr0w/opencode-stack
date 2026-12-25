@@ -133,7 +133,9 @@ Use your actual deployment names. The generator creates one `auto` router and re
 
 ### Opt in to assignment routing
 
-Set `"assignment_routing": true` inside `routing` on a generated profile. Use the gateway launcher or add the checkout’s `gateway` directory to the proxy’s `PYTHONPATH` so LiteLLM can load the classifier. Omit the flag and regenerate to restore the built-in classifier.
+Set `"assignment_routing": true` inside `routing` on a generated profile. This registers both `assignment_classifier.stamp` and `work_routing.task_meter`. Use the gateway launcher or add the checkout’s `gateway` directory to the proxy’s `PYTHONPATH` so LiteLLM can import both `assignment_classifier` and `work_routing`; the `work_routing` module must be importable in the same way as `assignment_classifier`. Omit the flag and regenerate to restore the built-in classifier.
+
+`work_routing.task_meter` writes private usage records to `gateway/runtime/work-task-usage.jsonl` with mode 0600. It does not capture prompts or classifier input by default; leave `STACK_CLASSIFIER_CAPTURE_DIR` unset so no capture occurs.
 
 The plugin sends the latest user text to the configured local Strands deployment. It keeps the start and end of assignments longer than 2,400 characters. The worker still receives the conversation. The [rubric](../../gateway/assignment_rubric.py) asks Strands to prefer Medium when unsure. An unavailable classifier, invalid answer or missing user text uses the configured default. For a confirmation, Strands can select Resume. The plugin then classifies the sole preceding user assignment in the supplied conversation. It uses Medium if that assignment is missing or several user turns could apply. Resume never selects a worker directly.
 

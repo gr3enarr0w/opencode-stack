@@ -176,7 +176,9 @@ def check_generated_policy(route, targets_by_name, redirects, info, settings):
         classifier_config = {"deployment_name": info.get("assignment_classifier")}
         callbacks = settings.get("litellm_settings", {})
         callbacks = callbacks.get("callbacks") if isinstance(callbacks, dict) else None
-        if not isinstance(callbacks, list) or callbacks.count("assignment_classifier.stamp") != 1:
+        if (not isinstance(callbacks, list)
+                or callbacks.count("assignment_classifier.stamp") != 1
+                or callbacks.count("work_routing.task_meter") != 1):
             raise AuditError(invalid)
     tiers = policy.get("tiers") if isinstance(policy, dict) else None
     if not isinstance(classifier_config, dict) or not isinstance(tiers, dict) or any(

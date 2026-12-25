@@ -5,6 +5,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
+import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 
 function taskSignalsOptions(options: unknown) {
@@ -433,6 +434,17 @@ export default Plugin.define({
       }
     }
     const budgetFallback = keepFreeAtBudgetCap()
+    const compactionReceipts = createCompactionReceipts()
+    const saveCompactionReceipt = async (receipt: Record<string, unknown> | undefined) => {
+      if (!receipt) return
+      try {
+        const directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode", "routing")
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+        await appendFile(join(directory, RECEIPT_FILE), JSON.stringify(receipt) + "\n", { mode: 0o600 })
+      } catch {
+        console.warn("local-routing: compaction receipt unavailable")
+      }
+    }
     const subscription = new AbortController()
 
     if (routingSignals) {
@@ -956,6 +968,16 @@ export default Plugin.define({
             event.request.headers.set("x-local-outcome", metadata.outcome)
             event.request.headers.set("x-local-outcome-id", metadata.outcomeID)
           }
+        } else {
+          const telemetry = signals.telemetryRequest({
+            sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
+          })
+          if (telemetry) {
+            event.request.headers.set("x-local-session", telemetry.session)
+            event.request.headers.set("x-local-task", telemetry.task)
+            event.request.headers.set("x-local-kind", telemetry.kind)
+            event.request.headers.set("x-local-dispatch", randomUUID())
+          }
         }
       }
       if (url.origin !== "http://127.0.0.1:4411") return
@@ -975,6 +997,12 @@ export default Plugin.define({
         if (replacement) event.response = replacement
       }, { providerID: "local-gateway" })
     }
+    await ctx.session.hook("http.request", async (event) => {
+      await saveCompactionReceipt(await compactionReceipts.request(event))
+    }, { providerID: "local-gateway" })
+    await ctx.session.hook("http.response", async (event) => {
+      await saveCompactionReceipt(await compactionReceipts.response(event))
+    }, { providerID: "local-gateway" })
     await ctx.session.hook("compaction", (event) => {
       event.system.push({
         type: "text",

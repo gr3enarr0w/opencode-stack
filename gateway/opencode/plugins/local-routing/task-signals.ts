@@ -1070,6 +1070,21 @@ export function createTaskSignals(options: TaskSignalsOptions = {}) {
       return result
     },
 
+    telemetryRequest(input: { sessionID: string; kind: string; model: string; url: string }): RequestMetadata | undefined {
+      if (trusted) return
+      let url: URL
+      try {
+        url = new URL(input.url)
+      } catch {
+        return
+      }
+      if (url.origin !== LOCAL_LITELLM_ORIGIN || !url.pathname.startsWith("/v1/")) return
+      if (!sessionID.test(input.sessionID)) return
+      if (!["work", "auto"].includes(input.model)) return
+      if (input.kind !== "primary" && input.kind !== "compaction") return
+      return { session: input.sessionID, task: randomUUID(), kind: input.kind }
+    },
+
     acknowledge(request: Request, response: Response) {
       if (new URL(request.url).origin !== LOCAL_LITELLM_ORIGIN || response.redirected ||
           (response.url && new URL(response.url).origin !== LOCAL_LITELLM_ORIGIN) ||

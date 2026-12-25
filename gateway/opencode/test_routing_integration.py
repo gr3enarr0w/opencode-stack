@@ -78,6 +78,7 @@ def run_scenario(provider, trusted):
         for name in ("home","config/opencode","project","data","cache","state","plugin"):
             (root/name).mkdir(parents=True,exist_ok=True)
         (root/"plugin/free-budget-fallback.ts").write_text((source/"plugins/local-routing/free-budget-fallback.ts").read_text())
+        (root/"plugin/compaction-receipt.ts").write_text((source/"plugins/local-routing/compaction-receipt.ts").read_text())
         (root/"plugin/index.ts").write_text((source/"plugins/local-routing/index.ts").read_text())
         (root/"plugin/task-signals.ts").write_text((source/"plugins/local-routing/task-signals.ts").read_text().replace("http://127.0.0.1:4412",f"http://127.0.0.1:{provider.server_port}"))
         config = json.loads((source/"opencode.json").read_text())
