@@ -43,6 +43,14 @@ DECISION_MARKER = "DECISION delegate single 1"
 TRACE_PARENT = "decision-trace-parent"
 TRACE_CHILD = "decision-trace-child"
 REPEATED_DENIAL = "development-agent-repeated-denial"
+ORDINARY_AUTO = "ordinary-auto"
+ORDINARY_AUTO_EDIT = "Change approved.txt from 1 to 2."
+ORDINARY_AUTO_DENY = "Also change denied.txt from 1 to 2."
+ORDINARY_AUTO_CONTINUE = "Change approved.txt from 2 to 3."
+ORDINARY_AUTO_EDITED = "ordinary-auto-edited"
+ORDINARY_AUTO_DENIED = "ordinary-auto-denied"
+ORDINARY_AUTO_CONTINUED = "ordinary-auto-continued"
+ORDINARY_AUTO_EVENTS = "ordinary-auto-events"
 
 
 WORKFLOW = ("stack-developer", "stack-tester", "stack-reviewer")
@@ -262,6 +270,74 @@ class DevelopmentProvider(Provider):
         nested = any(NESTED in text.splitlines() for text in users)
         if role == "default-auto":
             delta["content"] = SUCCESS
+        elif role == ORDINARY_AUTO:
+            latest_user = next((text for text in reversed(users) if text), "")
+            if "edit" not in tools:
+                return self.send_error(403)
+            call_details = [
+                (call.get("function", {}).get("name"), call.get("function", {}).get("arguments"))
+                for call in calls
+            ]
+            if any(name != "edit" for name, _ in call_details):
+                return self.send_error(400)
+            try:
+                edit_paths = [json.loads(arguments).get("path") for _, arguments in call_details]
+            except (AttributeError, TypeError, ValueError):
+                return self.send_error(400)
+            event = {
+                "model": data["model"],
+                "instruction_role": instruction_role,
+                "tools": sorted(tools),
+                "planner": any("Role: " + PLANNER + "." in line for line in systems),
+            }
+
+            def record_ordinary(stage, **fields):
+                with (self.server.directory / ORDINARY_AUTO_EVENTS).open("a") as history:
+                    history.write(json.dumps({**event, "stage": stage, **fields}) + "\n")
+
+            if ORDINARY_AUTO_CONTINUE in latest_user:
+                if (len(calls) == 2 and len(results) == 2
+                        and edit_paths == ["approved.txt", "denied.txt"]
+                        and "permission.rejected" in results[1]):
+                    record_ordinary("continued-edit-request", path="approved.txt")
+                    operation = ("edit", {
+                        "path": "approved.txt", "oldString": "value = 2", "newString": "value = 3",
+                    })
+                elif (len(calls) == 3 and len(results) == 3
+                        and edit_paths == ["approved.txt", "denied.txt", "approved.txt"]
+                        and "permission.rejected" not in results[2]):
+                    record_ordinary("continued-edit-complete", path="approved.txt", result="applied")
+                    delta["content"] = ORDINARY_AUTO_CONTINUED
+                else:
+                    return self.send_error(409)
+            elif ORDINARY_AUTO_DENY in latest_user:
+                if (len(calls) == 1 and len(results) == 1 and edit_paths == ["approved.txt"]
+                        and "permission.rejected" not in results[0]):
+                    record_ordinary("denied-edit-request", path="denied.txt")
+                    operation = ("edit", {
+                        "path": "denied.txt", "oldString": "value = 1", "newString": "value = 2",
+                    })
+                elif (len(calls) == 2 and len(results) == 2
+                        and edit_paths == ["approved.txt", "denied.txt"]
+                        and "permission.rejected" in results[1]):
+                    record_ordinary("denied-edit-complete", path="denied.txt", result="permission.rejected")
+                    delta["content"] = ORDINARY_AUTO_DENIED
+                else:
+                    return self.send_error(409)
+            elif ORDINARY_AUTO_EDIT in latest_user:
+                if len(calls) == 0 and len(results) == 0:
+                    record_ordinary("approved-edit-request", path="approved.txt")
+                    operation = ("edit", {
+                        "path": "approved.txt", "oldString": "value = 1", "newString": "value = 2",
+                    })
+                elif (len(calls) == 1 and len(results) == 1 and edit_paths == ["approved.txt"]
+                        and "permission.rejected" not in results[0]):
+                    record_ordinary("approved-edit-complete", path="approved.txt", result="applied")
+                    delta["content"] = ORDINARY_AUTO_EDITED
+                else:
+                    return self.send_error(409)
+            else:
+                return self.send_error(400)
         elif role == "directed":
             operation = task.decide(users, tools, calls, results, delta)
         elif nested:
@@ -1089,6 +1165,115 @@ def exercise_default_auto(gateway):
     print("plan and permission-denied subagent cases omitted Auto delivery, and no fixture executed project edits.")
 
 
+def exercise_ordinary_auto_edit(gateway):
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "development-requests"
+    history = Path(gateway["OPENCODE_FIXTURE_DIR"]) / ORDINARY_AUTO_EVENTS
+    log.write_text("")
+    history.write_text("")
+    (log.parent / "assignment").write_text(json.dumps({"role": ORDINARY_AUTO}))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+                (root / name).mkdir(parents=True)
+            project = root / "project"
+            approved = project / "approved.txt"
+            denied = project / "denied.txt"
+            approved.write_text("value = 1\n")
+            denied.write_text("value = 1\n")
+            config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+            config["plugins"] = [{
+                "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+                "options": {"routingSignals": True},
+            }]
+            config["permissions"] = [
+                {"action": "edit", "resource": "approved.txt", "effect": "allow"},
+                {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+            ]
+            path = root / "config/opencode/opencode.json"
+            path.write_text(json.dumps(config))
+            env = {
+                "HOME": str(root / "home"),
+                "PATH": os.environ["PATH"],
+                "OPENCODE_CONFIG": str(path),
+                "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+                "OPENCODE_DISABLE_FREE_MODELS": "1",
+                "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+            }
+            env.update(
+                {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+            )
+            before = snapshot(project)
+            binary = os.environ["OPENCODE_TEST_BINARY"]
+
+            def run_auto(prompt, *, title=None, continued=False):
+                command = [binary, "run", "--standalone", "--format", "json"]
+                if title is not None:
+                    command += ["--title", title]
+                if continued:
+                    command.append("--continue")
+                result = subprocess.run(
+                    command + [prompt], cwd=project, env=env, capture_output=True, text=True,
+                    timeout=60, stdin=subprocess.DEVNULL,
+                )
+                assert result.returncode == 0, (prompt, result.stderr, result.stdout)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                texts = [event["part"] for event in events if event["type"] == "text"]
+                calls = [event["part"] for event in events if event["type"] == "tool_use"]
+                assert texts and texts[-1]["sessionID"], (prompt, texts)
+                assert [call["tool"] for call in calls] == ["edit"], (prompt, calls)
+                return texts[-1]
+
+            first = run_auto(ORDINARY_AUTO_EDIT, title="Ordinary Auto one-file edit")
+            assert first["text"] == ORDINARY_AUTO_EDITED, first
+            verify_changes(before, snapshot(project), {"approved.txt": b"value = 2\n"})
+            assert denied.read_text() == "value = 1\n"
+            session = first["sessionID"]
+
+            second = run_auto(ORDINARY_AUTO_DENY, continued=True)
+            assert second["text"] == ORDINARY_AUTO_DENIED, second
+            assert second["sessionID"] == session, (session, second)
+            verify_changes(before, snapshot(project), {"approved.txt": b"value = 2\n"})
+            assert denied.read_text() == "value = 1\n"
+
+            third = run_auto(ORDINARY_AUTO_CONTINUE, continued=True)
+            assert third["text"] == ORDINARY_AUTO_CONTINUED, third
+            assert third["sessionID"] == session, (session, third)
+            verify_changes(before, snapshot(project), {"approved.txt": b"value = 3\n"})
+            assert approved.read_text() == "value = 3\n"
+            assert denied.read_text() == "value = 1\n"
+            assert not (project / ".opencode").exists(), "Ordinary Auto created a project role config"
+
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert len(records) == 6, records
+            assert all(record["instruction_role"] == "build-auto" for record in records), records
+            assert all(not record["parent"] and record["child_role"] is None and not record["nested"]
+                       for record in records), records
+            assert all("edit" in record["tools"] for record in records), records
+            assert "permission.rejected" in records[3]["results"][-1], records[3]
+            assert "permission.rejected" not in records[5]["results"][-1], records[5]
+
+            observed = [json.loads(line) for line in history.read_text().splitlines()]
+            assert [event["stage"] for event in observed] == [
+                "approved-edit-request",
+                "approved-edit-complete",
+                "denied-edit-request",
+                "denied-edit-complete",
+                "continued-edit-request",
+                "continued-edit-complete",
+            ], observed
+            assert all(event["instruction_role"] == "build-auto" for event in observed), observed
+            assert all(event["planner"] is False for event in observed), observed
+            assert all(event["model"] in ("fixture-light", "fixture-deep") for event in observed), observed
+            assert observed[2]["path"] == "denied.txt", observed[2]
+            assert observed[3]["result"] == "permission.rejected", observed[3]
+        print("Ordinary Auto made one approved file edit directly, denied a second path without changing it,")
+        print("and kept the same session usable for a follow-up edit with zero planner turns.")
+    finally:
+        (log.parent / "assignment").unlink(missing_ok=True)
+
+
 class ConsultErrorFixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1595,6 +1780,7 @@ if __name__ == "__main__":
         exercise_repeated_denial(fixture, adaptive=True)
         exercise_repeated_denial(fixture, adaptive=True, implicit=True)
         exercise_default_auto(fixture)
+        exercise_ordinary_auto_edit(fixture)
         exercise(fixture, "stack-developer", True)
         # Distinct proxies and random file contents prevent one worker from
         # satisfying the other worker's checks, even with identical file names.
