@@ -15,7 +15,7 @@ else:  # Direct discovery from gateway/.
     from delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence, check_acceptance
     from delivery_revision import DeliveryBinding, RevisionBindingError, derive_delivery_binding
 
-Action = Literal["ready_for_claim", "reuse", "reconcile", "cancelled"]
+Action = Literal["ready_for_claim", "ready_for_verification", "reuse", "reconcile", "cancelled"]
 
 
 class RecoveryConflict(RuntimeError):
@@ -259,7 +259,7 @@ class Journal:
             state = row["state"]
             if state == "cancelled":
                 return "cancelled"
-            if state in ("active", "completed"):
+            if state == "active":
                 return "reconcile"
             try:
                 revision = _matching_binding(row, root, approved_paths).revision_digest
@@ -267,6 +267,8 @@ class Journal:
                 return "reconcile"
             if state == "pending" and revision == row["base_revision"]:
                 return "ready_for_claim"
+            if state == "completed" and revision == row["resulting_revision"]:
+                return "ready_for_verification"
             if state == "accepted" and revision == row["accepted_revision"]:
                 return "reuse"
             return "reconcile"
