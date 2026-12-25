@@ -33,6 +33,8 @@ python3 gateway/trial.py --discard
 
 Review the source and destination in the preview. Type `discard` to confirm, or press Enter to cancel. The launcher moves the trial directory to `~/.local/share/opencode-stack/trial.discarded/trial`; it does not delete its settings or sessions. It refuses to proceed if the trial is missing, the destination already exists, or ownership checks detect changes, links, or unrecognized state. The ordinary `opencode` command and its sessions are unaffected.
 
+An interrupted first launch can leave a private `.trial-<suffix>` staging directory beside the trial. `--discard` also previews and removes only staging directories whose launcher name, ownership and partial content verify against the trial gateway URL. With no completed trial it removes verified staging and exits successfully; starting the trial again also clears verified stale staging before creating a trial. Unrecognized or linked staging entries are refused and left untouched.
+
 Starting the trial again creates a fresh trial. To restore the retained trial manually, close all trial clients and move the retained `trial` directory back to its original location only if that location is absent. After restoring, you can remove the empty `trial.discarded` directory to make room for a future discard.
 
 Discard does not replace the ordinary installation, start or stop services, or import user data. If you already adopted the ordinary profile, discarding the trial does not undo that choice.

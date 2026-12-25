@@ -2,6 +2,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,109 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for category in ("cache", "data"):
             self.assertTrue((self.path.with_name("trial.discarded") / "trial" / category / "yarn").is_dir())
+
+    def test_prepare_cleans_verified_interrupted_staging(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config[:25])
+        (stage / "data").mkdir(mode=0o700)
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stage.exists())
+        self.assertEqual((self.path / "config/opencode/opencode.json").read_bytes(), config)
+
+    def test_prepare_refuses_unrecognized_staging_before_changes(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config)
+        marker = stage / "unexpected"
+        marker.write_text("preserve")
+        result = self.call()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown interrupted trial staging", result.stderr)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(marker.read_text(), "preserve")
+
+    def test_discard_cleans_interrupted_staging_without_trial(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config)
+        empty_stage = self.path.with_name(".trial-dcba9876")
+        empty_stage.mkdir(mode=0o700)
+        quarantine = self.path.with_name("trial.discarded")
+        for answer in ("", "no\n"):
+            result = self.call("--discard", answer=answer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Interrupted trial staging preview:", result.stdout)
+            self.assertIn("cancelled", result.stdout)
+            self.assertTrue(stage.is_dir())
+            self.assertTrue(empty_stage.is_dir())
+            self.assertFalse(quarantine.exists())
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Interrupted trial staging removed.", result.stdout)
+        self.assertFalse(stage.exists())
+        self.assertFalse(empty_stage.exists())
+        self.assertFalse(quarantine.exists())
+        self.assertIn("no trial to discard", self.call("--discard").stderr)
+
+    def test_discard_refuses_unverified_interrupted_staging(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        staged_config = stage / "config/opencode/opencode.json"
+        staged_config.write_bytes(b"not trial configuration")
+        marker = stage / "unexpected"
+        marker.write_text("preserve")
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown interrupted trial staging", result.stderr)
+        self.assertTrue(stage.is_dir())
+        self.assertEqual(marker.read_text(), "preserve")
+        marker.unlink()
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown interrupted trial staging", result.stderr)
+        self.assertEqual(staged_config.read_text(), "not trial configuration")
+        staged_config.write_bytes(config)
+        target = self.home / "unrelated"
+        target.write_text("keep")
+        link = self.path.with_name(".trial-abcd1234")
+        link.symlink_to(target, target_is_directory=True)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown interrupted trial staging", result.stderr)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertTrue(stage.is_dir())
+        link.unlink()
+        self.assertEqual(self.call("--discard", answer="discard\n").returncode, 0)
+        self.assertFalse(stage.exists())
+
+    def test_discard_quarantines_trial_and_cleans_interrupted_staging(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        stage = self.path.with_name(".trial-deadbeef")
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+        self.assertIn("Interrupted trial staging removed.", result.stdout)
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.path.with_name("trial.discarded") / "trial/trial.json").is_file())
 
     def test_discard_refuses_yarn_links_and_impostors(self):
         self.assertEqual(self.call().returncode, 0)

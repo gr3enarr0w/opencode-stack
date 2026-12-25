@@ -10,6 +10,9 @@ import tempfile
 
 from test_cli_ux import gateway_session, terminal
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from trial import config_bytes
+
 TRIAL = Path(__file__).resolve().parents[1] / "trial.py"
 
 
@@ -96,6 +99,14 @@ def exercise(home, binary, original, trial, ordinary):
     ordinary_npm = home / ".npm"
     ordinary_npm.mkdir(exist_ok=True)
     (ordinary_npm / "distinctive-state").write_text("existing npm cache")
+    base = home / ".local/share/opencode-stack"
+    interrupted = base / ".trial-deadbeef"
+    (interrupted / "config/opencode").mkdir(parents=True, mode=0o700)
+    base.chmod(0o700)
+    (interrupted / "config/opencode/opencode.json").write_bytes(
+        config_bytes(trial["OPENCODE_FIXTURE_GATEWAY"])[:25]
+    )
+    (interrupted / "data").mkdir(mode=0o700)
     before = snapshot()
     trial_env = {
         **env,
@@ -106,6 +117,7 @@ def exercise(home, binary, original, trial, ordinary):
     }
     prefix = [sys.executable, "-B", str(TRIAL)]
     terminal(prefix, home, trial_env, [], turns=[(prompts[1][0], replies[1][0])], display_model="Auto")
+    assert not interrupted.exists(), "Trial launch did not clear verified interrupted staging"
     assert replies[1][1] in run(prefix + ["--continue", "--prompt", prompts[1][1]], trial_env)
     assert snapshot() == before, "Trial modified existing configuration or session state"
     missing = dict(trial_env)
@@ -188,6 +200,11 @@ def exercise(home, binary, original, trial, ordinary):
         assert (quarantine / "trial" / category / "yarn").is_dir()
     assert "no trial to discard" in run(discard, discard_env, success=False, answer="discard\n")
     assert not path.exists()
+    interrupted = base / ".trial-cafebabe"
+    (interrupted / "config/opencode").mkdir(parents=True, mode=0o700)
+    (interrupted / "config/opencode/opencode.json").write_bytes(original_config[:25])
+    assert "Interrupted trial staging removed." in run(discard, discard_env, answer="discard\n")
+    assert not interrupted.exists() and not path.exists()
     assert snapshot() == before_discard, "Discard modified the adopted profile or ordinary session state"
     assert replies[2][1] in run(ordinary_command + ["--continue", prompts[2][1]],
                                 adopted_env, cwd=adopted_project)
