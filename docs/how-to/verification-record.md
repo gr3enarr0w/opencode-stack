@@ -51,6 +51,25 @@ terminal text. `first_failed_suite` identifies the first failed suite in suite
 number order, not completion order. There is no automatic retry or serial
 fallback. The final Git check cannot replace a recorded overlap failure.
 
+### Check a saved overlap record offline
+
+```sh
+python3 -B gateway/verification_record.py --check-overlap-record /path/outside/repo/overlap.json
+```
+
+The check reads the saved record without starting any suites, querying Git,
+contacting services, or filling in missing metadata. Exit `0` means the record
+contains matching clean Git snapshots, an OpenCode version, and both diagnostic
+suite outcomes with all 12 session results verified. Exit `1` reports evidence
+gaps as JSON; exit `2` means the input is unreadable or not a supported record.
+This is a check of the supplied evidence, not authentication of its source.
+
+Even without gaps, the record does not establish full CLI and live integration
+suite overlap, hosted provider coverage, the cause of the intermittent Mini
+failure, or release signoff. Keep those results separate. In particular,
+`./test.sh --changed BASE_REF` can exit zero without selecting the CLI suite,
+and one exact hosted Auto reply covers only that probe.
+
 ## Authorize the hosted stage separately
 
 Only with spending approval, export `OPENCODE_TEST_GATEWAY` (base URL including
