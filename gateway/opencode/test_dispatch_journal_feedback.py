@@ -281,6 +281,41 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
             status = dispatch.main(args)
         return status, out.getvalue(), err.getvalue(), choose.call_args_list
 
+    def test_consult_config_directs_evidence_first_and_exact_reads(self):
+        item = {"id": "edit", "objective": "update the fixture",
+                "reads": ["sum.py", "notes.md"], "writes": ["one.txt", "sum.py"],
+                "decisions": []}
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            return '{"decision":"ok","evidence":"ok"}'
+
+        with patch.object(dispatch, "_choose", return_value=None), \
+                patch.object(dispatch, "_run", side_effect=run):
+            result = dispatch._consult(self.project, item, {"kind": "blocker"},
+                                       "MEDIUM", None)
+
+        self.assertEqual(result, '{"decision":"ok","evidence":"ok"}')
+        self.assertEqual(len(calls), 1)
+        project, agent_name, prompt, config, timeout = calls[0]
+        self.assertEqual((project, agent_name, timeout), (self.project, dispatch.PLANNER, 600))
+        self.assertEqual(config["default_agent"], dispatch.PLANNER)
+        agent = config["agents"][dispatch.PLANNER]
+        system = agent["system"]
+        self.assertIn("Use supplied evidence first", system)
+        self.assertIn("only if needed use the read tool on the exact listed relative file paths",
+                      system)
+        self.assertIn("Do not read directories or list files, and do not use other tools", system)
+        self.assertIn("or {} if insufficient", system)
+        self.assertEqual(agent["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "notes.md", "effect": "allow"},
+            {"action": "read", "resource": "one.txt", "effect": "allow"},
+            {"action": "read", "resource": "sum.py", "effect": "allow"},
+        ])
+        self.assertEqual(json.loads(prompt)["paths"], ["notes.md", "one.txt", "sum.py"])
+
     def test_cancel_during_consultation_retry_discards_delayed_advice(self):
         self.assertEqual(self.invoke(fail_at="interrupt-consultation"), 2)
         self.assertIn("--retry-consultation", self.recover()[1])
