@@ -834,6 +834,30 @@ class EffortSelectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thinking", kwargs)
         self.assertNotIn("allowed_openai_params", kwargs)
 
+    async def test_callback_applies_opencode_go_allowlist_from_generated_body_only(self):
+        go = deployment_row("go", ("low", "medium", "high"),
+                            model="opencode_go/minimax-m4", ident="dep-go")
+        plain = deployment_row("plain", ("low", "medium", "high"), ident="dep-plain")
+        selector = EffortSelector({"dep-go": go, "dep-plain": plain}.get)
+        routine = {"uncertainty": 0.1}
+
+        go_kwargs = callback_kwargs("dep-go", session="ses_go", evidence=routine)
+        await self.hook(selector, go_kwargs)
+        self.assertEqual(go_kwargs["reasoning_effort"], "low")
+        self.assertEqual(go_kwargs["allowed_openai_params"], ["reasoning_effort"])
+
+        plain_kwargs = callback_kwargs("dep-plain", session="ses_plain", evidence=routine)
+        await self.hook(selector, plain_kwargs)
+        self.assertEqual(plain_kwargs["reasoning_effort"], "low")
+        self.assertNotIn("allowed_openai_params", plain_kwargs)
+
+        # A fallback from a Go route removes the previous route's allowlist.
+        go_kwargs["model_info"]["id"] = "dep-plain"
+        go_kwargs["metadata"]["headers"] = {"x-local-session": "ses_go"}
+        await self.hook(selector, go_kwargs)
+        self.assertEqual(go_kwargs["reasoning_effort"], "low")
+        self.assertNotIn("allowed_openai_params", go_kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

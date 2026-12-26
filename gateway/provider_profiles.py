@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
 CLAUDE_SUBSCRIPTION_PREFIX = 'anthropic/claude-'
+OPENCODE_GO_PREFIX = 'opencode_go/'
 
 
 def is_subscription_model(model):
@@ -45,6 +46,7 @@ def effort_options(route):
         raise ValueError(f"invalid effort for {alias}")
     model = route['model']
     deepseek = model.startswith(DEEPSEEK_PREFIXES)
+    go_effort = model.startswith(OPENCODE_GO_PREFIX)
     if model.startswith('strands_decider/') and (levels or default or mode in ('toggle', 'effort')):
         raise ValueError('classifier does not accept reasoning levels')
     controls_declared = 'efforts' in caps or 'effort' in route
@@ -60,7 +62,10 @@ def effort_options(route):
     def body(level):
         if deepseek and level == 'none':
             return {'thinking': {'type': 'disabled'}, 'allowed_openai_params': ['thinking']}
-        return {'reasoning_effort': level}
+        request = {'reasoning_effort': level}
+        if go_effort:
+            request['allowed_openai_params'] = ['reasoning_effort']
+        return request
     if deepseek and any(level not in ('none', 'low', 'high', 'max') for level in [*levels, *([default] if default else [])]):
         raise ValueError('unsupported DeepSeek effort')
     if deepseek and default and 'none' in levels and len(levels) > 1:

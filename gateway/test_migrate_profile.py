@@ -241,6 +241,34 @@ class ProfileMigrationTest(unittest.TestCase):
         self.run_tool("rollback")
         self.assertEqual(json.loads(self.target.read_text()), original)
 
+    def test_go_effort_variants_with_scoped_allowlist_are_validated(self):
+        allow = {'reasoning_effort': 'low',
+                 'allowed_openai_params': ['reasoning_effort']}
+        defaults = json.loads(self.profile.read_text())
+        for alias in ("auto", "work"):
+            defaults["providers"]["local-gateway"]["models"][alias]["variants"] = [
+                {"id": "low", "body": allow},
+            ]
+        self.profile.write_text(json.dumps(defaults))
+        self.target.parent.mkdir(parents=True)
+        self.run_tool("apply")
+        models = json.loads(self.target.read_text())["providers"]["local-gateway"]["models"]
+        self.assertEqual(models["auto"]["variants"], [{"id": "low", "body": allow}])
+        self.run_tool("rollback")
+
+        for bad in (
+            {'reasoning_effort': 'low', 'allowed_openai_params': ['thinking']},
+            {'reasoning_effort': 'low', 'allowed_openai_params': ['reasoning_effort', 'x']},
+            {'reasoning_effort': 'low', 'allowed_openai_params': 'reasoning_effort'},
+        ):
+            defaults["providers"]["local-gateway"]["models"]["auto"]["variants"] = [
+                {"id": "low", "body": bad},
+            ]
+            self.profile.write_text(json.dumps(defaults))
+            with self.subTest(bad=bad):
+                result = self.run_tool("apply", 1)
+                self.assertIn("variants", result.stderr)
+
     def test_preserves_compatible_provider_lists_and_model_customizations(self):
         self.target.parent.mkdir(parents=True)
         original = {

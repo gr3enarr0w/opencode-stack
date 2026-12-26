@@ -32,5 +32,6 @@ These paths need a running service or explicitly authorized requests. Record any
 - [Evaluate model candidates and check paid admission](how-to/evaluate-models-and-budgets.md) runs the personal calibration and published-score reports and requires separate authorization for paid smoke checks. Paid admission for generated profiles is tracked in [#5](https://github.com/gr3enarr0w/opencode-stack/issues/5).
 - [Compare personal model intelligence, usage, and cost](how-to/compare-personal-usage.md) is a report-only comparison of quality evidence, usage, and cost; it does not invoke models or change routing.
 - [Freeze and check a public SWE-bench Verified Harbor subset](how-to/harbor-swe-bench.md) validates its manifest offline; a live Harbor replay remains separate.
+- [Run the bounded effort comparison](how-to/provider-profiles.md#run-the-bounded-effort-comparison) is an explicit manual opt-in through one existing gateway; it reports quality, latency and token counts for synthetic fixtures and never enables effort routing automatically.
 
 [Documentation index](../README.md)

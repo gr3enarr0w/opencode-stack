@@ -115,7 +115,8 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertNotIn('reasoning_effort', config['model_list'][0]['litellm_params'])
         variants = client['providers']['local-gateway']['models']['auto']['variants']
         self.assertEqual(variants[0]['body']['thinking'], {'type': 'disabled'})
-        self.assertEqual(variants[1]['body'], {'reasoning_effort': 'low'})
+        self.assertEqual(variants[1]['body'], {
+            'reasoning_effort': 'low', 'allowed_openai_params': ['reasoning_effort']})
         with self.assertRaises(ValueError):
             generate(self.profiles, [dict(route, effort='ultra')], environ=self.env)
         levels_only = copy.deepcopy(route)
@@ -129,6 +130,48 @@ class ProviderProfilesTest(unittest.TestCase):
         mixed_default['effort'] = 'high'
         with self.assertRaisesRegex(ValueError, 'mixed DeepSeek'):
             generate(self.profiles, [mixed_default], environ=self.env)
+
+    def test_opencode_go_effort_bodies_allow_reasoning_effort_per_route(self):
+        routes = [
+            {'alias': 'go', 'profile': 'alpha', 'model': 'opencode_go/minimax-m4',
+             'effort': 'high',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'high']}},
+            {'alias': 'plain', 'profile': 'beta', 'model': 'openai/shared',
+             'effort': 'high',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'high']}},
+        ]
+        config, client = generate(self.profiles, routes, environ=self.env,
+                                  effort_routing=True)
+        rows = {row['model_name']: row for row in config['model_list']}
+        go_low = {'reasoning_effort': 'low',
+                  'allowed_openai_params': ['reasoning_effort']}
+        go_high = {'reasoning_effort': 'high',
+                   'allowed_openai_params': ['reasoning_effort']}
+        self.assertEqual(rows['go']['litellm_params']['reasoning_effort'], 'high')
+        self.assertEqual(rows['go']['litellm_params']['allowed_openai_params'],
+                         ['reasoning_effort'])
+        go_metadata = rows['go']['model_info']['effort_decision']
+        self.assertEqual(go_metadata['default_body'], go_high)
+        self.assertEqual(go_metadata['bodies'], {'low': go_low, 'high': go_high})
+        self.assertEqual(rows['plain']['litellm_params']['reasoning_effort'], 'high')
+        self.assertNotIn('allowed_openai_params', rows['plain']['litellm_params'])
+        plain_metadata = rows['plain']['model_info']['effort_decision']
+        self.assertEqual(plain_metadata['default_body'], {'reasoning_effort': 'high'})
+        self.assertEqual(plain_metadata['bodies'], {
+            'low': {'reasoning_effort': 'low'},
+            'high': {'reasoning_effort': 'high'},
+        })
+        models = client['providers']['local-gateway']['models']
+        self.assertEqual(models['go']['variants'], [
+            {'id': 'low', 'body': go_low},
+            {'id': 'high', 'body': go_high},
+        ])
+        self.assertEqual(models['plain']['variants'], [
+            {'id': 'low', 'body': {'reasoning_effort': 'low'}},
+            {'id': 'high', 'body': {'reasoning_effort': 'high'}},
+        ])
 
     def test_effort_routing_is_opt_in_and_stamps_deployment_metadata(self):
         routes = [
