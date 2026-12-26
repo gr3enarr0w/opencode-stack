@@ -45,9 +45,9 @@ test('distinguishes unavailable classifier calls from abstentions', async () => 
 })
 
 const evaluator = fileURLToPath(new URL('./evaluate.mjs', import.meta.url))
-function evaluate(args, fetchFixture = () => { throw Error('Unexpected fetch') }) {
+function evaluate(args, fetchFixture = () => { throw Error('Unexpected fetch') }, oracle = true) {
   const preload = `data:text/javascript,${encodeURIComponent(`globalThis.fetch = ${fetchFixture}`)}`
-  const result = spawnSync(process.execPath, ['--import', preload, evaluator, '--fixture', ...args], {
+  const result = spawnSync(process.execPath, ['--import', preload, evaluator, ...(oracle ? ['--fixture'] : []), ...args], {
     encoding: 'utf8',
     env: { ...process.env, OPENCODE_SKILL_CLASSIFIER_URL: 'http://127.0.0.1:9/v1/systemone' },
     timeout: 10000,
@@ -56,8 +56,8 @@ function evaluate(args, fetchFixture = () => { throw Error('Unexpected fetch') }
   return result
 }
 
-function runEvaluation(args, fetchFixture) {
-  const result = evaluate(args, fetchFixture)
+function runEvaluation(args, fetchFixture, oracle = true) {
+  const result = evaluate(args, fetchFixture, oracle)
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout)
 }
@@ -274,6 +274,61 @@ test('evaluate CLI joins task evidence by exact query and selection for every st
       verified: 0, succeeded: 0, failed: 0, unknown: empty.cases, coverage: 0, success_rate: null,
     })
     assert.ok(!('skill_router_top_one' in empty.verified_task_success))
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('evaluate CLI excludes unavailable classifier selections from verified task outcomes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-unavailable-outcomes-'))
+  const resultsPath = join(root, 'results.json')
+  try {
+    const catalog = [{ id: 'alpha', triggers: ['database corruption'] }]
+    mkdirSync(join(root, 'alpha'))
+    writeFileSync(join(root, 'alpha', 'SKILL.md'), 'Inspect database corruption safely.')
+    writeFileSync(join(root, 'catalog.json'), JSON.stringify(catalog))
+    const casesPath = join(root, 'cases.json')
+    const triggered = 'Inspect database corruption.'
+    const untriggered = 'Inspect corruption in database.'
+    writeFileSync(casesPath, JSON.stringify([
+      { query: triggered, required: ['alpha'] },
+      { query: untriggered, required: ['alpha'] },
+    ]))
+    const unavailable = async () => ({ ok: false })
+    writeFileSync(resultsPath, JSON.stringify([
+      { query: untriggered, selected: [], success: true, evidence: 'fixture check' },
+    ]))
+
+    const report = runEvaluation(
+      ['--held-out', '--catalog', root, '--cases', casesPath, '--task-results', resultsPath],
+      unavailable,
+      false,
+    )
+    assert.equal(report.mode, 'local Strands')
+    assert.equal(report.classifier_failures, 2)
+    assert.ok(report.detail.every(row => row.selector_available === false))
+    assert.deepEqual(report.detail.map(row => row.previous), [['alpha'], []])
+    assert.deepEqual(report.verified_task_success.selector, {
+      verified: 0, succeeded: 0, failed: 0, unknown: 2, coverage: 0, success_rate: null,
+    })
+    assert.deepEqual(report.verified_task_success.trigger_baseline, {
+      verified: 1, succeeded: 1, failed: 0, unknown: 1, coverage: 0.5, success_rate: 1,
+    })
+    const untriggeredRow = report.detail.find(row => row.query === untriggered)
+    assert.equal(untriggeredRow.verified_task_success.selector, null)
+    assert.deepEqual(untriggeredRow.verified_task_success.trigger_baseline, {
+      success: true, evidence: 'fixture check',
+    })
+
+    writeFileSync(resultsPath, JSON.stringify([
+      { query: triggered, selected: [], success: false, evidence: 'fixture check' },
+    ]))
+    const rejected = evaluate(
+      ['--held-out', '--catalog', root, '--cases', casesPath, '--task-results', resultsPath],
+      unavailable,
+      false,
+    )
+    assert.notEqual(rejected.status, 0)
+    assert.match(rejected.stderr, /does not match a current selection/)
+    assert.equal(rejected.stdout, '')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
