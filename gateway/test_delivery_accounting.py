@@ -1,7 +1,19 @@
 """Reconcile concurrent assignments, retries, duplicate callbacks and missing evidence."""
+import json
 import unittest
 
 from delivery_accounting import reconcile
+
+
+def evidence(seed, task):
+    uid = f"{seed:032x}"
+    receipt = dict(dispatch=uid, assignment=uid, parent="f"*32, task=task, responsibility="worker")
+    usage = dict(receipt, attempt_id=f"{seed:064x}", status="succeeded", kind="primary",
+                 classified_tier="SIMPLE", decision_reason="complexity", backend="test",
+                 prompt_tokens=10, cache_read_input_tokens=0, cache_write_input_tokens=0,
+                 output_tokens=5, reasoning_tokens=0, recorded_cost_usd=0.0,
+                 allowance_usd=0.0, billed_usd=0)
+    return receipt, usage
 
 
 class DeliveryTests(unittest.TestCase):
@@ -97,3 +109,123 @@ class DeliveryTests(unittest.TestCase):
                 self.usage[0][field] = value
                 self.assertIsNone(self.report()["lower_share"])
                 self.usage[0][field] = original
+
+    def test_by_task_partial_coverage_and_genuine_zero(self):
+        zero, partial, absent = "a"*32, "b"*32, "c"*32
+        r1, u1 = evidence(1, zero)
+        for name in ("prompt_tokens", "cache_read_input_tokens", "cache_write_input_tokens",
+                     "output_tokens", "reasoning_tokens"):
+            u1[name] = 0
+        r2, u2 = evidence(2, partial)
+        u2.update(prompt_tokens=100, output_tokens=0)
+        r3, u3 = evidence(3, partial)
+        u3["prompt_tokens"] = 40
+        u3.pop("output_tokens")
+        u3.pop("recorded_cost_usd")
+        r4, _ = evidence(4, absent)
+        report = reconcile([r1, r2, r3, r4], [u1, u2, u3])
+        self.assertEqual(list(report["by_task"]), sorted([zero, partial, absent]))
+        self.assertEqual(report["by_task"][zero]["fields"]["prompt_tokens"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
+        self.assertEqual(report["by_task"][zero]["fields"]["recorded_cost_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
+        self.assertEqual(report["by_task"][partial]["attempts"], 2)
+        self.assertEqual(report["by_task"][partial]["dispatches"], 2)
+        self.assertEqual(report["by_task"][partial]["fields"]["prompt_tokens"],
+                         {"known_count": 2, "missing_count": 0, "total": 140})
+        self.assertEqual(report["by_task"][partial]["fields"]["output_tokens"],
+                         {"known_count": 1, "missing_count": 1, "total": None})
+        self.assertEqual(report["by_task"][partial]["fields"]["recorded_cost_usd"],
+                         {"known_count": 1, "missing_count": 1, "total": None})
+        self.assertEqual(report["by_task"][partial]["fields"]["billed_usd"],
+                         {"known_count": 2, "missing_count": 0, "total": 0})
+        self.assertEqual(report["by_task"][absent]["attempts"], 0)
+        self.assertEqual(report["by_task"][absent]["missing_dispatches"], [r4["dispatch"]])
+        self.assertEqual(report["by_task"][absent]["fields"]["output_tokens"],
+                         {"known_count": 0, "missing_count": 0, "total": None})
+        json.dumps(report)
+
+    def test_by_task_failed_attempts_retries_and_isolation(self):
+        first, second, absent, exhausted = "d"*32, "e"*32, "f"*32, "1"*32
+        r1, failed = evidence(5, first)
+        failed.update(status="attempt_failed", output_tokens=5)
+        retried = dict(failed, attempt_id=f"{6:064x}", status="succeeded",
+                       output_tokens=30, retry_index=1)
+        r2, only_failed = evidence(7, second)
+        only_failed.update(status="attempt_failed", output_tokens=0)
+        r3, _ = evidence(8, absent)
+        r4, retry_gap = evidence(9, exhausted)
+        retry_gap.update(status="attempt_failed", retry_index=2)
+        leak = dict(retried, task="PRIVATE_TASK_MARKER", attempt_id="a"*64)
+        report = reconcile([r1, r2, r3, r4], [failed, retried, only_failed, retry_gap, leak])
+        self.assertEqual(report["by_task"][first]["attempts"], 2)
+        self.assertEqual(report["by_task"][first]["failed_attempts"], 1)
+        self.assertEqual(report["by_task"][first]["additional_attempts"], 1)
+        self.assertEqual(report["by_task"][first]["failed_dispatches"], [])
+        self.assertEqual(report["by_task"][first]["fields"]["output_tokens"],
+                         {"known_count": 2, "missing_count": 0, "total": 35})
+        self.assertEqual(report["by_task"][second]["attempts"], 1)
+        self.assertEqual(report["by_task"][second]["failed_attempts"], 1)
+        self.assertEqual(report["by_task"][second]["additional_attempts"], 0)
+        self.assertEqual(report["by_task"][second]["failed_dispatches"], [r2["dispatch"]])
+        self.assertEqual(report["by_task"][absent]["missing_dispatches"], [r3["dispatch"]])
+        self.assertEqual(report["by_task"][exhausted]["failed_attempts"], 1)
+        self.assertEqual(report["by_task"][exhausted]["failed_dispatches"], [r4["dispatch"]])
+        self.assertEqual(report["problems"]["missing_failed_attempt"], 1)
+        self.assertNotIn("PRIVATE_TASK_MARKER", report["by_task"])
+        self.assertNotIn("PRIVATE_TASK_MARKER", json.dumps(report))
+
+    def test_by_task_duplicates_count_once(self):
+        report = self.report()
+        duplicated = self.receipts[2]["task"]
+        entry = report["by_task"][duplicated]
+        self.assertEqual((entry["attempts"], entry["additional_attempts"]), (2, 1))
+        self.assertEqual(entry["fields"]["output_tokens"],
+                         {"known_count": 2, "missing_count": 0, "total": 45})
+        self.assertEqual(report["by_task"][self.receipts[0]["task"]]["attempts"], 1)
+
+    def test_by_task_incomplete_attempt_set_suppresses_only_that_task(self):
+        partial, intact, absent = "2"*32, "3"*32, "4"*32
+        r1, u1 = evidence(10, partial)
+        u1.update(billed_usd=0.01, recorded_cost_usd=0.01)
+        r2, _ = evidence(11, partial)
+        r3, u3 = evidence(12, intact)
+        u3.update(billed_usd=0.02, output_tokens=7)
+        r4, _ = evidence(13, absent)
+        report = reconcile([r1, r2, r3, r4], [u1, u3])
+        self.assertFalse(report["complete"])
+        entry = report["by_task"][partial]
+        self.assertEqual(len(entry["missing_dispatches"]), 1)
+        self.assertEqual((entry["dispatches"], entry["attempts"]), (2, 1))
+        self.assertEqual(entry["fields"]["billed_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": None})
+        self.assertEqual(entry["fields"]["output_tokens"],
+                         {"known_count": 1, "missing_count": 0, "total": None})
+        self.assertEqual(report["by_task"][intact]["fields"]["billed_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0.02})
+        self.assertEqual(report["by_task"][intact]["fields"]["output_tokens"],
+                         {"known_count": 1, "missing_count": 0, "total": 7})
+        self.assertEqual(report["by_task"][absent]["attempts"], 0)
+        self.assertEqual(report["by_task"][absent]["fields"]["billed_usd"],
+                         {"known_count": 0, "missing_count": 0, "total": None})
+
+    def test_by_task_missing_retry_attempt_suppresses_only_that_task(self):
+        gap_task, intact = "5"*32, "6"*32
+        r1, u1 = evidence(20, gap_task)
+        u1.update(status="attempt_failed", retry_index=2, billed_usd=0.05)
+        r2, u2 = evidence(21, intact)
+        u2.update(billed_usd=0.07)
+        report = reconcile([r1, r2], [u1, u2])
+        self.assertEqual(report["problems"]["missing_failed_attempt"], 1)
+        self.assertFalse(report["complete"])
+        entry = report["by_task"][gap_task]
+        self.assertEqual((entry["dispatches"], entry["attempts"], entry["failed_attempts"],
+                          entry["failed_dispatches"]), (1, 1, 1, [r1["dispatch"]]))
+        self.assertEqual(entry["fields"]["billed_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": None})
+        self.assertEqual(entry["fields"]["output_tokens"],
+                         {"known_count": 1, "missing_count": 0, "total": None})
+        self.assertEqual(report["by_task"][intact]["fields"]["billed_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0.07})
+        self.assertEqual(report["by_task"][intact]["fields"]["output_tokens"],
+                         {"known_count": 1, "missing_count": 0, "total": 5})
