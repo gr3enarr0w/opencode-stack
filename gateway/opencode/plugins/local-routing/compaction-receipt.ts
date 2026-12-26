@@ -15,6 +15,7 @@ type RequestInput = {
   kind: unknown
   stage?: unknown
   background?: unknown
+  unused?: unknown
   model: { id: string }
   request: Request
 }
@@ -214,6 +215,7 @@ export function createCompactionReceipts(options: {
   const references = new Map<string, Reference>()
   const states = new Map<string, SessionState>()
   const pending = new WeakMap<Request, Pending>()
+  const recorded = new WeakMap<Request, Record<string, unknown>>()
 
   function rememberReference(key: string, reference: Reference) {
     references.delete(key)
@@ -478,7 +480,54 @@ export function createCompactionReceipts(options: {
       }
       if (stage !== null) receipt.stage = stage
       if (background !== undefined) receipt.background = background
+      if (typeof input.unused === "boolean") receipt.unused = input.unused
+      recorded.set(input.request, { ...receipt })
       return receipt
+    },
+
+    async fallback(input: {
+      original: Request
+      request: Request
+      response: Response
+      started?: unknown
+      completed?: unknown
+    }): Promise<Record<string, unknown>[] | undefined> {
+      if (!input?.original || !input.request || !input.response) return undefined
+      const previous = recorded.get(input.original)
+      if (!previous) return undefined
+      let identifier: string
+      try {
+        identifier = String(token())
+      } catch {
+        identifier = randomUUID()
+      }
+      const id = opaqueToken("request", identifier)
+      const started = typeof input.started === "number" && Number.isFinite(input.started)
+        ? input.started : now()
+      const completed = typeof input.completed === "number" && Number.isFinite(input.completed)
+        ? input.completed : now()
+      const elapsed = Math.max(0, completed - started)
+      const status = Number.isInteger(input.response.status)
+        && input.response.status >= 100 && input.response.status <= 599
+        ? input.response.status : null
+      return [
+        {
+          ...previous,
+          event: "request",
+          at: new Date(started).toISOString(),
+          session: previous.session,
+          id,
+          dispatch: dispatchToken(input.request.headers),
+        },
+        {
+          event: "response",
+          at: new Date(completed).toISOString(),
+          session: previous.session,
+          id,
+          status,
+          latency_ms: Number.isFinite(elapsed) ? Math.round(elapsed * 1000) / 1000 : null,
+        },
+      ]
     },
 
     async response(input: ResponseInput): Promise<Record<string, unknown> | undefined> {

@@ -1,5 +1,6 @@
 """Exercise native OpenCode V2 streaming, routing signals, and helper isolation with a synthetic provider."""
 from pathlib import Path
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64, json, os, re, secrets, socket, subprocess, tempfile, threading, time
 from urllib.error import URLError
@@ -33,7 +34,9 @@ class Model(BaseHTTPRequestHandler):
         kind = self.headers.get("x-local-kind")
         tool_names = {t.get("function", {}).get("name") for t in data.get("tools", [])}
         cap_test = any(m.get("role") == "user" and cap_prompt in json.dumps(m.get("content")) for m in data.get("messages", []))
-        row = {"cap_test": cap_test, "fallback": self.headers.get("x-local-fallback"), "model":model, "kind":kind, "task":self.headers.get("x-local-task"),"outcome":self.headers.get("x-local-outcome"),"outcome_id":self.headers.get("x-local-outcome-id"),"tools":sorted(k for k in tool_names if k)}
+        dispatch = self.headers.get("x-local-dispatch")
+        dispatch_ref = sha256(f"dispatch:{dispatch}".encode()).hexdigest() if dispatch else None
+        row = {"cap_test": cap_test, "fallback": self.headers.get("x-local-fallback"), "model":model, "kind":kind, "task":self.headers.get("x-local-task"),"outcome":self.headers.get("x-local-outcome"),"outcome_id":self.headers.get("x-local-outcome-id"),"tools":sorted(k for k in tool_names if k), "dispatch_ref": dispatch_ref}
         requests.append(row)
         if cap_test and model == "auto":
             self.send_response(422)
@@ -158,6 +161,34 @@ def run_scenario(provider, trusted):
                 cap_calls = [r for r in requests if r["cap_test"]]
                 assert [(r["model"], r["fallback"]) for r in cap_calls] == [("auto", None), (helper_alias, "budget")], cap_calls
                 assert len({r["task"] for r in cap_calls}) == 1, cap_calls
+                # The replacement must not overwrite the denied Auto dispatch;
+                # each HTTP leg should have its own TaskMeter join.
+                cap_dispatches = [r["dispatch_ref"] for r in cap_calls]
+                assert all(cap_dispatches), cap_calls
+                assert len(set(cap_dispatches)) == 2, "Budget fallback reused the denied dispatch ID"
+                trace_path = root/"state/opencode/routing/compaction.jsonl"
+
+                def observed_cap_legs():
+                    if not trace_path.exists():
+                        return None
+                    events = [json.loads(line) for line in trace_path.read_text().splitlines()]
+                    outgoing = {r["dispatch"]: r for r in events if r["event"] == "request"}
+                    incoming = {(r["session"], r["id"]): r["status"] for r in events if r["event"] == "response"}
+                    legs = [outgoing.get(ref) for ref in cap_dispatches]
+                    if not all(legs):
+                        return None
+                    statuses = [incoming.get((r["session"], r["id"])) for r in legs]
+                    return (legs, statuses) if all(statuses) else None
+
+                observed = poll(observed_cap_legs, 5)
+                assert observed, "Budget fallback has no complete HTTP trace"
+                legs, statuses = observed
+                assert statuses == [422, 200], statuses
+                assert legs[0]["session"] == legs[1]["session"]
+                assert [r["alias"] for r in legs] == ["auto", "auto"], legs
+                trace_text = trace_path.read_text()
+                for secret in (cap_prompt, cap_session, "fixture-only", str(root)):
+                    assert secret not in trace_text, "Compaction trace leaked private request data"
                 mode = "trusted" if trusted else "legacy"
                 print(f"[{mode}] The same scoped credential completed streaming on the pinned free route after one native budget denial.")
                 print(f"[{mode}] OpenCode V2 sent live-origin typed metadata for a failing check after repair, called the pinned read-only helper, bounded shell output, and saved metadata-only task outcomes.")

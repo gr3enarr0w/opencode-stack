@@ -522,6 +522,48 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertIs(cycle["markers"]["unused_summary"], True)
         self.assertEqual(cycle["markers"]["unused_summaries"], [1])
 
+    def test_gateway_fallback_summary_attempt_reports_actual_deployment_once(self):
+        receipts, usage, dispatches = standard_cycle()
+        for row in usage:
+            row.update(deployment="model-alpha", deployment_id="deploy-alpha")
+        # TaskMeter's failed deployment hook can report fallback depth; its
+        # success callback need not. All attempts retain the same Auto alias.
+        failed = usage_row(
+            dispatches[2], attempt_id("failed-fallback"), kind="compaction",
+            status="attempt_failed", deployment="model-alpha", deployment_id="fallback-id",
+            fallback_depth=1, cache_read_input_tokens=0, response_time_seconds=0.0,
+        )
+        usage.insert(2, failed)
+        usage.append(dict(failed))
+        usage[3].update(deployment="model-gamma", deployment_id="recovery-id")
+        usage[3].pop("fallback_depth")
+        for row in usage[4:6]:
+            row.update(deployment="model-gamma", deployment_id="recovery-id")
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual((cycle["request_count"], cycle["attempt_count"]), (5, 6))
+        self.assertEqual(cycle["aliases"], ["auto"])
+        self.assertIs(cycle["model_switch_detected"], True)
+        self.assertEqual(cycle["markers"]["unused_summaries"], [2])
+        self.assertEqual(cycle["markers"]["retried_attempts"], [2, 3])
+        rejected, recovered = cycle["attempts"][2:4]
+        self.assertEqual(rejected["request"], recovered["request"])
+        self.assertNotEqual(rejected["attempt"], recovered["attempt"])
+        self.assertEqual(rejected["usage"]["deployment_id"], deployment_ref("fallback-id"))
+        self.assertEqual(recovered["usage"]["deployment_id"], deployment_ref("recovery-id"))
+        self.assertIs(rejected["usage"]["model_changed"], True)
+        self.assertIs(recovered["usage"]["model_changed"], True)
+        self.assertEqual(rejected["usage"]["fallback_depth"], 1)
+        self.assertIsNone(recovered["usage"]["fallback_depth"])
+        self.assertIs(rejected["structural_match"], True)
+        self.assertIs(rejected["measured_cache_hit"], False)
+        self.assertEqual(rejected["usage"]["latency_seconds"], 0.0)
+        self.assertIsNone(rejected["usage"]["prompt_tokens"])
+        self.assertIsNone(recovered["usage"]["latency_seconds"])
+        self.assertNotIn("fallback-id", json.dumps(report))
+
     def test_unused_summary_and_missing_events_are_marked(self):
         receipts, usage, raw_dispatches = standard_cycle()
         mutated = without_response(copy.deepcopy(receipts), "req-fixture-3")
@@ -547,6 +589,37 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertIsNone(next_ordinary["usage"]["output_tokens"])
         self.assertEqual(next_ordinary["usage"]["latency_source"], "http_hook")
         self.assertEqual(report["missing_usage_count"], 1)
+
+    def test_rejected_summary_is_failed_even_without_a_task_meter_attempt(self):
+        receipts, usage, dispatches = standard_cycle()
+        receipts[3]["status"] = 422
+        usage = [row for row in usage if row["dispatch"] != dispatches[1]]
+
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        rejected = cycle["attempts"][1]
+        self.assertFalse(report["complete"])
+        self.assertEqual(rejected["http_status"], 422)
+        self.assertIs(rejected["missing_usage"], True)
+        self.assertIsNone(rejected["attempt"])
+        self.assertIsNone(rejected["usage"]["deployment_id"])
+        self.assertIsNone(rejected["measured_cache_hit"])
+        self.assertIs(rejected["failed"], True)
+        self.assertIs(rejected["unused"], True)
+        self.assertEqual(cycle["markers"]["failed_attempts"], [1])
+        self.assertEqual(cycle["markers"]["unused_summaries"], [1])
+
+    def test_missing_summary_requests_do_not_prove_no_unused_summary(self):
+        receipts, usage, _ = standard_cycle()
+        receipts = receipts[:2] + receipts[6:]
+        usage = usage[:1] + usage[3:]
+
+        report = trace(receipts, usage)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertFalse(report["complete"])
+        self.assertEqual(cycle["missing_stages"], ["summary"])
+        self.assertEqual(cycle["markers"]["summary_attempts"], 0)
+        self.assertIsNone(cycle["markers"]["unused_summary"])
 
     def test_missing_stage_metadata_is_unknown_and_incomplete(self):
         receipts, usage, _ = standard_cycle()

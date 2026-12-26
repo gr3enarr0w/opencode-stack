@@ -272,6 +272,26 @@ test("records optional stage and background metadata only when explicitly presen
   assertRedacted([receipt, unknown])
 })
 
+test("preserves an explicitly unused summary without guessing when metadata is absent", async () => {
+  const receipts = createCompactionReceipts({ now: () => 5, token: tokenCounter() })
+  const summary = (number: number, metadata: { unused?: unknown }) => receipts.request({
+    sessionID,
+    kind: "compaction",
+    model: { id: "auto" },
+    request: request(payload(messages), { dispatch: dispatch(number) }),
+    ...metadata,
+  })
+  const unused = await summary(1, { unused: true })
+  const used = await summary(2, { unused: false })
+  const unknown = await summary(3, {})
+  const untrusted = await summary(4, { unused: secretPrompt })
+  assert.equal(unused?.unused, true)
+  assert.equal(used?.unused, false)
+  assert.equal(unknown?.unused, undefined)
+  assert.equal(untrusted?.unused, undefined)
+  assertRedacted([unused, used, unknown, untrusted])
+})
+
 async function lifecycleRequest(
   receipts: ReturnType<typeof createCompactionReceipts>,
   session: string,

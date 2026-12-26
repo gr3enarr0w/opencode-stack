@@ -358,9 +358,13 @@ def _attempt(request, stage, usage, response, background, retried, unused=None,
         failed = status == "failed"
     else:
         status = "missing" if request["dispatch"] else "unknown"
-        failed = False
+        failed = (response is not None and response["status"] is not None
+                  and response["status"] >= 400)
     structure = _structure(request)
     reads = usage["cache_read_input_tokens"] if usage else None
+    if unused is None and failed:
+        # A failed attempt cannot have contributed to a reused cached prefix.
+        unused = True
     return {
         "stage": stage,
         "stage_known": stage != "unknown",
@@ -531,7 +535,10 @@ def _expand_cycle(cycle, responses, usage_by_dispatch, number):
         if attempt["stage"] == "summary" and attempt["unused"] is True
     ]
     summary_attempts = [attempt for attempt in attempts if attempt["stage"] == "summary"]
-    if any(attempt["unused"] is True for attempt in summary_attempts):
+    if not summary_attempts:
+        # No observed summary cannot prove that no summary was unused.
+        unused_summary_marker = None
+    elif any(attempt["unused"] is True for attempt in summary_attempts):
         unused_summary_marker = True
     elif any(attempt["unused"] is None for attempt in summary_attempts):
         unused_summary_marker = None

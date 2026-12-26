@@ -433,7 +433,6 @@ export default Plugin.define({
         console.warn("local-routing: worker trace unavailable")
       }
     }
-    const budgetFallback = keepFreeAtBudgetCap()
     const compactionReceipts = createCompactionReceipts()
     const saveCompactionReceipt = async (receipt: Record<string, unknown> | undefined) => {
       if (!receipt) return
@@ -445,6 +444,16 @@ export default Plugin.define({
         console.warn("local-routing: compaction receipt unavailable")
       }
     }
+    const budgetFallback = keepFreeAtBudgetCap(fetch, async (attempt) => {
+      const receipts = await compactionReceipts.fallback({
+        original: attempt.source,
+        request: attempt.request,
+        response: attempt.response,
+        started: attempt.started,
+        completed: attempt.completed,
+      })
+      for (const receipt of receipts ?? []) await saveCompactionReceipt(receipt)
+    })
     const subscription = new AbortController()
 
     if (routingSignals) {
@@ -991,18 +1000,22 @@ export default Plugin.define({
       await ctx.session.hook("http.request", (event) => {
         if (!event.response && ["work", "auto"].includes(event.model.id)) budgetFallback.remember(event.request)
       }, { providerID: "local-gateway" })
+    }
+    await ctx.session.hook("http.request", async (event) => {
+      await saveCompactionReceipt(await compactionReceipts.request(event))
+    }, { providerID: "local-gateway" })
+    // Record the original response before budget fallback can replace it; the
+    // replacement attempt emits its own redacted receipt from the fallback hook.
+    await ctx.session.hook("http.response", async (event) => {
+      await saveCompactionReceipt(await compactionReceipts.response(event))
+    }, { providerID: "local-gateway" })
+    if (routingSignals) {
       await ctx.session.hook("http.response", async (event) => {
         signals.acknowledge(event.request, event.response)
         const replacement = await budgetFallback.retry(event.request, event.response)
         if (replacement) event.response = replacement
       }, { providerID: "local-gateway" })
     }
-    await ctx.session.hook("http.request", async (event) => {
-      await saveCompactionReceipt(await compactionReceipts.request(event))
-    }, { providerID: "local-gateway" })
-    await ctx.session.hook("http.response", async (event) => {
-      await saveCompactionReceipt(await compactionReceipts.response(event))
-    }, { providerID: "local-gateway" })
     await ctx.session.hook("prompt", (event) => {
       compactionReceipts.prompt(event)
     })
