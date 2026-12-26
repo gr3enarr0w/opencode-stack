@@ -430,6 +430,62 @@ class GoAllowanceTests(unittest.TestCase):
             ("work", "go-plus", Decimal("0.01")),
         ])
 
+    def test_shared_windows_attribute_tasks_and_keep_missing_unknown(self):
+        report = reconcile({
+            "plans": [plan(
+                models={"a": "60", "b": "400"},
+                reset_bounds={"monthly": {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-02-01T00:00:00Z",
+                }},
+            )],
+            "requests": [
+                request("r1", task="task-a", list_cost_usd="0.60"),
+                request("r2", task="task-a", at="2026-01-10T12:05:00Z",
+                        list_cost_usd="1.20"),
+                request("r3", task="task-b", model="b", list_cost_usd="4"),
+                request("r4", list_cost_usd="0.60"),
+                request("r5", task="task-unknown", list_cost_usd="0.60",
+                        **{"opencode.allowance": "4"}),
+            ],
+        })
+        self.assertEqual(report["requests"][0]["task"], "task-a")
+        self.assertIsNone(report["requests"][3]["task"])
+        monthly, = by_window(report, "monthly")
+        tasks = {row["task"]: row for row in monthly["by_task"]}
+        self.assertEqual(list(tasks), ["task-a", "task-b", "task-unknown", None])
+        self.assertEqual((tasks["task-a"]["request_count"],
+                          Decimal(tasks["task-a"]["used_fraction"]),
+                          Decimal(tasks["task-a"]["known_used_fraction"])),
+                         (2, Decimal("0.03"), Decimal("0.03")))
+        self.assertEqual(Decimal(tasks["task-a"]["list_cost_usd"]["total"]), Decimal("1.8"))
+        self.assertEqual(Decimal(tasks["task-a"]["cash_usd"]["total"]), 0)
+        self.assertEqual(Decimal(tasks["task-a"]["overage_usd"]["total"]), 0)
+        self.assertEqual(Decimal(tasks["task-b"]["used_fraction"]), Decimal("0.01"))
+        self.assertEqual(Decimal(tasks[None]["used_fraction"]), Decimal("0.01"))
+        unknown = tasks["task-unknown"]
+        self.assertEqual((unknown["request_count"], unknown["unknown_count"]), (1, 1))
+        self.assertIsNone(unknown["used_fraction"])
+        self.assertIsNone(unknown["used_percent"])
+        self.assertEqual(Decimal(unknown["known_used_fraction"]), 0)
+        self.assertEqual(Decimal(unknown["local_estimate_fraction"]), Decimal("0.01"))
+        self.assertEqual(Decimal(unknown["list_cost_usd"]["total"]), Decimal("0.60"))
+        self.assertIsNone(monthly["used_fraction"])
+        self.assertEqual(Decimal(monthly["known_used_fraction"]), Decimal("0.05"))
+
+        provider, = by_provider_window(report, "monthly")
+        provider_tasks = {row["task"]: row for row in provider["by_task"]}
+        self.assertEqual(provider["bounds_status"], "explicit")
+        self.assertEqual(Decimal(provider_tasks["task-a"]["used_fraction"]), Decimal("0.03"))
+        self.assertIsNone(provider_tasks["task-unknown"]["used_fraction"])
+
+        local_small, = by_window(report, "5h")
+        provider_small, = by_provider_window(report, "5h")
+        self.assertEqual(Decimal(local_small["by_task"][0]["used_fraction"]), Decimal("0.03"))
+        self.assertIsNone(provider_small["by_task"][0]["used_fraction"])
+        self.assertEqual(Decimal(provider_small["by_task"][0]["known_used_fraction"]),
+                         Decimal("0.03"))
+
     def test_explicit_overage_is_cash_and_not_counted_again_as_allowance(self):
         report = reconcile({
             "plans": [plan(models={"a": "60"})],
@@ -542,6 +598,35 @@ class GoAllowanceTests(unittest.TestCase):
             path.write_text(json.dumps(document), encoding="utf-8")
             from_path = delivery_reconcile([receipt], [usage], go_allowance=path)
             self.assertEqual(from_path["go_allowance"], with_input["go_allowance"])
+
+    def test_delivery_accounting_joins_go_task_without_replacing_debits(self):
+        uid = "9" * 32
+        receipt = dict(dispatch=uid, assignment=uid, parent="f" * 32, task=uid,
+                       responsibility="worker")
+        usage = dict(receipt, attempt_id="8" * 64, status="succeeded", kind="primary",
+                     classified_tier="SIMPLE", decision_reason="complexity", backend="test",
+                     prompt_tokens=10, cache_read_input_tokens=0, cache_write_input_tokens=0,
+                     output_tokens=5, reasoning_tokens=0, recorded_cost_usd=0.0,
+                     allowance_usd=0.0, billed_usd=0, list_cost_usd=0)
+        document = {
+            "plans": [plan(models={"a": "60"}, normalized_monthly_limit="1000")],
+            "requests": [request("r1", task=uid, model="a", list_cost_usd="0.60",
+                                 opencode_allowance="10", allowance_denominator="1000")],
+        }
+        report = delivery_reconcile([receipt], [usage], go_allowance=document)
+        monthly = [row for row in report["go_allowance"]["meters"]
+                   if row["window"] == "monthly"][0]
+        joined = {row["task"]: row for row in monthly["by_task"]}[uid]
+        self.assertEqual(Decimal(joined["used_fraction"]), Decimal("0.01"))
+        self.assertEqual(Decimal(joined["list_cost_usd"]["total"]), Decimal("0.6"))
+        self.assertEqual(Decimal(joined["cash_usd"]["total"]), 0)
+        fields = report["by_task"][uid]["fields"]
+        self.assertEqual(fields["allowance_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
+        self.assertEqual(fields["list_cost_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
+        self.assertEqual(fields["billed_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
 
     def test_cli_reconciles_mandatory_example(self):
         document = {

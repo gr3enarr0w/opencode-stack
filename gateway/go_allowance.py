@@ -362,11 +362,11 @@ def resolve_provider_window(kind, when, account, plan, request_bounds,
 
 
 def add_meter(buckets, key, row, fraction, local_fraction, list_value, cash_value,
-              overage_value, model, bounds_source):
+              overage_value, model, task, bounds_source):
     meter = buckets.setdefault(key, {
         "requests": [], "known": ZERO, "unknown": 0,
         "local_estimate_known": ZERO, "local_estimate_unknown": 0,
-        "list": [], "cash": [], "overage": [], "by_model": {},
+        "list": [], "cash": [], "overage": [], "by_model": {}, "by_task": {},
         "bounds_source": bounds_source,
     })
     meter["requests"].append(row)
@@ -388,6 +388,45 @@ def add_meter(buckets, key, row, fraction, local_fraction, list_value, cash_valu
         model_entry["unknown"] += 1
     else:
         model_entry["known"] += fraction
+    task_entry = meter["by_task"].setdefault(task, {
+        "known": ZERO, "unknown": 0, "count": 0,
+        "local_estimate_known": ZERO, "local_estimate_unknown": 0,
+        "list": [], "cash": [], "overage": [],
+    })
+    task_entry["count"] += 1
+    if fraction is None:
+        task_entry["unknown"] += 1
+    else:
+        task_entry["known"] += fraction
+    if local_fraction is None:
+        task_entry["local_estimate_unknown"] += 1
+    else:
+        task_entry["local_estimate_known"] += local_fraction
+    task_entry["list"].append(list_value)
+    task_entry["cash"].append(cash_value)
+    task_entry["overage"].append(overage_value)
+
+
+def by_task_rows(meter, bounds_known):
+    rows = []
+    for task, entry in sorted(meter["by_task"].items(),
+                              key=lambda item: (item[0] is None, item[0] or "")):
+        used = None if entry["unknown"] or not bounds_known else entry["known"]
+        local_used = None if entry["local_estimate_unknown"] else entry["local_estimate_known"]
+        rows.append({
+            "task": task,
+            "request_count": entry["count"],
+            "unknown_count": entry["unknown"],
+            "used_fraction": text_fraction(used) if used is not None else None,
+            "used_percent": text_percent(used) if used is not None else None,
+            "known_used_fraction": text_fraction(entry["known"]),
+            "local_estimate_fraction": text_fraction(local_used) if local_used is not None else None,
+            "local_estimate_percent": text_percent(local_used) if local_used is not None else None,
+            "list_cost_usd": stream(entry["list"]),
+            "cash_usd": stream(entry["cash"]),
+            "overage_usd": stream(entry["overage"]),
+        })
+    return rows
 
 
 def output_meter(key, meter, *, estimate_only, bounds_status, bounds_source):
@@ -438,6 +477,7 @@ def output_meter(key, meter, *, estimate_only, bounds_status, bounds_source):
             }
             for model, entry in sorted(meter["by_model"].items())
         ],
+        "by_task": by_task_rows(meter, bounds_known),
     }
 
 
@@ -476,7 +516,7 @@ def stream(values):
 
 REQUEST_REQUIRED = ("account", "plan", "model", "at")
 REQUEST_OPTIONAL = (
-    "id", "list_cost_usd", "opencode.allowance", "opencode_allowance",
+    "id", "task", "list_cost_usd", "opencode.allowance", "opencode_allowance",
     "allowance_denominator", "opencode.allowance_denominator",
     "cash_usd", "overage_usd", "billing",
 ) + BOUND_FIELDS
@@ -506,6 +546,8 @@ def reconcile(document):
         account = text(raw["account"], "account")
         plan_name = text(raw["plan"], "plan")
         model = text(raw["model"], "model")
+        task_value = raw.get("task")
+        task = None if task_value is None else text(task_value, "task")
         when = instant(raw["at"], "at")
         issues = []
         plan = active_plan(plans, account, plan_name, when.date())
@@ -527,7 +569,7 @@ def reconcile(document):
             issues.append("overage_exceeds_cash")
 
         row = {
-            "id": ident, "account": account, "plan": plan_name,
+            "id": ident, "task": task, "account": account, "plan": plan_name,
             "plan_effective_from": plan["effective_from"].isoformat() if plan else None,
             "model": model, "at": stamp(when), "billing": billing,
             "list_cost_usd": text_fraction(exact(list_value)) if list_value is not None else None,
@@ -653,13 +695,13 @@ def reconcile(document):
             start, end = window_bounds(kind, when)
             local_key = (account, plan_name, effective, kind, start, end)
             add_meter(local_meters, local_key, row, fraction, local_fraction,
-                      list_value, cash_value, overage_value, model,
+                      list_value, cash_value, overage_value, model, task,
                       "local_reporting_bucket")
             pstart, pend, pscope = resolved_windows[kind]
             provider_source = f"operator_{pscope}" if pstart is not None else "unknown"
             provider_key = (account, plan_name, effective, kind, pstart, pend)
             add_meter(provider_meters, provider_key, row, fraction, local_fraction,
-                      list_value, cash_value, overage_value, model, provider_source)
+                      list_value, cash_value, overage_value, model, task, provider_source)
 
     order = {kind: position for position, (kind, _) in enumerate(WINDOWS)}
 
