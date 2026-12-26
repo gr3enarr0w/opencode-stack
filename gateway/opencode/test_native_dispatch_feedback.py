@@ -116,6 +116,7 @@ class NativeDispatchFeedbackTests(unittest.TestCase):
                 patch.object(dispatch, "_run", return_value=checks_json()) as run:
             dispatch._verify(self.project, item, ["verified result"], None)
         agent = run.call_args.args[3]["agents"]["stack-verifier"]
+        self.assertIn("Read every listed file", agent["system"])
         self.assertIn("Use ONLY the read tool with the listed relative paths", agent["system"])
         self.assertIn("never use any other tool", agent["system"])
         self.assertEqual(agent["permissions"], [
