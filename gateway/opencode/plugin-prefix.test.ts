@@ -383,6 +383,47 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
         assert.ok(second.system.some((part) => part.text.startsWith("Auto delivery:")))
       })
 
+      const producerConsumerPrompt = "Set the count in east.json to 7 and in west.json to 8. "
+        + "Update total.json to reflect the sum of the resulting counts. "
+        + "Keep the existing JSON schema. Change nothing else."
+      await withScenario({ routingSignals: true }, {}, {}, async (harness) => {
+        const ordinary = contextEvent("ses_ProducerOrdinary1", {
+          messages: [{ role: "user", content: "Set east.json to 7 and west.json to 8." }],
+        })
+        await harness.applyContext(ordinary)
+        assert.ok("edit" in ordinary.tools && "write" in ordinary.tools)
+
+        const target = contextEvent("ses_ProducerConsumer1", {
+          messages: [{
+            role: "user", content: producerConsumerPrompt,
+            metadata: { localRoutingTask: "task-producer-consumer" },
+          }],
+        })
+        await harness.applyContext(target)
+        assert.deepEqual(target.tools, { read: {}, subagent: {} })
+        assert.ok(target.system.some((part) =>
+          part.text.includes("On read-only producer/consumer file assignments")))
+        assert.deepEqual(target.system.slice(0, -1), ordinary.system.slice(0, -1),
+          "task-specific delegation must not change the shared system prefix")
+
+        const fileCountOnly = contextEvent("ses_ProducerFileCount1", {
+          messages: [{ role: "user", content: "Update east.json, west.json, and total.json to 0." }],
+        })
+        await harness.applyContext(fileCountOnly)
+        assert.ok("edit" in fileCountOnly.tools && "write" in fileCountOnly.tools)
+
+        const noRead = contextEvent("ses_ProducerNoRead1", {
+          tools: { edit: {}, write: {}, shell: {}, subagent: {} },
+          messages: [{
+            role: "user", content: producerConsumerPrompt,
+            metadata: { localRoutingTask: "task-producer-no-read" },
+          }],
+        })
+        await harness.applyContext(noRead)
+        assert.ok("edit" in noRead.tools && !("read" in noRead.tools),
+          "missing read access must fall back to direct delivery without widening permissions")
+      })
+
       const markerScenarios: Array<{
         name: string; marker: string | undefined; offers: boolean; argv?: string[]
       }> = [

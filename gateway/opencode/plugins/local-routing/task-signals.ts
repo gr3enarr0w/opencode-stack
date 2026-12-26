@@ -15,10 +15,85 @@ export function requestsTestChanges(text: string): boolean {
     && !/\b(?:without|not|never|don'?t|doesn'?t|won'?t|no|later|defer(?:red)?|eventually|skip|avoid)\b/i.test(sentence))
 }
 
+const FILE_ACTION_WORDS = "set|update|change|edit|modify|write|create|add|increment|decrement|adjust|replace|make|ensure|derive|compute|calculate|recompute|produce|generate|store|record|populate"
+const FILE_ACTION = new RegExp(`\\b(?:${FILE_ACTION_WORDS})\\b`, "i")
+const CLAUSE_BREAK = new RegExp(
+  ` *,? ?(?:and +)?then +| *, *(?=(?:${FILE_ACTION_WORDS})\\b)| +and +(?=(?:${FILE_ACTION_WORDS})\\b)`,
+  "i",
+)
+const PATH_CANDIDATE = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]*$/
+const PROHIBITION = "do not|don'?t|never|must not|should not|cannot|can'?t|won'?t|avoid|skip"
+const FILE_PROHIBITION = new RegExp(
+  `^\\s*(?:${PROHIBITION})\\b`
+  + `|\\b(?:${PROHIBITION})\\b[^.!?;\\n]{0,60}\\b(?:change|update|edit|modify|set|write|alter|touch|create|add|delete|remove)\\b`
+  + "|\\b(?:keep|leave|preserve)\\b[^.!?;\\n]{0,60}\\b(?:unchanged|untouched|as is|same)\\b"
+  + "|\\bchange nothing\\b",
+  "i",
+)
+const RESULT_DEPENDENCY = new RegExp(
+  "\\b(?:resulting"
+  + "|results?\\s+(?:of|from)"
+  + "|(?:sum|total|combined|aggregate)\\s+(?:of|from|across)"
+  + "|based\\s+on|derived?\\s+from"
+  + "|(?:updated|new|final)\\s+(?:values?|counts?|numbers?|totals?|sums?|results?)"
+  + "|(?:these|those|their)\\s+(?:values?|counts?|numbers?|totals?|sums?|results?)"
+  + "|equals?\\s+(?:the\\s+)?(?:sum|total|combined)"
+  + "|reflect(?:s|ing)?\\s+(?:the\\s+)?(?:result|sum|total|combined|aggregate)"
+  + "|after\\s+(?:updating|changing|setting|editing|writing)"
+  + "|once\\s+(?:updated|changed|set|edited|written))\\b",
+  "i",
+)
+
+export type ProducerConsumerGraph = Readonly<{ consumer: string; producers: readonly string[] }>
+
+function pathCandidates(clause: string) {
+  const found = new Set<string>()
+  for (const raw of clause.split(/ +/)) {
+    let token = raw.replace(/^[`"'({\[<]+/, "").replace(/[`"')}\]>,;:!?.]+$/, "")
+    while (token.startsWith("./")) token = token.slice(2)
+    if (!PATH_CANDIDATE.test(token)) continue
+    if (token.split("/").some((part) => !part || part === "." || part === "..")) continue
+    found.add(token)
+  }
+  return [...found]
+}
+
+export function producerConsumerGraph(text: string): ProducerConsumerGraph | undefined {
+  const normalized = String(text).replace(/[^\S\r\n]+/g, " ")
+  const clauses = normalized
+    .split(/(?<=[.!?])(?:\s+|$)|\n+|;+/)
+    .flatMap((sentence) => sentence.split(CLAUSE_BREAK))
+    .map((clause) => ({
+      files: pathCandidates(clause),
+      action: FILE_ACTION.test(clause),
+      dependent: RESULT_DEPENDENCY.test(clause),
+      prohibited: FILE_PROHIBITION.test(clause),
+    }))
+    .filter((clause) => clause.files.length > 0 && !clause.prohibited)
+  const dependent = clauses.filter((clause) => clause.action && clause.dependent && clause.files.length === 1)
+  if (dependent.length !== 1) return
+  const consumer = dependent[0].files[0]
+  const producers = new Set<string>()
+  for (const clause of clauses) {
+    if (clause === dependent[0] || !clause.action) continue
+    if (clause.dependent) return
+    for (const file of clause.files) if (file !== consumer) producers.add(file)
+  }
+  if (producers.size < 2) return
+  return Object.freeze({ consumer, producers: Object.freeze([...producers]) })
+}
+
+export function requiresProducerConsumerDelegation(text: string): boolean {
+  return producerConsumerGraph(text) !== undefined
+}
+
 export function createWorkerAssignments(revision?: (path: string) => string) {
   type DispatchMetadata = { briefBytes: number; dispatchOrder: number }
   type Reservation = { path: string; checks: string[]; deps: string[]; dispatch: DispatchMetadata }
-  type Scope = { task: string; revision: string; calls: Map<string, Reservation | undefined>; paths: Set<string> }
+  type Scope = {
+    task: string; revision: string; calls: Map<string, Reservation | undefined>; paths: Set<string>
+    graph?: ProducerConsumerGraph
+  }
   type Assignment = Readonly<{
     id: string; owner: string; parent: string; parentSession: string; scopeRevision: string
     dependencies: readonly string[]; criteria: readonly string[]; path: string
@@ -41,6 +116,19 @@ export function createWorkerAssignments(revision?: (path: string) => string) {
   const requirePath = (path: string) => {
     if (typeof path !== "string" || /^[a-z]:/i.test(path) || /[\\\x00]/.test(path)
       || path.split("/").some((part) => !part || part === "." || part === "..")) fail("invalid relative path")
+  }
+  const pathKey = (path: string) => path.replace(/^\.\//, "").toLowerCase()
+  const copyGraph = (graph?: ProducerConsumerGraph) => {
+    if (!graph) return
+    try {
+      requirePath(graph.consumer)
+      const producers = [...new Set(graph.producers)]
+      for (const producer of producers) requirePath(producer)
+      if (producers.length < 2 || producers.some((path) => pathKey(path) === pathKey(graph.consumer))) return
+      return Object.freeze({ consumer: graph.consumer, producers: Object.freeze(producers) })
+    } catch {
+      return
+    }
   }
   const active = (parentSession: string) => {
     requireID(parentSession, "parent session")
@@ -108,23 +196,28 @@ export function createWorkerAssignments(revision?: (path: string) => string) {
     return owner.record.id
   })
   return {
-    begin(parentSession: string, parentTaskID: string) {
+    begin(parentSession: string, parentTaskID: string, graph?: ProducerConsumerGraph) {
       requireID(parentSession, "parent session")
       requireID(parentTaskID, "parent task ID")
       const current = parents.get(parentSession)
-      if (current?.task === parentTaskID) return
+      if (current?.task === parentTaskID) {
+        if (graph && !current.graph) current.graph = copyGraph(graph)
+        return
+      }
       if (!current && parents.size >= sessionLimit) fail("parent session limit reached")
-      parents.set(parentSession, { task: parentTaskID, revision: randomUUID(), calls: new Map(), paths: new Set() })
+      parents.set(parentSession, {
+        task: parentTaskID, revision: randomUUID(), calls: new Map(), paths: new Set(), graph: copyGraph(graph),
+      })
     },
     reserve(parentSession: string, callID: string, relativePath: string, brief = "") {
       const scope = active(parentSession)
       requireID(callID, "call ID")
       requirePath(relativePath)
-      const key = relativePath.toLowerCase()
+      const key = pathKey(relativePath)
       if (scope.calls.has(callID) || scope.paths.has(key)) fail("call ID or path already reserved")
       if (scope.calls.size >= reservationLimit) fail("reservation limit reached")
       const checks: string[] = []
-      const deps: string[] = []
+      let deps: string[] = []
       for (const line of brief.split(/[\r\n]/)) {
         const match = /^\s*(Criterion|Depends-on)\s*:(.*)$/i.exec(line)
         if (!match) continue
@@ -132,6 +225,35 @@ export function createWorkerAssignments(revision?: (path: string) => string) {
         const value = match[2].trim()
         if (!value || list.includes(value)) fail("empty or duplicate directive")
         list.push(value)
+      }
+      const graph = scope.graph
+      if (graph && relativePath !== graph.consumer && !graph.producers.includes(relativePath)) {
+        fail("path outside coordinated assignment")
+      }
+      if (graph && key === pathKey(graph.consumer)) {
+        const expected: string[] = []
+        for (const producerPath of graph.producers) {
+          const matches: string[] = []
+          for (const [session, owner] of owners) {
+            if (owner.reviewerFor !== undefined) continue
+            const record = owner.record
+            if (record.parent !== scope.task || record.parentSession !== parentSession || record.scopeRevision !== scope.revision) continue
+            if (pathKey(record.path) === pathKey(producerPath)) matches.push(session)
+          }
+          if (matches.length === 0) fail("consumer producer session missing")
+          if (matches.length !== 1) fail("consumer producer session ambiguous")
+          expected.push(matches[0])
+        }
+        const expectedSet = new Set(expected)
+        if (expectedSet.size !== expected.length) fail("consumer producer session ambiguous")
+        if (deps.length) {
+          if (deps.length !== expectedSet.size || !deps.every((id) => expectedSet.has(id))) {
+            fail("consumer dependencies must name exactly all producer sessions")
+          }
+        } else {
+          deps = expected
+        }
+        if (expected.some(id => !owners.get(id)?.delivered)) fail("dependency not verified")
       }
       resolve(parentSession, deps)
       if (!checks.length) checks.push(brief.trim() || relativePath)

@@ -55,6 +55,11 @@ ORDINARY_AUTO = "ordinary-auto"
 ORDINARY_AUTO_EDIT = "Change approved.txt from 1 to 2."
 ORDINARY_AUTO_DENY = "Also change denied.txt from 1 to 2."
 ORDINARY_AUTO_CONTINUE = "Change approved.txt from 2 to 3."
+PRODUCER_CONSUMER_PROMPT = (
+    "Set the count in east.json to 7 and in west.json to 8. "
+    "Update total.json to reflect the sum of the resulting counts. "
+    "Keep the existing JSON schema. Change nothing else."
+)
 ORDINARY_AUTO_EDITED = "ordinary-auto-edited"
 ORDINARY_AUTO_DENIED = "ordinary-auto-denied"
 ORDINARY_AUTO_CONTINUED = "ordinary-auto-continued"
@@ -2012,6 +2017,14 @@ def exercise_default_auto(gateway):
                 "build-auto", "edit", set(), None,
             ),
             (
+                PRODUCER_CONSUMER_PROMPT, {"routingSignals": True}, [],
+                "build-auto", "subagent", {"edit", "write", "shell", "execute"}, None,
+            ),
+            (
+                "Update east.json, west.json, and total.json to 0.", {"routingSignals": True}, [],
+                "build-auto", "edit", set(), None,
+            ),
+            (
                 "Fix add and add a regression", {"routingSignals": True, "adaptiveDelivery": False}, [],
                 None, "edit", set(), None,
             ),
@@ -2068,6 +2081,12 @@ def exercise_default_auto(gateway):
             if expected_tool is not None:
                 assert all(expected_tool in r["tools"] for r in records), records
             assert all(excluded_tools.isdisjoint(r["tools"]) for r in records), records
+            if title == PRODUCER_CONSUMER_PROMPT:
+                assert all("read" in r["tools"] for r in records), records
+                assert all(
+                    any("producer/consumer" in line for line in r["delegation_notices"])
+                    for r in records
+                ), records
             if expected_reason is not None:
                 notices = [line.lower() for record in records
                            for line in record["delegation_notices"]]
