@@ -449,6 +449,19 @@ def format_readout(result, quiet=False, prefix=""):
     return f"Claude quota: {', '.join(parts)}."
 
 
+def format_statusline(result):
+    """Return one short statusline-safe line from a quota readout."""
+    windows = result.get("windows") if isinstance(result, Mapping) else None
+    if not isinstance(windows, Mapping):
+        windows = {}
+    parts = []
+    for window, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        row = windows.get(window)
+        row = row if isinstance(row, Mapping) else {}
+        parts.append(f"{label} {_format_percent(row.get('used_percent'))}")
+    return "Claude " + " | ".join(parts)
+
+
 def _read_capture_text(path, stream):
     if path is None or str(path) == "-":
         raw = stream.read(CAPTURE_LIMIT + 1)
@@ -484,8 +497,11 @@ def main(argv=None, *, stdin=None, stdout=None, stderr=None, state=None,
     )
     parser.add_argument("--quiet", action="store_true", help="emit one stable status line")
     subparsers = parser.add_subparsers(dest="command")
-    for name, help_text in (("status", "read stored quota; missing is unknown"),
-                            ("capture", "write one opt-in quota observation")):
+    for name, help_text in (
+        ("status", "read stored quota; missing is unknown"),
+        ("capture", "write one opt-in quota observation"),
+        ("statusline", "read statusline JSON from stdin and print a short quota line"),
+    ):
         sub = subparsers.add_parser(name, help=help_text)
         sub.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                          help="emit one stable status line")
@@ -497,6 +513,22 @@ def main(argv=None, *, stdin=None, stdout=None, stderr=None, state=None,
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     quiet = bool(getattr(args, "quiet", False))
+    if args.command == "statusline":
+        result = None
+        try:
+            text = _read_capture_text(None, sys.stdin if stdin is None else stdin)
+            result = capture_statusline(
+                json.loads(text), state=state, home=home, env=env, now=now,
+            )
+        except Exception:
+            result = None
+        if result is None:
+            try:
+                result = readout(state=state, home=home, env=env, now=now)
+            except Exception:
+                result = unknown_readout()
+        print(format_statusline(result), file=out)
+        return 0
     if args.command == "capture":
         try:
             text = _read_capture_text(args.input, sys.stdin if stdin is None else stdin)

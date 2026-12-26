@@ -40,6 +40,30 @@ python3 gateway/claude_session.py status --quiet --quota
 
 Stored observations live in the private sibling `quota.json` (`0600` in a `0700` directory). Each window records its own observation time, and a window past its reset time is reported unknown instead of as a current reading. Missing values stay unknown and are never treated as zero. `--source rate_limit_event` is accepted as an alias; capture writes no state when no supported observation is found. Readout never writes state or reads credentials.
 
+### Claude Code `statusLine` integration
+
+The `statusline` subcommand is a Claude Code `statusLine` command. It reads one bounded JSON object from stdin, captures only optional `rate_limits` (`five_hour` and `seven_day`) using the existing private statusline helper, and prints one short line for display:
+
+```sh
+python3 gateway/claude_quota.py statusline
+# Claude 5h 25% | 7d 30%
+```
+
+Absent, expired or unreadable windows render as `unknown` (for example `Claude 5h unknown | 7d unknown`). Invalid, oversized or non-JSON input and private state errors are ignored without crashing, leaking stdin fields (prompts, tokens, paths), or changing stored state; the exit status stays `0` so the status line can keep rendering. The command never modifies Claude Code settings.
+
+Add this snippet to your user `~/.claude/settings.json` or a project `.claude/settings.json` yourself; this repository never edits Claude Code settings. Use an absolute repository path because Claude Code runs status line commands from the session's working directory:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python3 /absolute/path/to/opencode-stack/gateway/claude_quota.py statusline"
+  }
+}
+```
+
+The status line command writes to the same private `quota.json` state as explicit `capture --source statusline`, so later `claude_quota.py status --quiet` and `claude_session.py status --quiet --quota` readouts show the captured values.
+
 ## Scoped native Claude SDK selection and fallback
 
 `gateway/opencode/dispatch.py` has a scoped native Claude SDK path for four read-only stages: `plan`, `consult`, `review`, and `verify`. `--gateway-alias` is a CLI option of this scoped dispatcher only; other providers, routes, and generated settings are unaffected.
