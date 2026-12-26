@@ -139,6 +139,21 @@ def exercise(home, binary, original, trial, ordinary):
     discard = prefix + ["--discard"]
     discard_env = {"HOME": str(home), "OPENCODE_TRIAL_GATEWAY_URL": trial["OPENCODE_FIXTURE_GATEWAY"]}
 
+    base.chmod(0o755)
+    try:
+        for command, variables, answer in (
+            (prefix + ["--preflight"], trial_env, None),
+            (prefix + ["--continue", "--prompt", "private-parent"], trial_env, None),
+            (discard, discard_env, "discard\n"),
+        ):
+            assert "trial parent is not private" in run(
+                command, variables, success=False, answer=answer
+            )
+    finally:
+        base.chmod(0o700)
+    assert path.is_dir() and not quarantine.exists()
+    assert snapshot() == before
+
     assert "Discard cancelled" in run(discard, discard_env)
     assert path.is_dir() and not quarantine.exists()
 

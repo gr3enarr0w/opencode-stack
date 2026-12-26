@@ -132,12 +132,18 @@ def trial_parent(home, create):
             parent = os.open(part, DIR_FLAGS, dir_fd=parent)
             stack.callback(os.close, parent)
             check_owned(os.fstat(parent))
+        check_private(os.fstat(parent), "parent")
         yield parent
 
 
 def check_owned(info):
     if info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError("untrusted trial ownership or permissions")
+
+
+def check_private(info, label):
+    if info.st_mode & 0o077:
+        raise ValueError(f"trial {label} is not private")
 
 
 def entry_info(parent, name):
@@ -177,16 +183,20 @@ def read_trial_file(parent, name):
 
 def validate_trial(root, url):
     with ExitStack() as stack:
-        def directory(parent, name):
+        def directory(parent, name, private=False):
             fd = os.open(name, DIR_FLAGS, dir_fd=parent)
             stack.callback(os.close, fd)
-            check_owned(os.fstat(fd))
+            info = os.fstat(fd)
+            check_owned(info)
+            if private:
+                check_private(info, "directory")
             return fd
 
         check_owned(os.fstat(root))
-        config = directory(directory(root, "config"), "opencode")
+        check_private(os.fstat(root), "directory")
+        config = directory(directory(root, "config", private=True), "opencode", private=True)
         for folder in STORAGE:
-            storage = directory(root, folder)
+            storage = directory(root, folder, private=True)
             # Client storage directories may not exist until after launch.
             for name in sorted(DISCARD_LAYOUT[(folder,)]):
                 if entry_info(storage, name) is not None:
@@ -225,6 +235,7 @@ def existing_trial_parent(home):
             os.close(fd)
             fd = child
             check_owned(os.fstat(fd))
+        check_private(os.fstat(fd), "parent")
         parent = fd
         fd = None
         return parent
