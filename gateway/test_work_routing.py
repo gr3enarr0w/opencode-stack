@@ -365,6 +365,72 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(two["fresh_input_tokens"])
         self.assertNotIn("private", path.read_text())
 
+    async def assert_stream_usage(self, filename, *, tail):
+        path = self.path / filename
+        meter = TaskMeter(path)
+        kwargs = {"litellm_params": {"metadata": context([MUSE]).metadata},
+                  "standard_logging_object": {"model_group": "auto", "response_cost": 0.5}}
+        native = {"tokens": {"input": 14, "cache_read": 192, "cache_write_5m": 0,
+                             "cache_write_1h": 0, "output": 30, "reasoning": 5},
+                  "billing_source": "go", "allowance": 0.1}
+        sentinel = object()
+
+        class Stream:
+            logging_obj = SimpleNamespace(model_call_details=kwargs)
+            chunks = []
+
+            async def __aiter__(self):
+                yield sentinel
+                # LiteLLM 1.113.4 retains the native usage-only chunk and may
+                # append a non-usage end chunk before yielding or exhausting.
+                self.chunks.append(SimpleNamespace(
+                    usage={"opencode": native, "cost": 0, "secret": "private"}))
+                if tail:
+                    self.chunks.append(SimpleNamespace(
+                        usage=None,
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content="private tail"))]))
+                    yield sentinel
+
+        stream = meter.async_post_call_streaming_iterator_hook(None, Stream(), {})
+        self.assertEqual([item async for item in stream],
+                         [sentinel, sentinel] if tail else [sentinel])
+        response = {"usage": {"prompt_tokens": 206, "completion_tokens": 30,
+                              "prompt_tokens_details": {"cached_tokens": 192}}}
+        await meter.async_log_success_event(kwargs, response, None, None)
+
+        other = {"litellm_params": {"metadata": context([MUSE]).metadata},
+                 "standard_logging_object": {"model_group": "auto"}}
+
+        class PlainStream:
+            logging_obj = SimpleNamespace(model_call_details=other)
+            chunks = []
+
+            async def __aiter__(self):
+                yield sentinel
+
+        plain = meter.async_post_call_streaming_iterator_hook(None, PlainStream(), {})
+        self.assertEqual([item async for item in plain], [sentinel])
+        await meter.async_log_success_event(other, response, None, None)
+
+        first, second = map(json.loads, path.read_text().splitlines())
+        self.assertEqual((first["prompt_tokens"], first["cache_read_input_tokens"]), (206, 192))
+        self.assertEqual((first["fresh_input_tokens"], first["cache_write_input_tokens"]), (14, 0))
+        self.assertEqual((first["output_tokens"], first["reasoning_tokens"]), (30, 5))
+        self.assertEqual((first["allowance_usd"], first["billed_usd"], first["recorded_cost_usd"]),
+                         (0.1, 0, 0.5))
+        self.assertIsNone(second["fresh_input_tokens"])
+        self.assertIsNone(second["cache_write_input_tokens"])
+        self.assertIsNone(second["reasoning_tokens"])
+        self.assertIsNone(second["allowance_usd"])
+        self.assertEqual(second["cache_read_input_tokens"], 192)
+        self.assertNotIn("private", path.read_text())
+
+    async def test_stream_usage_survives_non_usage_tail_between_yields(self):
+        await self.assert_stream_usage("stream-tail.jsonl", tail=True)
+
+    async def test_stream_usage_is_captured_when_iteration_ends_without_yield(self):
+        await self.assert_stream_usage("stream-end.jsonl", tail=False)
+
     async def test_meter_explicit_fresh_input_reaches_compaction_trace(self):
         from compaction_trace import trace
         path = self.path / "fresh.jsonl"
