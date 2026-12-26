@@ -768,11 +768,14 @@ def rollback_adoption(home):
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         backup = profile_file(directory, ADOPTION_BACKUP, 3 * PROFILE_LIMIT, private=True)
         record = json.loads(backup[0])
-        if (not isinstance(record, dict) or type(record.get("mode")) is not int
+        if (not isinstance(record, dict) or set(record) != {"mode", "migration"}
+                or type(record.get("mode")) is not int
                 or record["mode"] & ~0o755 or record["mode"] & 0o022):
             raise ValueError("invalid adoption backup")
-        before, after = validate_backup(record.get("migration"))
-        if before is None or max(len(before), len(after)) > PROFILE_LIMIT:
+        migration = record["migration"]
+        before, after = validate_backup(migration)
+        if (before is None or max(len(before), len(after)) > PROFILE_LIMIT
+                or migration["profile"] != hashlib.sha256(after).hexdigest()):
             raise ValueError("invalid adoption backup")
         original = profile_file(directory, PROFILE, PROFILE_LIMIT)
         if original[0] not in (before, after) or stat.S_IMODE(original[1][2]) != record["mode"]:
