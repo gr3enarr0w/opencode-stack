@@ -255,8 +255,116 @@ selection. Opt-in generation stamps normalized deployment metadata and registers
 `effort_decision.selector` once in the gateway callbacks. As with assignment
 routing, use the gateway launcher or add the checkout's `gateway` directory to
 the proxy's `PYTHONPATH` so LiteLLM can import the module. Regenerate, restart
-and verify before relying on automatic selection; the default remains opt-in
-while the bounded quality, latency and token comparison in #191 is pending.
+and verify before relying on automatic selection. The default remains opt-in:
+neither the CLI nor automatic tests enable it. No live bounded comparison result
+is recorded in this checkout; run the operator tool below only with explicit
+authorization and review its evidence before deciding whether to keep the opt-in.
+
+#### Run the bounded effort comparison
+
+The [comparison runner](../../gateway/effort_comparison.py) is a separate,
+explicitly invoked operator tool. It compares a fixed explicit baseline effort
+request with an automatic evidence-selected arm on synthetic fixtures through
+one existing OpenAI-compatible gateway. It reports quality, latency and
+reported token counts, keeps requested, selected, confirmed and observed effort
+distinct, and never enables effort routing, edits a profile, restarts a service
+or sends a request from the automatic suites. No inference is sent by `--plan`.
+
+1. Check the bounded plan without contacting a gateway or spending credit:
+
+   ```sh
+   runtime="$HOME/.config/rex/gateway/runtime"
+   "$runtime/litellm-venv/bin/python" -B gateway/effort_comparison.py \
+     --plan --levels low,medium,high
+   ```
+
+   The plan shows the fixture digest, request count, the actual comparison mode
+   and operator directions. Pass `--levels` naming the effort levels that an
+   operator-chosen known capable deployment alias supports (for example
+   `low,medium,high`). The runner uses the existing `decide()` policy locally
+   from each fixture's evidence and sends the selected level as an explicit
+   `reasoning_effort` request. This makes the automatic comparison meaningful
+   **before** callback activation: it does not require the gateway to have
+   `effort_decision.selector` installed or deployment `effort_decision`
+   metadata. For an explicitly declared `opencode_go/` effort route alias (for
+   example `opencode-go-minimax-m4`), requests that send `reasoning_effort`
+   with `--levels` also carry `x-litellm-session-id` matching
+   `x-local-session` and include
+   `allowed_openai_params: ["reasoning_effort"]`; other routes and requests
+   without a sent effort keep their normal headers and bodies. The runner
+   cannot verify that the chosen alias resolves to a single capable deployment
+   or that the provider accepts every declared level; that capability
+   declaration remains the operator's responsibility. Without
+   `--levels`, the automatic arm only sends evidence metadata to the callback;
+   it is labelled `gateway_callback_unverified` and cannot be conclusive.
+
+2. Put a scoped gateway inference key in a private shell environment variable,
+   not `LITELLM_MASTER_KEY`, select one running gateway endpoint and a known
+   capable deployment alias it advertises, and choose an explicit baseline
+   effort (normally the current route default or intended fixed control). Then
+   run:
+
+   ```sh
+   "$runtime/litellm-venv/bin/python" -B gateway/effort_comparison.py \
+     --live --endpoint http://127.0.0.1:4412/v1 --model auto \
+     --key-env OPENCODE_GATEWAY_KEY --baseline-effort high \
+     --levels low,medium,high \
+     --repeats 1 --max-output-tokens 128 --timeout 60 \
+     --output "$runtime/effort-comparison-$(date +%s).json"
+   ```
+
+   `--live` is required; `--key-env` names the environment variable holding the
+   key. The runner first reads the scoped `/models` roster without inference and
+   refuses an unavailable alias. It then sends one bounded chat request per
+   fixture turn and arm: 12 requests by default, at most 24 with `--repeats 2`.
+   Output is capped at 16–256 tokens per request, timeout at 1–120 seconds,
+   `num_retries: 0` and `disable_fallbacks: true` are sent, and the run stops at
+   the first failed request while retaining partial rows. It never retries
+   automatically. The output path must not exist; a new report is written with
+   mode `0600`. Exit 0 means every planned request completed (inspect the report
+   `status`/`conclusive` fields for proof), exit 1 means some request failed or
+   did not run, and exit 2 means invalid usage or output path.
+
+3. Read the report before deciding whether to activate anything. The baseline
+   arm is an explicit request only: `requested_effort` is the baseline level,
+   `selected_effort` is null and `confirmed_effort` stays null unless the
+   gateway confirms it. With `--levels`, the automatic arm's `selected_effort`
+   is the locally computed level, `requested_effort` is that same level sent as
+   `reasoning_effort`, `mode` is `local_decide` and `deployment_mode` is the
+   operator-declared `effort`. `observed_effort` is kept separate and comes
+   only from the provider response; the runner never infers it from token
+   counts. The report is `conclusive` only when every planned request completed
+   and the provider reported the expected effort for every row (the baseline
+   request or the automatic selection). Missing or different provider effort
+   leaves `status` as `inconclusive` with `inconclusive_reasons`, including
+   `automatic_selection_not_declared` when no levels were declared. Keep the
+   report private: prompt contents, credentials and raw errors are omitted,
+   while fixture cases, outcomes, deployment identifiers, token usage, latency,
+   modes and effort fields remain. Token sums are withheld when any completed
+   row lacks that field. The report does not establish billing, provider-side
+   latency or production task quality.
+
+4. Activate the opt-in path only after reviewing a conclusive comparison, and
+   only if you choose to rely on automatic selection. In the private profile,
+   add `"effort_routing": true` inside `routing` (or set it at the top level for
+   a fixed profile, or pass `--effort-routing` when generating to a fresh output
+   directory with `gateway/provider_profiles.py`). The generated launcher
+   already adds the checkout's `gateway` directory to `PYTHONPATH`. With
+   `OPENCODE_PAID_FALLBACK=1`, use nested `routing.effort_routing`; the paid
+   fallback generator does not copy the top-level flag. Regenerate, restart and
+   verify before relying on automatic selection. The runner never performs
+   this activation or edits installed files.
+
+**Wiring still left outside this runner:** the normal OpenCode plugin sends
+session, task, assignment, outcome and failure headers, but does not emit the
+numeric `effort_evidence` uncertainty/risk/constraint signals; the runner
+supplies deterministic evidence in each automatic request's metadata for this
+comparison. Gateway HTTP responses do not expose selector-confirmed effort, so
+`confirmed_effort` remains null; the runner relies on a provider-reported
+`reasoning_effort` response field as separate observed evidence and otherwise
+reports the run inconclusive. The runner is not connected to the launcher,
+migration, CLI or `./test.sh`, and it neither deploys profiles nor collects
+live evidence automatically.
 
 ### Verified live coverage
 
@@ -267,4 +375,5 @@ request reported zero reasoning tokens; one run missed an expected text marker
 and a retry passed. Other DeepSeek routes, providers, models and gateways have
 not been verified live. Opt-in automatic effort selection is tracked separately
 in [#191](https://github.com/gr3enarr0w/opencode-stack/issues/191) and exercised
-locally through the generated fixture profile.
+locally through the generated fixture profile; its bounded comparison runner is
+covered by offline and loopback fixture tests, not a recorded live run.

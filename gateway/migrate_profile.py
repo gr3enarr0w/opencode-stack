@@ -17,7 +17,10 @@ from provider_profiles import EFFORTS, VARIANT_ORDER
 
 def supported_variant_body(variant_id, body):
     """Accept only reasoning controls that can be carried by a variant body."""
-    if variant_id in EFFORTS and body == {'reasoning_effort': variant_id}:
+    if variant_id in EFFORTS and body in (
+            {'reasoning_effort': variant_id},
+            {'reasoning_effort': variant_id,
+             'allowed_openai_params': ['reasoning_effort']}):
         return True
     if variant_id in ('none', 'off', 'on'):
         return body == {
