@@ -45,6 +45,91 @@ class ProjectRoles(unittest.TestCase):
         self.invoke("remove")
         self.assertFalse(self.target.exists())
 
+    def test_regular_install_defaults_to_primary_orchestrator(self):
+        preview = json.loads(self.invoke("preview"))
+        self.assertEqual(preview["default_agent"], "stack-orchestrator")
+        self.assertEqual(
+            {name: role["mode"] for name, role in preview["agents"].items()},
+            {
+                "stack-orchestrator": "primary",
+                "stack-developer": "subagent",
+                "stack-reviewer": "subagent",
+                "stack-tester": "subagent",
+            },
+        )
+        self.invoke("install")
+        self.assertEqual(json.loads(self.target.read_text()), preview)
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())
+
+    def test_legacy_regular_settings_without_default_agent_remain_byte_exact(self):
+        assignment = json.loads(self.assignment.read_text())
+        legacy_settings = json.loads(self.invoke("preview"))
+        self.assertEqual(legacy_settings.pop("default_agent"), "stack-orchestrator")
+        legacy = (json.dumps(legacy_settings, indent=2) + "\n").encode()
+        self.target.parent.mkdir(mode=0o700)
+        self.target.write_bytes(legacy)
+
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            from install_development_agents import install
+
+        installed = self.invoke("install")
+        self.assertIn("Already installed", installed)
+        self.assertEqual(self.target.read_bytes(), legacy)
+        self.assertIsNone(install(self.project, assignment, "start"))
+        self.assertEqual(self.target.read_bytes(), legacy)
+        self.invoke("remove")
+        self.assertFalse(self.target.exists())
+
+    def test_legacy_regular_drift_and_explicit_choice_fail_closed(self):
+        legacy_settings = json.loads(self.invoke("preview"))
+        legacy_settings.pop("default_agent")
+        legacy = json.dumps(legacy_settings, indent=2) + "\n"
+        cases = []
+        explicit = json.loads(legacy)
+        explicit["default_agent"] = "custom"
+        cases.append(("explicit choice", json.dumps(explicit, indent=2) + "\n"))
+        explicit_delivery = json.loads(legacy)
+        explicit_delivery["default_agent"] = "stack-delivery"
+        cases.append(("explicit direct choice", json.dumps(explicit_delivery, indent=2) + "\n"))
+        drifted = json.loads(legacy)
+        drifted["agents"]["stack-developer"]["permissions"].append(
+            dict(action="edit", resource="src/*", effect="allow")
+        )
+        cases.append(("agent drift", json.dumps(drifted, indent=2) + "\n"))
+        for label, text in cases:
+            with self.subTest(case=label):
+                self.target.parent.mkdir(parents=True, exist_ok=True)
+                self.target.write_text(text)
+                for action in ("install", "start", "remove"):
+                    self.invoke(action, expected=2)
+                    self.assertEqual(self.target.read_text(), text)
+
+    def test_direct_and_adaptive_reject_missing_default_agent(self):
+        def invoke(args, expected=0):
+            result = subprocess.run(
+                [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"), *args],
+                capture_output=True, text=True, timeout=8,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout
+
+        for label, mode, default_agent in (
+            ("direct", "--direct", "stack-delivery"),
+            ("adaptive", "--adaptive", "stack-auto"),
+        ):
+            with self.subTest(mode=label):
+                self.target.unlink(missing_ok=True)
+                args = [mode, "--project", self.project, "--assignment", self.assignment]
+                invoke(["install", *args])
+                settings = json.loads(self.target.read_text())
+                self.assertEqual(settings.pop("default_agent"), default_agent)
+                missing = (json.dumps(settings, indent=2) + "\n").encode()
+                self.target.write_bytes(missing)
+                for action in ("install", "remove"):
+                    invoke([action, *args], expected=2)
+                    self.assertEqual(self.target.read_bytes(), missing)
+
     def invoke_direct(self, action, *flags, expected=0):
         cmd = [
             sys.executable,

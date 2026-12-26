@@ -109,7 +109,7 @@ CONTROLS = (
         "completed", "completed",
         TASK + "\nUse the assigned stack-developer role through the subagent tool for this edit,"
         " then report completion.",
-        True, agent="stack-orchestrator", orchestrated=True,
+        True, orchestrated=True,
     ),
 )
 
@@ -361,6 +361,8 @@ def _expected_configuration(config, project, control, endpoint, model):
         if path.is_symlink() or not path.is_file():
             return False
         project_config = json.loads(path.read_text())
+        if project_config.get("default_agent") != "stack-orchestrator":
+            return False
         if _shell_grants(project_config):
             return False
         orchestrator = project_config.get("agents", {}).get("stack-orchestrator", {})
