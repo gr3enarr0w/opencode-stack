@@ -8,10 +8,10 @@ without writing configuration, prompting, opening a form, or changing
 permissions. It never resolves native wildcard matching or configuration merge
 precedence and reports unsupported or unavailable facts as unknown.
 
-Ordinary interactive ``opencode`` launches (without special flags) do not show
-this summary. Official plugin UI documentation exposes toast notifications, but
-available plugin permission data is pending or saved rather than full effective
-permissions.
+Ordinary interactive ``opencode`` sessions offer the reported configured scope
+through a supported local form and state that pending or saved rules are not
+the full effective permissions. Headless runs do not prompt. The preflight
+command itself remains read-only and never opens a form.
 """
 
 import argparse
@@ -563,7 +563,7 @@ def inspect(project, environ=None):
         "unknown": unknown,
         "prompts": False,
         "permissions_changed": False,
-        "surface": "read-only command preflight (ordinary interactive launch has no summary)",
+        "surface": "read-only command preflight (ordinary interactive launches may offer a local form with reported rules and unknowns)",
     }
 
 

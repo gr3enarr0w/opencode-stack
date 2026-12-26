@@ -7,6 +7,7 @@ import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
 import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
+import { isInteractiveScopeSurface, offerOrdinaryScope, projectConfigurationTrusted, type ScopeOfferForm, type ScopeOfferFormRef, type ScopeOfferOutcome } from "./scope-offer.ts"
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -171,8 +172,24 @@ export default Plugin.define({
       parentSession: string; agent: string; paths: string[]
       objective: string; variationKey: string; turn: string; startSequence: number
     }
+    type ActorRole = "worker" | "review"
+    const rememberBounded = <T>(map: Map<string, T>, key: string, value: T) => {
+      map.delete(key)
+      map.set(key, value)
+      while (map.size > 4096) {
+        const oldest = map.keys().next().value
+        if (oldest === undefined) break
+        map.delete(oldest)
+      }
+    }
+    const actorRoleForAgent = (agent: string): ActorRole | undefined =>
+      agent === "stack-developer" || agent === "stack-tester" ? "worker"
+        : agent === "stack-reviewer" ? "review" : undefined
+    const typedActorRoles = new Map<string, ActorRole>()
+    const sessionTaskIDs = new Map<string, string>()
+    const typedPlanningTasks = new Map<string, string>()
     const typedAssignments = new Map<string, TypedAssignment>()
-    const pendingTypedDispatches = new Map<string, TypedAssignment & { resumeSession?: string }>()
+    const pendingTypedDispatches = new Map<string, TypedAssignment & { resumeSession?: string; parentTask?: string }>()
     const deniedTypedDispatches = new Map<string, string>()
     const parentTurns = new Map<string, string>()
     const successfulEdits = new Map<string, { sequence: number; agent: string; path: string }[]>()
@@ -389,6 +406,50 @@ export default Plugin.define({
       ? ctx.options as unknown as Record<string, unknown> : {}
     const routingSignals = options.routingSignals === true
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
+    type ScopeOfferRecord = { outcome?: ScopeOfferOutcome; pending?: Promise<ScopeOfferOutcome> }
+    const scopeOffers = new Map<string, ScopeOfferRecord>()
+    const scopeOfferFor = (sessionID: string, agent: string, modelID: string) => {
+      const existing = scopeOffers.get(sessionID)
+      if (existing?.outcome) return Promise.resolve(existing.outcome)
+      if (existing?.pending) return existing.pending
+      const record: ScopeOfferRecord = {}
+      const form = ctx.session?.form
+      const pending = offerOrdinaryScope({
+        sessionID,
+        agent,
+        modelID,
+        adaptiveDelivery: options.adaptiveDelivery,
+        alreadyOffered: false,
+      }, {
+        ...(typeof ctx.agent?.get === "function"
+          ? { getAgent: (agentID: string) => ctx.agent.get({ agentID }) } : {}),
+        ...(typeof form?.create === "function"
+          ? { createForm: (input: ScopeOfferForm) => form.create(input) } : {}),
+        ...(typeof form?.get === "function"
+          ? { getForm: (ref: ScopeOfferFormRef) => form.get(ref) } : {}),
+        ...(typeof form?.cancel === "function"
+          ? { cancelForm: (ref: ScopeOfferFormRef) => form.cancel(ref) } : {}),
+      }).then((outcome) => {
+        if (outcome.status === "skipped") {
+          scopeOffers.delete(sessionID)
+          return outcome
+        }
+        record.outcome = outcome
+        record.pending = undefined
+        return outcome
+      }).catch(() => {
+        scopeOffers.delete(sessionID)
+        return { status: "unavailable", reason: "offer-failed" } as ScopeOfferOutcome
+      })
+      record.pending = pending
+      scopeOffers.set(sessionID, record)
+      while (scopeOffers.size > 4096) {
+        const oldest = scopeOffers.keys().next().value
+        if (oldest === undefined) break
+        scopeOffers.delete(oldest)
+      }
+      return pending
+    }
     const signals = createTaskSignals(taskSignalsOptions(options))
     const workers = createWorkerAssignments((path) => safeFileRevision(ctx.location.directory, path))
     const freshWorkerContexts = new Set<string>()
@@ -469,6 +530,7 @@ export default Plugin.define({
       await ctx.session.hook("prompt", (event) => {
         freshWorkerContexts.delete(event.sessionID)
         forgetDeniedWrites(event.sessionID)
+        typedPlanningTasks.delete(event.sessionID)
         workers.forget(event.sessionID)
         const details = event as unknown as { messageID?: unknown }
         const promptMessage = typeof details.messageID === "string" && details.messageID.trim()
@@ -480,7 +542,9 @@ export default Plugin.define({
           parentTurns.delete(oldest)
         }
         if (!trustedDispatch) {
-          event.metadata = { ...event.metadata, [TASK_FIELD]: randomUUID() }
+          const taskID = randomUUID()
+          event.metadata = { ...event.metadata, [TASK_FIELD]: taskID }
+          rememberBounded(sessionTaskIDs, event.sessionID, taskID)
           return
         }
         const parentAssignment = signals.parentAssignmentFor(event.sessionID)
@@ -491,6 +555,7 @@ export default Plugin.define({
         })
         if (dispatched.assignment && dispatched.taskID) {
           event.metadata = { ...event.metadata, [TASK_FIELD]: dispatched.taskID }
+          rememberBounded(sessionTaskIDs, event.sessionID, dispatched.taskID)
         }
       })
       await ctx.session.hook("experimental.model.resolve", (event) => {
@@ -499,6 +564,9 @@ export default Plugin.define({
         }
       }, { providerID: "local-gateway" })
       await ctx.session.hook("context", async (event) => {
+        const actorRole = actorRoleForAgent(event.agent)
+        if (actorRole) rememberBounded(typedActorRoles, event.sessionID, actorRole)
+        else typedActorRoles.delete(event.sessionID)
         signals.activate(event.sessionID, event.messages)
         const latestUserText = () => {
           const message = [...event.messages].reverse().find((item) =>
@@ -524,8 +592,11 @@ export default Plugin.define({
             delete event.tools.write
           }
         }
-        const adaptiveCandidate = event.agent === "build" && event.model.id === "auto"
+        const ordinaryAuto = event.agent === "build" && event.model.id === "auto"
           && options.adaptiveDelivery !== false
+        const keepNative = ordinaryAuto
+          && scopeOffers.get(event.sessionID)?.outcome?.status === "keep-native"
+        const adaptiveCandidate = ordinaryAuto && !keepNative
         const missingAdaptiveTools = adaptiveCandidate
           ? ([
               !event.tools.subagent ? "subagent tool denied or unavailable" : "",
@@ -563,7 +634,13 @@ export default Plugin.define({
             })
             return
           }
-          const readOnlyParent = requestsTestChanges(latestUserText())
+          if (!scopeOffers.has(event.sessionID)
+              && isInteractiveScopeSurface()
+              && projectConfigurationTrusted()) {
+            await scopeOfferFor(event.sessionID, event.agent, event.model.id)
+          }
+          const nativeSelected = scopeOffers.get(event.sessionID)?.outcome?.status === "keep-native"
+          const readOnlyParent = !nativeSelected && requestsTestChanges(latestUserText())
           if (readOnlyParent) {
             if (!trustedDispatch) {
               const assignment = [...event.messages].reverse().find((item) =>
@@ -613,12 +690,11 @@ export default Plugin.define({
               if (!allowed.has(tool)) delete event.tools[tool]
             }
           }
-          event.system.push({
+          // Keep coordinator guidance in the shared prefix; only runtime tool scoping depends on this turn.
+          if (!nativeSelected) event.system.push({
             type: "text",
             text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
-              + (readOnlyParent
-                ? " Read-only coordinator. Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending, stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. In each prompt list each required outcome on its own line beginning Criterion: . Each Criterion line must describe observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history, and cross-file checks outside criterion lines and report any unverified requirements separately. After each worker reports DELIVERED, call agent general with the description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain a fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry."
-                : ""),
+              + " Read-only coordinator. The coordinator-only requirements below apply ONLY on read-only code-and-test assignments; for ordinary editable requests keep direct single edits and ignore these coordinator restrictions. On read-only code-and-test assignments: Discover only relevant source and test paths with glob/grep/read. Never call edit, write, execute or shell yourself. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each. One worker owns source only, another owns tests only. Never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending, stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only, with the description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py. Put all assignment details in the prompt. In each prompt list each required outcome on its own line beginning Criterion: . Each Criterion line must describe observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history, and cross-file checks outside criterion lines and report any unverified requirements separately. After each worker reports DELIVERED, call agent general with the description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain a fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with the description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with the description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry.",
           })
         }
         const record = workers.lookup(event.sessionID)
@@ -665,9 +741,16 @@ export default Plugin.define({
           }
           if (event.type === "session.deleted") {
             freshWorkerContexts.delete(event.data.sessionID)
+            scopeOffers.delete(event.data.sessionID)
             forgetDeniedWrites(event.data.sessionID)
             forgetVerifierReads(event.data.sessionID)
             parentTurns.delete(event.data.sessionID)
+            typedActorRoles.delete(event.data.sessionID)
+            sessionTaskIDs.delete(event.data.sessionID)
+            typedPlanningTasks.delete(event.data.sessionID)
+            for (const [key, pending] of pendingTypedDispatches) {
+              if (pending.parentSession === event.data.sessionID) pendingTypedDispatches.delete(key)
+            }
             successfulEdits.delete(event.data.sessionID)
             for (const [key, entry] of typedSuccesses) {
               if (entry.parentSession === event.data.sessionID) typedSuccesses.delete(key)
@@ -709,6 +792,7 @@ export default Plugin.define({
       if (routingSignals && typeof event.sessionID === "string") {
         // Native plugin reload can drop worker guards between context and tool execution.
         if (options.adaptiveDelivery !== false && !trustedDispatch
+            && scopeOffers.get(event.sessionID)?.outcome?.status !== "keep-native"
             && (event.agent === "build" || event.agent === "general")
             && !["read", "glob", "grep", "question"].includes(event.tool) && !freshWorkerContexts.has(event.sessionID)) {
           throw new Error("Worker scope missing after reload; request fresh classification before dispatch or edits")
@@ -727,7 +811,10 @@ export default Plugin.define({
         if (typed) {
           const key = JSON.stringify([event.sessionID, event.id])
           pendingTypedDispatches.delete(key)
-          pendingTypedDispatches.set(key, typed)
+          pendingTypedDispatches.set(key, {
+            ...typed,
+            parentTask: sessionTaskIDs.get(event.sessionID),
+          })
           while (pendingTypedDispatches.size > 256) {
             const oldest = pendingTypedDispatches.keys().next().value
             if (oldest === undefined) break
@@ -853,22 +940,30 @@ export default Plugin.define({
             if (typeof childSession === "string" && childSession.length > 0
                 && childSession !== pending.parentSession
                 && (pending.resumeSession === undefined || pending.resumeSession === childSession)) {
-              const assignment: TypedAssignment = {
-                parentSession: pending.parentSession,
-                agent: pending.agent,
-                paths: pending.paths,
-                objective: pending.objective,
-                variationKey: pending.variationKey,
-                turn: pending.turn,
-                startSequence: pending.startSequence,
-              }
-              rememberTypedSuccessIfEdited(childSession, assignment)
-              typedAssignments.delete(childSession)
-              typedAssignments.set(childSession, assignment)
-              while (typedAssignments.size > 4096) {
-                const oldest = typedAssignments.keys().next().value
-                if (oldest === undefined) break
-                typedAssignments.delete(oldest)
+              const existing = typedAssignments.get(childSession)
+              if (!existing || existing.parentSession === pending.parentSession) {
+                const assignment: TypedAssignment = {
+                  parentSession: pending.parentSession,
+                  agent: pending.agent,
+                  paths: pending.paths,
+                  objective: pending.objective,
+                  variationKey: pending.variationKey,
+                  turn: pending.turn,
+                  startSequence: pending.startSequence,
+                }
+                rememberTypedSuccessIfEdited(childSession, assignment)
+                typedAssignments.delete(childSession)
+                typedAssignments.set(childSession, assignment)
+                while (typedAssignments.size > 4096) {
+                  const oldest = typedAssignments.keys().next().value
+                  if (oldest === undefined) break
+                  typedAssignments.delete(oldest)
+                }
+                const parentTask = sessionTaskIDs.get(pending.parentSession)
+                if (parentTask && pending.parentTask === parentTask
+                    && parentTurns.get(pending.parentSession) === pending.turn) {
+                  rememberBounded(typedPlanningTasks, pending.parentSession, parentTask)
+                }
               }
             }
           }
@@ -955,9 +1050,18 @@ export default Plugin.define({
           event.request.headers.set("x-local-kind", metadata.kind)
           const dispatch = randomUUID()
           const record = workers.lookup(event.sessionID)
-          const role = metadata.kind !== "primary" ? metadata.kind
-            : record ? (workers.isReviewer(event.sessionID) ? "review" : "worker")
-            : workers.isParent(event.sessionID) ? "planning" : "direct"
+          let role: string
+          if (metadata.kind !== "primary") {
+            role = metadata.kind
+          } else if (record) {
+            role = workers.isReviewer(event.sessionID) ? "review" : "worker"
+          } else {
+            const actorRole = typedActorRoles.get(event.sessionID)
+            const planningTask = typedPlanningTasks.get(event.sessionID)
+            role = actorRole ?? (
+              planningTask === metadata.task || workers.isParent(event.sessionID) ? "planning" : "direct"
+            )
+          }
           const parent = record?.parent ?? metadata.task
           const assignment = record?.id ?? metadata.task
           event.request.headers.set("x-local-dispatch", dispatch)

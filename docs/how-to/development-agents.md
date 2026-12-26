@@ -54,13 +54,21 @@ otherwise unsupported configuration produces `unknown` rather than guessed
 scope. When `OPENCODE_DISABLE_PROJECT_CONFIG` disables project configuration,
 the report says so and does not read project configuration files.
 
-Ordinary interactive OpenCode sessions still do not display this scope summary.
-Official plugin UI documentation exposes toast notifications, but the available
-plugin permission data is pending or saved rather than the full effective
-permissions. That interactive surface remains a gap; use this preflight and the
-active rules described in
-[Run a task, attach a file, and preserve context](work-with-opencode.md#select-a-skill-and-check-permissions)
-before starting a new session.
+Ordinary interactive OpenCode sessions for the `build` agent with
+`local-gateway/auto` offer this scope through the supported local form once per
+session when routing signals are enabled, adaptive delivery is not disabled,
+and project configuration is enabled or trusted. The form lists only the
+pending or saved permission rules reported by OpenCode, with their actions,
+resources or patterns, and effects, and explicitly states the unknowns listed
+above. It offers **Use scoped Auto workflow** or **Keep native behavior**;
+neither choice grants or changes permissions, and **Keep native behavior**
+disables Auto scoped delivery only for that session. Headless commands such as
+`run`, `mini`, `serve`, `attach`, `web`, and `acp`, non-terminal sessions,
+explicit agent or model choices, denied Auto tools, differing build and general
+permissions, `adaptiveDelivery: false`, and disabled or unverifiable project
+configuration do not prompt. Dismissing the form or an unavailable form leaves
+existing behavior and permissions unchanged. Use this preflight when you want a
+read-only report before launch without opening a form.
 
 ## Work in a user-directed OpenCode session
 

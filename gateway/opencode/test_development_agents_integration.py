@@ -1033,7 +1033,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         plugin_source = Path(__file__).resolve().parent / "plugins/local-routing"
         plugin_dir = root / "plugin"
         plugin_dir.mkdir()
-        for name in ("compaction-receipt.ts", "free-budget-fallback.ts", "index.ts", "task-signals.ts"):
+        for name in ("compaction-receipt.ts", "free-budget-fallback.ts", "index.ts", "scope-offer.ts", "task-signals.ts"):
             (plugin_dir / name).write_text((plugin_source / name).read_text())
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(gateway["OPENCODE_FIXTURE_GATEWAY"]))
         signals = plugin_dir / "task-signals.ts"
@@ -1491,6 +1491,13 @@ def exercise_typed_assignments(gateway):
                 )
                 assert [call["tool"] for call in calls] == ["subagent", "subagent"], calls
                 assert all(call["state"]["status"] == "completed" for call in calls), calls
+                # The fixture gateway uses an ephemeral loopback origin, not the
+                # exact trusted LOCAL_LITELLM_ORIGIN. Routing metadata and its
+                # dispatch receipt must not be produced for that origin.
+                receipts_path = root / "state/opencode/routing/dispatches.jsonl"
+                assert not receipts_path.exists(), (
+                    case, receipts_path.read_text() if receipts_path.exists() else "",
+                )
             elif case == "wrong-role":
                 assert after == before, "Ineligible role dispatch changed project"
                 assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
