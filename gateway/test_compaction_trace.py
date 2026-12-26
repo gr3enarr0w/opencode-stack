@@ -127,6 +127,57 @@ def without_response(receipts, request_id, session="ses_fixture"):
                     and row.get("id") == request_id)]
 
 
+def resumed_retry_cycle(session="ses_resumed_retry", prefix="resumed-retry",
+                        include_next=True):
+    receipts, usage = [], []
+
+    def add(number, kind, structure, *, status="succeeded",
+            deployment="model-alpha", deployment_id="deploy-alpha",
+            stage=None, response_status=200, **fields):
+        raw_dispatch = dispatch(f"{prefix}-{number}")
+        request_id = f"req-{prefix}-{number}"
+        receipts.append(request_row(session, request_id, raw_dispatch, kind=kind,
+                                   stage=stage, **structure))
+        receipts.append(response_row(session, request_id, status=response_status,
+                                     latency_ms=100.0))
+        usage.append(usage_row(
+            raw_dispatch, attempt_id(f"{prefix}-{number}"), kind=kind,
+            status=status, deployment=deployment, deployment_id=deployment_id,
+            prompt_tokens=fields.pop("prompt_tokens", 100),
+            cache_read_input_tokens=fields.pop("cache_read_input_tokens", 0),
+            cache_write_input_tokens=fields.pop("cache_write_input_tokens", 0),
+            output_tokens=fields.pop("output_tokens", 10),
+            response_time_seconds=fields.pop("response_time_seconds", 0.1),
+            retry_index=fields.pop("retry_index", 0),
+            fallback_depth=fields.pop("fallback_depth", 0),
+            **fields,
+        ))
+
+    add(1, "primary",
+        {"messages": 6, "tools": 2, "shared": None, "reference": None, "tools_match": None},
+        output_tokens=5)
+    add(2, "compaction",
+        {"messages": 6, "tools": 2, "shared": 6, "reference": 6, "tools_match": True},
+        output_tokens=20)
+    # Both the failed resumed request and its retry carry the explicit
+    # first_resumed stage, as emitted by the local-routing receipt fixture.
+    add(3, "primary",
+        {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
+        status="attempt_failed", response_status=503, stage="first_resumed",
+        deployment="model-beta", deployment_id="deploy-beta",
+        prompt_tokens=180, cache_read_input_tokens=60, output_tokens=0)
+    add(4, "primary",
+        {"messages": 3, "tools": 2, "shared": 1, "reference": 6, "tools_match": True},
+        stage="first_resumed", deployment="model-beta", deployment_id="deploy-beta",
+        prompt_tokens=180, cache_read_input_tokens=60, output_tokens=10, retry_index=1)
+    if include_next:
+        add(5, "primary",
+            {"messages": 4, "tools": 2, "shared": 3, "reference": 3, "tools_match": True},
+            stage="next_ordinary", deployment="model-beta", deployment_id="deploy-beta",
+            prompt_tokens=200, cache_read_input_tokens=180, output_tokens=12)
+    return receipts, usage
+
+
 class CompactionTraceTests(unittest.TestCase):
     def test_two_summary_fixture_correlates_five_attempts_and_structural_matches(self):
         receipts, usage, raw_dispatches = standard_cycle()
@@ -678,6 +729,60 @@ class CompactionTraceTests(unittest.TestCase):
         self.assertIsNone(cycle["model_switch_detected"])
         self.assertEqual(cycle["deployments"], [])
         self.assertEqual(cycle["deployment_ids"], [])
+
+    def test_resumed_retry_keeps_stage_and_closes_on_actual_next_turn(self):
+        receipts, usage = resumed_retry_cycle()
+        report = trace(receipts, usage)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["cycle_count"], 1)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertEqual(
+            [attempt["stage"] for attempt in cycle["attempts"]],
+            ["last_ordinary", "summary", "first_resumed", "first_resumed", "next_ordinary"],
+        )
+        self.assertEqual(cycle["missing_stages"], [])
+        self.assertEqual(cycle["attempt_count"], 5)
+        self.assertTrue(cycle["model_switch_detected"])
+        self.assertEqual(
+            [attempt["usage"]["model_changed"] for attempt in cycle["attempts"]],
+            [None, False, True, False, False],
+        )
+        failed, retried = cycle["attempts"][2], cycle["attempts"][3]
+        self.assertEqual(failed["http_status"], 503)
+        self.assertTrue(failed["failed"])
+        self.assertTrue(failed["retried"])
+        self.assertEqual(failed["usage"]["status"], "failed")
+        self.assertFalse(retried["failed"])
+        self.assertTrue(retried["retried"])
+        self.assertIsNone(retried["unused"])
+        self.assertEqual(retried["usage"]["status"], "succeeded")
+        self.assertEqual(cycle["markers"]["failed_attempts"], [2])
+        self.assertEqual(cycle["markers"]["retried_attempts"], [2, 3])
+        # A successful summary is not marked unused without explicit evidence.
+        self.assertIsNone(cycle["markers"]["unused_summary"])
+        self.assertIsNone(cycle["attempts"][1]["unused"])
+
+    def test_repeated_first_resumed_without_next_turn_stays_incomplete(self):
+        receipts, usage = resumed_retry_cycle(include_next=False)
+        report = trace(receipts, usage)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["cycle_count"], 1)
+        cycle = report["sessions"][0]["cycles"][0]
+        self.assertEqual(
+            [attempt["stage"] for attempt in cycle["attempts"]],
+            ["last_ordinary", "summary", "first_resumed", "first_resumed"],
+        )
+        self.assertEqual(cycle["missing_stages"], ["next_ordinary"])
+        self.assertEqual(cycle["markers"]["missing_stages"], ["next_ordinary"])
+        self.assertIn("missing_stages", cycle["incomplete_reasons"])
+        self.assertFalse(cycle["complete"])
+        self.assertTrue(cycle["markers"]["failed"])
+        self.assertEqual(cycle["markers"]["failed_attempts"], [2])
+        self.assertEqual(cycle["markers"]["retried_attempts"], [2, 3])
+        self.assertIsNone(cycle["attempts"][2]["background"])
+        self.assertIsNone(cycle["attempts"][3]["background"])
+        self.assertIsNone(cycle["markers"]["background"])
+        self.assertIsNone(cycle["markers"]["unused_summary"])
 
     def test_invalid_cache_fresh_input_is_unknown_and_inconsistent(self):
         receipts, usage, _ = standard_cycle()
