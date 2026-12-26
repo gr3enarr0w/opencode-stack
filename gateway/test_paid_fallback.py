@@ -6,11 +6,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from account_allowance import AllowanceLedger
-from paid_fallback import generate_guarded
+from paid_fallback import _fallback_guard, generate_guarded
 
 
 PEERS = {"chat": "included-chat-id", "reserve": "included-reserve-id",
@@ -198,6 +199,73 @@ class PaidFallbackGeneratorTests(unittest.TestCase):
         self.profile["routes"][-1]["capabilities"] = {"tools": True}
         with self.assertRaises(ValueError):
             self.generate()
+
+
+class PaidFallbackRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unrelated_paid_balance_does_not_block_eligible_fallback(self):
+        import allowance_admission as admission
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = AllowanceLedger(root / 'ledger.sqlite')
+            policies = {
+                'chat-id': dict(alias='chat', account='shared-plan', terms='included', units=1),
+                'cash-id': dict(alias='cash', account='cash', terms='metered', units=3, included=['chat-id']),
+                'other-id': dict(alias='other', account='other-cash', terms='metered', units=3, included=['chat-id']),
+            }
+            for policy in policies.values():
+                policy.update(max_age_seconds=300, max_tokens=128, max_bytes=4096, evidence='fixture')
+            config = root / 'policy.json'
+            config.write_text(json.dumps(dict(ledger=ledger.path, deployments=policies)))
+
+            def observe(account, *, expired=False):
+                nonpaid = account == 'shared-plan'
+                now = time.time()
+                ledger.configure(account, 'included' if nonpaid else 'metered', limit_units=5,
+                                 used=5 if nonpaid else 0, observed_at=now,
+                                 reset_at=now - 1 if expired else now + 3600,
+                                 source='fixture', remaining_kind='observed')
+
+            for account in ('shared-plan', 'cash', 'other-cash'):
+                observe(account)
+            base = 'http://127.0.0.1:1/v1'
+            rows = {ident: dict(model_name=p['alias'],
+                               litellm_params=dict(model='openai/' + p['alias'], api_base=base),
+                               model_info=dict(id=ident, stack_allowance=admission.policy_binding(p)))
+                    for ident, p in policies.items()}
+            self.enterContext(patch.dict(os.environ, dict(OPENCODE_PAID_FALLBACK='1',
+                                                         OPENCODE_STACK_PROFILE=str(root / 'profile.json'),
+                                                         OPENCODE_ALLOWANCE_POLICY=str(config))))
+            self.enterContext(patch.object(admission, '_lookup', rows.get))
+            balance_guard = admission.AllowanceAdmission(ledger, policies, rows.get)
+            self.enterContext(patch.object(admission, 'admission', balance_guard))
+            _fallback_guard.cache_clear()
+            self.addCleanup(_fallback_guard.cache_clear)
+            fallback = _fallback_guard()
+            auth = admission.UserAPIKeyAuth(token='fixture', models=['chat', 'cash', 'other'])
+            await fallback.async_pre_call_hook(auth, None, {'model': 'chat'}, 'completion')
+
+            async def attempt():
+                call = SimpleNamespace(value='acompletion')
+                data = dict(model='cash', model_info={'id': 'cash-id'}, api_base=base, max_tokens=8,
+                            messages=[{'role': 'user', 'content': 'fixture'}],
+                            metadata={'user_api_key_auth': auth})
+                await fallback.async_pre_call_deployment_hook(data, call)
+                await balance_guard.async_pre_call_deployment_hook(data, call)
+
+            observe('cash', expired=True)
+            with self.assertRaises(admission.BudgetExceededError):
+                await attempt()
+            observe('cash')
+            observe('shared-plan', expired=True)
+            with self.assertRaises(admission.BudgetExceededError):
+                await attempt()
+            self.assertEqual(ledger.status('cash')['used'], 0)
+            observe('shared-plan')
+            observe('other-cash', expired=True)
+            await attempt()
+            self.assertEqual(ledger.status('cash')['used'], 3)
+            self.assertEqual(ledger.status('other-cash')['used'], 0)
 
 
 class PaidFallbackStagingTests(unittest.TestCase):

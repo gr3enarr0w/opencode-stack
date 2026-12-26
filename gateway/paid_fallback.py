@@ -268,8 +268,12 @@ def _fallback_guard():
             for deployment_id in policies:
                 check_binding(deployment_id)
             if not policy.get('snapshot_managed'):
+                # Check the selected paid target and its nonpaid peers, not
+                # balances belonging to other paid fallback paths.
+                relevant = {peer: policies[peer] for peer in policy.get('included', ())}
+                relevant[ident] = policy
                 try:
-                    await asyncio.to_thread(_check_observations, ledger, policies)
+                    await asyncio.to_thread(_check_observations, ledger, relevant)
                 except (OSError, ValueError, TypeError, sqlite3.Error):
                     admission._deny()
             return None
