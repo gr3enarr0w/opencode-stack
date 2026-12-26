@@ -544,6 +544,8 @@ export default Plugin.define({
           scopeRevision: record.scopeRevision,
           criteria: record.criteria,
           dependencies: record.dependencies,
+          briefBytes: phase === "bound" ? record.briefBytes : undefined,
+          dispatchOrder: phase === "bound" ? record.dispatchOrder : undefined,
           reason: phase === "blocked" ? "interaction_or_design_conflict" : undefined,
         }) + "\n"
         await appendFile(path, line, { mode: 0o600 })
