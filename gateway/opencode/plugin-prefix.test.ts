@@ -109,6 +109,132 @@ test("sprint handoff context keeps the shared system prefix stable", async () =>
   }
 })
 
+test("local-skill-router keeps shared guidance before changing recommendations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-skill-prefix-"))
+  const previousFetch = globalThis.fetch
+  const previousClassifier = process.env.OPENCODE_SKILL_CLASSIFIER_URL
+  try {
+    const moduleRoot = join(root, "gateway", "opencode")
+    await cp(plugins, join(moduleRoot, "plugins"), { recursive: true })
+    const skills = join(moduleRoot, "upstream-skills")
+    for (const [id, trigger] of [
+      ["alpha", "database corruption inspection"],
+      ["beta", "release packaging deployment"],
+    ]) {
+      await mkdir(join(skills, id), { recursive: true })
+      await writeFile(join(skills, id, "SKILL.md"),
+        `---\nname: ${id}\ndescription: ${trigger}\n---\n\n${id.toUpperCase()}_WORKFLOW\n`)
+    }
+    await writeFile(join(skills, "catalog.json"), JSON.stringify([
+      { id: "alpha", triggers: ["database corruption inspection"] },
+      { id: "beta", triggers: ["release packaging deployment"] },
+    ]))
+    await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }))
+    const stub = join(root, "node_modules", "@opencode", "plugin")
+    await mkdir(stub, { recursive: true })
+    await writeFile(join(stub, "package.json"),
+      JSON.stringify({ name: "@opencode/plugin", type: "module", exports: "./index.js" }))
+    await writeFile(join(stub, "index.js"),
+      "export const Plugin = { define: (definition) => definition }\n")
+
+    process.env.OPENCODE_SKILL_CLASSIFIER_URL = "http://127.0.0.1:9/v1/systemone"
+    globalThis.fetch = (async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"))
+      const answers = Object.fromEntries(Object.keys(body.questions ?? {})
+        .map((key) => [key, { choice: "yes" }]))
+      return { ok: true, json: async () => ({ answers }) }
+    }) as unknown as typeof fetch
+
+    const plugin = (await import(
+      pathToFileURL(join(moduleRoot, "plugins", "local-skill-router", "index.ts")).href
+    )).default
+    const contexts: Array<(event: ContextEvent) => unknown> = []
+    const ctx = {
+      skill: {
+        transform: async (handler: (editor: {
+          get: (id: string) => undefined
+          add: (skill: unknown) => void
+          update: (id: string, update: (skill: unknown) => void) => void
+        }) => void) => handler({ get: () => undefined, add: () => {}, update: () => {} }),
+      },
+      session: {
+        hook: async (name: string, handler: (event: ContextEvent) => unknown) => {
+          if (name === "context") contexts.push(handler)
+        },
+      },
+    }
+    const dispose = await plugin.setup(ctx as never)
+    try {
+      assert.ok(contexts.length > 0, "local-skill-router must register a context hook")
+      const applyContext = async (event: ContextEvent) => {
+        for (const handler of contexts) await handler(event)
+      }
+      const event = (sessionID: string, query: string): ContextEvent => ({
+        sessionID,
+        agent: "build",
+        model: { id: "auto" },
+        system: [{ type: "text", text: "shared instructions" }],
+        messages: [{ role: "user", content: query }],
+        tools: { read: {}, skill: {} },
+      })
+      const guidanceOf = (context: ContextEvent) => {
+        const blocks = context.system.filter((part) =>
+          part.text.includes("native skill tool") && part.text.includes("Respect permission denials"))
+        assert.equal(blocks.length, 1, "invariant skill guidance must appear once")
+        assert.ok(!/\balpha\b|\bbeta\b/.test(blocks[0].text),
+          "invariant skill guidance must not contain changing skill IDs")
+        return blocks[0]
+      }
+
+      const first = event("ses_SkillPrefix1", "Inspect database corruption inspection.")
+      const second = event("ses_SkillPrefix1", "Perform release packaging deployment.")
+      const none = event("ses_SkillPrefix1", "Complete an unrelated arithmetic request.")
+      await applyContext(first)
+      await applyContext(second)
+      await applyContext(none)
+      const guidance = guidanceOf(first)
+      assert.equal(guidanceOf(second).text, guidance.text,
+        "invariant skill guidance must not change with the current recommendations")
+      assert.equal(guidanceOf(none).text, guidance.text,
+        "invariant skill guidance must remain when no skill is recommended")
+      assert.deepEqual(first.system.slice(0, -1), second.system.slice(0, -1),
+        "changing recommendations must not alter the shared system blocks")
+      assert.deepEqual(first.system.slice(0, -1), none.system,
+        "a turn without recommendations must keep the same shared system blocks")
+      assert.equal(first.system.at(-1)?.text, "Local skill selector recommendations: alpha.")
+      assert.equal(second.system.at(-1)?.text, "Local skill selector recommendations: beta.")
+      assert.equal(none.system.at(-1)?.text, guidance.text,
+        "the invariant guidance is the final block when no recommendation is present")
+      for (const context of [first, second, none]) {
+        assert.equal(context.messages.length, 1, "the plugin must not add synthetic messages")
+        assert.equal(context.messages[0]?.role, "user")
+        assert.deepEqual(context.tools, { read: {}, skill: {} },
+          "the plugin must not change tools or permissions")
+      }
+      assert.equal(first.messages[0]?.content, "Inspect database corruption inspection.")
+      assert.equal(second.messages[0]?.content, "Perform release packaging deployment.")
+      assert.equal(none.messages[0]?.content, "Complete an unrelated arithmetic request.")
+
+      const withHandoff = event("ses_SkillPrefix2", "Complete an unrelated arithmetic request.")
+      const handoff = { type: "text" as const, text: "The local sprint handoff for this session is at \"/tmp/handoff.md\"." }
+      withHandoff.system.push(handoff)
+      await applyContext(withHandoff)
+      assert.deepEqual(withHandoff.system, [
+        { type: "text", text: "shared instructions" },
+        guidance,
+        handoff,
+      ], "shared skill guidance must precede the trailing session-specific system block")
+    } finally {
+      dispose?.()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousClassifier === undefined) delete process.env.OPENCODE_SKILL_CLASSIFIER_URL
+    else process.env.OPENCODE_SKILL_CLASSIFIER_URL = previousClassifier
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 type ScopeRule = { action: string; resource: string; effect: string }
 type ScopeBehavior = {
   agentPermissions?: Record<string, ScopeRule[]>

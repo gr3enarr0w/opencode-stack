@@ -30,6 +30,15 @@ export default Plugin.define({
       }
     })
     await ctx.session.hook("context", async (event) => {
+      // Keep invariant guidance in the shared prefix; put changing IDs in the final block.
+      const guidance = {
+        type: "text" as const,
+        text: "When skill recommendations follow, load each exact ID using the native skill tool before following its workflow, unless already loaded or the task now has different requirements. Respect permission denials and explicit user choices.",
+      }
+      const handoff = event.system.findIndex((part) =>
+        part.text.startsWith("The local sprint handoff for this session is at "))
+      if (handoff === -1) event.system.push(guidance)
+      else event.system.splice(handoff, 0, guidance)
       const user = (event.messages as MessageText[]).findLast(message => message.role === "user")
       const content = user?.content
       const text = typeof content === "string" ? content : (content ?? []).filter(part => part.type === "text").map(part => part.text ?? "").join("\n")
@@ -46,7 +55,7 @@ export default Plugin.define({
       // Retry unavailable classifier calls on the next turn instead of caching an empty decision.
       if (!decision.available && cache.get(event.sessionID) === current) cache.delete(event.sessionID)
       const skills = decision.skills
-      if (skills.length) event.system.push({ type: "text", text: "Local skill selector recommendations: " + skills.join(", ") + ". Load each exact ID using the native skill tool before following its workflow, unless already loaded or the task now has different requirements. Respect permission denials and explicit user choices." })
+      if (skills.length) event.system.push({ type: "text", text: "Local skill selector recommendations: " + skills.join(", ") + "." })
     })
   },
 })
