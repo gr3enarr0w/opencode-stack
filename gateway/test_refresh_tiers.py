@@ -103,6 +103,50 @@ class RefreshTests(unittest.TestCase):
         budget["valid_until"] = pool["valid_until"]
         self.assert_targets(self.deliver(RENEWAL), "included")
 
+    def test_cli_roster_change_across_allowance_exhaustion_and_reset(self):
+        self.data["aa"]["scores"]["model-b-2"] = 60
+        self.assert_targets(self.deliver(), "included")
+
+        pool = self.data["allowances"]["shared"]
+        pool["remaining_units"] = 0
+        result = self.deliver()
+        self.assert_targets(result, "unlimited")
+        self.assertEqual(result["excluded"], {"included": ["allowance_exhausted_for_task"]})
+
+        # A new release joins the roster while the allowance is exhausted. The
+        # refresh must score the changed roster instead of retaining the old target.
+        self.data["roster"].append(route("new-unlimited", "model-a-2", "unlimited", 0))
+        self.data["aa"]["scores"]["model-a-2"] = 52
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "new-unlimited")
+        self.assertEqual(result["excluded"], {"included": ["allowance_exhausted_for_task"]})
+
+        # Letting the old balance window close does not refill the meter.
+        expired = self.cli(RENEWAL)
+        self.assert_targets(expired, "new-unlimited")
+        self.assertEqual(expired["excluded"], {
+            "included": ["allowance_window_closed_needs_new_snapshot"],
+            "paid": ["paid_budget_window_closed_needs_new_snapshot"],
+        })
+
+        # A verified reset plus another roster change recomputes from scratch and
+        # preserves the previous release's score.
+        self.data["captured_at"] = RENEWAL
+        pool.update(remaining_units=100, valid_until="2026-12-21T22:00:00Z")
+        self.data["paid_budget"]["valid_until"] = pool["valid_until"]
+        self.data["roster"][1] = route("included-v2", "model-b-3", "included", 0)
+        self.data["aa"]["scores"]["model-b-3"] = 65
+        result = self.deliver(RENEWAL)
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "included-v2")
+        self.assertEqual(result["excluded"], {})
+        self.assertEqual(result["pool"], "nonpaid")
+        self.assertEqual(result["reasons"]["SIMPLE"], "highest_relative_score")
+        scores = json.loads(self.artifact()["last_good"]["snapshot_json"])["aa"]["scores"]
+        self.assertEqual(scores, {"model-a-1": 50, "model-a-2": 52,
+                                  "model-b-2": 60, "model-b-3": 65, "model-c-3": 90})
+
     def test_rejected_evidence_keeps_last_good_but_checks_current_access(self):
         for row in self.data["roster"][:2]:
             row["status"] = "outage"
