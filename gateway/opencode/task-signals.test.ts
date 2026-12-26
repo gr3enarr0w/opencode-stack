@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, requestsTestChanges, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+import "./local-routing-attribution.test.ts"
 
 const parentSession = "parent-session"
 const parentTaskID = "parent-task-id"
@@ -492,6 +493,23 @@ test("telemetry fallback is restricted to untrusted local work/auto primary and 
   assert.equal(trusted.telemetryRequest({ ...turn, kind: "compaction", model: "auto" }), undefined)
   assert.equal(trustedTrue.telemetryRequest(turn), undefined)
   assert.equal(untrusted.request(turn), undefined)
+})
+
+test("routing metadata is emitted only for the exact trusted local LiteLLM origin", () => {
+  const signals = createTaskSignals()
+  signals.activate(session, prompt())
+  assert.deepEqual(signals.request(turn), { session, task: firstTask, kind: "primary" })
+  const ephemeral = "http://127.0.0.1:45678/v1/chat/completions"
+  assert.equal(signals.request({ ...turn, url: ephemeral }), undefined)
+  assert.equal(signals.telemetryRequest({ ...turn, url: ephemeral }), undefined)
+  assert.equal(signals.request({ ...turn, url: "http://localhost:4412/v1/chat/completions" }), undefined)
+
+  const telemetry = createTaskSignals()
+  telemetry.activate(session, [])
+  const correlated = telemetry.telemetryRequest(turn)
+  assert.ok(correlated)
+  assert.deepEqual(Object.keys(correlated).sort(), ["kind", "session", "task"])
+  assert.equal(telemetry.telemetryRequest({ ...turn, url: ephemeral }), undefined)
 })
 
 test("task IDs follow the active prompt and only bounded metadata is retained", () => {

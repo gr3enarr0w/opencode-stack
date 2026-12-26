@@ -8,10 +8,12 @@ without writing configuration, prompting, opening a form, or changing
 permissions. It never resolves native wildcard matching or configuration merge
 precedence and reports unsupported or unavailable facts as unknown.
 
-Ordinary interactive ``opencode`` launches (without special flags) do not show
-this summary. Official plugin UI documentation exposes toast notifications, but
-available plugin permission data is pending or saved rather than full effective
-permissions.
+Ordinary interactive TUI sessions launched through the stack CLI entrypoint
+(``opencode_stack.py``) show the read-only configured scope in the terminal
+before exec and ask for an explicit interactive choice; pending or saved rules
+are not the full effective permissions. Headless, subcommand, explicit
+agent/model and non-terminal runs do not prompt. The preflight command itself
+remains read-only and never opens a form.
 """
 
 import argparse
@@ -563,7 +565,7 @@ def inspect(project, environ=None):
         "unknown": unknown,
         "prompts": False,
         "permissions_changed": False,
-        "surface": "read-only command preflight (ordinary interactive launch has no summary)",
+        "surface": "read-only command preflight (stack CLI interactive TUI launches may offer a terminal choice before exec with reported rules and unknowns)",
     }
 
 
