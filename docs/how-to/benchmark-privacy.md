@@ -59,6 +59,27 @@ The sanitizer reads at most 8 KiB of UTF-8 JSON plus one byte to detect oversize
 
 Every field and value must match the fixed band vocabularies above, including `source_size` power-of-two bands. Extra fields, missing fields, seeded identifiers, free text, paths, and source names are rejected as invalid fields or bands. Before schema checks, keys and string values are also screened for common credential patterns such as authorization headers, private-key markers, URL user info, JWT shapes, key assignments, and token prefixes; a match returns `credential detected`. This fixed pattern screen is a gate, not a complete secret detector, and acceptance does not establish isolation or authorize generation. The sanitizer is separate from the [#63](https://github.com/gr3enarr0w/opencode-stack/issues/63) manifest gate below and writes no generation inputs.
 
+## Record provenance for an upstream RPG-Encoder graph locally
+
+Issue [#211](https://github.com/gr3enarr0w/opencode-stack/issues/211) requires reusing Microsoft's upstream RPG-Encoder and ZeroRepo. **Upstream execution is pending.** `gateway/benchmark_graph.py` is only a small local adapter that records provenance for already-produced, opaque upstream RPG-Encoder graph bytes. It does not run or import RPG-Encoder or ZeroRepo, does not encode sources, does not parse the graph or assume any undocumented upstream schema, and produces no outbound payload.
+
+Pass one UTF-8 JSON object on stdin with exactly `graph`, `output`, `source`, `revision`, `graph_sha256`, and `translation`. `graph` is the local path to the upstream-produced graph bytes and `output` is an existing local analysis directory; both must be absolute without `.` or `..` components and without symlink components. Supply both paths privately and keep them out of command arguments, logs, and reports.
+
+```sh
+python3 -B gateway/benchmark_graph.py < provenance-request.json
+python3 -B -m unittest discover -s gateway -p test_benchmark_graph.py
+```
+
+`source` must be the pinned repository `https://github.com/microsoft/RPG-ZeroRepo`, and `revision` a lowercase 40- or 64-hex immutable commit digest. `graph_sha256` must be the lowercase SHA-256 digest of the graph bytes; a mismatch is rejected as `graph digest mismatch`. The graph file is read through no-follow handles, must be a regular non-empty single-link file up to 16 MiB, and is never decoded, executed, parsed, copied into the provenance record, or modified.
+
+`translation` is the explicit ZeroRepo translation ledger. It has exactly `applied` (boolean), `transformed_fields` (entries with exactly `field` and `transformation`), and `dropped_edges` (entries with exactly `relationship` and `reason`). Each value is a non-empty, trimmed, bounded single-line string, entries must be unique and at most 1,024 per list, and `applied` must be `true` exactly when at least one field or edge is listed. Missing, duplicated, incomplete, or inconsistent entries are rejected as `incomplete evidence`; an empty graph is also rejected as `incomplete evidence`.
+
+Existing credential screening from `gateway/benchmark_outbound.py` is applied to the recorded source and ledger strings; a match is rejected as `credential detected`. The outbound sanitizer remains unchanged and required before any generation. This adapter emits no outbound payload and writes no generation inputs.
+
+On success it atomically writes `graph-provenance.json` in the output directory, recording only the pinned upstream source revision, graph digest and byte count, `upstream_execution: "pending"`, `outbound_payload: false`, and the translation ledger. It does not store raw graph contents or paths. An existing destination that is a symlink, directory, hard-linked file, or the graph input itself is rejected; leftover temporary files are not overwritten or removed. The CLI reads at most 64 KiB, rejects duplicate JSON keys and non-finite numbers, echoes no input paths or values, exits 0 with `saved: upstream graph provenance`, 1 with a fixed rejection, and 2 for invalid arguments.
+
+Acceptance means only that the adapter recorded the supplied provenance and ledger shape locally. It does not prove that upstream RPG-Encoder or ZeroRepo ran, authenticate the source revision, verify the translation ledger, or establish source isolation. Keep the graph and provenance in the approved local environment and inspect outbound payloads independently. Upstream execution and live fidelity evidence remain pending.
+
 ## Compare a rebuilt synthetic counterpart locally
 
 `gateway/benchmark_counterpart.py` is the local structural checker for the [#211](https://github.com/gr3enarr0w/opencode-stack/issues/211) counterpart slice. It compares one rebuilt synthetic Python repository on local storage against recorded expectations in a JSON object on stdin with exactly `root` (an absolute repository path with no symlink components) and `expectations`. Supply the path privately and keep it out of command arguments, logs, and reports.
