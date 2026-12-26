@@ -10,14 +10,17 @@ activation; otherwise it sends evidence metadata to an unverified callback.
 For explicitly declared Go effort route aliases, requests that send
 reasoning_effort also set x-litellm-session-id and allow only that parameter;
 other routes keep their normal headers and bodies.
-The report keeps requested, selected, confirmed and provider-observed effort
-distinct, omits prompt contents and credentials, and is inconclusive without
-proof that the provider observed the expected selection.
+The report keeps requested, selected, adapter-serialized and provider-observed
+effort separate, omits prompt contents and credentials, and is inconclusive
+without proof that the provider observed the expected selection. A separate
+offline adapter transport check and bounded route-readiness report never
+replace provider observation.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -44,11 +47,22 @@ except ImportError:  # Direct discovery from gateway/.
 
 SCHEMA_VERSION = 1
 SCOPE = "effort-comparison"
+TRANSPORT_SCOPE = "opencode-go-minimax-m4-transport-validation"
+READINESS_SCOPE = "effort-route-readiness"
 ARMS = ("baseline", "automatic")
 BASELINE_MODE = "explicit_request"
 LOCAL_MODE = "local_decide"
 CALLBACK_MODE = "gateway_callback_unverified"
 SELECTION_PROOF = "provider_response_reasoning_effort_matches_expected"
+OPENCODE_GO_PROVIDER = "opencode_go"
+OPENCODE_GO_ADAPTER_MODEL = "minimax-m4"
+OPENCODE_GO_MINIMAX_M4_ROUTES = frozenset({
+    "opencode-go-minimax-m4",
+    "opencode-go/minimax-m4",
+    "opencode_go-minimax-m4",
+    "opencode_go/minimax-m4",
+})
+DOCUMENTED_GO_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 GO_EFFORT_ROUTE_PREFIXES = (
     "opencode-go-",
     "opencode-go/",
@@ -91,6 +105,21 @@ NOTE = (
     "callback. The runner never infers observed effort, and a comparison is "
     "inconclusive unless the provider reports the expected effort for every "
     "completed row."
+)
+TRANSPORT_NOTE = (
+    "Offline LiteLLM adapter serialization check only. It sends no network "
+    "request and uses no key. A declared level is adapter-serialized when the "
+    "installed OpenCode Go adapter's transformed request carries that "
+    "reasoning_effort; this is not a selected decision or provider-observed "
+    "proof. Unsupported routes and levels fail closed."
+)
+READINESS_NOTE = (
+    "Separate bounded controlled-use readiness, not provider effort proof. "
+    "Ready requires the supported OpenCode Go MiniMax M4 route, documented "
+    "requested levels all adapter-serialized offline, a complete comparison "
+    "with quality passing on both arms and no observed provider effort "
+    "mismatch. Missing provider effort echo remains unproven absence, not "
+    "proof, and other routes fail closed. It does not enable effort routing."
 )
 
 
@@ -274,6 +303,376 @@ def _normalize_levels(levels):
 def _validate_model(model):
     if not isinstance(model, str) or not model.strip() or any(ch.isspace() for ch in model):
         raise ValueError("model must be a nonempty gateway alias without whitespace")
+
+
+def _safe_effort(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", value):
+        return value
+    return None
+
+
+def _normalize_transport_levels(levels):
+    """Parse declared labels for offline transport validation without guessing."""
+    if levels is None:
+        return tuple(DOCUMENTED_GO_EFFORTS)
+    if isinstance(levels, str):
+        raw = levels.split(",")
+    elif isinstance(levels, (list, tuple)):
+        raw = []
+        for item in levels:
+            if not isinstance(item, str):
+                raise ValueError("levels must be text")
+            raw.extend(item.split(","))
+    else:
+        raise ValueError("levels must be comma-separated text or a sequence")
+    values = []
+    for item in raw:
+        value = item.strip()
+        if not value:
+            raise ValueError("levels must contain nonempty effort levels")
+        if _safe_effort(value) is None:
+            raise ValueError("levels must contain safe effort labels")
+        if value in values:
+            raise ValueError("levels must not contain duplicates")
+        values.append(value)
+    if not values:
+        raise ValueError("levels must not be empty")
+    return tuple(values)
+
+
+def _load_opencode_go_adapter():
+    from litellm.utils import get_optional_params
+    from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
+    return get_optional_params, OpenCodeGoChatConfig
+
+
+def _adapter_serializes_level(adapter, level):
+    try:
+        get_optional_params, config_cls = adapter
+        params = get_optional_params(
+            model=OPENCODE_GO_ADAPTER_MODEL,
+            custom_llm_provider=OPENCODE_GO_PROVIDER,
+            reasoning_effort=level,
+            allowed_openai_params=list(REASONING_EFFORT_ALLOWLIST),
+        )
+        if not isinstance(params, Mapping):
+            return None, "invalid_adapter_params"
+        request = config_cls().transform_request(
+            OPENCODE_GO_ADAPTER_MODEL,
+            [{"role": "user", "content": "test"}],
+            params,
+            {},
+            {},
+        )
+    except Exception:
+        return None, "adapter_error"
+    if not isinstance(request, Mapping):
+        return None, "invalid_adapter_request"
+    serialized = _safe_effort(request.get("reasoning_effort"))
+    return serialized, None
+
+
+def validate_transport(model="opencode-go-minimax-m4", levels=None, *, adapter=None):
+    """Validate offline adapter serialization for an explicitly declared route."""
+    if not isinstance(model, str):
+        model = None
+    requested = _normalize_transport_levels(levels)
+    supported_model = model in OPENCODE_GO_MINIMAX_M4_ROUTES
+    supported_levels = all(level in DOCUMENTED_GO_EFFORTS for level in requested)
+    reasons = []
+    if not supported_model:
+        reasons.append("unsupported_route")
+    if not supported_levels:
+        reasons.append("unsupported_levels")
+    entries = []
+    status = "unsupported"
+    if reasons:
+        for level in requested:
+            entries.append({
+                "declared_effort": level,
+                "adapter_serialized": False,
+                "adapter_serialized_effort": None,
+                "provider_observed_effort": None,
+                "status": "unsupported",
+            })
+        all_serialized = False
+    else:
+        loader = _load_opencode_go_adapter if adapter is None else adapter
+        try:
+            loaded = loader() if callable(loader) else loader
+        except Exception:
+            loaded = None
+            reasons.append("adapter_unavailable")
+        if loaded is None and "adapter_unavailable" not in reasons:
+            reasons.append("adapter_unavailable")
+        if "adapter_unavailable" in reasons:
+            for level in requested:
+                entries.append({
+                    "declared_effort": level,
+                    "adapter_serialized": False,
+                    "adapter_serialized_effort": None,
+                    "provider_observed_effort": None,
+                    "status": "adapter_unavailable",
+                    "error": "adapter_unavailable",
+                })
+            all_serialized = False
+            status = "blocked"
+        else:
+            issues = []
+            for level in requested:
+                serialized_effort, error = _adapter_serializes_level(loaded, level)
+                serialized = serialized_effort == level
+                entry = {
+                    "declared_effort": level,
+                    "adapter_serialized": serialized,
+                    "adapter_serialized_effort": serialized_effort,
+                    "provider_observed_effort": None,
+                    "status": "serialized" if serialized else (
+                        "adapter_error" if error else (
+                            "mismatch" if serialized_effort is not None else "missing"
+                        )
+                    ),
+                }
+                if error is not None:
+                    entry["error"] = error
+                if not serialized:
+                    if error is not None:
+                        issues.append("adapter_error")
+                    elif serialized_effort is not None:
+                        issues.append("adapter_serialization_mismatch")
+                    else:
+                        issues.append("adapter_serialization_missing")
+                entries.append(entry)
+            all_serialized = all(entry["adapter_serialized"] for entry in entries)
+            status = "serialized" if all_serialized else "blocked"
+            for issue in ("adapter_error", "adapter_serialization_mismatch",
+                          "adapter_serialization_missing"):
+                if issue in issues:
+                    reasons.append(issue)
+    return {
+        "scope": TRANSPORT_SCOPE,
+        "schema_version": SCHEMA_VERSION,
+        "model": _safe_label(model),
+        "provider": OPENCODE_GO_PROVIDER,
+        "adapter_model": OPENCODE_GO_ADAPTER_MODEL,
+        "documented_levels": list(DOCUMENTED_GO_EFFORTS),
+        "requested_levels": list(requested),
+        "supported_route": supported_model and supported_levels,
+        "levels": entries,
+        "all_requested_serialized": all_serialized,
+        "adapter_serialized": all_serialized,
+        "provider_observed_effort": None,
+        "provider_observed": False,
+        "selection_proven": False,
+        "proof_scope": "litellm_adapter_request_serialization_only",
+        "network_used": False,
+        "status": status,
+        "reasons": reasons,
+        "note": TRANSPORT_NOTE,
+    }
+
+
+def route_readiness(model, levels, report=None, *, transport=None, adapter=None):
+    """Report bounded controlled-use readiness separately from selection proof."""
+    reasons = []
+    normalized = None
+    if levels is not None:
+        normalized = _normalize_transport_levels(levels)
+    supported_model = isinstance(model, str) and model in OPENCODE_GO_MINIMAX_M4_ROUTES
+    supported_levels = bool(normalized) and all(
+        level in DOCUMENTED_GO_EFFORTS for level in normalized)
+    if not supported_model:
+        reasons.append("unsupported_route")
+    if levels is None:
+        reasons.append("levels_not_declared")
+    elif not supported_levels:
+        reasons.append("unsupported_levels")
+    route_supported = supported_model and supported_levels
+    if transport is None and normalized is not None:
+        transport = validate_transport(model=model, levels=normalized, adapter=adapter)
+    adapter_serialized = False
+    serialized_levels = []
+    transport_status = None
+    if isinstance(transport, Mapping):
+        transport_status = transport.get("status")
+        requested = transport.get("requested_levels")
+        entries = transport.get("levels")
+        if (route_supported
+                and transport.get("supported_route") is True
+                and transport.get("all_requested_serialized") is True
+                and isinstance(requested, list)
+                and tuple(requested) == (normalized or ())
+                and isinstance(entries, list) and entries):
+            covered = set()
+            valid = True
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    valid = False
+                    break
+                label = entry.get("declared_effort")
+                if (entry.get("adapter_serialized") is not True
+                        or entry.get("adapter_serialized_effort") != label
+                        or label not in (normalized or ())):
+                    valid = False
+                    break
+                covered.add(label)
+            if valid and len(entries) == len(normalized or ()) and covered == set(normalized or ()):
+                adapter_serialized = True
+                serialized_levels = list(normalized or ())
+    if route_supported and not adapter_serialized:
+        transport_reasons = transport.get("reasons", []) if isinstance(transport, Mapping) else []
+        if "adapter_unavailable" in transport_reasons:
+            reasons.append("adapter_unavailable")
+        elif isinstance(transport, Mapping) and transport.get("supported_route") is not True:
+            reasons.append("unsupported_transport_route")
+        else:
+            reasons.append("transport_not_serialized")
+
+    quality_ok = False
+    observed_mismatch = None
+    selected_efforts = []
+    observed_summary = {
+        "status": "unavailable",
+        "reported_count": 0,
+        "missing_count": 0,
+        "matched_count": 0,
+        "mismatch_count": 0,
+        "absence_is_provider_proof": False,
+    }
+    if not isinstance(report, Mapping):
+        reasons.append("comparison_missing")
+    else:
+        if report.get("model") != model:
+            reasons.append("report_model_mismatch")
+        report_levels = report.get("levels")
+        if normalized is not None:
+            if report_levels is None:
+                reasons.append("automatic_selection_not_declared")
+            elif report_levels != list(normalized):
+                reasons.append("report_levels_mismatch")
+        if (report.get("mode") != LOCAL_MODE
+                or report.get("automatic_mode") != LOCAL_MODE):
+            reasons.append("automatic_mode_not_local")
+        request_count = report.get("request_count")
+        completed = report.get("completed_requests")
+        if (report.get("stopped_early") is not None
+                or type(request_count) is not int or request_count <= 0
+                or type(completed) is not int or completed != request_count):
+            reasons.append("run_incomplete")
+        rows = report.get("rows")
+        arms = report.get("arms")
+        rows_valid = (isinstance(rows, list) and bool(rows)
+                      and all(isinstance(row, Mapping) for row in rows))
+        arms_ok = isinstance(arms, Mapping)
+        both_arms_quality = rows_valid and arms_ok
+        if both_arms_quality:
+            if type(request_count) is not int or len(rows) != request_count:
+                both_arms_quality = False
+            for arm in ARMS:
+                summary = arms.get(arm)
+                arm_count = sum(1 for row in rows if row.get("arm") == arm)
+                if (not isinstance(summary, Mapping)
+                        or type(summary.get("completed")) is not int
+                        or summary.get("completed") <= 0
+                        or summary.get("completed") != summary.get("requests")
+                        or summary.get("requests") != arm_count
+                        or type(summary.get("quality_total")) is not int
+                        or summary.get("quality_total") <= 0
+                        or summary.get("quality_total") != summary.get("completed")
+                        or summary.get("quality_pass") != summary.get("quality_total")):
+                    both_arms_quality = False
+                    break
+            if both_arms_quality:
+                if {row.get("arm") for row in rows} != set(ARMS):
+                    both_arms_quality = False
+                elif any(row.get("status") != 200 or row.get("pass") is not True
+                         for row in rows):
+                    both_arms_quality = False
+        quality_ok = both_arms_quality
+        if not quality_ok:
+            reasons.append("quality_not_passed")
+        if rows_valid:
+            reported = missing = matched = mismatch = 0
+            expected_missing = False
+            expected_unverified = False
+            selection_mismatch = False
+            verified_levels = set(serialized_levels)
+            for row in rows:
+                expected = row.get("expected_effort")
+                observed = row.get("observed_effort")
+                if row.get("arm") == "automatic":
+                    selected = _safe_effort(row.get("selected_effort"))
+                    if selected is not None and selected not in selected_efforts:
+                        selected_efforts.append(selected)
+                    if selected != expected:
+                        selection_mismatch = True
+                safe_expected = _safe_effort(expected)
+                if safe_expected is None:
+                    expected_missing = True
+                elif safe_expected not in verified_levels:
+                    expected_unverified = True
+                if observed is None:
+                    missing += 1
+                else:
+                    reported += 1
+                    if (isinstance(expected, str) and expected
+                            and isinstance(observed, str) and observed == expected):
+                        matched += 1
+                    else:
+                        mismatch += 1
+                if row.get("selection_issue") == "provider_effort_mismatch":
+                    mismatch = max(mismatch, 1)
+            if expected_missing:
+                reasons.append("selection_not_declared")
+            if expected_unverified:
+                reasons.append("expected_effort_not_verified")
+            if selection_mismatch:
+                reasons.append("automatic_selection_mismatch")
+            if mismatch:
+                reasons.append("observed_effort_mismatch")
+            observed_mismatch = bool(mismatch)
+            if mismatch:
+                observation_status = "mismatch"
+            elif reported and not missing:
+                observation_status = "matched"
+            elif reported:
+                observation_status = "partial"
+            else:
+                observation_status = "not_observed"
+            observed_summary = {
+                "status": observation_status,
+                "reported_count": reported,
+                "missing_count": missing,
+                "matched_count": matched,
+                "mismatch_count": mismatch,
+                "absence_is_provider_proof": False,
+            }
+    deduped = []
+    for reason in reasons:
+        if reason not in deduped:
+            deduped.append(reason)
+    ready = not deduped
+    return {
+        "scope": READINESS_SCOPE,
+        "schema_version": SCHEMA_VERSION,
+        "model": _safe_label(model),
+        "levels": list(normalized) if normalized is not None else None,
+        "documented_levels": list(DOCUMENTED_GO_EFFORTS),
+        "supported_route": route_supported,
+        "ready": ready,
+        "status": "unsupported" if not route_supported else (
+            "ready" if ready else "not_ready"),
+        "reasons": deduped,
+        "proof_scope": "bounded_controlled_use_not_provider_effort_proof",
+        "adapter_serialized": adapter_serialized,
+        "adapter_serialized_levels": serialized_levels,
+        "transport_status": transport_status,
+        "selected_efforts": sorted(selected_efforts),
+        "quality_pass_both_arms": quality_ok,
+        "observed_mismatch": observed_mismatch,
+        "provider_observation": observed_summary,
+        "note": READINESS_NOTE,
+    }
 
 
 def _plan_directions(levels):
@@ -865,7 +1264,7 @@ def run_live(
             issues.add("selection_not_proven")
     reasons = [name for name in INCONCLUSIVE_ORDER if name in issues]
     conclusive = not reasons
-    return {
+    result = {
         "scope": SCOPE,
         "schema_version": SCHEMA_VERSION,
         "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -893,6 +1292,14 @@ def run_live(
         "comparison": comparison(arms_summary),
         "rows": rows,
     }
+    transport = (
+        validate_transport(model=model, levels=levels)
+        if levels is not None else None
+    )
+    result["transport_validation"] = transport
+    result["route_readiness"] = route_readiness(
+        model, levels, report=result, transport=transport)
+    return result
 
 
 def validate_output_path(path):
@@ -920,8 +1327,11 @@ def main(argv=None):
                         help="Print the bounded fixture plan without network access")
     parser.add_argument("--live", action="store_true",
                         help="Explicitly send bounded requests to one existing gateway")
+    parser.add_argument("--validate-transport", action="store_true",
+                        help="Offline OpenCode Go MiniMax M4 adapter serialization "
+                             "check for its documented levels; no network or key")
     parser.add_argument("--endpoint", help="Gateway OpenAI-compatible base URL")
-    parser.add_argument("--model", help="Gateway model alias to compare")
+    parser.add_argument("--model", help="Gateway model alias to compare or validate")
     parser.add_argument("--key-env", help="Environment variable holding the scoped gateway key")
     parser.add_argument("--baseline-effort", default=None,
                         help="Explicit effort level for the baseline arm")
@@ -938,8 +1348,11 @@ def main(argv=None):
     parser.add_argument("--output", type=Path,
                         help="Optional private JSON report path; must not already exist")
     args = parser.parse_args(argv)
-    if args.plan == args.live:
-        parser.error("Choose exactly one of --plan or --live")
+    modes = sum((args.plan, args.live, args.validate_transport))
+    if modes != 1:
+        parser.error("Choose exactly one of --plan, --live or --validate-transport")
+    if args.validate_transport and args.output is not None:
+        parser.error("--output requires --live")
     baseline = args.baseline_effort
     if args.plan and baseline is None:
         baseline = "high"
@@ -947,10 +1360,19 @@ def main(argv=None):
         parser.error("--baseline-effort is required with --live")
     try:
         _validate_bounds(args.repeats, args.max_output_tokens, args.timeout)
-        _validate_baseline(baseline)
-        levels = _normalize_levels(
-            ",".join(args.levels) if args.levels else None
-        )
+        if args.validate_transport:
+            if args.baseline_effort is not None:
+                _validate_baseline(args.baseline_effort)
+            if args.model is not None:
+                _validate_model(args.model)
+            levels = _normalize_transport_levels(
+                ",".join(args.levels) if args.levels else None
+            )
+        else:
+            _validate_baseline(baseline)
+            levels = _normalize_levels(
+                ",".join(args.levels) if args.levels else None
+            )
     except ValueError as error:
         parser.error(str(error))
     if args.plan:
@@ -963,6 +1385,11 @@ def main(argv=None):
         )
         print(json.dumps(result, sort_keys=True))
         return 0
+    if args.validate_transport:
+        model = args.model or "opencode-go-minimax-m4"
+        result = validate_transport(model=model, levels=levels)
+        print(json.dumps(result, sort_keys=True, indent=2))
+        return 0 if result["all_requested_serialized"] else 1
     for name in ("endpoint", "model", "key_env"):
         if not getattr(args, name):
             parser.error(f"--{name.replace('_', '-')} is required with --live")

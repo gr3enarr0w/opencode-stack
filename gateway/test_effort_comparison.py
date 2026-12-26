@@ -26,12 +26,14 @@ from effort_comparison import (
     http_json,
     main,
     plan,
+    route_readiness,
     run_live,
     score_response,
     summarize,
     usage_from_response,
     validate_endpoint,
     validate_output_path,
+    validate_transport,
     write_private,
 )
 
@@ -455,6 +457,391 @@ class ValidationAndTransportTests(unittest.TestCase):
                 server.server_close()
 
 
+def fake_adapter(calls=None, *, serialize=None, error=None):
+    def get_optional_params(**kwargs):
+        if calls is not None:
+            calls.append(("optional_params", kwargs))
+        if error == "optional":
+            raise RuntimeError("secret")
+        return {"reasoning_effort": kwargs["reasoning_effort"]}
+
+    class Config:
+        def transform_request(self, model, messages, params, litellm_params, headers):
+            if calls is not None:
+                calls.append(("transform_request", model, messages, params,
+                              litellm_params, headers))
+            if error == "transform":
+                raise RuntimeError("secret")
+            value = params.get("reasoning_effort")
+            if serialize is not None:
+                value = serialize(value)
+            body = {"model": model, "messages": messages}
+            if value is not None:
+                body["reasoning_effort"] = value
+            return body
+
+    return get_optional_params, Config
+
+
+class TransportValidationTests(unittest.TestCase):
+    def test_validate_transport_uses_installed_adapter_offline(self):
+        with patch("effort_comparison.http_json",
+                   side_effect=AssertionError("network")):
+            result = validate_transport(levels="low,medium,high,xhigh,max")
+        self.assertEqual(result["scope"], "opencode-go-minimax-m4-transport-validation")
+        self.assertEqual(result["provider"], "opencode_go")
+        self.assertEqual(result["adapter_model"], "minimax-m4")
+        self.assertTrue(result["supported_route"])
+        self.assertEqual(result["requested_levels"],
+                         ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(result["documented_levels"],
+                         ["low", "medium", "high", "xhigh", "max"])
+        self.assertTrue(result["all_requested_serialized"])
+        self.assertTrue(result["adapter_serialized"])
+        self.assertFalse(result["provider_observed"])
+        self.assertIsNone(result["provider_observed_effort"])
+        self.assertFalse(result["selection_proven"])
+        self.assertFalse(result["network_used"])
+        self.assertEqual(result["status"], "serialized")
+        self.assertEqual(result["reasons"], [])
+        self.assertEqual(
+            [entry["declared_effort"] for entry in result["levels"]],
+            ["low", "medium", "high", "xhigh", "max"],
+        )
+        for entry in result["levels"]:
+            self.assertTrue(entry["adapter_serialized"])
+            self.assertEqual(entry["adapter_serialized_effort"],
+                             entry["declared_effort"])
+            self.assertIsNone(entry["provider_observed_effort"])
+            self.assertEqual(entry["status"], "serialized")
+        serialized = json.dumps(result, sort_keys=True)
+        self.assertNotIn("messages", serialized)
+        self.assertNotIn('"content"', serialized)
+
+    def test_validate_transport_passes_exact_adapter_inputs(self):
+        calls = []
+        result = validate_transport(
+            model="opencode_go/minimax-m4",
+            levels=("low", "high"),
+            adapter=fake_adapter(calls),
+        )
+        self.assertTrue(result["supported_route"])
+        self.assertTrue(result["all_requested_serialized"])
+        self.assertEqual(calls[0], ("optional_params", {
+            "model": "minimax-m4",
+            "custom_llm_provider": "opencode_go",
+            "reasoning_effort": "low",
+            "allowed_openai_params": ["reasoning_effort"],
+        }))
+        self.assertEqual(calls[1], (
+            "transform_request",
+            "minimax-m4",
+            [{"role": "user", "content": "test"}],
+            {"reasoning_effort": "low"},
+            {},
+            {},
+        ))
+        self.assertEqual(calls[2][1]["reasoning_effort"], "high")
+        self.assertEqual(calls[3][2], [{"role": "user", "content": "test"}])
+
+    def test_validate_transport_rejects_adapter_mismatch_missing_and_error(self):
+        mismatch = validate_transport(
+            levels="low,high",
+            adapter=fake_adapter(serialize=lambda level: "max"),
+        )
+        self.assertTrue(mismatch["supported_route"])
+        self.assertFalse(mismatch["all_requested_serialized"])
+        self.assertFalse(mismatch["adapter_serialized"])
+        self.assertEqual(mismatch["status"], "blocked")
+        self.assertEqual(mismatch["reasons"], ["adapter_serialization_mismatch"])
+        self.assertTrue(all(entry["adapter_serialized_effort"] == "max"
+                            for entry in mismatch["levels"]))
+        self.assertFalse(mismatch["provider_observed"])
+
+        missing = validate_transport(
+            levels="low,high",
+            adapter=fake_adapter(serialize=lambda level: None),
+        )
+        self.assertFalse(missing["all_requested_serialized"])
+        self.assertEqual(missing["reasons"], ["adapter_serialization_missing"])
+        self.assertTrue(all(entry["adapter_serialized_effort"] is None
+                            for entry in missing["levels"]))
+        self.assertEqual({entry["status"] for entry in missing["levels"]},
+                         {"missing"})
+
+        failed = validate_transport(
+            levels="low",
+            adapter=fake_adapter(error="transform"),
+        )
+        self.assertFalse(failed["all_requested_serialized"])
+        self.assertEqual(failed["reasons"], ["adapter_error"])
+        self.assertEqual(failed["levels"][0]["error"], "adapter_error")
+        self.assertNotIn("secret", json.dumps(failed, sort_keys=True))
+
+    def test_validate_transport_fails_closed_for_unsupported_route_and_levels(self):
+        calls = []
+        for model in ("auto", "minimax-m4", "opencode_go", "opencode-go",
+                      "opencode_go/deepseek-v4.1-flash",
+                      "opencode-go-other", None):
+            with self.subTest(model=model):
+                result = validate_transport(
+                    model=model, levels="low", adapter=fake_adapter(calls))
+                self.assertFalse(result["supported_route"])
+                self.assertFalse(result["all_requested_serialized"])
+                self.assertEqual(result["status"], "unsupported")
+                self.assertEqual(result["reasons"], ["unsupported_route"])
+                self.assertFalse(result["provider_observed"])
+        self.assertEqual(calls, [])
+
+        unsupported_levels = validate_transport(
+            levels="low,none", adapter=fake_adapter(calls))
+        self.assertFalse(unsupported_levels["supported_route"])
+        self.assertFalse(unsupported_levels["all_requested_serialized"])
+        self.assertEqual(unsupported_levels["status"], "unsupported")
+        self.assertEqual(unsupported_levels["reasons"], ["unsupported_levels"])
+        self.assertEqual(calls, [])
+        with self.assertRaises(ValueError):
+            validate_transport(levels="low,low", adapter=fake_adapter())
+        with self.assertRaises(ValueError):
+            validate_transport(levels="", adapter=fake_adapter())
+
+    def test_supported_route_aliases_serialize_explicit_levels(self):
+        for model in ("opencode-go-minimax-m4", "opencode-go/minimax-m4",
+                      "opencode_go-minimax-m4", "opencode_go/minimax-m4"):
+            with self.subTest(model=model):
+                result = validate_transport(
+                    model=model, levels="low,xhigh", adapter=fake_adapter())
+                self.assertTrue(result["supported_route"])
+                self.assertTrue(result["all_requested_serialized"])
+                self.assertEqual(result["requested_levels"], ["low", "xhigh"])
+
+
+class RouteReadinessTests(unittest.TestCase):
+    def go_request(self, mutate=None):
+        def request(endpoint, path, key, payload=None, headers=None, timeout=60):
+            if path == "/models":
+                return {"data": [{"id": "opencode-go-minimax-m4"}]}, {}
+            response = fake_response(payload)
+            if mutate is not None:
+                mutate(response, payload)
+            return response, {"x-litellm-model-id": "deployment.fixture"}
+        return request
+
+    def run_go(self, request, levels="low,medium,high,xhigh,max"):
+        return run_live(
+            endpoint="http://127.0.0.1:4412/v1",
+            model="opencode-go-minimax-m4",
+            key="secret-key",
+            baseline_effort="high",
+            levels=levels,
+            request=request,
+        )
+
+    def test_missing_provider_echo_is_unproven_but_route_can_be_ready(self):
+        def strip_echo(response, _payload):
+            response.pop("reasoning_effort", None)
+
+        report = self.run_go(self.go_request(strip_echo))
+        self.assertFalse(report["conclusive"])
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("provider_effort_not_reported",
+                      report["inconclusive_reasons"])
+        self.assertIn("selection_not_proven", report["inconclusive_reasons"])
+        self.assertTrue(all(row["observed_effort"] is None for row in report["rows"]))
+        self.assertTrue(all(row["selection_proven"] is False for row in report["rows"]))
+        baseline = [row for row in report["rows"] if row["arm"] == "baseline"]
+        self.assertTrue(all(row["requested_effort"] == "high"
+                            and row["selected_effort"] is None
+                            and row["observed_effort"] is None
+                            for row in baseline))
+        transport = report["transport_validation"]
+        self.assertTrue(transport["all_requested_serialized"])
+        self.assertFalse(transport["provider_observed"])
+        self.assertIsNone(transport["provider_observed_effort"])
+        self.assertEqual(len(transport["levels"]), 5)
+        readiness = report["route_readiness"]
+        self.assertTrue(readiness["ready"])
+        self.assertEqual(readiness["status"], "ready")
+        self.assertEqual(readiness["reasons"], [])
+        self.assertTrue(readiness["supported_route"])
+        self.assertTrue(readiness["adapter_serialized"])
+        self.assertEqual(readiness["adapter_serialized_levels"],
+                         ["low", "medium", "high", "xhigh", "max"])
+        self.assertTrue(readiness["quality_pass_both_arms"])
+        self.assertFalse(readiness["observed_mismatch"])
+        self.assertEqual(readiness["provider_observation"]["status"],
+                         "not_observed")
+        self.assertFalse(
+            readiness["provider_observation"]["absence_is_provider_proof"])
+        self.assertGreater(readiness["provider_observation"]["missing_count"], 0)
+        self.assertNotEqual(readiness["selected_efforts"], [])
+        serialized = json.dumps(report, sort_keys=True)
+        self.assertNotIn("secret-key", serialized)
+        self.assertNotIn("Change `limit = 1`", serialized)
+
+    def test_observed_effort_mismatch_blocks_route_readiness(self):
+        def wrong_effort(response, _payload):
+            response["reasoning_effort"] = "none"
+
+        report = self.run_go(self.go_request(wrong_effort))
+        self.assertFalse(report["conclusive"])
+        self.assertIn("provider_effort_mismatch", report["inconclusive_reasons"])
+        readiness = report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["status"], "not_ready")
+        self.assertIn("observed_effort_mismatch", readiness["reasons"])
+        self.assertTrue(readiness["observed_mismatch"])
+        self.assertEqual(readiness["provider_observation"]["status"], "mismatch")
+        self.assertGreater(readiness["provider_observation"]["mismatch_count"], 0)
+        self.assertTrue(all(row["selection_issue"] == "provider_effort_mismatch"
+                            for row in report["rows"]))
+
+    def test_quality_failure_blocks_route_readiness(self):
+        def wrong_answer(response, _payload):
+            response["choices"][0]["message"]["content"] = json.dumps(
+                {"answer": "WRONG"})
+
+        report = self.run_go(self.go_request(wrong_answer))
+        readiness = report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertIn("quality_not_passed", readiness["reasons"])
+        self.assertFalse(readiness["quality_pass_both_arms"])
+        self.assertFalse(readiness["observed_mismatch"])
+        self.assertTrue(readiness["adapter_serialized"])
+
+    def test_deleted_comparison_row_blocks_route_readiness(self):
+        report = self.run_go(self.go_request())
+        self.assertTrue(report["route_readiness"]["ready"])
+        report["rows"] = report["rows"][:-1]
+        readiness = route_readiness(
+            "opencode-go-minimax-m4",
+            "low,medium,high,xhigh,max",
+            report=report,
+            transport=report["transport_validation"],
+        )
+        self.assertFalse(readiness["ready"])
+        self.assertIn("quality_not_passed", readiness["reasons"])
+
+        per_arm = self.run_go(self.go_request())
+        per_arm["rows"] = per_arm["rows"][:-1]
+        per_arm["request_count"] = len(per_arm["rows"])
+        per_arm["completed_requests"] = len(per_arm["rows"])
+        readiness = route_readiness(
+            "opencode-go-minimax-m4",
+            "low,medium,high,xhigh,max",
+            report=per_arm,
+            transport=per_arm["transport_validation"],
+        )
+        self.assertFalse(readiness["ready"])
+        self.assertIn("quality_not_passed", readiness["reasons"])
+
+    def test_unregistered_expected_effort_blocks_route_readiness(self):
+        report = self.run_go(self.go_request())
+        row = next(row for row in report["rows"] if row["arm"] == "baseline")
+        row["expected_effort"] = "unregistered"
+        row["observed_effort"] = "unregistered"
+        readiness = route_readiness(
+            "opencode-go-minimax-m4",
+            "low,medium,high,xhigh,max",
+            report=report,
+            transport=report["transport_validation"],
+        )
+        self.assertFalse(readiness["ready"])
+        self.assertIn("expected_effort_not_verified", readiness["reasons"])
+
+    def test_selected_effort_mismatch_blocks_route_readiness(self):
+        report = self.run_go(self.go_request())
+        row = next(row for row in report["rows"] if row["arm"] == "automatic")
+        row["selected_effort"] = (
+            "low" if row["expected_effort"] != "low" else "high")
+        readiness = route_readiness(
+            "opencode-go-minimax-m4",
+            "low,medium,high,xhigh,max",
+            report=report,
+            transport=report["transport_validation"],
+        )
+        self.assertFalse(readiness["ready"])
+        self.assertIn("automatic_selection_mismatch", readiness["reasons"])
+
+    def test_missing_adapter_serialization_blocks_route_readiness(self):
+        failed_transport = validate_transport(
+            model="opencode-go-minimax-m4",
+            levels="low,medium,high,xhigh,max",
+            adapter=fake_adapter(
+                serialize=lambda level: None if level == "xhigh" else level),
+        )
+        self.assertFalse(failed_transport["all_requested_serialized"])
+        with patch("effort_comparison.validate_transport",
+                   return_value=failed_transport) as validate:
+            report = self.run_go(self.go_request())
+        validate.assert_called_once_with(
+            model="opencode-go-minimax-m4",
+            levels=("low", "medium", "high", "xhigh", "max"),
+        )
+        readiness = report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertIn("transport_not_serialized", readiness["reasons"])
+        self.assertFalse(readiness["adapter_serialized"])
+        self.assertTrue(readiness["quality_pass_both_arms"])
+        self.assertFalse(readiness["observed_mismatch"])
+
+    def test_unsupported_route_and_levels_fail_closed(self):
+        calls = []
+        report = run_live(
+            endpoint="http://127.0.0.1:4412/v1",
+            model="auto",
+            key="secret-key",
+            baseline_effort="high",
+            levels="low,medium,high",
+            request=successful_request(calls),
+        )
+        self.assertFalse(report["transport_validation"]["supported_route"])
+        self.assertEqual(report["transport_validation"]["reasons"],
+                         ["unsupported_route"])
+        readiness = report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["status"], "unsupported")
+        self.assertIn("unsupported_route", readiness["reasons"])
+        self.assertFalse(readiness["adapter_serialized"])
+
+        levels_report = run_live(
+            endpoint="http://127.0.0.1:4412/v1",
+            model="opencode-go-minimax-m4",
+            key="secret-key",
+            baseline_effort="high",
+            levels="low,none",
+            request=self.go_request(),
+        )
+        self.assertEqual(levels_report["transport_validation"]["reasons"],
+                         ["unsupported_levels"])
+        readiness = levels_report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["status"], "unsupported")
+        self.assertIn("unsupported_levels", readiness["reasons"])
+
+    def test_readiness_requires_explicit_complete_comparison(self):
+        report = run_live(
+            endpoint="http://127.0.0.1:4412/v1",
+            model="opencode-go-minimax-m4",
+            key="secret-key",
+            baseline_effort="high",
+            request=self.go_request(),
+        )
+        self.assertIsNone(report["transport_validation"])
+        readiness = report["route_readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertIn("levels_not_declared", readiness["reasons"])
+        self.assertIn("selection_not_declared", readiness["reasons"])
+
+        direct = route_readiness(
+            "opencode-go-minimax-m4",
+            "low,medium,high,xhigh,max",
+            transport=validate_transport(adapter=fake_adapter()),
+        )
+        self.assertFalse(direct["ready"])
+        self.assertEqual(direct["reasons"], ["comparison_missing"])
+
+
 class LiveRunnerTests(unittest.TestCase):
     def test_live_run_collects_local_decide_comparison_before_activation(self):
         calls = []
@@ -770,6 +1157,49 @@ class CommandLineTests(unittest.TestCase):
         code, _output, errors = self.invoke(["--plan", "--levels", "low,unknown"])
         self.assertEqual(code, 2)
         self.assertIn("supported effort levels", errors)
+
+    def test_validate_transport_command_is_offline_redacted_and_explicit(self):
+        with patch("effort_comparison.run_live", side_effect=AssertionError("network")):
+            code, output, errors = self.invoke([
+                "--validate-transport",
+                "--model", "opencode-go-minimax-m4",
+                "--levels", "low,medium,high,xhigh,max",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        result = json.loads(output)
+        self.assertEqual(result["requested_levels"],
+                         ["low", "medium", "high", "xhigh", "max"])
+        self.assertTrue(result["all_requested_serialized"])
+        self.assertFalse(result["provider_observed"])
+        self.assertFalse(result["network_used"])
+        self.assertNotIn("messages", output)
+
+    def test_validate_transport_command_fails_closed_and_checks_modes(self):
+        code, output, errors = self.invoke([
+            "--validate-transport", "--model", "auto", "--levels", "low"])
+        self.assertEqual(code, 1)
+        self.assertEqual(errors, "")
+        result = json.loads(output)
+        self.assertFalse(result["supported_route"])
+        self.assertEqual(result["reasons"], ["unsupported_route"])
+
+        code, output, errors = self.invoke([
+            "--validate-transport", "--levels", "low,none"])
+        self.assertEqual(code, 1)
+        self.assertEqual(errors, "")
+        self.assertEqual(json.loads(output)["reasons"], ["unsupported_levels"])
+
+        for argv in (
+            ["--validate-transport", "--plan"],
+            ["--validate-transport", "--live"],
+            ["--validate-transport", "--levels", "low,low"],
+            ["--validate-transport", "--levels", "low,bad value"],
+            ["--validate-transport", "--output", "report.json"],
+        ):
+            with self.subTest(argv=argv):
+                code, _output, _errors = self.invoke(argv)
+                self.assertEqual(code, 2)
 
     def test_live_command_writes_private_report_and_exit_status(self):
         result = {
