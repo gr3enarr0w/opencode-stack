@@ -55,26 +55,39 @@ def state_path(tracker, path):
     return parent / path.name
 
 
-def read_cursor(path, repo):
+def load_cursor(path, repo, *, queue=False):
     try:
         stream = private_file(path, os.O_RDONLY)
     except FileNotFoundError:
-        return None
+        return {}
     with stream:
         state = json.load(stream, object_pairs_hook=unique_object)
-    require(isinstance(state, dict) and state.keys() == {"repo", "main_sha"}
+    base = {"repo", "main_sha"}
+    require(isinstance(state, dict) and (state.keys() == base or
+            (queue and state.keys() == base | {"reported_prs"}))
             and state["repo"] == repo and sha(state["main_sha"]),
             "invalid cursor or cursor belongs to a different repository")
-    return state["main_sha"]
+    reported = state.get("reported_prs", {})
+    require(isinstance(reported, dict) and all(
+        key.isascii() and key.isdecimal() and not key.startswith("0") and sha(commit)
+        for key, commit in reported.items()), "invalid reported PRs in cursor")
+    return state
 
 
-def save_cursor(path, repo, main):
+def read_cursor(path, repo):
+    return load_cursor(path, repo).get("main_sha")
+
+
+def save_cursor(path, repo, main, *, reported=None):
     stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=".audit-", delete=False)
     pending = Path(stream.name)
     try:
         with stream:
-            json.dump({"repo": repo, "main_sha": main}, stream)
+            state = {"repo": repo, "main_sha": main}
+            if reported is not None:
+                state["reported_prs"] = reported
+            json.dump(state, stream)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(pending, path)
@@ -82,7 +95,8 @@ def save_cursor(path, repo, main):
         pending.unlink(missing_ok=True)
 
 
-def unseen_merges(tracker, previous, main):
+def unseen_merges(tracker, previous, main, *, reported=None):
+    reported = {} if reported is None else reported
     require(tracker.git("rev-parse", "--is-shallow-repository").stdout.strip() == b"false",
             "full Git history required; checkout is shallow")
     if previous is not None:
@@ -91,15 +105,17 @@ def unseen_merges(tracker, previous, main):
                 "cursor is not on main's first-parent history; main is stale or rewritten")
     history = tracker.git("rev-list", "--topo-order", "--reverse", main).stdout.splitlines()
     order = {commit.decode("ascii"): i for i, commit in enumerate(history)}
-    unseen = order if previous is None else set(tracker.git(
-        "rev-list", f"{previous}..{main}").stdout.decode("ascii").splitlines())
     queue = []
     for pr in tracker.merges().values():
         commit = pr["merge_sha"]
+        key = str(pr["number"])
+        if key in reported:
+            require(reported[key] == commit, f"recorded merge SHA changed for PR #{key}; investigate")
+            continue
         if commit not in order:
             require(tracker.git("cat-file", "-t", commit, codes=(0, 128)).stdout.strip()
                     == b"commit", f"missing merge commit for PR #{pr['number']}: {commit}")
-        elif commit in unseen:
+        else:
             when = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
             require(when.utcoffset() is not None, "PR merge time lacks a timezone")
             queue.append((when, order[commit], pr["number"], pr))
@@ -115,15 +131,20 @@ def audit(tracker, path, proposed_title):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ReconcileError("another audit is using this state file") from error
-        previous = read_cursor(path, repo)
+        state = load_cursor(path, repo, queue=True)
+        previous = state.get("main_sha")
+        reported = state.get("reported_prs", {})
         main = tracker.verify_main()
-        queue = unseen_merges(tracker, previous, main)
+        # A PR can first appear after the ref reaches its merge SHA. Deduplicate
+        # by PR, while retaining the branch cursor to detect rewritten history.
+        queue = unseen_merges(tracker, previous, main, reported=reported)
         report = Reconciliation(tracker, main, None, {}).report(proposed_title)
         report.update(previous_main_sha=previous, unseen_main_merges=queue,
                       issue_report_scope="current inventory only, not historical or completion evidence")
         print(json.dumps(report, indent=2), flush=True)
-        if main != previous:
-            save_cursor(path, repo, main)
+        if main != previous or queue or "reported_prs" not in state:
+            reported.update((str(pr["number"]), pr["merge_sha"]) for pr in queue)
+            save_cursor(path, repo, main, reported=reported)
 
 
 def main(argv=None):

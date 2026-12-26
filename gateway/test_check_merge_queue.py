@@ -135,7 +135,9 @@ class CheckMergeQueueTest(unittest.TestCase):
         report = self.run_cli("--proposed-title", "reconcile tracker")
         self.assertEqual(self.base, report["previous_main_sha"])
         self.assertEqual(squashed, report["main_sha"])
-        self.assertEqual({"repo": REPO, "main_sha": squashed}, json.loads(self.state.read_bytes()))
+        self.assertEqual({"repo": REPO, "main_sha": squashed,
+                          "reported_prs": {"10": self.base, "20": squashed, "30": merged}},
+                         json.loads(self.state.read_bytes()))
         self.assertEqual([30, 20], [pr["number"] for pr in report["unseen_main_merges"]])
         issue, = report["open_issues"]
         self.assertEqual([80], [row["number"] for row in issue["duplicate_candidates"]])
@@ -150,6 +152,59 @@ class CheckMergeQueueTest(unittest.TestCase):
         self.assertEqual([], repeat["unseen_main_merges"])
         self.assertEqual(3, repeat["issue_count"])
         self.assertEqual(inode, self.state.stat().st_ino)
+
+    def test_late_pr_inventory_recovers_at_same_tip_without_replaying(self):
+        first = self.commit("first squash merge")
+        second = self.commit("second squash merge")
+        self.data["main"] = second
+        # The newer PR is visible before the earlier PR at the same branch tip.
+        self.data["prs"][0] = [self.pr(20, second, 3)]
+        self.assertEqual([10, 20], [pr["number"] for pr in self.run_cli()["unseen_main_merges"]])
+        previous = self.state.read_bytes()
+
+        self.data["prs"][1] = [self.pr(30, first, 2)]
+        self.data["deny"] = "issues/91/timeline?per_page=100"
+        self.run_cli(error="fixture forbids this read")
+        self.assertEqual(previous, self.state.read_bytes())
+        del self.data["deny"]
+
+        recovered = self.run_cli()
+        self.assertEqual(second, recovered["previous_main_sha"])
+        self.assertEqual(second, recovered["main_sha"])
+        self.assertEqual([(30, first)], [(pr["number"], pr["merge_sha"])
+                                         for pr in recovered["unseen_main_merges"]])
+        self.assertEqual([], self.run_cli()["unseen_main_merges"])
+
+        # A temporarily absent record must not lose its delivery marker.
+        late = self.data["prs"][1].pop()
+        self.assertEqual([], self.run_cli()["unseen_main_merges"])
+        self.data["prs"][1].append(late)
+        self.assertEqual([], self.run_cli()["unseen_main_merges"])
+
+    def test_changed_reported_merge_sha_requires_investigation(self):
+        self.run_cli()
+        previous = self.state.read_bytes()
+        self.data["main"] = self.commit("new main")
+        self.data["prs"][1] = [self.pr(10, self.data["main"], 2)]
+        self.run_cli(error="recorded merge SHA changed for PR #10")
+        self.assertEqual(previous, self.state.read_bytes())
+
+    def test_cursor_rejects_invalid_pr_delivery_markers(self):
+        for markers in ([10], {"010": self.base}, {"10": "not-a-sha"}):
+            with self.subTest(markers=markers):
+                self.state.write_text(json.dumps({"repo": REPO, "main_sha": self.base,
+                                                  "reported_prs": markers}), encoding="utf-8")
+                self.state.chmod(0o600)
+                with self.assertRaisesRegex(check_merge_queue.ReconcileError, "invalid reported PRs"):
+                    check_merge_queue.load_cursor(self.state, REPO, queue=True)
+
+    def test_legacy_cursor_replays_once_to_establish_reported_prs(self):
+        self.state.write_text(json.dumps({"repo": REPO, "main_sha": self.base}), encoding="utf-8")
+        self.state.chmod(0o600)
+        migrated = self.run_cli()
+        self.assertEqual(self.base, migrated["previous_main_sha"])
+        self.assertEqual([10], [pr["number"] for pr in migrated["unseen_main_merges"]])
+        self.assertEqual([], self.run_cli()["unseen_main_merges"])
 
     def test_failed_reads_moved_main_and_missing_history_keep_cursor(self):
         self.data["deny"] = "pulls?state=closed&base=main&sort=created&direction=asc&per_page=100"
