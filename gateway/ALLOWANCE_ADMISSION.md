@@ -108,7 +108,12 @@ selects fallback deployments. A reservation stays held on success, failure,
 or cancellation. Use `settle` for a verified charge or `cancel` only when
 verified that no charge occurred. Reconcile holds before refreshing a reset
 window. Stale or unknown observations can block admission, and a crash can
-leave a hold indefinitely.
+leave a hold indefinitely. Startup preflight checks the entire roster. After
+startup, an expired balance on a different metered account does not block a
+fallback whose own balance and applicable nonpaid balances are current. Use
+provider-side spending limits if you need a hard cap against other clients:
+local reservations cannot prevent an external client from spending between the
+balance check and dispatch.
 
 ## Ledger API for the next integration (not wired)
 

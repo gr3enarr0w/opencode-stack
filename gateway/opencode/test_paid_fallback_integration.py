@@ -14,9 +14,10 @@ GATEWAY = Path(__file__).resolve().parents[1]
 UPSTREAMS = {
     "included": ("fixture-included-key", "Included fixture reply"),
     "metered": ("fixture-metered-key", "Metered fixture reply"),
+    "other": ("fixture-other-key", "Other metered fixture reply"),
 }
 DENIED = b"Account allowance admission denied"
-DISCOVERY_GETS = {("GET", "/included/v1/models"), ("GET", "/metered/v1/models")}
+DISCOVERY_GETS = {("GET", f"/{name}/v1/models") for name in UPSTREAMS}
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -71,27 +72,37 @@ def run(root, server, url, offline):
     for name, (key, _) in UPSTREAMS.items():
         var = f"TEST_{name.upper()}_KEY"
         profiles.append(dict(id=name, operator="fixture", account=name, connected=True,
-                             paid=name == "metered", endpoint=f"{upstream}/{name}/v1", api_key_env=var))
+                             paid=name != "included", endpoint=f"{upstream}/{name}/v1", api_key_env=var))
         credentials[var] = key
     profile = root / "profile.json"
     profile.write_text(json.dumps(dict(profiles=profiles, routes=[
         dict(profile="included", alias="chat", model="openai/fixture-included", fallbacks=["paid"]),
+        dict(profile="included", alias="second-chat", model="openai/fixture-included", fallbacks=["other-paid"]),
         dict(profile="metered", alias="paid", model="openai/fixture-metered"),
+        dict(profile="other", alias="other-paid", model="openai/fixture-other"),
     ])))
-    included_aliases = ["chat", "auto", "work"]
+    included_aliases = ["chat", "auto", "work", "second-chat"]
     bounds = dict(max_bytes=100000, max_tokens=65536, max_age_seconds=240)
     policies = {
         alias: dict(alias=alias, account="included", terms="included", units=1,
                     evidence="synthetic included allowance", **bounds)
         for alias in included_aliases
     }
-    policies["paid"] = dict(alias="paid", account="metered", terms="metered", units=3,
-                           included=included_aliases, evidence="synthetic whole-request pricing ceiling", **bounds)
+    for alias, account in (("paid", "metered"), ("other-paid", "other")):
+        policies[alias] = dict(alias=alias, account=account, terms="metered", units=3,
+                               included=included_aliases, evidence="synthetic whole-request pricing ceiling", **bounds)
     ledger_path = root / "ledger.sqlite3"
     ledger = AllowanceLedger(ledger_path)
-    for name, limit in (("included", 1), ("metered", 4)):
-        ledger.configure(name, name, limit_units=limit, source="fixture", observed_at=time.time(),
-                         remaining_kind="observed")
+
+    def observe(account, *, expired=False):
+        now = time.time()
+        included = account == "included"
+        ledger.configure(account, "included" if included else "metered", limit_units=1 if included else 4,
+                         source="fixture", observed_at=now, remaining_kind="observed",
+                         reset_at=now - 1 if expired else now + 3600)
+
+    for name in UPSTREAMS:
+        observe(name)
     policy = root / "policy.json"
     policy.write_text(json.dumps(dict(ledger=str(ledger_path), deployments=policies)))
     guarded_env = dict(credentials, LITELLM_LOCAL_MODEL_COST_MAP="True", OPENCODE_PAID_FALLBACK="1",
@@ -108,7 +119,9 @@ def run(root, server, url, offline):
     assert len(config["model_list"]) == len(policies)
     assert endpoints == {alias: (alias, f"{upstream}/{p['account']}/v1") for alias, p in policies.items()}
     assert {alias: targets for entry in config["router_settings"]["fallbacks"]
-            for alias, targets in entry.items()} == {alias: ["paid"] for alias in included_aliases}
+            for alias, targets in entry.items()} == {
+                "chat": ["paid"], "auto": ["paid"], "work": ["paid"], "second-chat": ["other-paid"],
+            }
     assert client["model"] == "local-gateway/auto"
     agent = client["agents"]["paid-text-only"]
     assert agent["mode"] == "primary"
@@ -121,10 +134,12 @@ def run(root, server, url, offline):
             calls = server.calls.copy()
         assert calls == [("POST", f"/{name}/v1/chat/completions") for name in expected_calls], (
             f"Unexpected upstream traffic: expected {len(expected_calls)} calls, saw {len(calls)}")
-        for name, limit, used in (("included", 1, included_used), ("metered", 4, metered_used)):
+        for name, terms, limit, used in (("included", "included", 1, included_used),
+                                         ("metered", "metered", 4, metered_used),
+                                         ("other", "metered", 4, 0)):
             status = ledger.status(name)
             assert (status["terms"], status["limit_units"], status["used"], status["remaining_kind"]) == (
-                name, limit, used, "observed"), status
+                terms, limit, used, "observed"), status
         with sqlite3.connect(ledger_path) as db:
             rows = db.execute("SELECT account, amount, state FROM reservations ORDER BY account").fetchall()
         assert rows == list(expected_reservations), rows
@@ -136,6 +151,8 @@ def run(root, server, url, offline):
                                           (account,)).fetchall()
         ledger.settle(reservation, units)
 
+    # Drive routing by allowance evidence, not by a preceding denial's cooldown.
+    config["router_settings"]["disable_cooldowns"] = True
     callbacks = config["litellm_settings"]["callbacks"]
     assert callbacks[0] == "paid_fallback.fallback_only"
     assert callbacks.count("allowance_admission.admission") == 1
@@ -198,7 +215,14 @@ def run(root, server, url, offline):
         check(["included"], 1, 0, exhausted)
         reject_tools()
         check(["included"], 1, 0, exhausted)
-        session("included-exhausted", key, "metered")
+        # Both paid accounts were fresh at startup. Only the selected paid
+        # account and its nonpaid peers should matter when its window renews.
+        observe("metered", expired=True)
+        observe("other", expired=True)
+        session("selected-cash-window-expired", key)
+        check(["included"], 1, 0, exhausted)
+        observe("metered")
+        session("selected-cash-renewed", key, "metered")
         check(["included", "metered"], 1, 3, exhausted, ("metered", 3, "held"))
         confirm_charge("metered", 3)
         check(["included", "metered"], 1, 3, exhausted, ("metered", 3, "settled"))
