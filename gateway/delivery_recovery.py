@@ -5,7 +5,7 @@ import sqlite3
 import stat
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Sequence
 
@@ -222,9 +222,10 @@ class Journal:
             revision = binding.revision_digest
             if revision != row["resulting_revision"]:
                 raise RecoveryConflict("acceptance is not bound to the resulting revision")
-            trusted = replace(candidate, approved_scope_digest=binding.scope_digest,
-                              current_revision_digest=revision)
-            acceptance = check_acceptance(trusted, evidence, review)
+            if (candidate.approved_scope_digest != binding.scope_digest
+                    or candidate.current_revision_digest != revision):
+                raise RecoveryConflict("acceptance candidate is not bound to current scope and revision")
+            acceptance = check_acceptance(candidate, evidence, review)
             if (not acceptance.accepted or candidate.requires_review is not True
                     or review is None or review.reviewer == owner):
                 raise RecoveryConflict("delivery acceptance was not verified")

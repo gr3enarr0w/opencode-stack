@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 try:
@@ -142,6 +143,29 @@ class JournalTests(unittest.TestCase):
             self.accept(token)
         self.assertEqual(self.journal.read(self.aid, owner="alice", authorized=True).state, "completed")
         self.assertEqual(self.action(), "reconcile")
+
+    def test_restart_does_not_rebind_an_obsolete_acceptance_candidate(self):
+        old_candidate, _ = make_evidence(self.root, self.paths, self.aid, "alice")
+        token = self.claim()
+        target = self.root / "one.txt"
+        target.write_text("edited")
+        completion = self.complete(token)
+        self.journal = Journal(self.db)
+        candidate, evidence = make_evidence(self.root, self.paths, self.aid, "alice")
+        review = ReviewEvidence(self.aid, "alice", candidate.approved_scope_digest,
+                                candidate.current_revision_digest, "reviewer", "approved")
+        obsolete = (old_candidate, replace(candidate, approved_scope_digest="obsolete"))
+        for delayed in obsolete:
+            with self.subTest(candidate=delayed):
+                with self.assertRaises(RecoveryConflict):
+                    self.journal.record_acceptance(
+                        self.aid, token, owner="alice", authorized=True, root=self.root,
+                        approved_paths=self.paths, candidate=delayed, evidence=evidence, review=review)
+                self.assertEqual(self.journal.read(self.aid, owner="alice", authorized=True), completion)
+                self.assertEqual(self.action(), "ready_for_verification")
+
+        self.assertEqual(self.accept(token).state, "accepted")
+        self.assertEqual(self.action(Journal(self.db)), "reuse")
 
     def test_interrupted_write_after_claim_before_ack(self):
         token = self.claim()
