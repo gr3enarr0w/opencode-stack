@@ -19,6 +19,22 @@ Repeat the prefix and history contrasts within each supported window. For histor
 
 Include code and versioned documentation reading, debugging, broad mechanical edits and cross-module design across multiple projects. Label scenarios for same-session follow-up, compaction, resume, planner-to-worker handoff and smaller-model fallback. Match destination sequences for planned transitions; report unexpected reroutes separately without dropping failed deliveries.
 
+## Threshold coverage plan
+
+Before collection, index the planned scenarios by `manifest_id` outside the [version 1 manifest](../gateway/context_matrix.py). For each project and task, pin the transition, the expected destination at each step and the checkpoints below. Keep live collection gated on #215 tracing and the applicable prerequisites in [#216](https://github.com/gr3enarr0w/opencode-stack/issues/216) and [#217](https://github.com/gr3enarr0w/opencode-stack/issues/217). A validated manifest establishes a plan, not coverage.
+
+| Transition | Checkpoint | Observable acceptance check |
+| --- | --- | --- |
+| Same-session follow-up | After reading code and versioned docs | Check the answer against the pinned revision, including a version-specific exception. |
+| Compaction | First resumed step and next ordinary turn | Recheck an early exclusion and a fact needed from older tool output at both stages. |
+| Resume | First step after reopening a debugging task | Check the reproducer and verify that a previously completed fixture action occurred exactly once. |
+| Planner-to-worker handoff | First worker request during a broad edit | Compare the resulting file set to the allowed set and verify excluded files are unchanged. |
+| Smaller-model fallback | First request at the smaller destination during cross-module design | Check fit there and run contract checks on both sides of the module boundary. |
+
+For each intervention, identify the last serialized input below the trigger and the first at or above it **before** history changes. Record both sizes, the resulting input size and the fit decision. For capacity pairs use each destination's effective input ceiling instead: equality fits, the first larger request does not. Observe a blocked request at preflight; never send it to demonstrate overflow. For example, with 64,000 total, 8,192 reserved and no tighter input cap, 55,808 fits and 55,809 does not.
+
+Report reached, unreached and unknown counts per threshold and arm. Missing pre-transformation evidence is unknown, not unreached. Keep all eligible pairs in the primary analysis, but do not claim an intervention helped if no trace shows it occurred.
+
 ## Eligibility and observations
 
 - Record verified input and total limits at each hop, including alias restrictions. For window `W`, total limit `T`, input limit `I` and reserved output `O`, require serialized input (tools, history, current message and attachments) to fit `min(I, min(W, T) - O)`. Check again after transformation and at the actual destination. A trigger never overrides fit.
