@@ -18,6 +18,8 @@ GATEWAY_FILES = {
     "service_lifecycle.py", "setup_mac.py", "managed_jobs.py", "refresh_tiers.py",
     "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py",
+    "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
+    "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
 }
 
 

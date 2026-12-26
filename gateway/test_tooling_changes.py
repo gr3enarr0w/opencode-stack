@@ -45,6 +45,18 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_evidence_and_accounting_changes_select_cli_regressions(self):
+        for path in ("gateway/audit_task_evidence.py", "gateway/delivery_accounting.py",
+                     "gateway/account_usage.py", "gateway/delivery_recovery.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
+    def test_quota_and_effort_changes_select_cli_regressions(self):
+        for path in ("gateway/claude_quota.py", "gateway/codex_quota.py",
+                     "gateway/go_quota.py", "gateway/effort_comparison.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_unrelated_changes_do_not_launch_opencode(self):
         for path in ["docs/how-to/update-opencode.md", "README.md", "gateway/skill_dataset.py",
                      "gateway/score_personal_usage.py", "gateway/README.md"]:
