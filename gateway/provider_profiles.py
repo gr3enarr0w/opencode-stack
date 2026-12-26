@@ -206,6 +206,8 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
         callbacks += ['assignment_classifier.stamp', 'work_routing.task_meter']
     if effort_routing:
         callbacks.append(EFFORT_CALLBACK)
+        # The ordinary Auto usage ledger records the redacted selection projection.
+        callbacks.append('work_routing.task_meter')
     if callbacks:
         register_callbacks(config, callbacks)
     models.append(auto)
@@ -484,7 +486,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         gateway['router_settings']['num_retries'] = 0
         gateway.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('account_recovery.guard')
     if effort_routing and routing is None:
-        register_callbacks(gateway, [EFFORT_CALLBACK])
+        register_callbacks(gateway, [EFFORT_CALLBACK, 'work_routing.task_meter'])
     configure_mcp(gateway, opencode, [] if connectors is None else connectors)
     return gateway, opencode
 

@@ -355,6 +355,89 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         await TaskMeter(usage).async_post_call_failure_deployment_hook(kwargs, Exception(), "adecisions")
         self.assertEqual(json.loads(usage.read_text())["request_id"], "b" * 32)
 
+    async def test_effort_selection_is_recorded_as_redacted_usage_evidence(self):
+        from effort_decision import EffortSelector
+
+        path = self.path / "effort-usage.jsonl"
+        deployment = {
+            "model_name": "fixture-model",
+            "model_info": {"id": "dep-effort", "effort_decision": {
+                "mode": "effort", "levels": ["low", "medium", "high"],
+                "controls": [], "default": None, "default_body": {},
+                "bodies": {level: {"reasoning_effort": level}
+                           for level in ("low", "medium", "high")},
+            }},
+            "litellm_params": {"model": "openai/fixture"},
+        }
+        selector = EffortSelector(lambda ident: deployment if ident == "dep-effort" else None)
+        headers = {"x-local-session": "ses_effortledger",
+                   "x-local-task": "a" * 32,
+                   "x-local-kind": "primary",
+                   "x-local-assignment": "a" * 32}
+        kwargs = {
+            "model_info": {"id": "dep-effort"},
+            "litellm_call_id": "b" * 32,
+            "metadata": dict(context(["fixture-model"],
+                                      owner="fixture-owner").metadata,
+                             headers=headers,
+                             user_api_key_alias="opencode-native-auto",
+                             effort_evidence={"uncertainty": 0.7, "risk": 0.7,
+                                              "constraints": 0.7},
+                             private_prompt="DO_NOT_LOG_PROMPT"),
+            "standard_logging_object": {
+                "model_group": "auto", "model_id": "dep-effort",
+                "model": "openai/fixture",
+                "model_parameters": {"reasoning_effort": "medium"},
+            },
+        }
+        await selector.async_pre_call_deployment_hook(kwargs, "acompletion")
+        meter = TaskMeter(path, lambda _ident: deployment,
+                          selection_lookup=selector.selection)
+        response = {"reasoning_effort": "medium", "usage": {
+            "prompt_tokens": 100, "completion_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 7}}}
+        await meter.async_log_success_event(kwargs, response, None, None)
+        row = json.loads(path.read_text())
+        self.assertEqual(row["reasoning_effort"], "medium")
+        self.assertEqual(row["effort_selection"], {
+            "deployment": "fixture-model", "requested_effort": "medium",
+            "confirmed_effort": "medium", "observed_effort": "medium",
+            "reason": "evidence_selection", "explicit": False,
+            "fallback": False, "previous_effort": None,
+            "usage": {"prompt_tokens": 100, "output_tokens": 20,
+                      "reasoning_tokens": 7},
+        })
+        self.assertNotIn("DO_NOT_LOG_PROMPT", path.read_text())
+        self.assertNotIn("effort_evidence", path.read_text())
+
+        forged = dict(kwargs)
+        forged["metadata"] = dict(kwargs["metadata"],
+                                  effort_selection={"confirmed_effort": "ultra"})
+        forged["litellm_call_id"] = "c" * 32
+        await meter.async_log_success_event(forged, response, None, None)
+        second = json.loads(path.read_text().splitlines()[1])
+        self.assertNotIn("effort_selection", second)
+
+        # A fixed-capability deployment still records why no change was made.
+        fixed = {"model_name": "fixed-model",
+                 "model_info": {"id": "dep-fixed", "effort_decision": {
+                     "mode": "fixed", "levels": [], "controls": [],
+                     "default": None, "default_body": {}, "bodies": {}}},
+                 "litellm_params": {"model": "openai/fixed"}}
+        fixed_selector = EffortSelector(lambda ident: fixed if ident == "dep-fixed" else None)
+        gated = dict(kwargs)
+        gated["model_info"] = {"id": "dep-fixed"}
+        gated["standard_logging_object"] = dict(
+            kwargs["standard_logging_object"], model_id="dep-fixed")
+        gated["litellm_call_id"] = "d" * 32
+        await fixed_selector.async_pre_call_deployment_hook(gated, "acompletion")
+        await TaskMeter(path, lambda _ident: fixed,
+                        selection_lookup=fixed_selector.selection).async_log_success_event(
+                            gated, response, None, None)
+        third = json.loads(path.read_text().splitlines()[2])
+        self.assertEqual(third["effort_selection"]["reason"], "fixed_capability")
+        self.assertIsNone(third["effort_selection"]["confirmed_effort"])
+
     async def test_classifier_capture_is_private_and_opt_in(self):
         usage = self.path / "usage.jsonl"
         capture = self.path / "classifier.jsonl"

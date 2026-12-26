@@ -395,11 +395,12 @@ or sends a request from the automatic suites. No inference is sent by `--plan`.
 session, task, assignment, outcome and failure headers, but does not emit the
 numeric `effort_evidence` uncertainty/risk/constraint signals; the runner
 supplies deterministic evidence in each automatic request's metadata for this
-comparison. Gateway HTTP responses do not expose selector-confirmed effort, so
-`confirmed_effort` remains null; the runner relies on a provider-reported
-`reasoning_effort` response field as separate observed evidence and otherwise
-reports the run inconclusive. Passing calls and adapter serialization do not
-substitute for that response field. The runner is not connected to the
+comparison. When opt-in effort routing runs through ordinary Auto, the private
+TaskMeter JSONL ledger records the selector's redacted requested, confirmed and
+reason fields, plus provider-reported `reasoning_effort` as observed evidence
+when available. Gateway HTTP responses still do not expose selector-confirmed
+effort. Passing calls and adapter serialization do not substitute for the
+provider response field in comparison runs. The runner is not connected to the
 launcher, migration, CLI or `./test.sh`, and it neither deploys profiles nor
 collects live evidence automatically.
 

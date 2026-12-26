@@ -12,8 +12,11 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+import importlib
 import math
+import os
 import re
+import sys
 from time import monotonic
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -567,13 +570,16 @@ def _evidence(kwargs, headers, metadata_values):
     return Evidence(assignment=assignment, **values)
 
 
-def _state_key(kwargs, headers, metadata_values):
-    owner = ""
+def _owner(metadata_values):
     for metadata in metadata_values:
         candidate = metadata.get("user_api_key_hash")
         if isinstance(candidate, str) and candidate:
-            owner = candidate[:128]
-            break
+            return candidate[:128]
+    return ""
+
+
+def _state_key(kwargs, headers, metadata_values):
+    owner = _owner(metadata_values)
     anchor = None
     session = _header(headers, "x-local-session")
     if isinstance(session, str) and _SESSION_ID.fullmatch(session):
@@ -589,6 +595,63 @@ def _state_key(kwargs, headers, metadata_values):
         if isinstance(call_id, str) and call_id and len(call_id) <= 128:
             anchor = "call:" + call_id
     return (owner, anchor) if anchor is not None else None
+
+
+def _call_identifier(kwargs):
+    values = []
+    for container in _containers(kwargs):
+        if "litellm_call_id" in container:
+            values.append(container.get("litellm_call_id"))
+        for field in ("metadata", "litellm_metadata"):
+            metadata = _mapping(container.get(field))
+            if "litellm_call_id" in metadata:
+                values.append(metadata.get("litellm_call_id"))
+        standard = _mapping(container.get("standard_logging_object"))
+        if "litellm_call_id" in standard:
+            values.append(standard.get("litellm_call_id"))
+    found = []
+    for value in values:
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value or len(value) > 128:
+            return None
+        if value not in found:
+            found.append(value)
+    return found[0] if len(found) == 1 else None
+
+
+_AMBIGUOUS = object()
+
+
+def _deployment_identifier(kwargs):
+    model_info = []
+    standard_values = []
+    for container in _containers(kwargs):
+        info = _mapping(container.get("model_info"))
+        if "id" in info:
+            model_info.append(info.get("id"))
+        for field in ("metadata", "litellm_metadata"):
+            metadata = _mapping(container.get(field))
+            info = _mapping(metadata.get("model_info"))
+            if "id" in info:
+                model_info.append(info.get("id"))
+        standard = _mapping(container.get("standard_logging_object"))
+        hidden = _mapping(standard.get("hidden_params"))
+        for candidate in (standard.get("model_id"), hidden.get("model_id")):
+            if candidate is not None:
+                standard_values.append(candidate)
+    for values in (model_info, standard_values):
+        found = []
+        for value in values:
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                return _AMBIGUOUS
+            if value not in found:
+                found.append(value)
+        if found:
+            return found[0] if len(found) == 1 else _AMBIGUOUS
+    return None
 
 
 def _event(previous, evidence, deployment):
@@ -624,6 +687,7 @@ class EffortSelector(CustomLogger):
         self.ttl = ttl
         self.limit = limit
         self._decisions = OrderedDict()
+        self._latest_calls = OrderedDict()
 
     def _entry(self, key):
         if key is None:
@@ -650,25 +714,88 @@ class EffortSelector(CustomLogger):
         self._decisions[key] = (decision, now + self.ttl, tuple((applied or {}).items()))
         self._decisions.move_to_end(key)
 
+    def _remember_latest_call(self, kwargs, decision, deployment_id):
+        owner = _owner(tuple(_metadata_values(kwargs)))
+        call_id = _call_identifier(kwargs)
+        if (not owner or call_id is None
+                or not isinstance(deployment_id, str) or not deployment_id):
+            return
+        key = (owner, call_id, deployment_id)
+        now = self.clock()
+        while self._latest_calls and (
+                len(self._latest_calls) >= self.limit
+                or next(iter(self._latest_calls.values()))[1] <= now):
+            self._latest_calls.popitem(last=False)
+        self._latest_calls[key] = (decision, now + self.ttl)
+        self._latest_calls.move_to_end(key)
+
+    def _forget_latest(self, kwargs):
+        try:
+            owner = _owner(tuple(_metadata_values(kwargs)))
+            call_id = _call_identifier(kwargs)
+            if not owner or call_id is None:
+                return
+            deployment_id = _deployment_identifier(kwargs)
+            for key in list(self._latest_calls):
+                if (key[0] == owner and key[1] == call_id
+                        and (not isinstance(deployment_id, str)
+                             or key[2] == deployment_id)):
+                    self._latest_calls.pop(key, None)
+        except Exception:
+            pass
+
+    def _prune_latest_calls(self, now):
+        while self._latest_calls and next(iter(self._latest_calls.values()))[1] <= now:
+            self._latest_calls.popitem(last=False)
+
+    def selection(self, kwargs):
+        """Return the latest decision for a request to redacted telemetry only."""
+        try:
+            if not isinstance(kwargs, Mapping):
+                return None
+            owner = _owner(tuple(_metadata_values(kwargs)))
+            call_id = _call_identifier(kwargs)
+            if not owner or call_id is None:
+                return None
+            deployment_id = _deployment_identifier(kwargs)
+            if deployment_id is _AMBIGUOUS:
+                return None
+            now = self.clock()
+            self._prune_latest_calls(now)
+            if deployment_id is not None:
+                key = (owner, call_id, deployment_id)
+                entry = self._latest_calls.get(key)
+                return entry[0] if entry is not None else None
+            matches = [
+                entry for key, entry in self._latest_calls.items()
+                if key[0] == owner and key[1] == call_id
+            ]
+            return matches[0][0] if len(matches) == 1 else None
+        except Exception:
+            return None
+
     async def async_pre_call_deployment_hook(self, kwargs, call_type):
         if not isinstance(kwargs, dict) or getattr(call_type, "value", call_type) != "acompletion":
             return None
+        key = None
         try:
-            info = _mapping(kwargs.get("model_info"))
-            deployment_id = info.get("id")
-            if not isinstance(deployment_id, str) or not deployment_id:
+            headers = _headers(kwargs)
+            metadata_values = tuple(_metadata_values(kwargs))
+            key = _state_key(kwargs, headers, metadata_values)
+            deployment_id = _deployment_identifier(kwargs)
+            if not isinstance(deployment_id, str):
+                self._forget_latest(kwargs)
                 return None
             try:
                 row = self.deployment_lookup(deployment_id)
             except Exception:
+                self._forget_latest(kwargs)
                 return None
             if not isinstance(row, Mapping):
+                self._forget_latest(kwargs)
                 return None
             deployment = Deployment.from_deployment(row)
-            headers = _headers(kwargs)
-            metadata_values = tuple(_metadata_values(kwargs))
             evidence = _evidence(kwargs, headers, metadata_values)
-            key = _state_key(kwargs, headers, metadata_values)
             entry = self._entry(key)
             previous = entry[0] if entry is not None else None
             applied = dict(entry[2]) if entry is not None else {}
@@ -703,8 +830,10 @@ class EffortSelector(CustomLogger):
                         kwargs.pop(name, None)
                         changed = True
             self._remember(key, decision, update)
+            self._remember_latest_call(kwargs, decision, deployment_id)
             return kwargs if (update or changed) else None
         except Exception:
+            self._forget_latest(kwargs)
             # Selecting an effort is an optimization, not authorization or spend
             # admission. Invalid deployment metadata must leave the request default.
             return None
@@ -745,4 +874,17 @@ def record(decision: Decision, *, usage=None, observed_effort: str | None = None
     }
 
 
-selector = EffortSelector()
+if (__name__ == "effort_decision"
+        and getattr(sys.modules.get(__name__), "__dict__", None) is not globals()):
+    _shared = None
+    try:
+        _canonical = importlib.import_module(__name__)
+        if (isinstance(__file__, str)
+                and isinstance(getattr(_canonical, "__file__", None), str)
+                and os.path.realpath(_canonical.__file__) == os.path.realpath(__file__)):
+            _shared = getattr(_canonical, "selector", None)
+    except Exception:
+        pass
+    selector = _shared if _shared is not None else EffortSelector()
+else:
+    selector = EffortSelector()

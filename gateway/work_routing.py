@@ -240,6 +240,39 @@ def live_deployment(deployment_id):
     return llm_router.registry().deployment_dict(deployment_id) if llm_router is not None else None
 
 
+def live_effort_selection(kwargs):
+    try:
+        from .effort_decision import selector
+    except ImportError:
+        from effort_decision import selector
+    return selector.selection(kwargs)
+
+
+def effort_selection(lookup, kwargs, row, response):
+    """Project a selector decision without prompt contents or client-forged metadata."""
+    if lookup is None:
+        return None
+    try:
+        decision = lookup(kwargs)
+        if decision is None:
+            return None
+        try:
+            from .effort_decision import record
+        except ImportError:
+            from effort_decision import record
+        usage = {field: row[field] for field in (
+            "prompt_tokens", "output_tokens", "cache_read_input_tokens",
+            "cache_write_input_tokens", "reasoning_tokens",
+        ) if row.get(field) is not None}
+        observed = mapping(response).get("reasoning_effort")
+        try:
+            return record(decision, usage=usage, observed_effort=observed)
+        except ValueError:
+            return record(decision, usage=usage)
+    except Exception:
+        return None
+
+
 def metering_fields(kwargs, response):
     usage = mapping(mapping(response).get("usage"))
     standard = mapping(kwargs.get("standard_logging_object"))
@@ -523,11 +556,13 @@ class _StreamUsage(dict):
 
 class TaskMeter(CustomLogger):
     """A narrow private JSONL projection of LiteLLM event metadata."""
-    def __init__(self, path, deployment_lookup=live_deployment, *, capture_dir=None):
+    def __init__(self, path, deployment_lookup=live_deployment, *, capture_dir=None,
+                 selection_lookup=live_effort_selection):
         self.capture_dir = capture_dir
         super().__init__()
         self.path = Path(path)
         self.deployment_lookup = deployment_lookup
+        self.selection_lookup = selection_lookup
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         # LiteLLM 1.113.4 rebuilds final usage without provider extensions.
@@ -604,6 +639,10 @@ class TaskMeter(CustomLogger):
         streamed = kwargs.get("_auto_stream_usage")
         if isinstance(streamed, _StreamUsage):
             row.update(streamed)
+        if not classifier_call:
+            selection = effort_selection(self.selection_lookup, kwargs, row, response)
+            if selection is not None:
+                row["effort_selection"] = selection
         trace = standard.get("trace_id") or kwargs.get("litellm_trace_id")
         event = None
         if isinstance(trace, str) and TASK_ID.fullmatch(trace):

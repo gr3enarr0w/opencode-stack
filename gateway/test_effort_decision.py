@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from effort_decision import (
@@ -850,6 +851,184 @@ class EffortSelectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thinking", kwargs)
         self.assertNotIn("allowed_openai_params", kwargs)
 
+    async def test_callback_exposes_latest_redacted_decision_for_metering(self):
+        primary = deployment_row("primary", ("low", "medium", "high"),
+                                 ident="dep-primary")
+        fixed = deployment_row("fixed", (), reasoning="fixed", ident="dep-fixed")
+        broken = deployment_row("broken", ("low", "high"), ident="dep-broken")
+        broken["model_info"]["effort_decision"] = "invalid"
+        selector = EffortSelector({"dep-primary": primary, "dep-fixed": fixed,
+                                   "dep-broken": broken}.get)
+        kwargs = callback_kwargs(
+            "dep-primary", session="ses_selection", task=TASK_A,
+            evidence={"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7},
+            headers={"x-local-assignment": TASK_A})
+        await self.hook(selector, kwargs)
+        decision = selector.selection(kwargs)
+        self.assertIsNotNone(decision)
+        self.assertEqual((decision.confirmed, decision.reason), ("medium", "evidence_selection"))
+        report = record(decision)
+        self.assertEqual(report["confirmed_effort"], "medium")
+        self.assertNotIn(TASK_A, json.dumps(report))
+        per_call = copy.deepcopy(kwargs)
+        per_call["litellm_call_id"] = "call-another"
+        self.assertIsNone(selector.selection(per_call))
+        self.assertIs(selector.selection(kwargs), decision)
+
+        fixed_kwargs = callback_kwargs(
+            "dep-fixed", session="ses_fixed_selection",
+            evidence={"uncertainty": 0.1})
+        snapshot = copy.deepcopy(fixed_kwargs)
+        self.assertIsNone(await self.hook(selector, fixed_kwargs))
+        self.assertEqual(fixed_kwargs, snapshot)
+        fixed_decision = selector.selection(fixed_kwargs)
+        self.assertIsNotNone(fixed_decision)
+        self.assertEqual((fixed_decision.confirmed, fixed_decision.reason),
+                         (None, "fixed_capability"))
+        self.assertNotIn(TASK_A, json.dumps(record(fixed_decision)))
+
+        kwargs["model_info"]["id"] = "dep-broken"
+        self.assertIsNone(await self.hook(selector, kwargs))
+        self.assertIsNone(selector.selection(kwargs))
+
+    async def test_callback_telemetry_correlates_interleaved_same_session_calls(self):
+        primary = deployment_row("primary", ("low", "medium", "high"),
+                                 ident="dep-primary")
+        selector = EffortSelector({"dep-primary": primary}.get)
+        high = {"uncertainty": 0.9, "risk": 0.9, "constraints": 0.9}
+        routine = {"uncertainty": 0.1}
+        first = callback_kwargs(
+            "dep-primary", session="ses_interleaved", task=TASK_A, evidence=high)
+        first.pop("litellm_call_id")
+        first["litellm_params"] = {
+            "litellm_call_id": "call-one",
+            "metadata": first.pop("metadata"),
+            "model_info": first.pop("model_info"),
+        }
+        second = callback_kwargs(
+            "dep-primary", session="ses_interleaved", task=TASK_B, evidence=routine)
+        second.pop("litellm_call_id")
+        second["litellm_params"] = {"litellm_call_id": "call-two"}
+
+        await self.hook(selector, first)
+        await self.hook(selector, second)
+        self.assertEqual(first["reasoning_effort"], "high")
+        self.assertEqual(second["reasoning_effort"], "low")
+
+        def post(kwargs, call_id):
+            return {
+                "litellm_params": {
+                    "litellm_call_id": call_id,
+                    "metadata": copy.deepcopy(kwargs["metadata"])
+                    if "metadata" in kwargs else copy.deepcopy(
+                        kwargs["litellm_params"]["metadata"]),
+                },
+                "standard_logging_object": {
+                    "id": "response-" + call_id,
+                    "litellm_call_id": call_id,
+                    "model_id": "dep-primary",
+                },
+            }
+
+        first_decision = selector.selection(post(first, "call-one"))
+        second_decision = selector.selection(post(second, "call-two"))
+        self.assertIsNotNone(first_decision)
+        self.assertIsNotNone(second_decision)
+        self.assertEqual(first_decision.confirmed, "high")
+        self.assertEqual(second_decision.confirmed, "low")
+
+    async def test_callback_telemetry_rejects_unrelated_owner_and_missing_ids(self):
+        primary = deployment_row("primary", ("low", "medium", "high"),
+                                 ident="dep-primary")
+        selector = EffortSelector({"dep-primary": primary}.get)
+        pre = callback_kwargs(
+            "dep-primary", session="ses_identity",
+            evidence={"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7})
+        pre["litellm_call_id"] = "call-shared"
+        await self.hook(selector, pre)
+        self.assertIsNotNone(selector.selection(pre))
+
+        unrelated = copy.deepcopy(pre)
+        unrelated["metadata"] = dict(
+            unrelated["metadata"], user_api_key_hash="other-owner")
+        self.assertIsNone(selector.selection(unrelated))
+
+        missing_call = copy.deepcopy(pre)
+        missing_call.pop("litellm_call_id")
+        self.assertIsNone(selector.selection(missing_call))
+
+        missing_owner = copy.deepcopy(pre)
+        missing_owner["metadata"] = {
+            key: value for key, value in missing_owner["metadata"].items()
+            if key != "user_api_key_hash"
+        }
+        self.assertIsNone(selector.selection(missing_owner))
+
+        response_id = copy.deepcopy(pre)
+        response_id["standard_logging_object"] = {
+            "id": "response-other", "litellm_call_id": "call-shared",
+            "model_id": "dep-primary"}
+        self.assertIsNotNone(selector.selection(response_id))
+
+        ambiguous_call = copy.deepcopy(pre)
+        ambiguous_call["standard_logging_object"] = {
+            "id": "response-other", "litellm_call_id": "call-other",
+            "model_id": "dep-primary"}
+        self.assertIsNone(selector.selection(ambiguous_call))
+
+        ambiguous_deployment = copy.deepcopy(pre)
+        ambiguous_deployment["metadata"] = dict(
+            ambiguous_deployment["metadata"], model_info={"id": "dep-other"})
+        self.assertIsNone(selector.selection(ambiguous_deployment))
+
+    async def test_callback_telemetry_tracks_fallback_attempts_and_ttl(self):
+        primary = deployment_row("primary", ("low", "medium", "high"),
+                                 ident="dep-primary")
+        backup = deployment_row("backup", ("low", "medium", "high"),
+                                ident="dep-backup")
+        now = [0.0]
+        selector = EffortSelector(
+            {"dep-primary": primary, "dep-backup": backup}.get,
+            clock=lambda: now[0], ttl=10)
+        high = {"uncertainty": 0.9, "risk": 0.9, "constraints": 0.9}
+        routine = {"uncertainty": 0.1}
+        first = callback_kwargs(
+            "dep-primary", session="ses_fallback", task=TASK_A, evidence=high)
+        fallback = callback_kwargs(
+            "dep-backup", session="ses_fallback", task=TASK_B, evidence=routine)
+        first["litellm_call_id"] = "call-retry"
+        fallback["litellm_call_id"] = "call-retry"
+        await self.hook(selector, first)
+        await self.hook(selector, fallback)
+        self.assertEqual(first["reasoning_effort"], "high")
+        self.assertEqual(fallback["reasoning_effort"], "low")
+
+        primary_post = copy.deepcopy(first)
+        backup_post = copy.deepcopy(fallback)
+        self.assertEqual(selector.selection(primary_post).confirmed, "high")
+        self.assertEqual(selector.selection(backup_post).confirmed, "low")
+
+        without_deployment = {
+            "metadata": copy.deepcopy(first["metadata"]),
+            "litellm_call_id": "call-retry",
+        }
+        self.assertIsNone(selector.selection(without_deployment))
+
+        single = callback_kwargs(
+            "dep-primary", session="ses_single", evidence=high)
+        single["litellm_call_id"] = "call-single"
+        await self.hook(selector, single)
+        single_post = {
+            "metadata": copy.deepcopy(single["metadata"]),
+            "litellm_call_id": "call-single",
+        }
+        self.assertIsNotNone(selector.selection(single_post))
+
+        now[0] = 11.0
+        self.assertIsNone(selector.selection(primary_post))
+        self.assertIsNone(selector.selection(backup_post))
+        self.assertIsNone(selector.selection(single_post))
+
     async def test_callback_applies_opencode_go_allowlist_from_generated_body_only(self):
         go = deployment_row("go", ("low", "medium", "high"),
                             model="opencode_go/minimax-m4", ident="dep-go")
@@ -873,6 +1052,67 @@ class EffortSelectorTests(unittest.IsolatedAsyncioTestCase):
         await self.hook(selector, go_kwargs)
         self.assertEqual(go_kwargs["reasoning_effort"], "low")
         self.assertNotIn("allowed_openai_params", go_kwargs)
+
+    async def test_config_loader_selector_and_task_meter_share_decision_and_record(self):
+        from litellm.proxy.types_utils.utils import get_instance_fn
+
+        config_path = str(Path(__file__).with_name("config.yaml"))
+        row = deployment_row("fixture-model", ("low", "medium", "high"), ident="dep-effort")
+        kwargs = callback_kwargs(
+            "dep-effort", session="ses_effortloader", task=TASK_A,
+            evidence={"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7})
+        kwargs["metadata"].update({
+            "endpoint": "http://127.0.0.1:4412/v1/chat/completions",
+            "user_api_key_alias": "opencode-native-auto",
+        })
+        kwargs["metadata"]["headers"]["x-local-kind"] = "primary"
+        kwargs["standard_logging_object"] = {
+            "model_group": "auto", "model_id": "dep-effort",
+            "model": "openai/fixture-model",
+            "model_parameters": {"reasoning_effort": "medium"},
+        }
+        response = {"reasoning_effort": "medium", "usage": {
+            "prompt_tokens": 100, "completion_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 7}}}
+        original = sys.modules.pop("effort_decision", None)
+        try:
+            loaded = get_instance_fn(
+                "effort_decision.selector", config_file_path=config_path)
+            loaded_meter = get_instance_fn(
+                "work_routing.task_meter", config_file_path=config_path)
+            original_lookup = loaded.deployment_lookup
+            loaded.deployment_lookup = lambda ident: row if ident == "dep-effort" else None
+            try:
+                result = await loaded.async_pre_call_deployment_hook(kwargs, "acompletion")
+            finally:
+                loaded.deployment_lookup = original_lookup
+            self.assertIs(result, kwargs)
+            self.assertEqual(kwargs["reasoning_effort"], "medium")
+            decision = loaded.selection(kwargs)
+            self.assertIsNotNone(decision)
+            self.assertEqual((decision.confirmed, decision.reason),
+                             ("medium", "evidence_selection"))
+            self.assertIs(loaded_meter.selection_lookup(kwargs), decision)
+            with TemporaryDirectory() as directory:
+                meter = copy.copy(loaded_meter)
+                meter.path = Path(directory) / "effort-usage.jsonl"
+                meter.capture_dir = None
+                meter.deployment_lookup = lambda ident: row if ident == "dep-effort" else None
+                await meter.async_log_success_event(kwargs, response, None, None)
+                recorded = json.loads(meter.path.read_text())
+            self.assertEqual(recorded["effort_selection"], {
+                "deployment": "fixture-model", "requested_effort": "medium",
+                "confirmed_effort": "medium", "observed_effort": "medium",
+                "reason": "evidence_selection", "explicit": False,
+                "fallback": False, "previous_effort": None,
+                "usage": {"prompt_tokens": 100, "output_tokens": 20,
+                          "reasoning_tokens": 7},
+            })
+        finally:
+            if original is not None:
+                sys.modules["effort_decision"] = original
+            else:
+                sys.modules.pop("effort_decision", None)
 
 
 if __name__ == "__main__":
