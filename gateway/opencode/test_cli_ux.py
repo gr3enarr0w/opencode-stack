@@ -322,9 +322,13 @@ def check_pin_isolation(server, endpoint, token):
     # Interleave two assignments in ses_one. A returning tool must retain
     # its own assignment even when the latest vote differs.
     for session, prompt, suffix, *prefix in (
-        ("ses_one", "beta-isolation", []), ("ses_two", "alpha-isolation", tool),
-        (None, "alpha-isolation", tool), ("ses_one", "alpha-isolation", []),
-        ("ses_one", "beta-isolation", tool), ("ses_three", "resume-now", []),
+        ("ses_one", "beta-isolation", []),
+        ("ses_two", "alpha-isolation", tool),
+        (None, "alpha-isolation", tool),
+        ("ses_one", "alpha-isolation", []),
+        # A tool continuation reuses its tier even when header casing changes.
+        ("ses_one", "beta-isolation", tool, "X-OpenCode-Session-ID"),
+        ("ses_three", "resume-now", []),
         # A correlated background result must not replace the parent's assignment.
         ("ses_four", "beta-isolation", subagent), ("ses_four", "alpha-isolation", []),
         # An ordinary assignment after higher planning starts fresh; its normal
@@ -333,10 +337,11 @@ def check_pin_isolation(server, endpoint, token):
         ("ses_five", "alpha-isolation", [], *plan),
         ("ses_five", "alpha-isolation", tool, *plan),
     ):
+        header = prefix.pop(0) if prefix and isinstance(prefix[0], str) else "x-opencode-session-id"
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "x-session-id": "ses_one",
                    "X-Stack-Assignment": "spoofed"}
         if session:
-            headers["x-opencode-session-id"] = session
+            headers[header] = session
         messages = [*prefix, {"role": "user", "content": prompt}, *suffix]
         if prompt == "resume-now":
             messages[:0] = [{"role": "user", "content": "beta-prior"}, {"role": "assistant", "content": "Ready?"}]

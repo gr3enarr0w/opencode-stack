@@ -1,10 +1,10 @@
 """Local assignment boundary and attribution checks."""
 from copy import deepcopy
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
-from assignment_classifier import classifier, stamp
+from assignment_classifier import _tier_key, classifier, stamp
 from assignment_rubric import question
 
 
@@ -425,6 +425,67 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         requests = [entry.args[0].model_dump(mode="json") for entry in self.evaluate.await_args_list]
         self.assertEqual(requests[0]["state"], "Yes please")
         self.assertEqual(requests[1]["state"], "Choose replication semantics")
+
+    def test_tier_key_matches_header_names_case_insensitively_and_safely(self):
+        history = [{"role": "user", "content": "parent task"}]
+        owner, session = "owner-tier-case", "ses_CaseSensitive"
+        expected = _tier_key(
+            {"user_api_key_hash": owner, "headers": {"x-opencode-session-id": session}},
+            history)
+        self.assertIsNotNone(expected)
+        for headers in (
+            {"X-OpenCode-Session-ID": session},
+            {"x-OPENCODE-SESSION-ID": session},
+            MappingProxyType({"X-OpenCode-Session-ID": session}),
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(
+                    _tier_key({"user_api_key_hash": owner, "headers": headers}, history), expected)
+        self.assertNotEqual(_tier_key(
+            {"user_api_key_hash": owner, "headers": {"x-opencode-session-id": "ses_casesensitive"}},
+            history), expected)
+        self.assertNotEqual(_tier_key(
+            {"user_api_key_hash": "other-owner", "headers": {"x-opencode-session-id": session}},
+            history), expected)
+        for headers in (
+            {"x-opencode-session-id": session, "X-OpenCode-Session-ID": session},
+            {"x-opencode-session-id": session, "X-OpenCode-Session-ID": "ses_other"},
+        ):
+            with self.subTest(duplicate=headers):
+                self.assertIsNone(_tier_key(
+                    {"user_api_key_hash": owner, "headers": headers}, history))
+        self.assertIsNone(_tier_key(
+            {"user_api_key_hash": owner, "headers": [("x-opencode-session-id", session)]},
+            history))
+
+    async def test_tool_continuation_reuses_tier_across_header_case_but_new_task_classifies(self):
+        owner, session = "owner-tier-case-continuation", "ses_CaseContinuation"
+        ask = {"role": "user", "content": "parent task"}
+        fresh = {"role": "user", "content": "independent new task"}
+        call = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_read", "type": "function",
+             "function": {"name": "read", "arguments": "{}"}}]}
+        tool = {"role": "tool", "tool_call_id": "call_read", "content": "fixture"}
+
+        def metadata(header):
+            return {"trace_id": "trace-case", "auto_call_id": "call-case",
+                    "user_api_key_hash": owner, "headers": {header: session}}
+
+        self.answer.choice = "SIMPLE"
+        self.context.metadata = metadata("x-opencode-session-id")
+        self.context.raw_messages = [ask]
+        self.assertEqual(await classifier.classify(self.context), "SIMPLE")
+        self.evaluate.assert_awaited_once()
+        self.evaluate.reset_mock()
+        self.answer.choice = "REASONING"
+        self.context.metadata = metadata("X-OpenCode-Session-ID")
+        self.context.raw_messages = [ask, call, tool]
+        self.assertEqual(await classifier.classify(self.context), "SIMPLE")
+        self.evaluate.assert_not_awaited()
+        self.context.raw_messages = [ask, call, tool, fresh]
+        self.assertEqual(await classifier.classify(self.context), "REASONING")
+        self.evaluate.assert_awaited_once()
+        self.assertEqual(self.evaluate.await_args.args[0].state, "independent new task")
 
     async def test_fresh_prompts_and_uncorrelated_text_classify_normally(self):
         owner, session = "owner-tier-fresh", "ses_fresh"

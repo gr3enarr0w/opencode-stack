@@ -1,5 +1,6 @@
 """LiteLLM assignment classifier for the generated Auto route."""
 from collections import OrderedDict
+from collections.abc import Mapping
 from hashlib import sha256
 from time import monotonic
 import json
@@ -233,10 +234,17 @@ def assignment(message):
     return content if len(content) <= 2400 else content[:1198] + "\n…\n" + content[-1198:]
 
 
+def _session_header(headers):
+    if not isinstance(headers, Mapping):
+        return None
+    matches = [value for name, value in headers.items()
+               if isinstance(name, str) and name.lower() == "x-opencode-session-id"]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _tier_key(metadata, history):
     owner = metadata.get("user_api_key_hash")
-    headers = metadata.get("headers")
-    session = headers.get("x-opencode-session-id") if isinstance(headers, dict) else None
+    session = _session_header(metadata.get("headers"))
     if not isinstance(owner, str) or not owner.strip() or not native_session(session) or not history:
         return None
     try:
