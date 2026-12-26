@@ -1003,6 +1003,24 @@ export default Plugin.define({
     await ctx.session.hook("http.response", async (event) => {
       await saveCompactionReceipt(await compactionReceipts.response(event))
     }, { providerID: "local-gateway" })
+    await ctx.session.hook("prompt", (event) => {
+      compactionReceipts.prompt(event)
+    })
+    await ctx.session.hook("experimental.step", (event) => {
+      compactionReceipts.step(event)
+    })
+    await ctx.session.hook("experimental.idle", (event) => {
+      compactionReceipts.idle(event)
+    })
+    const observeCompactionReceipts = async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.compaction.ended"], signal: subscription.signal })) {
+        if (event.data.model?.providerID !== "local-gateway") continue
+        compactionReceipts.compaction({ sessionID: event.data.sessionID })
+      }
+    }
+    void observeCompactionReceipts().catch(() => {
+      if (!subscription.signal.aborted) console.warn("The compaction receipt subscription ended unexpectedly.")
+    })
     await ctx.session.hook("compaction", (event) => {
       event.system.push({
         type: "text",

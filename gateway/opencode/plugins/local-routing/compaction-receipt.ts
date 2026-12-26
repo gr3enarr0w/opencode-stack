@@ -36,6 +36,36 @@ type Pending = {
   started: number
 }
 
+type Cycle = {
+  summarySeen: boolean
+  success: boolean
+  postCompactionStep: boolean
+  promptBoundarySerial: number | null
+  idleAfterSummary: boolean
+  unattributedStepAfterSummary: boolean
+  resumed: boolean
+  resumedTurnSerial: number | null
+  continuedAfterResumed: boolean
+  next: boolean
+  nextTurnSerial: number | null
+  continuedAfterNext: boolean
+  ambiguous: boolean
+}
+
+type SessionState = {
+  turnSerial: number
+  promptAwaitingStart: boolean
+  queuedPending: boolean
+  background: boolean | null
+  backgroundWake: boolean
+  cycle: Cycle | null
+}
+
+const PRIMARY_KINDS = new Set([
+  "primary", "resume", "ordinary", "next_ordinary", "last_ordinary", "first_resumed",
+])
+const SUMMARY_STAGES = new Set(["summary", "compaction"])
+
 type Structure = {
   messages: number | null
   tools: number | null
@@ -72,6 +102,49 @@ function dispatchToken(headers: Headers) {
   const raw = headers.get("x-local-dispatch")
   const identifier = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/
   return raw && identifier.test(raw) ? opaqueToken("dispatch", raw) : null
+}
+
+function emptyCycle(): Cycle {
+  return {
+    summarySeen: false,
+    success: false,
+    postCompactionStep: false,
+    promptBoundarySerial: null,
+    idleAfterSummary: false,
+    unattributedStepAfterSummary: false,
+    resumed: false,
+    resumedTurnSerial: null,
+    continuedAfterResumed: false,
+    next: false,
+    nextTurnSerial: null,
+    continuedAfterNext: false,
+    ambiguous: false,
+  }
+}
+
+function queuedDelivery(delivery: unknown): boolean {
+  const inspect = (value: unknown, depth: number): boolean => {
+    if (typeof value === "string") {
+      return /(?:^|[^a-z])(?:queue|queued|enqueue|defer|deferred|pending|wait)(?:[^a-z]|$)/i.test(value)
+    }
+    if (!value || typeof value !== "object" || depth >= 2) return false
+    if (Array.isArray(value)) return value.some((item) => inspect(item, depth + 1))
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof item === "boolean" && /^(?:queue|queued|pending|deferred)$/i.test(key)) {
+        if (item) return true
+        continue
+      }
+      if (/^(?:kind|mode|type|state|status|when|delivery)$/i.test(key) && inspect(item, depth + 1)) {
+        return true
+      }
+    }
+    return false
+  }
+  try {
+    return inspect(delivery, 0)
+  } catch {
+    return false
+  }
 }
 
 function commonPrefix(left: string[], right: string[]) {
@@ -139,6 +212,7 @@ export function createCompactionReceipts(options: {
   const now = options.now ?? Date.now
   const token = options.token ?? randomUUID
   const references = new Map<string, Reference>()
+  const states = new Map<string, SessionState>()
   const pending = new WeakMap<Request, Pending>()
 
   function rememberReference(key: string, reference: Reference) {
@@ -151,7 +225,193 @@ export function createCompactionReceipts(options: {
     }
   }
 
+  function sessionKey(sessionID: unknown) {
+    return typeof sessionID === "string" && sessionID ? opaqueToken("session", sessionID) : null
+  }
+
+  function stateFor(key: string) {
+    let state = states.get(key)
+    if (state) {
+      states.delete(key)
+      states.set(key, state)
+      return state
+    }
+    state = {
+      turnSerial: 0,
+      promptAwaitingStart: false,
+      queuedPending: false,
+      background: null,
+      backgroundWake: false,
+      cycle: null,
+    }
+    states.set(key, state)
+    while (states.size > MAX_SESSIONS) {
+      const oldest = states.keys().next().value
+      if (oldest === undefined) break
+      states.delete(oldest)
+    }
+    return state
+  }
+
+  function startSummary(state: SessionState) {
+    let cycle = state.cycle
+    if (!cycle || cycle.next || cycle.promptBoundarySerial !== null) {
+      cycle = state.cycle = emptyCycle()
+    } else if (cycle.resumed) {
+      // Another compaction after a resumed request cannot be classified by
+      // position; keep the earlier stage evidence and mark the later one unknown.
+      cycle.ambiguous = true
+    }
+    cycle.summarySeen = true
+    cycle.success = false
+    cycle.postCompactionStep = false
+    cycle.promptBoundarySerial = null
+    cycle.idleAfterSummary = false
+    cycle.unattributedStepAfterSummary = false
+    return cycle
+  }
+
+  function rememberSuccessfulCompaction(key: string) {
+    const state = stateFor(key)
+    let cycle = state.cycle
+    if (!cycle || cycle.next) cycle = state.cycle = emptyCycle()
+    cycle.summarySeen = true
+    cycle.success = true
+  }
+
+  function confirmBoundary(state: SessionState) {
+    const cycle = state.cycle
+    if (cycle && !cycle.next) cycle.promptBoundarySerial = state.turnSerial
+  }
+
+  function classifyPrimary(state: SessionState) {
+    const cycle = state.cycle
+    if (!cycle || (!cycle.summarySeen && !cycle.success)) {
+      return state.backgroundWake ? { background: true } : {}
+    }
+    if (state.promptAwaitingStart) {
+      return {}
+    }
+    if (cycle.next && cycle.nextTurnSerial !== null) {
+      if (state.turnSerial === cycle.nextTurnSerial && !cycle.continuedAfterNext) {
+        return { stage: "next_ordinary", background: false }
+      }
+      return {}
+    }
+    if (cycle.promptBoundarySerial !== null) {
+      const serial = cycle.promptBoundarySerial
+      if (!(cycle.resumed && cycle.resumedTurnSerial === serial)) {
+        cycle.next = true
+        cycle.nextTurnSerial = serial
+        cycle.continuedAfterNext = false
+        return { stage: "next_ordinary", background: false }
+      }
+    }
+    if (cycle.ambiguous) {
+      return state.backgroundWake ? { background: true } : {}
+    }
+    if (cycle.idleAfterSummary || cycle.unattributedStepAfterSummary) {
+      return state.backgroundWake ? { background: true } : {}
+    }
+    if (state.backgroundWake) return { background: true }
+    if (cycle.success && cycle.postCompactionStep) {
+      if (cycle.resumed) {
+        if (cycle.continuedAfterResumed) return {}
+        return { stage: "first_resumed" }
+      }
+      cycle.resumed = true
+      cycle.resumedTurnSerial = state.turnSerial
+      cycle.continuedAfterResumed = false
+      return { stage: "first_resumed" }
+    }
+    return state.backgroundWake ? { background: true } : {}
+  }
+
   return {
+    prompt(input: { sessionID?: unknown; delivery?: unknown } = {}) {
+      const key = sessionKey(input?.sessionID)
+      if (!key) return
+      const state = stateFor(key)
+      if (queuedDelivery(input.delivery)) {
+        // A queued prompt is not a turn boundary yet. It is admitted with a
+        // later step; never mark it as a boundary when it is submitted.
+        state.queuedPending = true
+        return
+      }
+      state.turnSerial += 1
+      state.promptAwaitingStart = true
+      state.queuedPending = false
+      state.background = false
+      state.backgroundWake = false
+    },
+
+    step(input: { sessionID?: unknown; first?: unknown } = {}) {
+      const key = sessionKey(input?.sessionID)
+      if (!key) return
+      const state = stateFor(key)
+      const cycle = state.cycle
+      if (input.first === true) {
+        if (state.background === true) {
+          state.backgroundWake = true
+          state.promptAwaitingStart = false
+          if (cycle && !cycle.next) cycle.unattributedStepAfterSummary = true
+          return
+        }
+        if (state.promptAwaitingStart) {
+          state.promptAwaitingStart = false
+          state.backgroundWake = false
+          confirmBoundary(state)
+          return
+        }
+        if (state.queuedPending) {
+          state.queuedPending = false
+          state.turnSerial += 1
+          state.backgroundWake = false
+          confirmBoundary(state)
+          return
+        }
+        // `first` is true only for the first step since new input after idle.
+        state.turnSerial += 1
+        if (cycle && !cycle.next) confirmBoundary(state)
+        return
+      }
+      if (input.first !== false) return
+      if (!cycle) return
+      if (cycle.next) {
+        cycle.continuedAfterNext = true
+        return
+      }
+      if (cycle.ambiguous) return
+      if (!cycle.resumed) {
+        if (cycle.idleAfterSummary || cycle.unattributedStepAfterSummary
+            || cycle.promptBoundarySerial !== null) return
+        // OpenCode repeats experimental.step right after an in-step compaction.
+        if (cycle.summarySeen) cycle.postCompactionStep = true
+      } else {
+        cycle.continuedAfterResumed = true
+      }
+    },
+
+    idle(input: { sessionID?: unknown; background?: unknown } = {}) {
+      const key = sessionKey(input?.sessionID)
+      if (!key) return
+      const state = stateFor(key)
+      const background = Array.isArray(input.background) ? input.background.length > 0 : null
+      state.background = background
+      state.backgroundWake = false
+      state.promptAwaitingStart = false
+      const cycle = state.cycle
+      if (cycle && !cycle.next) {
+        cycle.idleAfterSummary = true
+      }
+    },
+
+    compaction(input: { sessionID?: unknown } = {}) {
+      const key = sessionKey(input?.sessionID)
+      if (!key) return
+      rememberSuccessfulCompaction(key)
+    },
+
     async request(input: RequestInput): Promise<Record<string, unknown> | undefined> {
       if (!input || typeof input.sessionID !== "string" || !input.sessionID) return undefined
       if (!input.model || typeof input.model.id !== "string" || !ALIASES.has(input.model.id)) return undefined
@@ -170,29 +430,42 @@ export function createCompactionReceipts(options: {
       } catch {
         identifier = randomUUID()
       }
-      const sessionKey = opaqueToken("session", input.sessionID)
+      const key = opaqueToken("session", input.sessionID)
       const id = opaqueToken("request", identifier)
       const started = now()
-      pending.set(input.request, { session: sessionKey, id, started })
 
       const alias = input.model.id
       const kind = safeKind(input.kind)
-      const stage = safeStage(input.stage)
-      const background = typeof input.background === "boolean" ? input.background : undefined
-      const reference = references.get(sessionKey)
+      const stageProvided = input.stage !== undefined && input.stage !== null
+      let stage = safeStage(input.stage)
+      let background = typeof input.background === "boolean" ? input.background : undefined
+      const summaryRequest = kind === "compaction" || kind === "summary"
+        || (stage !== null && SUMMARY_STAGES.has(stage))
+      if (summaryRequest) {
+        startSummary(stateFor(key))
+      } else if (!stageProvided && PRIMARY_KINDS.has(kind ?? "")) {
+        const inferred = classifyPrimary(stateFor(key))
+        if (inferred.stage !== undefined) stage = inferred.stage
+        if (background === undefined && inferred.background !== undefined) {
+          background = inferred.background
+        }
+      }
+      pending.set(input.request, { session: key, id, started })
+
+      const reference = references.get(key)
       const inspected = await inspect(input.request, reference)
       const structure = inspected.structure
       const primaryCall = kind === "primary" || kind === "background" || kind === "resume"
         || stage === "last_ordinary" || stage === "first_resumed"
         || stage === "next_ordinary" || stage === "background"
       if (primaryCall && inspected.reference) {
-        rememberReference(sessionKey, inspected.reference)
+        rememberReference(key, inspected.reference)
       }
 
       const receipt: Record<string, unknown> = {
         event: "request",
         at: new Date(started).toISOString(),
-        session: sessionKey,
+        session: key,
         id,
         dispatch: dispatchToken(input.request.headers),
         alias,

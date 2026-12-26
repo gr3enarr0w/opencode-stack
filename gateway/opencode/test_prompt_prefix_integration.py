@@ -96,6 +96,9 @@ def run_scenario():
             for name in ("home", "config/opencode", "project", "data", "cache", "state", "plugin"):
                 (root / name).mkdir(parents=True, exist_ok=True)
             shutil.copytree(source / "plugins/local-routing", root / "plugin", dirs_exist_ok=True)
+            task_signals = root / "plugin/task-signals.ts"
+            task_signals.write_text(task_signals.read_text().replace(
+                "http://127.0.0.1:4412", f"http://127.0.0.1:{provider.server_port}"))
             config = json.loads((source / "opencode.json").read_text())
             config["plugins"] = [{"package": str(root / "plugin"), "options": {}}]
             config["instructions"] = []
@@ -227,7 +230,40 @@ def run_scenario():
                     assert first_text.replace(str(handoff), placeholder) == other_text.replace(
                         str(other_handoff), placeholder), (
                         "Cross-session system instructions may differ only by the exact handoff path")
+
+                    receipt_file = root / "state/opencode/routing/compaction.jsonl"
+
+                    def read_receipts():
+                        if not receipt_file.exists():
+                            return None
+                        rows = [json.loads(line) for line in receipt_file.read_text().splitlines()
+                                if line.strip()]
+                        primary_rows = [row for row in rows if row.get("event") == "request"
+                                        and row.get("kind") == "primary"]
+                        return rows if len(primary_rows) >= 3 else None
+
+                    receipts = poll(read_receipts, 10)
+                    assert receipts, "No redacted primary compaction receipts were written"
+                    primary_receipts = [row for row in receipts if row.get("event") == "request"
+                                        and row.get("kind") == "primary"]
+                    assert len({row["session"] for row in primary_receipts}) >= 2, (
+                        "Each fixture session must keep a session-local opaque token")
+                    assert all(
+                        isinstance(row.get("session"), str)
+                        and len(row["session"]) == 64
+                        and isinstance(row.get("id"), str)
+                        and len(row["id"]) == 64
+                        for row in receipts
+                    ), "Receipt identifiers must be opaque digests"
+                    assert all("stage" not in row and "background" not in row
+                               for row in primary_receipts), (
+                        "Ordinary requests without compaction evidence must not guess a stage")
+                    receipt_text = receipt_file.read_text()
+                    for secret in (session, other_session, FIRST_PROMPT, SECOND_PROMPT, OTHER_PROMPT,
+                                   str(handoff), str(other_handoff), password, "fixture-only"):
+                        assert secret not in receipt_text, "Receipt leaked raw fixture data"
                     print("OpenCode preserved shared instructions, exact turn prefix, and final handoff blocks.")
+                    print("Native lifecycle receipts stayed redacted and did not guess stages without compaction.")
                 except BaseException:
                     log.seek(0)
                     print("\n".join(log.read().splitlines()[-16:]), flush=True)

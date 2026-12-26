@@ -53,8 +53,12 @@ function tokenCounter() {
 function assertRedacted(values: unknown[]) {
   const text = JSON.stringify(values)
   for (const secret of [
-    sessionID, "planted_session", secretHeader, "planted-header-secret", secretPrompt,
-    "/Users/private", "planted secret tool body", "message 0", "message 5", "fixture-request-",
+    sessionID, "planted_session", "ses_failed_summary", "ses_no_step",
+    "ses_other_compaction", "ses_idle_boundary", "ses_event_target",
+    "ses_background_wake", "ses_ambiguous_first", "ses_interleaved_second",
+    secretHeader, "planted-header-secret", secretPrompt, "planted stage secret",
+    "secret-shell", "/Users/private", "planted secret tool body", "message 0",
+    "message 5", "fixture-request-",
   ]) {
     assert.equal(text.includes(secret), false, `receipt leaked ${secret}`)
   }
@@ -266,4 +270,264 @@ test("records optional stage and background metadata only when explicitly presen
   assert.equal(unknown.kind, null)
   assert.equal(unknown.stage, undefined)
   assertRedacted([receipt, unknown])
+})
+
+async function lifecycleRequest(
+  receipts: ReturnType<typeof createCompactionReceipts>,
+  session: string,
+  kind: string,
+  messagesValue: unknown[],
+  number: number,
+  extra: Record<string, unknown> = {},
+  status = 200,
+) {
+  const outgoing = request(payload(messagesValue), { dispatch: dispatch(number) })
+  const receipt = await receipts.request({
+    sessionID: session,
+    kind,
+    model: { id: "auto" },
+    request: outgoing,
+    ...extra,
+  })
+  await receipts.response({
+    request: outgoing,
+    response: new Response("ok", { status }),
+  })
+  assert.ok(receipt)
+  return receipt
+}
+
+test("captures conservative lifecycle stages for a successful compaction and next turn", async () => {
+  const receipts = createCompactionReceipts({ now: () => 20, token: tokenCounter() })
+  const sent: Record<string, unknown>[] = []
+  receipts.prompt({ sessionID, delivery: "immediate" })
+  receipts.step({ sessionID, first: true })
+  const ordinary = await lifecycleRequest(receipts, sessionID, "primary", messages, 1)
+  sent.push(ordinary)
+  assert.equal("stage" in ordinary, false)
+
+  const summary = await lifecycleRequest(receipts, sessionID, "compaction", messages, 2)
+  sent.push(summary)
+  assert.equal("stage" in summary, false)
+  receipts.compaction({ sessionID })
+  receipts.step({ sessionID, first: false })
+  const resumedMessages = [
+    messages[0],
+    { role: "user", content: "planted summary replacement" },
+  ]
+  const resumed = await lifecycleRequest(receipts, sessionID, "primary", resumedMessages, 3)
+  sent.push(resumed)
+  assert.equal(resumed.stage, "first_resumed")
+
+  receipts.idle({ sessionID, background: [] })
+  receipts.prompt({ sessionID, delivery: { mode: "immediate" } })
+  receipts.step({ sessionID, first: true })
+  const next = await lifecycleRequest(
+    receipts, sessionID, "primary",
+    [resumedMessages[0], resumedMessages[1], { role: "user", content: "next" }], 4,
+  )
+  sent.push(next)
+  assert.equal(next.stage, "next_ordinary")
+  assert.equal(next.background, false)
+  assertRedacted(sent)
+})
+
+test("failed or missing compaction evidence leaves the next turn unknown", async () => {
+  const receipts = createCompactionReceipts({ now: () => 30, token: tokenCounter() })
+  const sessions = ["ses_failed_summary", "ses_no_step", "ses_other_compaction",
+    "ses_idle_boundary", "ses_event_target"]
+  const sent: Record<string, unknown>[] = []
+
+  // A failed summary response does not establish successful same-session compaction.
+  sent.push(await lifecycleRequest(receipts, sessions[0], "primary", messages, 1))
+  sent.push(await lifecycleRequest(receipts, sessions[0], "compaction", messages, 2, {}, 500))
+  receipts.step({ sessionID: sessions[0], first: false })
+  const failed = await lifecycleRequest(receipts, sessions[0], "primary", messages, 3)
+  sent.push(failed)
+  assert.equal("stage" in failed, false)
+
+  // A successful compaction event without the post-compaction step stays unknown.
+  sent.push(await lifecycleRequest(receipts, sessions[1], "primary", messages, 4))
+  sent.push(await lifecycleRequest(receipts, sessions[1], "compaction", messages, 5))
+  receipts.compaction({ sessionID: sessions[1] })
+  const noStep = await lifecycleRequest(receipts, sessions[1], "primary", messages, 6)
+  sent.push(noStep)
+  assert.equal("stage" in noStep, false)
+
+  // An HTTP 2xx summary and a compaction event for another session do not unlock this one.
+  sent.push(await lifecycleRequest(receipts, sessions[2], "primary", messages, 7))
+  sent.push(await lifecycleRequest(receipts, sessions[2], "compaction", messages, 8))
+  receipts.compaction({ sessionID: sessions[4] })
+  receipts.step({ sessionID: sessions[2], first: false })
+  const crossSession = await lifecycleRequest(receipts, sessions[2], "primary", messages, 9)
+  sent.push(crossSession)
+  assert.equal("stage" in crossSession, false)
+
+  // An idle boundary before any resumed call prevents guessing a continuation.
+  sent.push(await lifecycleRequest(receipts, sessions[3], "primary", messages, 10))
+  sent.push(await lifecycleRequest(receipts, sessions[3], "compaction", messages, 11))
+  receipts.compaction({ sessionID: sessions[3] })
+  receipts.idle({ sessionID: sessions[3], background: [] })
+  receipts.step({ sessionID: sessions[3], first: false })
+  const idleBoundary = await lifecycleRequest(receipts, sessions[3], "primary", messages, 12)
+  sent.push(idleBoundary)
+  assert.equal("stage" in idleBoundary, false)
+
+  // A later first step after idle is a confirmed new-turn boundary.
+  receipts.step({ sessionID: sessions[3], first: true })
+  const afterIdleStep = await lifecycleRequest(receipts, sessions[3], "primary", messages, 15)
+  sent.push(afterIdleStep)
+  assert.equal(afterIdleStep.stage, "next_ordinary")
+  assert.equal(afterIdleStep.background, false)
+
+  // A later successful compaction event and post-compaction step can recover the stage.
+  sent.push(await lifecycleRequest(receipts, sessions[0], "compaction", messages, 13))
+  receipts.compaction({ sessionID: sessions[0] })
+  receipts.step({ sessionID: sessions[0], first: false })
+  const recovered = await lifecycleRequest(receipts, sessions[0], "primary", messages, 14)
+  sent.push(recovered)
+  assert.equal(recovered.stage, "first_resumed")
+  assertRedacted(sent)
+})
+
+test("guards queued prompts, background wakes, retries and explicit stages", async () => {
+  const receipts = createCompactionReceipts({ now: () => 40, token: tokenCounter() })
+  const sent: Record<string, unknown>[] = []
+
+  receipts.prompt({ sessionID, delivery: "immediate" })
+  receipts.step({ sessionID, first: true })
+  sent.push(await lifecycleRequest(receipts, sessionID, "primary", messages, 1))
+  sent.push(await lifecycleRequest(receipts, sessionID, "compaction", messages, 2))
+  receipts.compaction({ sessionID })
+
+  // A queued prompt is not a turn boundary while the compacted step continues.
+  receipts.prompt({ sessionID, delivery: "queued" })
+  receipts.step({ sessionID, first: false })
+  const resumed = await lifecycleRequest(receipts, sessionID, "primary", messages, 3, {}, 500)
+  sent.push(resumed)
+  assert.equal(resumed.stage, "first_resumed")
+  // A retried resumed request keeps the same stage without a new boundary.
+  const retried = await lifecycleRequest(receipts, sessionID, "primary", messages, 4)
+  sent.push(retried)
+  assert.equal(retried.stage, "first_resumed")
+
+  // The queued prompt starts the next turn after idle and is marked ordinary.
+  receipts.idle({ sessionID, background: [] })
+  receipts.step({ sessionID, first: true })
+  const queuedNext = await lifecycleRequest(receipts, sessionID, "primary", messages, 5)
+  sent.push(queuedNext)
+  assert.equal(queuedNext.stage, "next_ordinary")
+  assert.equal(queuedNext.background, false)
+
+  // Background work waking the session is not guessed as an ordinary user turn.
+  const backgroundSession = "ses_background_wake"
+  receipts.prompt({ sessionID: backgroundSession, delivery: "immediate" })
+  receipts.step({ sessionID: backgroundSession, first: true })
+  sent.push(await lifecycleRequest(receipts, backgroundSession, "primary", messages, 6))
+  sent.push(await lifecycleRequest(receipts, backgroundSession, "compaction", messages, 7))
+  receipts.compaction({ sessionID: backgroundSession })
+  receipts.idle({
+    sessionID: backgroundSession,
+    background: [{ kind: "shell", sessionID: backgroundSession, shellID: "secret-shell", command: "secret" }],
+  })
+  receipts.step({ sessionID: backgroundSession, first: true })
+  const backgroundWake = await lifecycleRequest(receipts, backgroundSession, "primary", messages, 8)
+  sent.push(backgroundWake)
+  assert.equal("stage" in backgroundWake, false)
+  assert.equal(backgroundWake.background, true)
+
+  // Explicit stage and background metadata are preserved over lifecycle evidence.
+  receipts.compaction({ sessionID: backgroundSession })
+  receipts.step({ sessionID: backgroundSession, first: false })
+  const explicit = await lifecycleRequest(receipts, backgroundSession, "primary", messages, 9, {
+    stage: "next_ordinary",
+    background: false,
+  })
+  sent.push(explicit)
+  assert.equal(explicit.stage, "next_ordinary")
+  assert.equal(explicit.background, false)
+
+  const invalidStage = await lifecycleRequest(receipts, backgroundSession, "primary", messages, 10, {
+    stage: "planted stage secret",
+  })
+  sent.push(invalidStage)
+  assert.equal("stage" in invalidStage, false)
+  assertRedacted(sent)
+})
+
+test("leaves ambiguous repeated compactions and interleaved sessions unclassified", async () => {
+  const receipts = createCompactionReceipts({ now: () => 50, token: tokenCounter() })
+  const sent: Record<string, unknown>[] = []
+  const first = "ses_ambiguous_first"
+  const second = "ses_interleaved_second"
+
+  // Interleave two independent sessions through their own compaction cycles.
+  receipts.prompt({ sessionID: first, delivery: "immediate" })
+  receipts.prompt({ sessionID: second, delivery: "immediate" })
+  receipts.step({ sessionID: first, first: true })
+  receipts.step({ sessionID: second, first: true })
+  sent.push(await lifecycleRequest(receipts, first, "primary", messages, 1))
+  sent.push(await lifecycleRequest(receipts, second, "primary", messages, 2))
+  sent.push(await lifecycleRequest(receipts, first, "compaction", messages, 3))
+  sent.push(await lifecycleRequest(receipts, second, "compaction", messages, 4))
+  receipts.compaction({ sessionID: first })
+  receipts.step({ sessionID: first, first: false })
+  // The second session has no success or step evidence yet.
+  const secondPending = await lifecycleRequest(receipts, second, "primary", messages, 5)
+  sent.push(secondPending)
+  assert.equal("stage" in secondPending, false)
+  receipts.compaction({ sessionID: second })
+  receipts.step({ sessionID: second, first: false })
+  const firstResumed = await lifecycleRequest(receipts, first, "primary", messages, 6)
+  const secondResumed = await lifecycleRequest(receipts, second, "primary", messages, 7)
+  sent.push(firstResumed)
+  sent.push(secondResumed)
+  assert.equal(firstResumed.stage, "first_resumed")
+  assert.equal(secondResumed.stage, "first_resumed")
+
+  // A second compaction inside the same resumed cycle is ambiguous by position.
+  receipts.step({ sessionID: first, first: false })
+  sent.push(await lifecycleRequest(receipts, first, "compaction", messages, 8))
+  receipts.compaction({ sessionID: first })
+  receipts.step({ sessionID: first, first: false })
+  const ambiguous = await lifecycleRequest(receipts, first, "primary", messages, 9)
+  sent.push(ambiguous)
+  assert.equal("stage" in ambiguous, false)
+
+  // A confirmed fresh turn boundary after the ambiguity is still next_ordinary.
+  receipts.idle({ sessionID: first, background: [] })
+  receipts.prompt({ sessionID: first, delivery: "queued" })
+  receipts.step({ sessionID: first, first: true })
+  const afterAmbiguity = await lifecycleRequest(receipts, first, "primary", messages, 10)
+  sent.push(afterAmbiguity)
+  assert.equal(afterAmbiguity.stage, "next_ordinary")
+  assert.equal(afterAmbiguity.background, false)
+  assertRedacted(sent)
+})
+
+test("a queued prompt without an admitted start does not relabel a continuation", async () => {
+  const receipts = createCompactionReceipts({ now: () => 60, token: tokenCounter() })
+  const sent: Record<string, unknown>[] = []
+  receipts.prompt({ sessionID, delivery: "immediate" })
+  receipts.step({ sessionID, first: true })
+  sent.push(await lifecycleRequest(receipts, sessionID, "primary", messages, 1))
+  sent.push(await lifecycleRequest(receipts, sessionID, "compaction", messages, 2))
+  receipts.compaction({ sessionID })
+  receipts.prompt({ sessionID, delivery: { mode: "queue" } })
+  receipts.step({ sessionID, first: false })
+  const resumed = await lifecycleRequest(receipts, sessionID, "primary", messages, 3)
+  sent.push(resumed)
+  assert.equal(resumed.stage, "first_resumed")
+  receipts.step({ sessionID, first: false })
+  const continuation = await lifecycleRequest(receipts, sessionID, "primary", messages, 4)
+  sent.push(continuation)
+  assert.equal("stage" in continuation, false)
+  assert.equal("background" in continuation, false)
+
+  // Without a fresh first step, an idle boundary does not admit the queued turn.
+  receipts.idle({ sessionID, background: [] })
+  const unadmitted = await lifecycleRequest(receipts, sessionID, "primary", messages, 5)
+  sent.push(unadmitted)
+  assert.equal("stage" in unadmitted, false)
+  assertRedacted(sent)
 })
