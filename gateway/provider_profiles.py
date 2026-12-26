@@ -355,6 +355,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         configure_auto(gateway, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
+        if any(target not in active for target in targets):
+            raise ValueError('routing targets must be enabled chat routes')
         if subscription_only:
             blocked = sorted(row['model_name'] for row in models
                              if row['model_name'] in targets
