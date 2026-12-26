@@ -10,6 +10,12 @@ SOURCE = Path(__file__).resolve().parent
 BINARY = Path(os.environ.get('OPENCODE_TEST_BINARY', Path.home() / '.local/bin/opencode'))
 requests = []
 failed_outages = set()
+def content_text(value):
+    if isinstance(value, str): return value
+    if isinstance(value, list):
+        return "".join(part.get("text", "") for part in value
+                       if isinstance(part, dict) and part.get("type") == "text")
+    return ""
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_POST(self):
@@ -25,7 +31,7 @@ class Fixture(BaseHTTPRequestHandler):
         messages = data['messages']
         latest = str(next((m.get('content') for m in reversed(messages) if m['role'] == 'user'), ''))
         system = json.dumps([m for m in messages if m['role'] == 'system'])
-        requests.append(('model', latest, system))
+        requests.append(('model', latest, system, messages))
         match = re.search(r'Local skill selector recommendations: ([a-z0-9, -]+)\.', system)
         ids = match.group(1).split(', ') if match else []
         # Execute recommendations once per current user turn, including denied IDs.
@@ -85,8 +91,37 @@ def main():
             try:
                 session=poll(lambda:find_session(api('/api/session',{'title':'Skill fixture'}))); ref='/api/session/'+session
                 complete_count=lambda: json.dumps(api(ref+'/message')).count('Fixture complete.')
+                shared_guidance="When skill recommendations follow, load each exact ID using the native skill tool before following its workflow, unless already loaded or the task now has different requirements. Respect permission denials and explicit user choices."
+                recommendation=re.compile(r'Local skill selector recommendations: ([a-z0-9-]+(?:, [a-z0-9-]+)*)\.')
+                def system_text(record):
+                    return "\n".join(content_text(m.get('content')) for m in json.loads(record[2]))
+                def system_lines(record):
+                    return [line for message in json.loads(record[2])
+                            for line in content_text(message.get('content')).splitlines()]
+                def plugin_system(record):
+                    lines=system_lines(record)
+                    guidance=[i for i, line in enumerate(lines) if line==shared_guidance]
+                    assert len(guidance)==1, lines[-30:]
+                    markers=[i for i, line in enumerate(lines) if 'Local skill selector recommendations:' in line]
+                    if not markers:
+                        return lines[guidance[0]], None
+                    assert len(markers)==1, lines[-30:]
+                    last=max(i for i, line in enumerate(lines) if line.strip())
+                    assert markers[0]==last, lines[-30:]
+                    assert markers[0]==guidance[0]+1, lines[-30:]
+                    match=recommendation.fullmatch(lines[last])
+                    assert match, lines[last]
+                    return lines[guidance[0]], match
+                def shared_system(record):
+                    return plugin_system(record)[0]
                 api(ref+'/prompt',{'text':'Inspect database corruption and recovery audit.'})
                 first=poll(lambda: (v if 'Fixture complete.' in json.dumps(v) else None) if (v:=api(ref+'/message')) else None)
+                first_model=next(r for r in requests if r[0]=='model')
+                first_system=system_text(first_model).strip()
+                shared_prefix, first_match=plugin_system(first_model)
+                assert first_system.count(shared_guidance)==1 and shared_prefix==shared_guidance, first_system[-1500:]
+                assert first_match and {'alpha','beta','blocked'} <= set(first_match.group(1).split(', ')), first_system[-1500:]
+                assert shared_prefix.endswith(shared_guidance) and 'Local skill selector recommendations:' not in shared_prefix
                 assert 'release packaging deployment' not in next(r[2] for r in requests if r[0]=='model')
                 raw=json.dumps(first); assert 'ALPHA_WORKFLOW' in raw and 'BETA_WORKFLOW' in raw, raw; assert 'BLOCKED_WORKFLOW' not in raw and 'denied' in raw.lower(), raw
                 completed=complete_count()
@@ -99,6 +134,8 @@ def main():
                 poll(lambda: complete_count() > completed)
                 after = [r for r in requests if r[0] == 'model' and 'abstain fixture' in r[1]]
                 assert after and 'Local skill selector recommendations:' not in after[-1][2], after[-1][2][-1000:]
+                assert shared_system(after[-1])==shared_prefix==shared_guidance, (after[-1][2][-1000:], shared_prefix[-1000:])
+                assert plugin_system(after[-1])[1] is None, after[-1][2][-1000:]
                 outage_prompt='database corruption outage fixture'
                 completed=complete_count(); before = len(requests)
                 api(ref+'/prompt',{'text':outage_prompt})
@@ -117,6 +154,20 @@ def main():
                     api(ref+'/prompt', {'text': prompt})
                     poll(lambda: any(r[0] == 'model' and prompt in r[1] for r in requests[before:]))
                     assert not any(r[0] == 'classifier' for r in requests[before:]), prompt
+                model_records=[r for r in requests if r[0]=='model']
+                for record in model_records:
+                    text=system_text(record).strip()
+                    assert text.count(shared_guidance)==1, text[-1500:]
+                    shared, match=plugin_system(record)
+                    if not match:
+                        assert 'Local skill selector recommendations:' not in text, text[-1500:]
+                    assert shared==shared_prefix, (text[-1500:], shared_prefix[-1500:])
+                    messages=record[3]
+                    users=[content_text(m.get('content')) for m in messages if m.get('role')=='user']
+                    assert users and all(text.strip() for text in users), users
+                    assert all('Local skill selector recommendations:' not in text
+                               and 'native skill tool' not in text
+                               and 'Respect permission denials' not in text for text in users), users
                 print('Native OpenCode loaded two recommended workflows, denied a third, reassessed on a new stage, abstained, and retried after a classifier outage.')
             except BaseException:
                 log.seek(0); print(log.read()[-6000:]); print([(x[0],x[1],str(x[2])[-300:]) for x in requests]); raise
