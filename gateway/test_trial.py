@@ -163,6 +163,41 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(other.read_bytes(), before)
         self.assertFalse(target.with_name(".opencode-stack-adoption.json").exists())
 
+    def test_rollback_refuses_inconsistent_adoption_backup(self):
+        target = self.ordinary_profile()
+        before = target.read_bytes()
+        self.assertEqual(self.call().returncode, 0)
+        result = self.call("--adopt", answer="adopt\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        adopted = target.read_bytes()
+        backup = target.with_name(".opencode-stack-adoption.json")
+        original_backup = backup.read_bytes()
+        mutations = (
+            {"migration": {"profile": "0" * 64}},
+            {"unexpected": True},
+        )
+        for changes in mutations:
+            record = json.loads(original_backup)
+            for key, value in changes.items():
+                if isinstance(value, dict):
+                    record[key].update(value)
+                else:
+                    record[key] = value
+            damaged = json.dumps(record).encode()
+            backup.write_bytes(damaged)
+            with self.subTest(changes=changes):
+                result = self.call("--rollback-adoption", answer="rollback\n")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("invalid adoption backup", result.stderr)
+                self.assertEqual(target.read_bytes(), adopted)
+                self.assertEqual(backup.read_bytes(), damaged)
+        backup.write_bytes(original_backup)
+        result = self.call("--rollback-adoption", answer="rollback\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(backup.exists())
+
     def test_discard_previews_then_quarantines_without_launching(self):
         self.assertEqual(self.call().returncode, 0)
         storage = self.path / "data/opencode"
