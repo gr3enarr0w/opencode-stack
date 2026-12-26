@@ -56,6 +56,8 @@ node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixtu
 
 `--fixture` answers classifier questions from the expected labels for shortlisted skills. It checks shortlisting and selection without measuring Strands classifier quality. Omit `--fixture` to call a running Strands classifier at `http://127.0.0.1:11434/v1/systemone`, or set `OPENCODE_SKILL_CLASSIFIER_URL` to use a different endpoint. Add `--skill-router` to either run for a top-one comparison with a running SkillRouter at `http://127.0.0.1:4417/rank`; that call is live even in fixture mode. Use `--catalog <dir>` with a local fixture catalog and `--held-out --cases <file>` with a JSON array of `{query, required}` labels to exercise compound, hidden, unapproved and no-match cases offline. Hidden and unapproved catalog entries are excluded from the index and rejected as required labels.
 
+Held-out case labels may also include a non-empty `stage` and `scenario_id` (a scenario requires an explicit stage, and a scenario cannot repeat a stage). The report then includes `stage_changes` for adjacent stages of each scenario in lexical stage order, with `expected_changed` plus `selector_changed`, `trigger_baseline_changed`, and, when requested with `--skill-router`, `skill_router_top_one_changed`. Cases without a scenario are unaffected.
+
 These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. Shortlist recall, selection precision and recall, and exact-set rate all compare against relevance labels. None measures whether a task succeeded.
 
 ### Observed live localhost run: 2026-12-21
