@@ -2,12 +2,40 @@
 import json
 from copy import deepcopy
 
+from child_brief import REQUIRED_FIELDS, validate_child_brief
 from plan_readiness import ready_assignments
 from planning_decisions import ActionKind, Decision, Event, EventKind
 from planning_dispatch import DispatchState, dispatch
 
 _MAX_ROUNDS = 3
 _MAX_QUESTION_ROUNDS = 2
+_DELIVERY_ROLE = "stack-delivery"
+_REVIEW_ROLE = "stack-reviewer"
+
+
+def _validate_brief(item, approved):
+    """Validate a child brief against the role's approved write or read scope."""
+    writes = item.get("writes")
+    if writes:
+        role, paths = _DELIVERY_ROLE, writes
+    else:
+        role, paths = _REVIEW_ROLE, item.get("reads")
+    brief = {
+        "objective": item.get("objective"),
+        "paths": paths,
+        "decisions": item.get("decisions"),
+        "evidence": item.get("evidence"),
+        "prerequisites": item.get("prerequisites"),
+        "expected_result": item.get("expected_result"),
+    }
+    if not isinstance(approved, (set, frozenset)):
+        raise ValueError("approved must be a set of paths")
+    contract = {
+        "owners": {path: role for path in approved},
+        "checks": [],
+        "fields": list(REQUIRED_FIELDS),
+    }
+    return validate_child_brief(brief, contract, role)
 
 
 def _report(raw):
@@ -31,6 +59,7 @@ def _report(raw):
 
 def run_assignment(item, plan, approved, accepted, deliver, consult):
     """Only a structured, evidenced blocker can start a new consultation."""
+    _validate_brief(item, approved)
     current = deepcopy(item)
     ident = item["id"]
     resources = {key: item.get(key, []) for key in ("id", "reads", "writes", "depends_on")}
