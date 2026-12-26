@@ -17,10 +17,32 @@ else:  # Direct discovery from gateway/.
     from delivery_revision import DeliveryBinding, RevisionBindingError, derive_delivery_binding
 
 Action = Literal["ready_for_claim", "ready_for_verification", "reuse", "reconcile", "cancelled"]
+_Counter = Literal["duplicate_attempts", "stale_results", "recovered_assignments"]
 
 
 class RecoveryConflict(RuntimeError):
     """The journal state cannot accept the requested transition."""
+
+
+class _BindingChanged(RecoveryConflict):
+    """The workspace or approved scope is readable but no longer matches."""
+
+
+class _CountedRejection(Exception):
+    """Reject before mutating the delivery record, but commit the counter."""
+
+    def __init__(self, counter: _Counter, message: str) -> None:
+        super().__init__(message)
+        self.counter = counter
+
+
+@dataclass(frozen=True)
+class RecoveryCounts:
+    """Denied repeat claims, obsolete results, and successful resumed claims."""
+
+    duplicate_attempts: int = 0
+    stale_results: int = 0
+    recovered_assignments: int = 0
 
 
 @dataclass(frozen=True)
@@ -60,10 +82,19 @@ def _matching_binding(
     except (RevisionBindingError, OSError) as exc:
         raise RecoveryConflict("workspace or approved scope cannot be verified") from exc
     if binding.workspace != (row["workspace_dev"], row["workspace_ino"]):
-        raise RecoveryConflict("workspace identity changed")
+        raise _BindingChanged("workspace identity changed")
     if binding.scope_digest != row["scope_digest"]:
-        raise RecoveryConflict("approved scope changed")
+        raise _BindingChanged("approved scope changed")
     return binding
+
+
+def _result_binding(
+    row: sqlite3.Row, root: str | os.PathLike[str], approved_paths: Sequence[str],
+) -> DeliveryBinding:
+    try:
+        return _matching_binding(row, root, approved_paths)
+    except _BindingChanged as exc:
+        raise _CountedRejection("stale_results", str(exc)) from exc
 
 
 class Journal:
@@ -102,6 +133,12 @@ class Journal:
                     "('pending','active','completed','accepted','cancelled')), "
                     "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
                 )
+            if not read_only:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS recovery_counts ("
+                    "assignment TEXT PRIMARY KEY, duplicate_attempts INTEGER NOT NULL, "
+                    "stale_results INTEGER NOT NULL, recovered_assignments INTEGER NOT NULL)"
+                )
 
     @contextmanager
     def _tx(self):
@@ -120,6 +157,31 @@ class Journal:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
             yield conn
+
+    @staticmethod
+    def _increment(conn: sqlite3.Connection, assignment: str, counter: _Counter) -> None:
+        conn.execute(
+            "INSERT INTO recovery_counts VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(assignment) DO UPDATE SET "
+            "duplicate_attempts=duplicate_attempts+excluded.duplicate_attempts, "
+            "stale_results=stale_results+excluded.stale_results, "
+            "recovered_assignments=recovered_assignments+excluded.recovered_assignments",
+            (assignment, int(counter == "duplicate_attempts"), int(counter == "stale_results"),
+             int(counter == "recovered_assignments")),
+        )
+
+    @contextmanager
+    def _counted_tx(self, assignment: str):
+        rejection = None
+        with self._tx() as conn:
+            try:
+                yield conn
+            except _CountedRejection as exc:
+                if not self._read_only:
+                    self._increment(conn, assignment, exc.counter)
+                rejection = str(exc)
+        if rejection is not None:
+            raise RecoveryConflict(rejection)
 
     @staticmethod
     def _load(conn: sqlite3.Connection, assignment: str) -> sqlite3.Row:
@@ -155,16 +217,35 @@ class Journal:
             _authorize(row, owner, authorized)
             return _record(row)
 
-    def claim_once(
-        self, assignment: str, *, owner: str, authorized: bool,
-        root: str | os.PathLike[str], approved_paths: Sequence[str],
-    ) -> str:
+    def recovery_counts(self, assignment: str, *, owner: str, authorized: bool) -> RecoveryCounts:
+        """Read aggregate counts only; inspecting a journal never increments them."""
         aid = _assignment(assignment)
         with self._tx() as conn:
+            _authorize(self._load(conn, aid), owner, authorized)
+            # Older journals can still be opened read-only, before the first writer upgrades them.
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_counts'"
+            ).fetchone()
+            if table is None:
+                return RecoveryCounts()
+            row = conn.execute("SELECT * FROM recovery_counts WHERE assignment=?", (aid,)).fetchone()
+            if row is None:
+                return RecoveryCounts()
+            return RecoveryCounts(
+                row["duplicate_attempts"], row["stale_results"], row["recovered_assignments"]
+            )
+
+    def claim_once(
+        self, assignment: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str], recovering: bool = False,
+    ) -> str:
+        """Claim once; a coordinator marks a resumed claim with recovering=True."""
+        aid = _assignment(assignment)
+        with self._counted_tx(aid) as conn:
             row = self._load(conn, aid)
             _authorize(row, owner, authorized)
             if row["state"] != "pending":
-                raise RecoveryConflict("assignment is not pending")
+                raise _CountedRejection("duplicate_attempts", "assignment is not pending")
             binding = _matching_binding(row, root, approved_paths)
             if binding.revision_digest != row["base_revision"]:
                 raise RecoveryConflict("pending revision changed before claim")
@@ -174,6 +255,8 @@ class Journal:
                 "WHERE assignment=? AND state='pending' AND owner=?", (token, aid, owner),
             )
             if changed.rowcount != 1: raise RecoveryConflict("claim lost compare-and-set")
+            if recovering is True:
+                self._increment(conn, aid, "recovered_assignments")
             return token
 
     def record_completion(
@@ -182,19 +265,19 @@ class Journal:
     ) -> RecoveryRecord:
         """Acknowledge the producer's revision, not whatever is on disk at replay time."""
         aid = _assignment(assignment)
-        with self._tx() as conn:
+        with self._counted_tx(aid) as conn:
             row = self._load(conn, aid)
             _authorize(row, owner, authorized)
             if (row["state"] not in ("active", "completed", "accepted")
                     or row["token"] != token):
-                raise RecoveryConflict("completion requires a matching claim token")
-            revision = _matching_binding(row, root, approved_paths).revision_digest
+                raise _CountedRejection("stale_results", "completion requires a matching claim token")
+            revision = _result_binding(row, root, approved_paths).revision_digest
             if revision != resulting_revision:
-                raise RecoveryConflict("completion does not match current revision")
+                raise _CountedRejection("stale_results", "completion does not match current revision")
             if row["state"] != "active":
                 if revision == row["resulting_revision"]:
                     return _record(row)
-                raise RecoveryConflict("completion replay does not match recorded revision")
+                raise _CountedRejection("stale_results", "completion replay does not match recorded revision")
             changed = conn.execute(
                 "UPDATE recovery SET state='completed', resulting_revision=? "
                 "WHERE assignment=? AND state='active' AND token=? AND owner=?",
@@ -210,30 +293,33 @@ class Journal:
         review: ReviewEvidence | None = None,
     ) -> RecoveryRecord:
         aid = _assignment(assignment)
-        with self._tx() as conn:
+        with self._counted_tx(aid) as conn:
             row = self._load(conn, aid)
             _authorize(row, owner, authorized)
             if candidate.assignment != aid or candidate.owner != owner:
-                raise RecoveryConflict("acceptance candidate context mismatch")
+                raise _CountedRejection("stale_results", "acceptance candidate context mismatch")
             replay = row["state"] == "accepted"
             if row["state"] not in ("completed", "accepted") or row["token"] != token:
-                raise RecoveryConflict("acceptance requires recorded completion")
-            binding = _matching_binding(row, root, approved_paths)
+                raise _CountedRejection("stale_results", "acceptance requires recorded completion")
+            binding = _result_binding(row, root, approved_paths)
             revision = binding.revision_digest
             if revision != row["resulting_revision"]:
-                raise RecoveryConflict("acceptance is not bound to the resulting revision")
+                raise _CountedRejection("stale_results", "acceptance is not bound to the resulting revision")
             if (candidate.approved_scope_digest != binding.scope_digest
                     or candidate.current_revision_digest != revision):
-                raise RecoveryConflict("acceptance candidate is not bound to current scope and revision")
+                raise _CountedRejection("stale_results", "acceptance candidate is not bound to current scope and revision")
             acceptance = check_acceptance(candidate, evidence, review)
+            if any(gap.reason in ("assignment-mismatch", "owner-mismatch", "stale-scope", "stale-revision")
+                   for gap in acceptance.gaps):
+                raise _CountedRejection("stale_results", "delivery acceptance was not verified")
             if (not acceptance.accepted or candidate.requires_review is not True
                     or review is None or review.reviewer == owner):
                 raise RecoveryConflict("delivery acceptance was not verified")
-            if _matching_binding(row, root, approved_paths) != binding:
-                raise RecoveryConflict("revision changed during acceptance")
+            if _result_binding(row, root, approved_paths) != binding:
+                raise _CountedRejection("stale_results", "revision changed during acceptance")
             if replay:
                 if revision != row["accepted_revision"]:
-                    raise RecoveryConflict("accepted revision changed")
+                    raise _CountedRejection("stale_results", "accepted revision changed")
                 return _record(row)
             changed = conn.execute(
                 "UPDATE recovery SET state='accepted', accepted_revision=resulting_revision "

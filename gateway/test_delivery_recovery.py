@@ -1,7 +1,9 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -67,6 +69,84 @@ class JournalTests(unittest.TestCase):
         record = Journal(self.db).read(self.aid, owner="alice", authorized=True)
         self.assertEqual((record.state, record.token), ("active", token))
         self.assertNotIn(b"one.txt", self.db.read_bytes())
+
+    def test_recovery_counts_survive_restart_without_counting_inspections(self):
+        restarted = Journal(self.db)
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        for _ in range(2):
+            self.assertEqual(self.action(Journal(self.db, read_only=True)), "ready_for_claim")
+        self.assertEqual(restarted.recovery_counts(self.aid, **auth).recovered_assignments, 0)
+
+        token = restarted.claim_once(self.aid, recovering=True, **context)
+        with self.assertRaises(PermissionError):
+            self.claim(restarted, authorized=False)
+        with self.assertRaises(RecoveryConflict):
+            restarted.claim_once(self.aid, recovering=True, **context)
+
+        target = self.root / "one.txt"
+        target.write_text("written once")
+        produced = derive_revision_digest(self.root, self.paths)
+        target.write_text("newer revision")
+        with self.assertRaises(RecoveryConflict):
+            self.complete(token, restarted, revision=produced)
+        self.assertEqual(self.action(restarted), "reconcile")
+        self.assertEqual(target.read_text(), "newer revision")
+        with self.assertRaisesRegex(RecoveryConflict, "approved scope changed"):
+            restarted.record_completion(
+                self.aid, token, resulting_revision=produced,
+                **dict(context, approved_paths=["one.txt"]))
+        with self.assertRaisesRegex(RecoveryConflict, "cannot be verified"):
+            restarted.record_completion(
+                self.aid, token, resulting_revision=produced,
+                **dict(context, root=self.root / "unavailable"))
+        restarted.cancel(self.aid, **auth)
+        with self.assertRaises(RecoveryConflict):
+            self.complete(token, restarted)
+        self.assertEqual(self.action(restarted), "cancelled")
+
+        before = self.db.read_bytes()
+        reader = Journal(self.db, read_only=True)
+        counts = reader.recovery_counts(self.aid, **auth)
+        self.assertEqual((counts.duplicate_attempts, counts.stale_results,
+                          counts.recovered_assignments), (1, 3, 1))
+        self.assertEqual(self.db.read_bytes(), before)
+        with self.assertRaises(PermissionError):
+            reader.recovery_counts(self.aid, owner="alice", authorized=False)
+
+    def test_recovery_claim_counter_failure_rolls_back_claim(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("CREATE TRIGGER fail_count BEFORE INSERT ON recovery_counts "
+                         "BEGIN SELECT RAISE(ABORT, 'fixture counter failure'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture counter failure"):
+            self.journal.claim_once(self.aid, recovering=True, **context)
+        reopened = Journal(self.db)
+        self.assertEqual(self.action(reopened), "ready_for_claim")
+        record = reopened.read(self.aid, **auth)
+        self.assertIsNone(record.token)
+        self.assertEqual(reopened.recovery_counts(self.aid, **auth).recovered_assignments, 0)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DROP TRIGGER fail_count")
+        token = reopened.claim_once(self.aid, recovering=True, **context)
+        self.assertEqual(reopened.read(self.aid, **auth).token, token)
+        self.assertEqual(reopened.recovery_counts(self.aid, **auth).recovered_assignments, 1)
+
+    def test_older_journal_stays_readable_before_counter_table_is_created(self):
+        auth = dict(owner="alice", authorized=True)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DROP TABLE recovery_counts")
+        before = self.db.read_bytes()
+        reader = Journal(self.db, read_only=True)
+        self.assertEqual(self.action(reader), "ready_for_claim")
+        self.assertEqual(reader.recovery_counts(self.aid, **auth).recovered_assignments, 0)
+        self.assertEqual(self.db.read_bytes(), before)
+
+        writer = Journal(self.db)
+        self.assertEqual(writer.read(self.aid, **auth), reader.read(self.aid, **auth))
+        writer.claim_once(self.aid, root=self.root, approved_paths=self.paths, recovering=True, **auth)
+        self.assertEqual(reader.recovery_counts(self.aid, **auth).recovered_assignments, 1)
 
     def test_revoke_and_changed_owner_never_resume(self):
         with self.assertRaises(PermissionError):
@@ -137,7 +217,9 @@ class JournalTests(unittest.TestCase):
         self.complete(token)
         with self.assertRaises(RecoveryConflict):
             self.accept(token, status="failed")
-        self.assertEqual(self.journal.read(self.aid, owner="alice", authorized=True).state, "completed")
+        auth = dict(owner="alice", authorized=True)
+        self.assertEqual(self.journal.recovery_counts(self.aid, **auth).stale_results, 0)
+        self.assertEqual(self.journal.read(self.aid, **auth).state, "completed")
         (self.root / "one.txt").write_text("changed after ack")
         with self.assertRaises(RecoveryConflict):
             self.accept(token)
@@ -154,18 +236,26 @@ class JournalTests(unittest.TestCase):
         candidate, evidence = make_evidence(self.root, self.paths, self.aid, "alice")
         review = ReviewEvidence(self.aid, "alice", candidate.approved_scope_digest,
                                 candidate.current_revision_digest, "reviewer", "approved")
-        obsolete = (old_candidate, replace(candidate, approved_scope_digest="obsolete"))
-        for delayed in obsolete:
-            with self.subTest(candidate=delayed):
+        obsolete = (
+            (old_candidate, evidence),
+            (replace(candidate, approved_scope_digest="obsolete"), evidence),
+            (candidate, (replace(evidence[0], revision_digest=old_candidate.current_revision_digest),)),
+        )
+        for delayed, supplied in obsolete:
+            with self.subTest(candidate=delayed, evidence=supplied):
                 with self.assertRaises(RecoveryConflict):
                     self.journal.record_acceptance(
                         self.aid, token, owner="alice", authorized=True, root=self.root,
-                        approved_paths=self.paths, candidate=delayed, evidence=evidence, review=review)
+                        approved_paths=self.paths, candidate=delayed, evidence=supplied, review=review)
                 self.assertEqual(self.journal.read(self.aid, owner="alice", authorized=True), completion)
                 self.assertEqual(self.action(), "ready_for_verification")
 
         self.assertEqual(self.accept(token).state, "accepted")
         self.assertEqual(self.action(Journal(self.db)), "reuse")
+        self.assertEqual(self.accept(token).state, "accepted")
+        counts = self.journal.recovery_counts(self.aid, owner="alice", authorized=True)
+        self.assertEqual((counts.duplicate_attempts, counts.stale_results,
+                          counts.recovered_assignments), (0, 3, 0))
 
     def test_interrupted_write_after_claim_before_ack(self):
         token = self.claim()
