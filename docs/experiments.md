@@ -8,6 +8,7 @@ These documents describe optional comparison work and design proposals. They do 
 | --- | --- | --- | --- |
 | [Adaptive Router evaluation protocol](adaptive-router-evaluation.md) | Design only; no evaluation has run | Protocol for comparing Adaptive Router with current and corrected complexity routing | [#135](https://github.com/gr3enarr0w/opencode-stack/issues/135), motivated by [#131](https://github.com/gr3enarr0w/opencode-stack/issues/131), baseline defect [#133](https://github.com/gr3enarr0w/opencode-stack/issues/133) |
 | [Auto context and prefix reuse matched comparison](auto-context-comparison.md) | Design only; no measurements yet | Matched context-window, prefix-reuse, and compaction comparisons; tracing is a prerequisite | [#214](https://github.com/gr3enarr0w/opencode-stack/issues/214), tracing [#215](https://github.com/gr3enarr0w/opencode-stack/issues/215), counters [#195](https://github.com/gr3enarr0w/opencode-stack/issues/195), cost [#6](https://github.com/gr3enarr0w/opencode-stack/issues/6) |
+| [Retail KPI scenario contract](retail-kpi-scenarios.md) | Design only; synthetic contract and validation fixtures, no generation or training | Versioned lifecycle, KPI units/formulas, decision policy, worked scenarios, and held-out family coverage | [#242](https://github.com/gr3enarr0w/opencode-stack/issues/242) |
 
 ## Offline and local experiment tools
 

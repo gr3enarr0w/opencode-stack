@@ -1,0 +1,520 @@
+{
+  "fixture_version": "1.0.0",
+  "contract_version": "1.0.0",
+  "fixture_id": "retail-kpi-validation-examples",
+  "synthetic": true,
+  "provenance": "All identifiers, dates, quantities, prices, and outcomes are authored synthetic examples for this contract. No outside or private operational data is used.",
+  "rounding": "Exact fractions determine decisions. Percent values are shown to 4 decimals and currency values are exact to the cent.",
+  "decision_examples": [
+    {
+      "id": "V01-production-delay-baseline",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "owner_role": "regional_supply_planner",
+      "decision_class": "calculated",
+      "observations": {
+        "horizon_days": 7,
+        "horizon_days_indexed": [0, 1, 2, 3, 4, 5, 6],
+        "normal_batch_arrival_start_day": 7,
+        "online_daily_demand_units": 10,
+        "store_daily_demand_units": 15,
+        "dc_on_hand_units": 30,
+        "store_on_hand_units": 170,
+        "store_end_floor_units": 30,
+        "transfer_capacity_units": 40,
+        "transfer_lead_time_days": 1,
+        "stockout_without_transfer_starts_day": 3,
+        "expedite_available": true,
+        "expedite_arrival_start_day": 2,
+        "observation_available_at": "2026-03-10T07:30:00Z"
+      },
+      "policy_snapshot": {
+        "currency": "USD",
+        "online_service_target_percent": 90,
+        "online_service_target_is_hard_constraint": true,
+        "online_unit_contribution_margin_usd": 12,
+        "service_credit_per_unmet_online_unit_usd": 12,
+        "transfer_cost_per_unit_usd": 3,
+        "expedite_fixed_cost_usd": 500,
+        "store_end_floor_basis": "absolute_units",
+        "min_coverage": 0.8,
+        "tie_breaking": [
+          "total_decision_cost_usd",
+          "minimum_projected_fill_rate_percent",
+          "action_cash_outlay_usd",
+          "smaller_quantity",
+          "action_id_lexicographic"
+        ]
+      },
+      "derived": {
+        "online_demand_units": 70,
+        "store_demand_units": 105,
+        "dc_stock_cover_days": 3.0,
+        "store_stock_cover_days": 11.3333,
+        "max_transferable_by_store_floor_units": 35,
+        "effective_max_transfer_units": 35
+      },
+      "candidate_actions": [
+        {
+          "action_id": "wait",
+          "quantity_units": 0,
+          "action_cost_usd": 0,
+          "online_fulfilled_units": 30,
+          "online_unmet_units": 40,
+          "projected_online_fill_rate_percent": 42.8571,
+          "lost_margin_usd": 480,
+          "service_credit_usd": 480,
+          "total_decision_cost_usd": 960,
+          "store_end_on_hand_units": 65,
+          "store_end_stock_cover_days": 4.3333,
+          "meets_store_floor": true,
+          "meets_service_target": false,
+          "feasible": false
+        },
+        {
+          "action_id": "reallocate_store_to_online",
+          "quantity_units": 35,
+          "action_cost_usd": 105,
+          "online_fulfilled_units": 65,
+          "online_unmet_units": 5,
+          "projected_online_fill_rate_percent": 92.8571,
+          "lost_margin_usd": 60,
+          "service_credit_usd": 60,
+          "total_decision_cost_usd": 225,
+          "store_end_on_hand_units": 30,
+          "store_end_stock_cover_days": 2.0,
+          "meets_store_floor": true,
+          "meets_service_target": true,
+          "feasible": true
+        },
+        {
+          "action_id": "expedite_production",
+          "quantity_units": 0,
+          "action_cost_usd": 500,
+          "online_fulfilled_units": 70,
+          "online_unmet_units": 0,
+          "projected_online_fill_rate_percent": 100.0,
+          "lost_margin_usd": 0,
+          "service_credit_usd": 0,
+          "total_decision_cost_usd": 500,
+          "store_end_on_hand_units": 65,
+          "store_end_stock_cover_days": 4.3333,
+          "meets_store_floor": true,
+          "meets_service_target": true,
+          "feasible": true
+        }
+      ],
+      "expected": {
+        "selected_action": "reallocate_store_to_online",
+        "quantity_units": 35,
+        "total_decision_cost_usd": 225,
+        "projected_online_fill_rate_percent": 92.8571,
+        "store_end_on_hand_units": 30,
+        "reason": "Only feasible actions meeting the hard 90% fill target are compared; reallocate cost 225 is below expedite cost 500."
+      }
+    },
+    {
+      "id": "V01-production-delay-transfer-capacity-20",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "owner_role": "regional_supply_planner",
+      "decision_class": "calculated",
+      "perturbs": "V01-production-delay-baseline",
+      "single_changed_constraint": {
+        "field": "transfer_capacity_units",
+        "from": 40,
+        "to": 20
+      },
+      "observations": {
+        "horizon_days": 7,
+        "horizon_days_indexed": [0, 1, 2, 3, 4, 5, 6],
+        "normal_batch_arrival_start_day": 7,
+        "online_daily_demand_units": 10,
+        "store_daily_demand_units": 15,
+        "dc_on_hand_units": 30,
+        "store_on_hand_units": 170,
+        "store_end_floor_units": 30,
+        "transfer_capacity_units": 20,
+        "transfer_lead_time_days": 1,
+        "stockout_without_transfer_starts_day": 3,
+        "expedite_available": true,
+        "expedite_arrival_start_day": 2,
+        "observation_available_at": "2026-03-10T07:30:00Z"
+      },
+      "policy_snapshot": {
+        "currency": "USD",
+        "online_service_target_percent": 90,
+        "online_service_target_is_hard_constraint": true,
+        "online_unit_contribution_margin_usd": 12,
+        "service_credit_per_unmet_online_unit_usd": 12,
+        "transfer_cost_per_unit_usd": 3,
+        "expedite_fixed_cost_usd": 500,
+        "store_end_floor_basis": "absolute_units",
+        "min_coverage": 0.8,
+        "tie_breaking": [
+          "total_decision_cost_usd",
+          "minimum_projected_fill_rate_percent",
+          "action_cash_outlay_usd",
+          "smaller_quantity",
+          "action_id_lexicographic"
+        ]
+      },
+      "derived": {
+        "online_demand_units": 70,
+        "store_demand_units": 105,
+        "dc_stock_cover_days": 3.0,
+        "store_stock_cover_days": 11.3333,
+        "max_transferable_by_store_floor_units": 35,
+        "effective_max_transfer_units": 20
+      },
+      "candidate_actions": [
+        {
+          "action_id": "wait",
+          "quantity_units": 0,
+          "action_cost_usd": 0,
+          "online_fulfilled_units": 30,
+          "online_unmet_units": 40,
+          "projected_online_fill_rate_percent": 42.8571,
+          "lost_margin_usd": 480,
+          "service_credit_usd": 480,
+          "total_decision_cost_usd": 960,
+          "store_end_on_hand_units": 65,
+          "store_end_stock_cover_days": 4.3333,
+          "meets_store_floor": true,
+          "meets_service_target": false,
+          "feasible": false
+        },
+        {
+          "action_id": "reallocate_store_to_online",
+          "quantity_units": 20,
+          "action_cost_usd": 60,
+          "online_fulfilled_units": 50,
+          "online_unmet_units": 20,
+          "projected_online_fill_rate_percent": 71.4286,
+          "lost_margin_usd": 240,
+          "service_credit_usd": 240,
+          "total_decision_cost_usd": 540,
+          "store_end_on_hand_units": 45,
+          "store_end_stock_cover_days": 3.0,
+          "meets_store_floor": true,
+          "meets_service_target": false,
+          "feasible": false
+        },
+        {
+          "action_id": "expedite_production",
+          "quantity_units": 0,
+          "action_cost_usd": 500,
+          "online_fulfilled_units": 70,
+          "online_unmet_units": 0,
+          "projected_online_fill_rate_percent": 100.0,
+          "lost_margin_usd": 0,
+          "service_credit_usd": 0,
+          "total_decision_cost_usd": 500,
+          "store_end_on_hand_units": 65,
+          "store_end_stock_cover_days": 4.3333,
+          "meets_store_floor": true,
+          "meets_service_target": true,
+          "feasible": true
+        }
+      ],
+      "expected": {
+        "selected_action": "expedite_production",
+        "quantity_units": 0,
+        "total_decision_cost_usd": 500,
+        "projected_online_fill_rate_percent": 100.0,
+        "store_end_on_hand_units": 65,
+        "reason": "Lowering transfer capacity to 20 caps reallocation at 50/70 = 71.4286% fill, below the 90% target; even ignoring the hard target its total cost 540 exceeds expedite cost 500."
+      }
+    },
+    {
+      "id": "V01-stale-store-snapshot",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "owner_role": "regional_supply_planner",
+      "decision_class": "request_information",
+      "observations": {
+        "store_on_hand_units": 170,
+        "store_on_hand_snapshot_at": "2026-03-08T08:00:00Z",
+        "inventory_snapshot_max_age_hours": 24,
+        "other_required_inputs_present": true
+      },
+      "policy_snapshot": {
+        "inventory_snapshot_max_age_hours": 24
+      },
+      "expected": {
+        "requires_information": true,
+        "selected_action": null,
+        "missing_fields": ["store_on_hand_units"],
+        "reason": "stale_inventory_snapshot",
+        "observed_age_hours": 48,
+        "max_age_hours": 24,
+        "required_action": "Obtain a store on-hand snapshot observed no earlier than 2026-03-09T08:00:00Z before evaluating actions."
+      }
+    },
+    {
+      "id": "V01-policy-target-95",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "owner_role": "regional_supply_planner",
+      "decision_class": "policy_dependent",
+      "requested_change": {
+        "field": "online_service_target_percent",
+        "current_policy_value": 90,
+        "requested_value": 95,
+        "authority": "not granted in current policy snapshot"
+      },
+      "observations": {
+        "base_case": "V01-production-delay-baseline"
+      },
+      "expected": {
+        "requires_policy_decision": true,
+        "selected_action": null,
+        "reason": "requested_service_target_exceeds_current_policy",
+        "options": [
+          {
+            "action_id": "reallocate_store_to_online",
+            "quantity_units": 35,
+            "total_decision_cost_usd": 225,
+            "projected_online_fill_rate_percent": 92.8571,
+            "meets_requested_target": false
+          },
+          {
+            "action_id": "expedite_production",
+            "quantity_units": 0,
+            "total_decision_cost_usd": 500,
+            "projected_online_fill_rate_percent": 100.0,
+            "meets_requested_target": true
+          }
+        ],
+        "additional_cost_to_meet_95_vs_current_best_usd": 275
+      }
+    }
+  ],
+  "kpi_examples": [
+    {
+      "id": "V02-yield-capacity-leadtime-otif",
+      "family_id": "V02",
+      "split": "validation",
+      "decision_timestamp": "2026-02-16T00:00:00Z",
+      "owner_role": "plant_operations_lead",
+      "observations": {
+        "production_lot": {
+          "production_order_id": "SYN-PO-1001",
+          "started_units": 1000,
+          "good_units": 920,
+          "completed_at": "2026-02-15T12:00:00Z",
+          "effective_run_hours": 12,
+          "approved_standard_output_rate_units_per_hour": 100,
+          "operating_days": 1
+        },
+        "supplier_receipts": [
+          {
+            "receipt_id": "SYN-R-1",
+            "po_issued_at": "2026-02-01T00:00:00Z",
+            "receipt_at": "2026-02-11T00:00:00Z"
+          },
+          {
+            "receipt_id": "SYN-R-2",
+            "po_issued_at": "2026-02-03T00:00:00Z",
+            "receipt_at": "2026-02-15T00:00:00Z"
+          }
+        ],
+        "otif_lines_due_by_cutoff": [
+          {
+            "line_id": "SYN-L1",
+            "promised_date": "2026-02-10",
+            "received_at": "2026-02-09T10:00:00Z",
+            "ordered_units": 50,
+            "received_units": 50
+          },
+          {
+            "line_id": "SYN-L2",
+            "promised_date": "2026-02-10",
+            "received_at": "2026-02-12T09:00:00Z",
+            "ordered_units": 40,
+            "received_units": 40
+          },
+          {
+            "line_id": "SYN-L3",
+            "promised_date": "2026-02-11",
+            "received_at": "2026-02-11T15:00:00Z",
+            "ordered_units": 100,
+            "received_units": 80
+          },
+          {
+            "line_id": "SYN-L4",
+            "promised_date": "2026-02-12",
+            "received_at": "2026-02-12T08:00:00Z",
+            "ordered_units": 30,
+            "received_units": 30
+          }
+        ]
+      },
+      "policy_snapshot": {
+        "min_coverage": 0.8,
+        "otif_in_full_tolerance_units": 0
+      },
+      "expected": {
+        "production_yield_percent": 92.0,
+        "effective_capacity_units_per_day": 1200.0,
+        "capacity_utilization_percent": 76.6667,
+        "supplier_lead_time_days": 11.0,
+        "otif_percent": 50.0,
+        "coverage": 1.0
+      }
+    },
+    {
+      "id": "V03-sellthrough-margin-returns",
+      "family_id": "V03",
+      "split": "validation",
+      "decision_timestamp": "2026-03-31T23:59:59Z",
+      "owner_role": "category_manager",
+      "observations": {
+        "period": "2026-03-25/2026-03-31",
+        "store_scope": {
+          "opening_on_hand_units": 120,
+          "external_receipts_units": 80,
+          "transfers_in_units": 0,
+          "transfers_out_units": 30,
+          "units_sold": 130,
+          "unit_sale_price_usd": 25,
+          "unit_variable_cost_usd": 15
+        },
+        "returns": {
+          "return_window_days": 14,
+          "mature_cohort": {
+            "delivered_units": 400,
+            "returned_units_recorded_by_cutoff": 32,
+            "return_window_ended_at": "2026-03-30T23:59:59Z"
+          },
+          "immature_cohort_excluded": {
+            "delivered_units": 100,
+            "returned_units_recorded_by_cutoff": 4,
+            "return_window_ends_at": "2026-04-10T23:59:59Z"
+          }
+        }
+      },
+      "policy_snapshot": {
+        "currency": "USD",
+        "min_coverage": 0.8
+      },
+      "expected": {
+        "available_units": 170,
+        "sell_through_percent": 76.4706,
+        "net_sales_revenue_usd": 3250,
+        "cost_of_goods_sold_usd": 1950,
+        "gross_margin_rate_percent": 40.0,
+        "unit_contribution_margin_usd": 10.0,
+        "return_rate_percent": 8.0,
+        "excluded_immature_cohort": true
+      }
+    }
+  ],
+  "missing_data_examples": [
+    {
+      "id": "V01-stockout-insufficient-coverage",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "kpi": "stockout_rate_percent",
+      "observations": {
+        "expected_open_sku_days": 20,
+        "valid_closing_snapshots": 15,
+        "missing_closing_snapshots": 5,
+        "stockout_snapshots_among_valid": 2
+      },
+      "policy_snapshot": {
+        "min_coverage": 0.8
+      },
+      "expected": {
+        "value": null,
+        "reason": "insufficient_coverage",
+        "coverage": 0.75,
+        "observed_valid_numerator": 2,
+        "observed_valid_denominator": 15,
+        "observed_partial_percent": 13.3333,
+        "value_accepted": false
+      }
+    },
+    {
+      "id": "V02-zero-denominator-yield",
+      "family_id": "V02",
+      "split": "validation",
+      "decision_timestamp": "2026-02-16T00:00:00Z",
+      "kpi": "production_yield_percent",
+      "observations": {
+        "started_units": 0,
+        "good_units": 0
+      },
+      "policy_snapshot": {
+        "min_coverage": 0.8
+      },
+      "expected": {
+        "value": null,
+        "reason": "zero_denominator",
+        "zero_is_not_a_valid_yield": true
+      }
+    },
+    {
+      "id": "V02-lead-time-missing-timestamp",
+      "family_id": "V02",
+      "split": "validation",
+      "decision_timestamp": "2026-02-16T00:00:00Z",
+      "kpi": "supplier_lead_time_days",
+      "observations": {
+        "expected_receipts": 3,
+        "receipts": [
+          {
+            "receipt_id": "SYN-R-1",
+            "po_issued_at": "2026-02-01T00:00:00Z",
+            "receipt_at": "2026-02-11T00:00:00Z"
+          },
+          {
+            "receipt_id": "SYN-R-2",
+            "po_issued_at": "2026-02-03T00:00:00Z",
+            "receipt_at": "2026-02-15T00:00:00Z"
+          },
+          {
+            "receipt_id": "SYN-R-3",
+            "po_issued_at": "2026-02-05T00:00:00Z",
+            "receipt_at": null
+          }
+        ]
+      },
+      "policy_snapshot": {
+        "min_coverage": 0.8
+      },
+      "expected": {
+        "value": null,
+        "reason": "insufficient_coverage",
+        "coverage": 0.6667,
+        "included_receipt_count": 2,
+        "missing_receipt_count": 1,
+        "observed_valid_mean_days": 11.0
+      }
+    },
+    {
+      "id": "V01-stock-cover-zero-on-hand",
+      "family_id": "V01",
+      "split": "validation",
+      "decision_timestamp": "2026-03-10T08:00:00Z",
+      "kpi": "stock_cover_days",
+      "observations": {
+        "on_hand_sellable_units": 0,
+        "forward_daily_demand_units": 10
+      },
+      "policy_snapshot": {
+        "min_coverage": 0.8
+      },
+      "expected": {
+        "value": 0.0,
+        "reason": null,
+        "zero_on_hand_is_observed_stockout_not_missing": true
+      }
+    }
+  ]
+}

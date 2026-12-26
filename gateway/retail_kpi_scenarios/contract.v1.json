@@ -1,0 +1,535 @@
+{
+  "contract_id": "retail-kpi-scenario-contract",
+  "contract_version": "1.0.0",
+  "status": "design-only",
+  "synthetic": true,
+  "provenance": "Authored for this issue from business requirements only. No external, private, or operational data is included.",
+  "currency": "USD",
+  "versioning_rules": {
+    "breaking_changes": "Increment major version for a changed KPI formula, unit, denominator, decision class, action constraint, or fixture field meaning.",
+    "additive_changes": "Increment minor version for new optional fields, KPI ids, action templates, or scenario families.",
+    "editorial_changes": "Increment patch version for wording or typo fixes that do not change validation outcomes.",
+    "compatibility": "Fixtures declare contract_version. A consumer must reject a fixture whose major version differs from its contract."
+  },
+  "unit_registry": {
+    "quantity": "units (integer or exact decimal; no implicit case-pack conversion)",
+    "currency": "USD (synthetic currency unit for this contract)",
+    "percentage": "percent on a 0-100 scale; retain the exact fraction for comparison and round only for display",
+    "duration": "days as 24-hour periods unless a UTC ISO-8601 instant pair is given",
+    "timestamp": "UTC ISO-8601 instant; decision cutoff is inclusive for observations available at or before the timestamp",
+    "rate": "units per stated period, with the period named explicitly"
+  },
+  "lifecycle": [
+    {
+      "stage": "sourcing",
+      "inputs": ["approved purchase orders", "supplier promise dates", "supplier dispatch and receipt records"],
+      "outputs": ["received units and PO line status", "supplier lead-time and OTIF observations"],
+      "handoff": {
+        "to": "manufacturing",
+        "record": "receipt_confirmation",
+        "required_fields": ["po_line_id", "received_units", "received_at", "quality_status"]
+      },
+      "kpis": ["supplier_lead_time_days", "otif_percent"],
+      "owner_roles": ["sourcing_manager", "supplier_operations_lead"]
+    },
+    {
+      "stage": "manufacturing",
+      "inputs": ["receipt confirmation", "production order", "approved standard rate", "good-unit count"],
+      "outputs": ["good units available to distribution", "production yield and capacity utilization"],
+      "handoff": {
+        "to": "distribution",
+        "record": "production_completion",
+        "required_fields": ["production_order_id", "started_units", "good_units", "completed_at"]
+      },
+      "kpis": ["production_yield_percent", "effective_capacity_units_per_day", "capacity_utilization_percent"],
+      "owner_roles": ["production_planner", "plant_operations_lead"]
+    },
+    {
+      "stage": "distribution",
+      "inputs": ["completed production quantities", "warehouse on-hand", "replenishment and transfer orders"],
+      "outputs": ["allocated stock to stores and online fulfillment", "transfer and receipt timestamps"],
+      "handoff": {
+        "to": "inventory",
+        "record": "stock_allocation",
+        "required_fields": ["source_node_id", "destination_node_id", "allocated_units", "dispatch_at", "expected_arrival_at"]
+      },
+      "kpis": ["stock_cover_days", "otif_percent", "capacity_utilization_percent"],
+      "owner_roles": ["distribution_center_manager", "regional_supply_planner"]
+    },
+    {
+      "stage": "inventory",
+      "inputs": ["DC and store on-hand snapshots", "confirmed inbound receipts", "approved demand forecast"],
+      "outputs": ["stock cover", "stockout observations", "reallocation and replenishment options"],
+      "handoff": {
+        "to": "store_sales",
+        "record": "store_replenishment",
+        "required_fields": ["store_id", "sku_id", "on_hand_units", "safety_floor_units", "snapshot_at"]
+      },
+      "kpis": ["stock_cover_days", "stockout_rate_percent", "sell_through_percent"],
+      "owner_roles": ["inventory_manager", "regional_supply_planner"]
+    },
+    {
+      "stage": "store_sales",
+      "inputs": ["store inventory snapshots", "point-of-sale sales", "approved prices and standard costs"],
+      "outputs": ["sell-through and margin", "store stockout observations", "reallocation candidates"],
+      "handoff": {
+        "to": "fulfillment",
+        "record": "store_to_online_transfer",
+        "required_fields": ["store_id", "destination_node_id", "requested_units", "committed_at", "expected_arrival_at", "transfer_cost_usd"]
+      },
+      "kpis": ["sell_through_percent", "gross_margin_rate_percent", "stockout_rate_percent", "stock_cover_days"],
+      "owner_roles": ["store_operations_lead", "category_manager"]
+    },
+    {
+      "stage": "online_sales",
+      "inputs": ["online orders", "requested ship dates", "available fulfillment inventory", "approved prices and costs"],
+      "outputs": ["projected fill rate", "order margin", "shortage or delay candidates"],
+      "handoff": {
+        "to": "fulfillment",
+        "record": "fulfillment_allocation",
+        "required_fields": ["order_line_id", "sku_id", "demanded_units", "requested_ship_date", "allocated_node_id"]
+      },
+      "kpis": ["online_fill_rate_percent", "unit_contribution_margin_usd", "gross_margin_rate_percent"],
+      "owner_roles": ["ecommerce_operations_lead", "category_manager"]
+    },
+    {
+      "stage": "fulfillment",
+      "inputs": ["allocated order lines", "carrier cutoff", "pack and ship records"],
+      "outputs": ["shipped or split-shipment units", "estimated ship or delivery dates", "fulfillment cost"],
+      "handoff": {
+        "to": "returns",
+        "record": "customer_delivery",
+        "required_fields": ["order_line_id", "shipped_units", "delivered_at", "return_window_ends_at"]
+      },
+      "kpis": ["online_fill_rate_percent", "otif_percent"],
+      "owner_roles": ["fulfillment_operations_lead"]
+    },
+    {
+      "stage": "returns",
+      "inputs": ["return authorizations", "received return units", "inspection disposition", "refund and credit records"],
+      "outputs": ["restocked, refurbished, or scrapped units", "return rate and margin impact"],
+      "handoff": {
+        "to": "inventory",
+        "record": "return_disposition",
+        "required_fields": ["return_id", "sku_id", "received_at", "disposition", "sellable_units", "refund_usd"]
+      },
+      "kpis": ["return_rate_percent", "gross_margin_rate_percent"],
+      "owner_roles": ["returns_operations_manager", "category_manager"]
+    }
+  ],
+  "kpis": {
+    "production_yield_percent": {
+      "formula": "good_units / started_units * 100",
+      "numerator": "good_units accepted into inventory from the production run",
+      "denominator": "started_units entered into the same production run",
+      "unit": "percent",
+      "aggregation_period": "one production lot (production_order_id) or a completed production week",
+      "decision_timestamp": "lot close timestamp, or 23:59 UTC snapshot; include only counts finalized at or before the decision timestamp; open lots are marked provisional",
+      "missing_data": "If started_units is missing or zero, return null; zero denominator uses reason zero_denominator. If good_units is missing for a started lot, exclude that lot, report coverage, and return null with reason insufficient_coverage when coverage is below policy min_coverage. Never impute planned yield or zero good units.",
+      "max_age": "one completed lot; weekly aggregate usable only after the week closes"
+    },
+    "effective_capacity_units_per_day": {
+      "formula": "sum(effective_run_hours * approved_standard_output_rate_units_per_hour) / operating_days",
+      "numerator": "effective capacity units available over the period",
+      "denominator": "operating_days in the same period",
+      "unit": "units/day",
+      "aggregation_period": "day, week, or production line period with the same operating-day basis",
+      "decision_timestamp": "period start for planned capacity; as-of snapshot at decision time for realized available capacity",
+      "missing_data": "If approved standard rate, effective run hours, or operating days are missing or operating_days is zero, return null. Do not substitute nameplate capacity for approved standard rate. Use only calendar data at or before the decision timestamp.",
+      "max_age": "7 days for planning snapshots"
+    },
+    "capacity_utilization_percent": {
+      "formula": "actual_good_units / effective_capacity_good_units * 100",
+      "numerator": "actual good units produced in the period",
+      "denominator": "effective_capacity_good_units for the same line, period, and operating-day basis",
+      "unit": "percent",
+      "aggregation_period": "shift, day, or week matched to the capacity basis",
+      "decision_timestamp": "end-of-period snapshot available at or before decision time; do not include future planned production",
+      "missing_data": "If actual good units or effective capacity units are missing, return null; if capacity is zero, return null with reason zero_denominator. Exclude affected periods and report coverage; null when coverage is below policy min_coverage.",
+      "max_age": "24 hours for daily operation; 7 days for weekly planning"
+    },
+    "supplier_lead_time_days": {
+      "formula": "sum(receipt_at - po_issued_at in days) / included_receipt_count",
+      "numerator": "sum of elapsed days for each included PO receipt",
+      "denominator": "count of included receipts with both timestamps present and received at or before the decision timestamp",
+      "unit": "days",
+      "aggregation_period": "rolling 28-day receipt cohort or named contract order cohort; count each receipt once",
+      "decision_timestamp": "receipt ledger as of the decision timestamp; receipts after the cutoff are unknown and excluded",
+      "missing_data": "Exclude a receipt with a missing issue or receipt timestamp and report missing_count and coverage. If included_receipt_count is zero, return null. Return null with reason insufficient_coverage when coverage is below policy min_coverage. Never substitute promised lead time for realized lead time.",
+      "max_age": "receipt ledger snapshot must be at or before decision time"
+    },
+    "otif_percent": {
+      "formula": "on_time_and_in_full_lines / due_lines * 100",
+      "numerator": "count of due receipt lines received on or before promised_date and with received_units >= ordered_units (zero tolerance unless an approved tolerance parameter is explicit)",
+      "denominator": "count of receipt lines with promised_date at or before the decision cutoff and not cancelled by the cutoff",
+      "unit": "percent",
+      "aggregation_period": "rolling 28-day due-date window, supplier scorecard week, or named handoff window",
+      "decision_timestamp": "as of 23:59 UTC on the preceding closed day, or the decision cutoff; classify only lines due by the cutoff",
+      "missing_data": "A due line with no receipt by the cutoff counts as not on time when the receipt ledger is complete through the cutoff. If ledger completeness cannot be established, or promised_date/ordered_units is missing, exclude the line and report coverage; null if due_lines is zero or coverage is below policy min_coverage.",
+      "max_age": "24 hours for operational decisions; 7 days for scorecards"
+    },
+    "stockout_rate_percent": {
+      "formula": "stockout_sku_days / observed_open_sku_days * 100",
+      "numerator": "count of open SKU-location (or channel-SKU) daily closing snapshots with on_hand_units <= 0",
+      "denominator": "count of open SKU-location daily closing snapshots with a valid closing inventory record in the period",
+      "unit": "percent",
+      "aggregation_period": "daily closing snapshots aggregated over a week or rolling 28 days; store day converted from local closing time to UTC",
+      "decision_timestamp": "closing snapshot as of 23:59 local time on the last closed day, loaded and available at or before the decision timestamp",
+      "missing_data": "A missing closing snapshot is unknown and excluded from both numerator and denominator while counted in missing_count. Never assume in-stock or stockout for a missing snapshot. Exclude closed or non-carried SKUs. Return null when observed_open_sku_days is zero or coverage is below policy min_coverage.",
+      "max_age": "24 hours"
+    },
+    "sell_through_percent": {
+      "formula": "units_sold / available_units * 100",
+      "numerator": "units sold in the period net of cancellations and before returns",
+      "denominator": "available_units = opening_on_hand_units + external_receipts + transfers_in - transfers_out in the same location, scope, and period; restocked returns count as receipts when dispositioned sellable",
+      "unit": "percent",
+      "aggregation_period": "week or season-to-date by SKU/location/category with opening at period start",
+      "decision_timestamp": "as-of end of the last closed day at or before the decision timestamp; use only sales, receipts, and transfers recorded by the cutoff",
+      "missing_data": "If any denominator component or units_sold is missing for an included scope, exclude that scope and report coverage; do not treat missing as zero. Return null if available_units is zero or coverage is below policy min_coverage. Do not net returns against units_sold.",
+      "max_age": "24 hours for daily scope snapshots"
+    },
+    "gross_margin_rate_percent": {
+      "formula": "(net_sales_revenue - cost_of_goods_sold) / net_sales_revenue * 100",
+      "numerator": "net sales revenue minus cost of goods sold, net of recorded discounts, returns credits, and excluding sales tax",
+      "denominator": "net sales revenue in USD for the same scope and period",
+      "unit": "percent",
+      "aggregation_period": "day, week, order cohort, or season-to-date finance snapshot",
+      "decision_timestamp": "booked finance snapshot at or before decision time; estimated costs are allowed only when explicitly labelled planned and allowed by policy",
+      "missing_data": "If cost_of_goods_sold or a returns adjustment for an included sale is missing, exclude that sale and report coverage; never assume zero cost. Return null when net_sales_revenue is zero or coverage is below policy min_coverage. Do not convert currency without an explicit approved rate.",
+      "max_age": "30 days for standard cost snapshots; 24 hours for booked daily sales"
+    },
+    "unit_contribution_margin_usd": {
+      "formula": "unit_sale_price_usd - unit_variable_cost_usd",
+      "numerator": "approved unit sale price minus approved unit variable cost",
+      "denominator": "1 unit (per-unit amount)",
+      "unit": "USD/unit",
+      "aggregation_period": "SKU/channel at the decision time using an approved price and cost snapshot",
+      "decision_timestamp": "snapshot effective at or before decision time; do not use future price changes or unapproved markdowns",
+      "missing_data": "If approved unit sale price or unit variable cost is missing, return null and require an approved cost input. Do not silently substitute budget or last-season cost.",
+      "max_age": "30 days for standard cost; 24 hours for active price"
+    },
+    "return_rate_percent": {
+      "formula": "returned_units / delivered_units_mature_cohort * 100",
+      "numerator": "units returned and recorded by the decision timestamp from the same delivery cohort",
+      "denominator": "units delivered in the cohort whose return window closed at or before the decision timestamp",
+      "unit": "percent",
+      "aggregation_period": "mature delivery cohort by delivery week, SKU, and channel whose return window has elapsed",
+      "decision_timestamp": "as of decision time; include only returns recorded by then and only cohorts whose return window ended",
+      "missing_data": "Exclude orders with missing delivery or return records and report coverage; immature cohorts are excluded and reported separately as immature, not zero returns. Return null when denominator is zero or coverage is below policy min_coverage. Never include expected future returns.",
+      "max_age": "cohort data must be complete through the cohort return-window end"
+    },
+    "stock_cover_days": {
+      "formula": "on_hand_sellable_units / forward_daily_demand_units",
+      "numerator": "sellable on-hand units at the decision snapshot, excluding reserved, damaged, or quarantined units",
+      "denominator": "forward daily demand rate from an approved forecast or named trailing window; source and window must be recorded",
+      "unit": "days",
+      "aggregation_period": "point-in-time snapshot at daily or event decision timestamp",
+      "decision_timestamp": "inventory snapshot at or before the decision timestamp; forecast made at or before the decision timestamp",
+      "missing_data": "Return null when on-hand is missing or demand is missing or non-positive. Zero on-hand with positive demand is 0, not null. Never substitute an unapproved historical shipment average for missing forecast.",
+      "max_age": "24 hours for on-hand; 7 days for demand forecast"
+    },
+    "online_fill_rate_percent": {
+      "formula": "fulfilled_online_units_due / demanded_online_units_due * 100",
+      "numerator": "online units fulfilled on or before their requested ship date from assigned inventory; for projected decisions use projected fulfilled units from the evaluated action",
+      "denominator": "online demanded units due in the window; for projected decisions use projected demand at or before the decision timestamp",
+      "unit": "percent",
+      "aggregation_period": "order cohort, rolling 7-day observed window, or explicit decision horizon",
+      "decision_timestamp": "observed as of decision time; projected uses only orders, forecasts, and confirmed receipts at or before decision time",
+      "missing_data": "Exclude lines with missing demand or allocation status and report coverage; return null when denominator is zero or coverage is below policy min_coverage. Observed and projected fill rates must remain separate fields.",
+      "max_age": "24 hours for observed operational snapshots; forecast freshness per stock_cover_days"
+    }
+  },
+  "decision_policy": {
+    "record_required_fields": [
+      "id",
+      "contract_version",
+      "family_id",
+      "split",
+      "decision_timestamp",
+      "owner_role",
+      "decision_class",
+      "observations",
+      "policy_snapshot",
+      "feasible_actions",
+      "objective",
+      "constraints",
+      "tie_breaking",
+      "expected"
+    ],
+    "decision_classes": {
+      "calculated": "All mandatory inputs are present and fresh, all policy parameters are fixed within the current authority, feasible actions are enumerable, and the objective and constraints produce a unique action after tie-breaking.",
+      "policy_dependent": "The answer changes with a policy parameter not in the current snapshot or requires exception approval (for example service target, penalty, stock floor, transfer authority, or expedite budget). Return quantified options and requires_policy_decision; do not select without approval.",
+      "request_information": "A mandatory input is missing, stale, conflicting, or has insufficient coverage; or a required policy parameter is absent. Return the missing fields, reason, and latest acceptable timestamp; do not guess or impute future data."
+    },
+    "owner_rules": {
+      "single_accountable_role": true,
+      "role_not_person": true,
+      "escalation": "When no feasible action satisfies all hard constraints with complete data, return policy_dependent escalation to the next role named in the policy snapshot; do not silently relax a constraint."
+    },
+    "action_templates": [
+      {
+        "action_id": "wait",
+        "parameters": [],
+        "description": "Take no intervention; retain resulting unmet demand and service consequences."
+      },
+      {
+        "action_id": "expedite_production",
+        "parameters": ["fixed_cost_usd", "new_arrival_start_day", "approved_capacity"],
+        "description": "Pay a fixed expedite cost to move an approved production receipt earlier."
+      },
+      {
+        "action_id": "reallocate_store_to_online",
+        "parameters": ["quantity_units", "transfer_cost_per_unit_usd", "lead_time_days", "transfer_capacity_units"],
+        "description": "Transfer sellable store inventory to online fulfillment before the shortage day."
+      },
+      {
+        "action_id": "allocate_dc_to_store",
+        "parameters": ["quantity_units", "lead_time_days", "store_capacity_units"],
+        "description": "Allocate distribution-center stock to a store replenishment."
+      },
+      {
+        "action_id": "substitute_sku",
+        "parameters": ["substitute_sku_id", "quantity_units", "margin_difference_usd"],
+        "description": "Offer an approved substitute after policy eligibility check."
+      },
+      {
+        "action_id": "split_shipment",
+        "parameters": ["available_now_units", "backorder_units", "extra_shipping_cost_usd"],
+        "description": "Ship available units now and backorder the remainder."
+      },
+      {
+        "action_id": "return_disposition",
+        "parameters": ["restock_units", "refurbish_units", "scrap_units", "disposition_cost_usd"],
+        "description": "Choose a disposition for received returns under capacity and sellable-grade rules."
+      }
+    ],
+    "objective": "Minimize total_decision_cost for the declared horizon = action_cost + lost_unit_contribution_margin_on_unmet_units + service_credit_on_unmet_units + any declared disposal or extra handling cost. All components must use the unit registry; never add incompatible units.",
+    "constraints": [
+      "Hard inventory floors: end-of-horizon and interim sellable inventory must be at or above the policy floor.",
+      "Hard action limits: transfer capacity, lead time to stockout, approved expedite capacity, and owner authority.",
+      "Hard service commitments: projected fill rate must be at or above the policy target when the policy snapshot declares it a hard target.",
+      "No post-cutoff information: every input must have observed_at <= decision_timestamp and available_at <= decision_timestamp.",
+      "Every non-null KPI used in a decision must meet its missing-data coverage and freshness rules."
+    ],
+    "tie_breaking": [
+      "1. Lower total_decision_cost in USD using exact arithmetic; treat amounts equal only when identical to the cent.",
+      "2. Higher minimum projected service fill rate across affected channels.",
+      "3. Lower cash outlay for the action itself.",
+      "4. Smaller intervention quantity (fewer transferred or expedited units).",
+      "5. Lexicographically smaller action_id, then quantity."
+    ],
+    "request_information_triggers": [
+      "Mandatory input missing or stale beyond max_age.",
+      "Conflicting duplicate records or any observation timestamped after decision_timestamp.",
+      "KPI coverage below policy min_coverage or zero denominator required by the decision.",
+      "Required policy parameter (service target, stock floor, penalty, capacity, or authority) absent from policy_snapshot.",
+      "Unknown approved cost or capacity that changes feasibility.",
+      "A projection that would need unconfirmed future receipts or future returns."
+    ],
+    "defaults": {
+      "min_coverage": 0.8,
+      "inventory_snapshot_max_age_hours": 24,
+      "demand_forecast_max_age_days": 7,
+      "standard_cost_max_age_days": 30,
+      "currency": "USD",
+      "rounding": "Compare exact fractions; display percentages to 2 decimals and USD amounts to cents."
+    },
+    "future_information_and_privacy": [
+      "Use only synthetic identifiers and authored observations.",
+      "Do not include customer names, employee names, supplier identities, real addresses, credentials, or private operational exports.",
+      "Observations from after decision_timestamp are forbidden, including later returns, actual demand, future receipts, revised forecasts, and post-decision prices.",
+      "Return-rate metrics use only mature cohorts whose return window ended at or before decision_timestamp.",
+      "Forecast inputs must carry forecast_made_at <= decision_timestamp and must be labelled as forecasts."
+    ]
+  },
+  "coverage": {
+    "defined_before_generation": true,
+    "split_rule": "Each family_id belongs to exactly one split. Moving a scenario or stage between splits is forbidden because cross-split family leakage invalidates held-out evaluation.",
+    "splits": {
+      "development": {
+        "purpose": "Author and fit policies or generator prompts.",
+        "families": ["D01", "D02", "D03", "D04", "D05", "D06", "D07"]
+      },
+      "validation": {
+        "purpose": "Check contract math and policy behavior; used by worked validation examples.",
+        "families": ["V01", "V02", "V03"]
+      },
+      "held-out": {
+        "purpose": "Reserved families for final evaluation; do not inspect, tune on, or include in development examples before freeze.",
+        "families": ["H01", "H02", "H03", "H04"]
+      }
+    },
+    "families": [
+      {
+        "family_id": "D01",
+        "name": "sourcing lead-time recovery",
+        "split": "development",
+        "stages": ["sourcing", "inventory"],
+        "handoffs": ["supplier dispatch to receipt_confirmation"],
+        "kpis": ["supplier_lead_time_days", "otif_percent", "stock_cover_days"],
+        "decision_class": "calculated or request_information",
+        "owner_role": "sourcing_manager"
+      },
+      {
+        "family_id": "D02",
+        "name": "manufacturing yield shortfall",
+        "split": "development",
+        "stages": ["manufacturing", "distribution"],
+        "handoffs": ["production_completion to stock_allocation"],
+        "kpis": ["production_yield_percent", "effective_capacity_units_per_day"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "production_planner"
+      },
+      {
+        "family_id": "D03",
+        "name": "capacity bottleneck allocation",
+        "split": "development",
+        "stages": ["manufacturing", "distribution", "inventory"],
+        "handoffs": ["production_completion to stock_allocation"],
+        "kpis": ["capacity_utilization_percent", "stock_cover_days", "unit_contribution_margin_usd"],
+        "decision_class": "calculated",
+        "owner_role": "plant_operations_lead"
+      },
+      {
+        "family_id": "D04",
+        "name": "dc stockout online transfer",
+        "split": "development",
+        "stages": ["distribution", "inventory", "online_sales"],
+        "handoffs": ["stock_allocation to fulfillment_allocation"],
+        "kpis": ["stock_cover_days", "online_fill_rate_percent", "unit_contribution_margin_usd"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "regional_supply_planner"
+      },
+      {
+        "family_id": "D05",
+        "name": "store replenishment stock cover",
+        "split": "development",
+        "stages": ["inventory", "store_sales"],
+        "handoffs": ["store_replenishment to point_of_sale"],
+        "kpis": ["stock_cover_days", "stockout_rate_percent", "sell_through_percent"],
+        "decision_class": "calculated",
+        "owner_role": "inventory_manager"
+      },
+      {
+        "family_id": "D06",
+        "name": "returns mature cohort disposition",
+        "split": "development",
+        "stages": ["returns", "inventory"],
+        "handoffs": ["return_disposition to inventory"],
+        "kpis": ["return_rate_percent", "gross_margin_rate_percent"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "returns_operations_manager"
+      },
+      {
+        "family_id": "D07",
+        "name": "fulfillment cutoff and split shipment",
+        "split": "development",
+        "stages": ["online_sales", "fulfillment"],
+        "handoffs": ["fulfillment_allocation to customer_delivery"],
+        "kpis": ["online_fill_rate_percent", "otif_percent", "unit_contribution_margin_usd"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "fulfillment_operations_lead"
+      },
+      {
+        "family_id": "V01",
+        "name": "production delay store reallocation versus expedite",
+        "split": "validation",
+        "stages": ["manufacturing", "distribution", "inventory", "store_sales", "online_sales"],
+        "handoffs": ["production_completion to stock_allocation", "store_to_online_transfer"],
+        "kpis": ["stock_cover_days", "online_fill_rate_percent", "unit_contribution_margin_usd"],
+        "decision_class": "calculated; policy_dependent when a policy parameter is changed; request_information when inventory is stale",
+        "owner_role": "regional_supply_planner"
+      },
+      {
+        "family_id": "V02",
+        "name": "manufacturing yield plus supplier OTIF",
+        "split": "validation",
+        "stages": ["sourcing", "manufacturing", "distribution"],
+        "handoffs": ["receipt_confirmation to production_completion", "production_completion to stock_allocation"],
+        "kpis": ["supplier_lead_time_days", "otif_percent", "production_yield_percent", "effective_capacity_units_per_day", "capacity_utilization_percent"],
+        "decision_class": "calculated",
+        "owner_role": "plant_operations_lead"
+      },
+      {
+        "family_id": "V03",
+        "name": "sell-through margin and mature returns",
+        "split": "validation",
+        "stages": ["store_sales", "online_sales", "returns"],
+        "handoffs": ["customer_delivery to return_disposition"],
+        "kpis": ["sell_through_percent", "gross_margin_rate_percent", "unit_contribution_margin_usd", "return_rate_percent"],
+        "decision_class": "calculated",
+        "owner_role": "category_manager"
+      },
+      {
+        "family_id": "H01",
+        "name": "compound supplier delay and yield loss",
+        "split": "held-out",
+        "stages": ["sourcing", "manufacturing", "inventory"],
+        "handoffs": ["receipt_confirmation to production_completion", "production_completion to stock_allocation"],
+        "kpis": ["supplier_lead_time_days", "production_yield_percent", "stock_cover_days"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "regional_supply_planner",
+        "reserved": true
+      },
+      {
+        "family_id": "H02",
+        "name": "peak-season capacity with multi-node transfer",
+        "split": "held-out",
+        "stages": ["manufacturing", "distribution", "inventory", "store_sales", "online_sales"],
+        "handoffs": ["production_completion to stock_allocation", "store_to_online_transfer", "store_replenishment to point_of_sale"],
+        "kpis": ["capacity_utilization_percent", "stock_cover_days", "online_fill_rate_percent", "sell_through_percent"],
+        "decision_class": "policy_dependent or calculated",
+        "owner_role": "category_manager",
+        "reserved": true
+      },
+      {
+        "family_id": "H03",
+        "name": "online return surge affecting cross-channel replenishment",
+        "split": "held-out",
+        "stages": ["online_sales", "fulfillment", "returns", "inventory", "store_sales"],
+        "handoffs": ["customer_delivery to return_disposition", "return_disposition to inventory", "store_replenishment to point_of_sale"],
+        "kpis": ["return_rate_percent", "stock_cover_days", "gross_margin_rate_percent", "stockout_rate_percent"],
+        "decision_class": "calculated or policy_dependent",
+        "owner_role": "returns_operations_manager",
+        "reserved": true
+      },
+      {
+        "family_id": "H04",
+        "name": "multi-stage OTIF breach and service commitment recovery",
+        "split": "held-out",
+        "stages": ["sourcing", "manufacturing", "distribution", "fulfillment", "online_sales"],
+        "handoffs": ["receipt_confirmation to production_completion", "stock_allocation to fulfillment_allocation"],
+        "kpis": ["otif_percent", "supplier_lead_time_days", "online_fill_rate_percent", "unit_contribution_margin_usd"],
+        "decision_class": "calculated or request_information",
+        "owner_role": "fulfillment_operations_lead",
+        "reserved": true
+      }
+    ],
+    "coverage_dimensions": [
+      "Every lifecycle stage appears in at least one development and one held-out family.",
+      "Every required KPI appears in at least one family.",
+      "Every handoff has at least one family crossing it.",
+      "Each held-out family combines at least two lifecycle stages and a handoff that can transmit disruption.",
+      "Decision classes calculated, policy_dependent, and request_information must all be represented in validation fixtures.",
+      "Missing-data cases cover missing numerator, missing denominator components, zero denominator, stale snapshot, and insufficient coverage."
+    ],
+    "exclusions": [
+      "No real company, store, SKU, supplier, customer, employee, or operational records.",
+      "No external benchmark rows, scraped prices, private forecasts, or purchased data.",
+      "No future outcomes, post-decision receipts, or immature return expectations used as inputs.",
+      "No model training or generation in this slice; fixtures are fixed validation examples only."
+    ]
+  },
+  "unresolved_business_assumptions": [
+    "Currency is fixed to synthetic USD; FX conversion, taxes, duties, and inflation are unresolved.",
+    "Demand and lead times are deterministic in version 1; forecast distributions, safety-stock uncertainty, and stochastic optimization are not modeled.",
+    "Return window length is category-specific and not fixed by this contract; fixtures must declare a synthetic window and cohort maturity.",
+    "Stock floor basis (absolute units versus days of forecast) must be supplied explicitly per policy snapshot; version 1 does not infer one from the other.",
+    "Transfer costs, expedite fixed costs, service-credit amounts, and online contribution margins are policy inputs requiring business approval before use.",
+    "Organization-specific mapping of owner role labels and escalation paths to real teams is intentionally omitted.",
+    "Whether restocked returns should affect sell-through numerator or denominator beyond receipts requires category review; current definition excludes them from units sold and counts sellable restocks as receipts.",
+    "Tolerances for OTIF in-full quantity and on-time minutes are not fixed; default zero tolerance must be confirmed or replaced by an explicit policy parameter.",
+    "Handling of substitutions, backorders, customer promises, and split-shipment costs remains policy-dependent and requires approved parameters.",
+    "Missing-data behavior returns null or requests information; a business-approved conservative bound rule is not defined."
+  ]
+}
