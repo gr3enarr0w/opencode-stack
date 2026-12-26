@@ -43,8 +43,12 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
             self.calls.append(agent)
             if agent == dispatch.PLANNER:
                 if len(self.calls) > 1:
-                    self.assertEqual(fail_at, "consult")
                     self.assertEqual(self.record().state, "active")
+                    if fail_at == "interrupt-consultation":
+                        raise KeyboardInterrupt
+                    if fail_at == "unresolved-consultation":
+                        return '{}'
+                    self.assertEqual(fail_at, "consult")
                     raise ValueError("consultation runner lost")
                 return json.dumps({"assignments": [{
                     "id": "edit", "objective": "update the fixture", "reads": [],
@@ -56,11 +60,12 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
                 record = self.record()
                 self.assertEqual(record.state, "active")
                 self.assertIsNotNone(record.token)
-                if fail_at != "consult":
+                consultation = fail_at in ("consult", "interrupt-consultation", "unresolved-consultation")
+                if not consultation:
                     self.target.write_text("after")
                 if fail_at == "write":
                     raise ValueError("runner lost after write")
-                if fail_at in ("blocker", "consult"):
+                if fail_at == "blocker" or consultation:
                     return json.dumps({"planning_event": {
                         "kind": "new_interaction", "question": "which format?", "evidence": "ambiguous",
                     }})
@@ -263,6 +268,103 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
         self.assertEqual(self.invoke(fail_at="blocker"), 2)
         self.assertEqual(self.record().state, "active")
         self.assertEqual(self.calls, [dispatch.PLANNER, dispatch.DELIVERY])
+
+    def retry_consultation(self, run=None):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["--project", str(self.project), "--approved", "one.txt", "--recover", str(self.db),
+                "--assignment", self.assignment(), "--owner", self.owner,
+                "--confirm-current-authorization", "--retry-consultation"]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                patch.object(dispatch, "_choose", return_value=None) as choose, \
+                patch.object(dispatch, "_run", side_effect=run or AssertionError("unexpected dispatch")), \
+                patch.object(dispatch, "_gate", side_effect=AssertionError("unexpected approval")):
+            status = dispatch.main(args)
+        return status, out.getvalue(), err.getvalue(), choose.call_args_list
+
+    def test_consult_config_directs_evidence_first_and_exact_reads(self):
+        item = {"id": "edit", "objective": "update the fixture",
+                "reads": ["sum.py", "notes.md"], "writes": ["one.txt", "sum.py"],
+                "decisions": []}
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            return '{"decision":"ok","evidence":"ok"}'
+
+        with patch.object(dispatch, "_choose", return_value=None), \
+                patch.object(dispatch, "_run", side_effect=run):
+            result = dispatch._consult(self.project, item, {"kind": "blocker"},
+                                       "MEDIUM", None)
+
+        self.assertEqual(result, '{"decision":"ok","evidence":"ok"}')
+        self.assertEqual(len(calls), 1)
+        project, agent_name, prompt, config, timeout = calls[0]
+        self.assertEqual((project, agent_name, timeout), (self.project, dispatch.PLANNER, 600))
+        self.assertEqual(config["default_agent"], dispatch.PLANNER)
+        agent = config["agents"][dispatch.PLANNER]
+        system = agent["system"]
+        self.assertIn("Use supplied evidence first", system)
+        self.assertIn("only if needed use the read tool on the exact listed relative file paths",
+                      system)
+        self.assertIn("Do not read directories or list files, and do not use other tools", system)
+        self.assertIn("or {} if insufficient", system)
+        self.assertEqual(agent["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "notes.md", "effect": "allow"},
+            {"action": "read", "resource": "one.txt", "effect": "allow"},
+            {"action": "read", "resource": "sum.py", "effect": "allow"},
+        ])
+        self.assertEqual(json.loads(prompt)["paths"], ["notes.md", "one.txt", "sum.py"])
+
+    def test_cancel_during_consultation_retry_discards_delayed_advice(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-consultation"), 2)
+        self.assertIn("--retry-consultation", self.recover()[1])
+
+        def delayed(project, agent, prompt, config, timeout):
+            self.assertEqual(agent, dispatch.PLANNER)
+            Journal(self.db).cancel(self.assignment(), owner=self.owner, authorized=True)
+            return '{"decision":"late advice","evidence":"late evidence"}'
+
+        status, out, error, choices = self.retry_consultation(delayed)
+        self.assertEqual((status, out, len(choices)), (2, "", 1))
+        self.assertIn("paused", error)
+        self.assertEqual(self.record().state, "cancelled")
+        self.assertEqual(self.retry_consultation()[0], 2)
+        self.assertEqual(self.target.read_text(), "before")
+        counts = Journal(self.db, read_only=True).recovery_counts(
+            self.assignment(), owner=self.owner, authorized=True)
+        self.assertEqual((counts.recovered_assignments, counts.stale_results), (1, 1))
+
+    def test_consultation_retry_discards_advice_if_revision_changes_during_request(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-consultation"), 2)
+
+        def delayed(*args):
+            self.target.write_text("external edit")
+            return '{"decision":"obsolete advice","evidence":"obsolete evidence"}'
+
+        status, out, error, _ = self.retry_consultation(delayed)
+        self.assertEqual((status, out), (2, ""))
+        self.assertIn("reconcile", error)
+        self.assertEqual(self.target.read_text(), "external edit")
+        self.assertEqual(self.retry_consultation()[0], 2)
+
+    def test_consultation_retry_outage_spends_retry_without_new_fallback(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-consultation"), 2)
+
+        def unavailable(*args):
+            raise ValueError("gateway unavailable: private fixture detail")
+
+        status, out, error, choices = self.retry_consultation(unavailable)
+        self.assertEqual((status, out, len(choices)), (2, "", 1))
+        self.assertFalse(choices[0].kwargs["fallback"])
+        self.assertNotIn("private fixture detail", error)
+        self.assertIn("reconcile", self.recover()[1])
+        self.assertEqual(self.retry_consultation()[0], 2)
+
+    def test_returned_unresolved_consultation_is_not_interrupted(self):
+        self.assertEqual(self.invoke(fail_at="unresolved-consultation"), 2)
+        self.assertIn("reconcile", self.recover()[1])
+        self.assertEqual(self.retry_consultation()[0], 2)
 
     def test_consultation_outage_leaves_claim_active_without_redispatch(self):
         self.assertEqual(self.invoke(fail_at="consult"), 2)

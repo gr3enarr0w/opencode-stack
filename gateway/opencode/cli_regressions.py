@@ -64,7 +64,7 @@ def run(binary, *, live=False):
         if name == "auto_cache_recovery":
             args.extend(["--binary", binary])
         subprocess.run(args, check=True, env=env, timeout=240)
-    for scenario in ("--interrupted-recovery", "--interrupted-verification"):
+    for scenario in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):
         subprocess.run([sys.executable, "-B", HERE / "test_development_agents_integration.py",
                         scenario], check=True, env=env, timeout=120)
     subprocess.run([sys.executable, "-B", HERE / "test_scope_prompt.py"], check=True, env=env, timeout=150)
