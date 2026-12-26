@@ -148,7 +148,7 @@ def adaptive_brief(developer_files, editable_tests, checks):
     }
 
 
-def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False, adaptive=False):
+def _render_outputs(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False, adaptive=False):
     if direct and adaptive:
         raise ValueError("adaptive delivery cannot be combined with direct delivery")
     if offered and not interactive:
@@ -335,11 +335,16 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
         configuration["default_agent"] = "stack-delivery"
     elif adaptive:
         configuration["default_agent"] = "stack-auto"
+    else:
+        configuration["default_agent"] = "stack-orchestrator"
     content = json.dumps(configuration, indent=2) + "\n"
+    legacy = None
+    if not direct and not adaptive:
+        legacy = json.dumps({"agents": agents}, indent=2) + "\n"
     # Removal checks the exact generated config below. It never uses assigned
     # paths, which may have been deleted or replaced since installation.
     if removing:
-        return content
+        return content, legacy
     for name in assigned + pending + assignment["test_files"]:
         path = project
         for part in name.split("/"):
@@ -350,7 +355,14 @@ def render(project, assignment, *, interactive=False, removing=False, gateway_al
             raise ValueError(f"expected an existing approved script: {name}")
         if path.exists() and (not path.is_file() or path.stat().st_nlink > 1):
             raise ValueError(f"expected a single regular file: {name}")
-    return content
+    return content, legacy
+
+
+def render(project, assignment, *, interactive=False, removing=False, gateway_alias="auto", offered=(), direct=False, adaptive=False):
+    return _render_outputs(
+        project, assignment, interactive=interactive, removing=removing,
+        gateway_alias=gateway_alias, offered=offered, direct=direct, adaptive=adaptive,
+    )[0]
 
 
 def _direct_scope_report(assignment, interactive):
@@ -422,12 +434,17 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
         if action == "start":
             raise ValueError(f"installed source offers changed; refusing to start: {exc}") from exc
         raise
-    content = render(project, assignment, interactive=interactive, removing=action == "remove",
-                     gateway_alias=gateway_alias, offered=offered, direct=direct, adaptive=adaptive)
+    content, legacy = _render_outputs(
+        project, assignment, interactive=interactive, removing=action == "remove",
+        gateway_alias=gateway_alias, offered=offered, direct=direct, adaptive=adaptive,
+    )
+    generated = content.encode()
+    legacy_generated = legacy.encode() if legacy is not None else None
     assigned = set(assignment["developer_files"])
     pending = [path for path in offered if path not in assigned]
     if action == "remove":
-        if target.read_bytes() != content.encode():
+        existing = target.read_bytes()
+        if existing != generated and existing != legacy_generated:
             raise ValueError("settings differ from the generated roles, leaving them untouched")
         if snapshot.exists() and (not pending or snapshot.read_bytes() != _offer_snapshot(project, pending)):
             raise ValueError("source offer snapshot differs; leaving settings untouched")
@@ -447,7 +464,8 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
             raise ValueError(f"review existing project configuration before installing: {path}")
     identities = _offer_snapshot(project, pending) if pending else None
     if target.exists():
-        if target.read_bytes() != content.encode():
+        existing = target.read_bytes()
+        if existing != generated and existing != legacy_generated:
             raise ValueError("installed settings differ from the requested scope; leaving them untouched")
         if (snapshot.read_bytes() if snapshot.exists() else None) != identities:
             raise ValueError("installed source offers changed or lack a snapshot; refusing to use them")

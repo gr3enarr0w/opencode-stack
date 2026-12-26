@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
-import { buildIndex, candidates, compatible, select } from './selector.mjs'
+import { buildIndex, candidates, compatible, selectWithStatus } from './selector.mjs'
 
 const args = process.argv.slice(2)
 function optionValue(name) {
@@ -119,6 +119,7 @@ function loadTaskResults(path) {
 const fixture = args.includes('--fixture')
 const endpoint = process.env.OPENCODE_SKILL_CLASSIFIER_URL || 'http://127.0.0.1:11434/v1/systemone'
 let bytes = 0, totalMs = 0, classifierFailures = 0
+const selectorAvailability = new Map()
 const totals = { required: 0, selected: 0, correct: 0, exact: 0, compatible: 0 }
 const baseline = { required: 0, selected: 0, correct: 0, exact: 0, compatible: 0 }
 const compareRanker = args.includes('--skill-router')
@@ -143,7 +144,9 @@ for (const example of cases) {
     return { ok: true, json: async () => ({ answers: Object.fromEntries(Object.entries(request.questions).map(([key, question]) => [key, { choice: example.required.some(id => question.instructions.includes(`workflow ${id} directly`)) ? 'yes' : 'no' }])) }) }
   }
   const start = performance.now()
-  const chosen = await select(example.query, shortlist, endpoint, fetcher)
+  const selection = await selectWithStatus(example.query, shortlist, endpoint, fetcher)
+  const chosen = selection.skills
+  selectorAvailability.set(example.query, selection.available)
   totalMs += performance.now() - start
   const previous = index.flatMap(entry => {
     const hits = entry.triggers.filter(trigger => (` ${example.query.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `).includes(` ${trigger.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `))
@@ -160,6 +163,7 @@ for (const example of cases) {
       class: requiredCount === 0 ? 'abstention' : requiredCount === 1 ? 'single' : 'compound',
       ...(example.stage === undefined ? {} : { stage: example.stage }),
       ...(example.scenario_id === undefined ? {} : { scenario_id: example.scenario_id }),
+      selector_available: selection.available,
       shortlist: shortlistIds,
       shortlist_recall: requiredCount
         ? example.required.filter(id => shortlistIds.includes(id)).length / requiredCount
@@ -190,8 +194,10 @@ function reportTaskSuccess() {
   for (const [strategy, field] of Object.entries(strategies)) {
     let succeeded = 0, failed = 0
     for (const row of detail) {
+      // An unavailable classifier call has no observed selection to run a task with.
+      const observed = strategy !== 'selector' || selectorAvailability.get(row.query) !== false
       const key = taskKey(row.query, row[field])
-      const result = taskResults.get(key) ?? null
+      const result = observed ? (taskResults.get(key) ?? null) : null
       row.verified_task_success ??= {}
       row.verified_task_success[strategy] = result
       if (result) {

@@ -15,11 +15,13 @@ import stat
 import sys
 from xml.parsers.expat import ExpatError
 
-from install_inventory import PATHS
+from install_inventory import PATHS, SERVICE_JOURNAL
 
 JOBS = {Path(path).name for path in PATHS
         if path.startswith('Library/LaunchAgents/') and path.endswith('.plist')}
 BACKUP = '.opencode-stack-managed-jobs'
+# Inventory paths are home-relative; journal operations use the LaunchAgents fd.
+SERVICE_JOURNAL_NAME = Path(SERVICE_JOURNAL).name
 PHASES = ('ready', 'applied', 'rollback', 'rolled-back')
 JOB_LIMIT = 256 * 1024
 RECORD_LIMIT = 4 * 1024 * 1024
@@ -265,6 +267,18 @@ def inspect_batch(home):
         return {'status': 'unverified', 'jobs': [], 'live_jobs': []}
 
 
+def require_no_lifecycle_journal(target):
+    if target is None:
+        return
+    try:
+        os.stat(SERVICE_JOURNAL_NAME, dir_fd=target, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ValueError('cannot inspect lifecycle journal; refusing managed file changes') from None
+    raise ValueError('lifecycle journal exists; use service_lifecycle.py for managed job changes')
+
+
 def manage(home, stage, mode):
     with ExitStack() as stack:
         home_fd = absolute_directory(stack, home)
@@ -273,6 +287,8 @@ def manage(home, stage, mode):
         fcntl.flock(home_fd, lock | fcntl.LOCK_NB)
         library = directory(stack, home_fd, 'Library', optional=True)
         target = None if library is None else directory(stack, library, 'LaunchAgents', optional=True)
+        if mode != 'preview':
+            require_no_lifecycle_journal(target)
         backup = None if target is None else directory(stack, target, BACKUP, private=True, optional=True)
         if backup is None:
             if mode == 'rollback':

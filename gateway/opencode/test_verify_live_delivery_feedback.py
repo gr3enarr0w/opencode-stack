@@ -306,8 +306,8 @@ class LiveRunnerFeedbackTest(unittest.TestCase):
 
         orchestrated = next(item for item in self.observations
                            if "stack-developer role" in item["command"][-1])
-        self.assertIn("--agent", orchestrated["command"])
-        self.assertIn("stack-orchestrator", orchestrated["command"])
+        self.assertNotIn("--agent", orchestrated["command"])
+        self.assertEqual(orchestrated["profile"]["default_agent"], "stack-orchestrator")
         orchestrator = orchestrated["profile"]["agents"]["stack-orchestrator"]
         self.assertEqual(orchestrator["model"], MODEL)
         self.assertFalse(any(

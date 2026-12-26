@@ -46,9 +46,12 @@ presence against its journal and verifies the source path of loaded jobs. It
 never adopts a pre-existing registration, even when launchd reports the same
 label and source path. Unknown `launchctl print` results are errors, not proof
 of absence. Jobs auto-loaded by macOS at login or changed by another tool can
-therefore require manual inspection. Do not use `managed_jobs.py --rollback`
-after opting into lifecycle management; use `service_lifecycle.py uninstall` so
-launchd is checked before plist removal.
+therefore require manual inspection. Once a lifecycle journal exists, the file
+CLI refuses its changing modes (`--apply` and `--rollback`); use
+`service_lifecycle.py` for lifecycle-managed changes, including `uninstall`, so
+launchd is checked before plist removal. Preview remains read-only. If the
+journal is orphaned or damaged, inspect it and the retained files manually; do
+not delete the journal to bypass the refusal.
 
 On command failure the lifecycle attempts to restore the prior registrations.
 If that fails or the operation is interrupted, preview `recover` and then run
@@ -85,7 +88,9 @@ the isolated regression tests. They invoke a fake subprocess, not `/bin/launchct
 - The CLI handles one batch at a time. Every staged destination must be absent
   on first apply, even if an existing file is byte-for-byte identical. It does
   not adopt, upgrade, or restore pre-existing files. Other names are ignored.
-  With no backup, rollback does not inspect or remove any candidate plist.
+  With no backup, rollback does not inspect or remove any candidate plist. When
+  the service-lifecycle journal is present, `--apply` and `--rollback` refuse
+  before changing files or creating a backup; use the lifecycle command.
 - The private `~/Library/LaunchAgents/.opencode-stack-managed-jobs/` backup holds
   an independent byte snapshot, inode anchors, and phase markers. It records an
   absent baseline. A provisioned file has exactly two links: the live name and

@@ -370,6 +370,139 @@ class DeliveryComparisonValidatorTest(unittest.TestCase):
             report["latency_seconds_by_responsibility"],
         )
 
+    def test_acceptance_criteria_and_digests_remain_separate(self):
+        document = fixture()
+        document["tasks"][0]["acceptance"]["criteria"] = ["dev-example"]
+        self.rejected(document, "criteria-overlap")
+
+        document = fixture()
+        document["tasks"][1]["acceptance"]["criteria"] = document["tasks"][0][
+            "acceptance"
+        ]["criteria"]
+        self.rejected(document, "criteria-overlap")
+
+        document = fixture()
+        document["tasks"][1]["acceptance"]["criteria"] = document["tasks"][0][
+            "acceptance"
+        ]["held_out_examples"]
+        self.rejected(document, "criteria-overlap")
+
+        document = fixture()
+        document["tasks"][0]["acceptance"]["criteria"] = document["tasks"][0][
+            "acceptance"
+        ]["held_out_examples"]
+        self.rejected(document, "held-out-overlap")
+
+        document = fixture()
+        document["tasks"][1]["acceptance"]["held_out_examples"] = document["tasks"][0][
+            "acceptance"
+        ]["criteria"]
+        self.rejected(document, "held-out-overlap")
+
+        document = fixture()
+        document["tasks"][0]["acceptance"]["digest"] = document["tasks"][0][
+            "starting_files_digest"
+        ]
+        self.rejected(document, "acceptance-not-independent")
+
+    def test_unattributed_and_missing_dispatch_latency_stays_unknown(self):
+        document = fixture()
+        direct = document["tasks"][0]["arms"]["direct"]
+        unmatched = deepcopy(direct["usage"][0])
+        unmatched["attempt_id"] = "e" * 64
+        unmatched["dispatch"] = "d" * 32
+        unmatched["response_time_seconds"] = 9.0
+        unidentified = deepcopy(direct["usage"][0])
+        unidentified["attempt_id"] = "not-an-attempt-id"
+        unidentified["response_time_seconds"] = 7.0
+        direct["usage"].extend((unmatched, unidentified))
+        result = check_document(document)
+        self.assertTrue(result["valid"])
+        task = result["tasks"][0]
+        self.assertIn(
+            {
+                "arm": "direct",
+                "code": "incomplete-latency",
+                "missing_count": 2,
+            },
+            task["issues"],
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            task["arms"]["direct"]["unsupported_conclusions"],
+        )
+        self.assertIn(
+            "latency_by_responsibility", task["unsupported_conclusions"]
+        )
+        group = result["summaries"]["scripted_fixture"]["exact_edits"]
+        self.assertIn("latency_by_responsibility", group["unsupported_conclusions"])
+        self.assertEqual(
+            task["arms"]["direct"]["latency_seconds_by_responsibility"]["worker"],
+            {"sample_count": 1, "missing_count": 0, "mean_seconds": 1.0},
+        )
+
+        document = fixture()
+        direct = document["tasks"][0]["arms"]["direct"]
+        missing_receipt = deepcopy(direct["receipts"][0])
+        missing_dispatch = "c" * 32
+        missing_receipt.update(
+            dispatch=missing_dispatch,
+            assignment=missing_dispatch,
+            task=missing_dispatch,
+        )
+        direct["receipts"].append(missing_receipt)
+        result = check_document(document)
+        self.assertTrue(result["valid"])
+        self.assertIn(
+            {
+                "arm": "direct",
+                "code": "incomplete-latency",
+                "missing_count": 1,
+            },
+            result["tasks"][0]["issues"],
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            result["tasks"][0]["arms"]["direct"]["unsupported_conclusions"],
+        )
+
+    def test_cli_preserves_unknown_latency_and_rejects_criteria_overlap(self):
+        document = fixture()
+        direct = document["tasks"][0]["arms"]["direct"]
+        unmatched = deepcopy(direct["usage"][0])
+        unmatched["attempt_id"] = "e" * 64
+        unmatched["dispatch"] = "d" * 32
+        unmatched["response_time_seconds"] = 9.0
+        direct["usage"].append(unmatched)
+        accepted = self.cli(json.dumps(document).encode())
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(accepted.stderr, b"")
+        output = json.loads(accepted.stdout)
+        self.assertTrue(output["valid"])
+        self.assertIn(
+            {
+                "arm": "direct",
+                "code": "incomplete-latency",
+                "missing_count": 1,
+            },
+            output["tasks"][0]["issues"],
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            output["tasks"][0]["unsupported_conclusions"],
+        )
+
+        rejected_document = fixture()
+        rejected_document["tasks"][1]["acceptance"]["criteria"] = rejected_document[
+            "tasks"
+        ][0]["acceptance"]["held_out_examples"]
+        rejected = self.cli(json.dumps(rejected_document).encode())
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(rejected.stderr, b"")
+        self.assertEqual(
+            json.loads(rejected.stdout)["errors"][0]["code"], "criteria-overlap"
+        )
+
     def test_rejects_unmatched_pairs_and_invalid_contract(self):
         document = fixture()
         document["schema_version"] = True

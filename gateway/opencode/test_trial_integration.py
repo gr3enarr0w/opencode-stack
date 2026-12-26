@@ -225,7 +225,20 @@ def exercise(home, binary, original, trial, ordinary):
                                 adopted_env, cwd=adopted_project)
 
     rollback = prefix + ["--rollback-adoption"]
-    assert "Ordinary profile restored" in run(rollback, {"HOME": str(home)}, answer="rollback\n")
+    rollback_env = {"HOME": str(home)}
+    backup_before = backup.read_bytes()
+    damaged = json.loads(backup_before)
+    damaged["migration"]["profile"] = "0" * 64
+    damaged_bytes = json.dumps(damaged).encode()
+    backup.write_bytes(damaged_bytes)
+    adopted_profile = config_path.read_bytes()
+    assert "invalid adoption backup" in run(
+        rollback, rollback_env, success=False, answer="rollback\n"
+    )
+    assert backup.read_bytes() == damaged_bytes
+    assert config_path.read_bytes() == adopted_profile
+    backup.write_bytes(backup_before)
+    assert "Ordinary profile restored" in run(rollback, rollback_env, answer="rollback\n")
     assert not backup.exists() and config_path.read_bytes() == before[str(config_path.relative_to(home))]
     assert replies[0][1] in run(ordinary_command + ["--continue", prompts[0][1]], env)
     for gateway, expected in zip((original, trial, ordinary), prompts):
