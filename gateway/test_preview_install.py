@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+from install_inventory import SERVICE_JOURNAL
 import managed_jobs
 import service_lifecycle
 import stage_launchagents
@@ -161,7 +162,7 @@ class PreviewTest(unittest.TestCase):
             names, stage, home = self.managed_fixture(root)
             managed_jobs.manage(home, stage, 'apply')
             service_lifecycle.manage(home, FakeLaunchctl(), apply=True)
-            journal = home / 'Library/LaunchAgents' / service_lifecycle.STATE
+            journal = home / SERVICE_JOURNAL
 
             def run():
                 return subprocess.run([sys.executable, str(SCRIPT), '--home', str(home)],
@@ -183,7 +184,7 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(report['managed_launchagents'],
                              {'status': 'applied', 'jobs': sorted(names), 'live_jobs': sorted(names)})
             retained = {entry['path'] for entry in report['retained_unverified']}
-            self.assertNotIn('Library/LaunchAgents/' + service_lifecycle.STATE, retained)
+            self.assertNotIn(SERVICE_JOURNAL, retained)
             self.assertNotIn('Library/LaunchAgents/' + managed_jobs.BACKUP, retained)
             self.assertEqual(snapshot(), before)
 
@@ -247,7 +248,7 @@ class PreviewTest(unittest.TestCase):
             home = Path(tmp)
             agents = home / 'Library/LaunchAgents'
             agents.mkdir(parents=True)
-            journal = agents / service_lifecycle.STATE
+            journal = home / SERVICE_JOURNAL
             journal.write_text('{"binding":[],"active":false,"pending":[]}')
             journal.chmod(0o600)
             before = journal.read_bytes()

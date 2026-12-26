@@ -9,8 +9,9 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
+from install_inventory import SERVICE_JOURNAL
 import managed_jobs
-from service_lifecycle import Launchctl, STATE, inspect_lifecycle, manage
+from service_lifecycle import Launchctl, inspect_lifecycle, manage
 
 
 FAKE = '''\
@@ -153,7 +154,7 @@ class ServiceLifecycleTests(unittest.TestCase):
             path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()
             if path.is_file() and not path.is_symlink() else None)
             for path in sorted(self.home.rglob('*'))}, before)
-        journal = self.target / STATE
+        journal = self.home / SERVICE_JOURNAL
         state = json.loads(journal.read_text())
         state['pending'] = self.names[:1]
         journal.write_text(json.dumps(state))
@@ -177,7 +178,7 @@ class ServiceLifecycleTests(unittest.TestCase):
                 patch('service_lifecycle.time', **{'monotonic.side_effect': [0, 16]}):
             with self.assertRaisesRegex(ValueError, 'bootout.*timed out'):
                 manage(self.home, self.launchctl, 'uninstall', True)
-        self.assertEqual(json.loads((self.target / STATE).read_text())['pending'], self.names[:1])
+        self.assertEqual(json.loads((self.home / SERVICE_JOURNAL).read_text())['pending'], self.names[:1])
         self.assertTrue(all((self.target / n).exists() for n in self.names))
         manage(self.home, self.launchctl, 'recover', True)
         self.assertEqual(len(self.loaded()), 2)
@@ -207,7 +208,7 @@ class ServiceLifecycleTests(unittest.TestCase):
             manage(self.home, self.launchctl, apply=True)
         self.assertEqual(self.loaded(), {})
         self.assertEqual([call[0] for call in self.mutations()], ['bootstrap'] * 2 + ['bootout'] * 2)
-        self.assertEqual(json.loads((self.target / STATE).read_text())['pending'], [])
+        self.assertEqual(json.loads((self.home / SERVICE_JOURNAL).read_text())['pending'], [])
 
     def test_failed_rollback_recovery_and_retry_uninstall(self):
         managed_jobs.manage(self.home, self.stage, 'apply')
@@ -279,6 +280,31 @@ class ServiceLifecycleTests(unittest.TestCase):
         manage(self.home, self.launchctl, 'uninstall', True)
         self.assertTrue((self.target / managed_jobs.BACKUP / 'rolled-back').is_dir())
         self.assertEqual(self.mutations(), [])
+
+    def test_file_rollback_refuses_after_lifecycle_activation(self):
+        managed_jobs.manage(self.home, self.stage, 'apply')
+        manage(self.home, self.launchctl, apply=True)
+        loaded = self.loaded()
+        calls = self.mutations()
+        before = {str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()
+            if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}
+        script = Path(managed_jobs.__file__).with_name('managed_jobs.py')
+        result = subprocess.run([sys.executable, str(script), '--home', str(self.home), '--rollback'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('service_lifecycle', result.stderr)
+        with self.assertRaisesRegex(ValueError, 'service_lifecycle'):
+            managed_jobs.manage(self.home, None, 'rollback')
+        self.assertEqual(self.loaded(), loaded)
+        self.assertEqual(self.mutations(), calls)
+        after = {str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()
+            if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}
+        self.assertEqual(after, before)
+        self.assertTrue(json.loads((self.home / SERVICE_JOURNAL).read_text())['active'])
 
     def test_cli_help_does_not_require_launchctl(self):
         result = subprocess.run([sys.executable, str(Path(__file__).with_name('service_lifecycle.py')),
