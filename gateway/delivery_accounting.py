@@ -11,6 +11,18 @@ ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 ROLES = ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
 TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
 MONEY = ("recorded_cost_usd", "allowance_usd", "billed_usd")
+TOKEN_FIELDS = ("prompt_tokens", "output_tokens", "cache_read_input_tokens",
+                "cache_write_input_tokens", "reasoning_tokens")
+
+
+def task_entry():
+    return {
+        "dispatches": 0, "attempts": 0, "failed_attempts": 0, "additional_attempts": 0,
+        "missing_dispatches": [], "failed_dispatches": [],
+        "fields": {name: {"known_count": 0, "missing_count": 0,
+                          "total": Decimal(0) if name in MONEY else 0}
+                   for name in TOKEN_FIELDS + MONEY},
+    }
 
 
 def valid_id(value):
@@ -50,6 +62,10 @@ def reconcile(receipts, usage):
             continue
         attempts[attempt] = row
 
+    tasks = {}
+    for receipt in expected.values():
+        entry = tasks.setdefault(receipt["task"], task_entry())
+        entry["dispatches"] += 1
     roles, tiers, parents = Counter(), Counter(), Counter()
     role_tiers = defaultdict(Counter)
     failures, successes, retries = Counter(), set(), Counter()
@@ -69,7 +85,10 @@ def reconcile(receipts, usage):
         if (role not in ROLES + ("classifier",) or not isinstance(row.get("backend"), str)
                 or not row.get("backend") or row.get("decision_reason") not in ("complexity", "continuation", "tier_selection", "helper")):
             problems["missing_attribution"] += 1
+        entry = tasks[receipt["task"]]
+        entry["attempts"] += 1
         if row.get("status") == "attempt_failed":
+            entry["failed_attempts"] += 1
             if not classifier:
                 failures[key] += 1
                 per_dispatch[key] += 1
@@ -87,17 +106,25 @@ def reconcile(receipts, usage):
             for field in ("retry_index", "fallback_depth"):
                 if tokens(row.get(field)):
                     retries[key] = max(retries[key], row[field])
-        for name in ("prompt_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens"):
+        for name in TOKEN_FIELDS:
+            observed = entry["fields"][name]
             if tokens(row.get(name)):
                 sums[name] += row[name]
+                observed["known_count"] += 1
+                observed["total"] += row[name]
             else:
                 unknown[name] += 1
+                observed["missing_count"] += 1
         for name in MONEY:
             value = row.get(name)
+            observed = entry["fields"][name]
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 amounts[name] += Decimal(str(value))
+                observed["known_count"] += 1
+                observed["total"] += Decimal(str(value))
             else:
                 unknown[name] += 1
+                observed["missing_count"] += 1
         output = row.get("output_tokens")
         tier = row.get("classified_tier")
         if tier not in TIERS and not classifier:
@@ -119,11 +146,32 @@ def reconcile(receipts, usage):
             if (reads or 0) + (writes or 0) > prompt:
                 problems["invalid_cache"] += 1
 
+    dispatch_tasks = {key: receipt["task"] for key, receipt in expected.items()}
     missing = sorted(expected.keys() - per_dispatch.keys())
     failed_only = sorted(per_dispatch.keys() - successes)
+    incomplete_tasks = set()
+    for key in missing:
+        task = dispatch_tasks[key]
+        tasks[task]["missing_dispatches"].append(key)
+        incomplete_tasks.add(task)
+    for key in failed_only:
+        tasks[dispatch_tasks[key]]["failed_dispatches"].append(key)
+    for key, count in per_dispatch.items():
+        tasks[dispatch_tasks[key]]["additional_attempts"] += count - 1
     for key, depth in retries.items():
         if failures[key] < depth:
             problems["missing_failed_attempt"] += depth - failures[key]
+            incomplete_tasks.add(dispatch_tasks[key])
+    for task, entry in tasks.items():
+        for name, observed in entry["fields"].items():
+            final = (task not in incomplete_tasks and observed["known_count"] > 0
+                     and observed["missing_count"] == 0)
+            if final and name in MONEY:
+                observed["total"] = float(observed["total"])
+            elif final:
+                observed["total"] = int(observed["total"])
+            else:
+                observed["total"] = None
     complete = bool(expected) and not missing and not failed_only and not problems and not unknown["output_tokens"] and not unknown["prompt_tokens"]
     lower = tiers["SIMPLE"] + tiers["MEDIUM"]
     tiered = sum(tiers.values())
@@ -151,6 +199,7 @@ def reconcile(receipts, usage):
         "cache_write_input_tokens": sums.get("cache_write_input_tokens"),
         **{k: float(amounts[k]) if complete and not unknown[k] else None for k in MONEY},
         "role_tiers": breakdown,
+        "by_task": {task: tasks[task] for task in sorted(tasks)},
     }
 
 
