@@ -75,6 +75,21 @@ class PaidFallbackGeneratorTests(unittest.TestCase):
         for key in ("default_agent", "permission", "permissions", "tools"):
             self.assertNotIn(key, client)
 
+    def test_binds_every_meter_and_rejects_inconsistent_copies(self):
+        enterprise = dict(account='enterprise', terms='included', units=2,
+                          max_age_seconds=60, evidence='verified synthetic quota ceiling')
+        for policy in self.policies.values():
+            policy['snapshot_managed'] = True
+        self.policies[PAID_ID]['additional_meters'] = [enterprise]
+        gateway, _ = self.generate()
+        bindings = {row['model_info']['id']: row['model_info']['stack_allowance']
+                    for row in gateway['model_list']}
+        self.assertEqual(bindings[PAID_ID]['additional_meters'], [enterprise])
+        self.assertTrue(bindings[PEERS['chat']]['snapshot_managed'])
+        self.policies[PEERS['work']]['additional_meters'] = [enterprise]
+        with self.assertRaisesRegex(ValueError, 'copies must share'):
+            self.generate()
+
     def test_requires_exact_opt_in_and_both_paths(self):
         for key, value in (("OPENCODE_PAID_FALLBACK", None), ("OPENCODE_PAID_FALLBACK", "true"),
                            ("OPENCODE_STACK_PROFILE", ""), ("OPENCODE_ALLOWANCE_POLICY", None)):

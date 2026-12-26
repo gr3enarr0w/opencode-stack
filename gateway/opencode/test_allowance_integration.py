@@ -16,6 +16,19 @@ from account_allowance import AllowanceLedger
 from allowance_admission import profile_config
 
 
+class AllowanceFixture(Fixture):
+    def chat(self, data):
+        if not getattr(self.server, "quota_denied", False):
+            return super().chat(data)
+        self.server.steps.append("provider 429")
+        payload = b'{"error":{"message":"fixture quota denied","type":"insufficient_quota"}}'
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 def run(root, server, url):
     server.steps = []
     config, client = generate([dict(id="test", operator="test", account="shared", connected=True,
@@ -111,6 +124,7 @@ def run_overlapping(root, server, url):
     path = root / "policy.json"
     path.write_text(json.dumps(dict(ledger=str(ledger_path), deployments=policies)))
     env = dict(PYTHONPATH=str(Path(__file__).resolve().parents[1]), OPENCODE_ALLOWANCE_POLICY=str(path))
+    config["router_settings"].update(num_retries=0, disable_cooldowns=True)
     with proxy(root, profile_config(config, policies), url, extra_env=env) as (port, master):
         status, body = request(port, "/key/generate", master, {"models": list(policies)})
         assert status == 200
@@ -142,26 +156,52 @@ def run_overlapping(root, server, url):
         snapshot("shared", 10, 0, cutoff=start + 1)
         denied("auto")  # Fresh receipt does not make the provider cutoff fresh.
         check(0, 0, 0)
-        snapshot("shared", 10, 0)
-        code, reply = attempt("auto")
-        assert code == 200 and b"Done" in reply
-        (first,) = check(1, 2, 3)
+        snapshot("shared", 10, 5)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(attempt, ["auto", "work"]))
+        assert results[0][0] == 200 and b"Done" in results[0][1]
+        assert results[1][0] == 422 and b"Account allowance admission denied" in results[1][1]
+        (first,) = check(1, 2, 8)
 
         # Provider usage includes our confirmed charge plus spend outside the gateway.
-        snapshot("shared", 10, 8, covered={first: 3})
+        snapshot("shared", 10, 9, covered={first: 3})
         denied("work")
-        check(1, 2, 8)
+        check(1, 2, 9)
         # The fixture confirms an external refund and publishes a newer total.
         snapshot("shared", 10, 3)
         code, reply = attempt("work")
         assert code == 200 and b"Done" in reply
         check(2, 4, 6)
-    print("Overlapping-meter stale evidence, external spend and proxy recovery passed")
+
+        # The provider rejects an admitted attempt. Neither its hold nor the
+        # older provider cutoffs can authorize a retry or a different alias.
+        before_denial = time.time()
+        server.quota_denied = True
+        code, reply = attempt("auto")
+        assert code == 429 and b"fixture quota denied" in reply
+        server.quota_denied = False
+        check(3, 6, 9)
+        with sqlite3.connect(ledger_path) as db:
+            affected = db.execute("SELECT account FROM invalidations WHERE cutoff > ? ORDER BY account",
+                                  (before_denial,)).fetchall()
+        assert affected == [("primary",), ("shared",)]
+        snapshot("primary", 20, 0, cutoff=before_denial)
+        snapshot("shared", 10, 0, cutoff=before_denial)
+        denied("work")
+        check(3, 6, 6)
+        snapshot("primary", 20, 0)
+        denied("work")
+        check(3, 6, 6)
+        snapshot("shared", 10, 0)
+        code, reply = attempt("work")
+        assert code == 200 and b"Done" in reply
+        check(4, 8, 9)
+    print("Overlapping-meter race, external spend, quota denial, delayed evidence and proxy recovery passed")
 
 
 if __name__ == "__main__":
     for scenario in (run, run_overlapping):
-        with tempfile.TemporaryDirectory(prefix="cap-") as tmp, ThreadingHTTPServer((HOST, 0), Fixture) as server:
+        with tempfile.TemporaryDirectory(prefix="cap-") as tmp, ThreadingHTTPServer((HOST, 0), AllowanceFixture) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 with database(Path(tmp)) as url:

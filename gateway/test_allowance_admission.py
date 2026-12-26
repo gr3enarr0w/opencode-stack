@@ -16,7 +16,7 @@ import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 
 from account_allowance import AllowanceLedger
-from allowance_admission import AllowanceAdmission, load_policy, profile_config
+from allowance_admission import AllowanceAdmission, load_policy, policy_binding, profile_config
 
 
 class AllowanceProfileTests(unittest.TestCase):
@@ -100,8 +100,13 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
     def deployment(self, ident):
         return dict(model_name=ident, litellm_params=dict(model='openai/' + ident, api_base=self.base))
 
-    def guard(self, policies):
-        return AllowanceAdmission(self.ledger, policies, self.deployment)
+    def guard(self, policies, *, bindings=None):
+        def lookup(ident):
+            row = self.deployment(ident)
+            if bindings is not None and ident in bindings:
+                row['model_info'] = {'id': ident, 'stack_allowance': bindings[ident]}
+            return row
+        return AllowanceAdmission(self.ledger, policies, lookup)
 
     async def attempt(self, guard, ident, models, *, tokens=10, api_base=None):
         kwargs = dict(model_info={'id': ident}, model=ident, api_base=api_base or self.base,
@@ -215,14 +220,47 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rows[0][0])
         self.assertEqual(rows, [(rows[0][0], 'a', 2), (rows[0][0], 'b', 3), (rows[0][0], 'c', 4)])
 
+    async def test_policy_alone_does_not_authorize_metered_attempt(self):
+        self.configure('included')
+        self.configure('cash', terms='metered')
+        self.ledger.configure('included', 'included', limit_units=10, used=10,
+                              source='fixture', observed_at=time.time(), remaining_kind='observed')
+        policies = {'included': route('included', 'included'),
+                    'paid': route('paid', 'cash', terms='metered', included=['included'])}
+        models = ['included', 'paid']
+        bindings = {'paid': policy_binding(policies['paid'])}
+        for binding in (None, bindings):
+            with self.subTest(bound=binding is not None), self.assertRaisesRegex(
+                    litellm.BudgetExceededError, 'opted-in fallback profile'):
+                await self.attempt(self.guard(policies, bindings=binding), 'paid', models)
+        with patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '1'}):
+            for binding in (None, {'paid': dict(bindings['paid'], units=1)}):
+                with self.subTest(binding=binding), self.assertRaisesRegex(
+                        litellm.BudgetExceededError, 'deployment binding'):
+                    await self.attempt(self.guard(policies, bindings=binding), 'paid', models)
+            self.assertEqual(self.rows(), [])
+            await self.attempt(self.guard(policies, bindings=bindings), 'paid', models)
+        self.assertEqual(self.rows(), [(None, 'cash', 2)])
+
     async def test_paid_additional_meter_checks_entire_included_route(self):
         for account in ('a', 'b', 'c', 'cash'):
             self.configure(account, terms='metered' if account == 'cash' else 'included')
             self.snapshot(account)
-        guard = self.guard({'included': route('included', 'a', additional_meters=[meter('b')]),
-                            'paid': route('paid', 'c', included=['included'],
-                                          additional_meters=[meter('cash', terms='metered')])})
-        with self.assertRaises(litellm.BudgetExceededError):
+        policies = {
+            'included': route('included', 'a', snapshot_managed=True, additional_meters=[meter('b')]),
+            'paid': route('paid', 'c', snapshot_managed=True, included=['included'],
+                          additional_meters=[meter('cash', terms='metered')],
+                          evidence='synthetic whole-request ceiling'),
+        }
+        bindings = {ident: policy_binding(p) for ident, p in policies.items()}
+        self.snapshot('b', used=9)
+        with self.assertRaisesRegex(litellm.BudgetExceededError, 'opted-in fallback profile'):
+            await self.attempt(self.guard(policies, bindings=bindings), 'paid', ['included', 'paid'])
+        self.assertEqual(self.rows(), [])
+        self.snapshot('b')
+        self.enterContext(patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '1'}))
+        guard = self.guard(policies, bindings=bindings)
+        with self.assertRaisesRegex(litellm.BudgetExceededError, 'eligible included allowance remains'):
             await self.attempt(guard, 'paid', ['included', 'paid'])  # All included meters fit.
         self.snapshot('b', used=9, kind='estimated')
         with self.assertRaises(litellm.BudgetExceededError):
@@ -240,7 +278,7 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
 class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_cap_reset_and_scope(self):
         calls = []
-        failures = set()
+        failures = {}
 
         class Provider(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -251,7 +289,8 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
                 calls.append(body['model'])
                 if body['model'] in failures:
                     payload = b'{"error":{"message":"fixture unavailable"}}'
-                    self.send_response(503)
+                    self.send_response(failures[body['model']])
+                    self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
@@ -288,15 +327,15 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
             ledger.configure('shared', 'included', limit_units=10, used=used, reset_at=reset_at,
                              source='fixture', observed_at=time.time(), remaining_kind=remaining_kind)
         configure()
-        models = [{'model_name': alias, 'model_info': {'id': alias},
+        self.enterContext(patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '1'}))
+        policies = {'included': route('included', 'shared', units=6),
+                    'paid': route('paid', 'cash', terms='metered', units=4, included=['included'],
+                                  evidence='synthetic whole-request ceiling')}
+        models = [{'model_name': alias, 'model_info': {'id': alias, 'stack_allowance': policy_binding(policy)},
                    'litellm_params': {'model': 'openai/' + alias, 'api_key': 'fixture',
                                       'api_base': f'http://127.0.0.1:{server.server_port}/v1'}}
-                  for alias in ('included', 'paid')]
+                  for alias, policy in policies.items()]
         router = litellm.Router(model_list=models, num_retries=0, disable_cooldowns=True)
-        policies = {'included': dict(alias='included', account='shared', terms='included', units=6,
-                                     max_bytes=1024, max_tokens=20, max_age_seconds=60, evidence='fixture verified'),
-                    'paid': dict(alias='paid', account='cash', terms='metered', units=4,
-                                 max_bytes=1024, max_tokens=20, max_age_seconds=60, evidence='fixture verified', included=['included'])}
         def configure_cash(remaining_kind='observed'):
             ledger.configure('cash', 'metered', limit_units=10, source='fixture',
                              observed_at=time.time(), remaining_kind=remaining_kind)
@@ -365,7 +404,21 @@ class AllowanceRouterTests(unittest.IsolatedAsyncioTestCase):
         with ledger._connect() as db:
             hold = db.execute("SELECT id FROM reservations WHERE account='shared' AND state='held'").fetchone()[0]
         ledger.settle(hold, 0)
-        failures.add('included')
-        with self.assertRaises(Exception):
+        failures['included'] = 503
+        with self.assertRaises(litellm.ServiceUnavailableError):
             await request('included')
         self.assertEqual(calls.count('included'), 5, 'provider retries must not bypass a new hold')
+        with ledger._connect() as db:
+            hold = db.execute("SELECT id FROM reservations WHERE account='shared' AND state='held'").fetchone()[0]
+        ledger.settle(hold, 0)
+        failures['included'] = 429
+        with self.assertRaises(litellm.RateLimitError):
+            await request('included')
+        self.assertEqual(calls.count('included'), 6, 'the non-429 failure must not invalidate the balance')
+        # The hold alone would make the peer look exhausted; the 429 instead
+        # requires new evidence before admitting either route.
+        for alias in ('included', 'paid'):
+            with self.assertRaisesRegex(Exception, 'newer balance after quota denial'):
+                await request(alias)
+        self.assertEqual(calls.count('included'), 6)
+        self.assertEqual(calls.count('paid'), 1)
