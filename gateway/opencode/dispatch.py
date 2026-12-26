@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import child_brief
 import claude_routes
 import claude_sdk
 import install_development_agents
@@ -235,6 +236,48 @@ def _project(plan):
             for item in plan]
 
 
+def _child_brief(entry):
+    """Validate one planner assignment through the compact child-brief contract."""
+    paths = list(dict.fromkeys(entry["reads"] + entry["writes"]))
+    if entry["writes"]:
+        contract = install_development_agents.adaptive_brief(paths, [], [])
+        role = "stack-developer"
+    else:
+        contract = install_development_agents.adaptive_brief([], paths, [])
+        role = "stack-tester"
+    brief = {
+        "objective": entry["objective"],
+        "paths": paths,
+        "decisions": entry["decisions"],
+        "evidence": entry["evidence"],
+        "prerequisites": entry["prerequisites"],
+        "expected_result": entry["expected_result"],
+    }
+    return child_brief.validate_child_brief(brief, contract, role)
+
+
+def _decomposition(plan, approved):
+    """Decide direct vs split, validate briefs and serialize ready waves."""
+    projected = _project(plan)
+    readiness.ready_assignments(projected, approved)
+    briefs = tuple(_child_brief(entry) for entry in plan)
+    accepted = set()
+    waves = []
+    pending = {entry["id"] for entry in plan}
+    while pending:
+        ready = readiness.ready_assignments(projected, approved, accepted)
+        if not ready:
+            raise ValueError("unresolved assignments: " + ", ".join(sorted(pending)))
+        waves.append(tuple(ready))
+        accepted.update(ready)
+        pending.difference_update(ready)
+    return {
+        "mode": "direct" if len(plan) <= 1 else "split",
+        "briefs": briefs,
+        "waves": tuple(waves),
+    }
+
+
 def _plan(project, objective, approved, gateway_alias=None):
     prompt = json.dumps({
         "role": PLANNER,
@@ -305,9 +348,8 @@ def _plan(project, objective, approved, gateway_alias=None):
         for key in ("reads", "writes", "depends_on"):
             if len(entry.get(key, [])) != len(set(entry.get(key, []))):
                 raise ValueError("duplicate plan resource")
-    projected = _project(entries)
-    # Trusted graph/scope/conflict validation before any worker may start.
-    readiness.ready_assignments(projected, approved)
+    # Trusted graph/scope/conflict and compact brief validation before any worker may start.
+    _decomposition(entries, approved)
     return entries
 
 
@@ -529,6 +571,7 @@ def _startup_preflight(project):
 
 
 def _dispatch(project, plan, approved, gateway_alias, gate):
+    _decomposition(plan, approved)
     accepted = set()
     preflighted = False
     while True:
