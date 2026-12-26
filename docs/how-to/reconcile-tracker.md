@@ -93,16 +93,17 @@ before assigning only the remaining work. Never auto-close issues or restart
 work that is already complete, even if its issue is still open.
 
 The first run lists all GitHub PR merges reachable from verified `main`. Later
-runs list merges added since the last successful audit; repeating the same tip
-still refreshes the issue inventory but lists no new merges. The command writes
-its private cursor only after printing the full report, and rejects concurrent
-runs for that cursor. If it fails, resolve the read or checkout problem and
-retry. If main was rewritten, investigate before choosing a fresh state file
-for a deliberate full audit; don't silently reset the old cursor. Leave the
-adjacent lock file in place. The queue depends on GitHub's merged-PR inventory;
-finish reviewing the report before assigning work. If an expected merge is
-missing, verify it directly rather than assuming the queue is complete. No
-background tracker automation is required.
+runs refresh the issue inventory and list previously unreported PRs, even at the
+same tip if GitHub listed a PR late. The command records each reported PR and
+merge SHA in its private cursor only after printing the full report, and rejects
+concurrent runs for that cursor. An older SHA-only cursor triggers one full
+rescan because it cannot say which PRs were already reported. If a read or
+checkout check fails, resolve the problem and retry. If main was rewritten or a
+reported PR's merge SHA changes, investigate rather than silently resetting state.
+Leave the adjacent lock file in place. The queue depends on GitHub's merged-PR
+inventory; finish reviewing the report before assigning work. If an expected
+merge is missing, verify it directly rather than assuming the queue is complete.
+No background tracker automation is required.
 
 ## Run a standalone reconciliation
 
