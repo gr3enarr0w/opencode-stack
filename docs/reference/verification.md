@@ -42,13 +42,13 @@ The command works offline. Exit 0 means the observed dispatches have matched att
 
 ## Validate matched delivery comparison evidence
 
-`gateway/validate_delivery_comparison.py` is an offline structural gate for matched direct/orchestrated Auto delivery evidence ([#163](https://github.com/gr3enarr0w/opencode-stack/issues/163)). It does not run comparisons, send inference, change routing or claim readiness. It requires paired outcomes with identical task, starting-file, outcome-only prompt and independent acceptance digests. Acceptance criteria and held-out examples must be non-empty and separate from development examples and other tasks.
+`gateway/validate_delivery_comparison.py` is an offline structural gate for matched direct/orchestrated Auto delivery evidence ([#163](https://github.com/gr3enarr0w/opencode-stack/issues/163)). It does not run comparisons, send inference, change routing or claim readiness. It requires paired outcomes with identical task, starting-file, outcome-only prompt and independent acceptance digests that differ from both the prompt and starting-file digests. Acceptance criteria and held-out examples must be non-empty and separate from development examples and other tasks, including each other.
 
 ```sh
 python3 -B gateway/validate_delivery_comparison.py evidence.json
 ```
 
-The command exits 0 for structurally valid evidence, 1 for rejection and 2 for input usage errors. It reuses `delivery_accounting.reconcile` for each arm's receipts and usage, including tier, retry, output and unknown-field accounting, and reports latency by responsibility from matched usage rows. Scripted fixtures, live local services and hosted coding observations stay in separate summaries by scenario. Missing outcomes, failed checks, missed defects and incomplete or missing accounting remain in `retained_cases` with the affected conclusions listed in `unsupported`. This check covers only supplied fixture structure; it establishes no model quality, cost or live-service result.
+The command exits 0 for structurally valid evidence, 1 for rejection and 2 for input usage errors. It reuses `delivery_accounting.reconcile` for each arm's receipts and usage, including tier, retry, output and unknown-field accounting, and reports latency by responsibility from matched usage rows. Unattributed, conflicting, unidentified or missing-dispatch usage stays unknown and leaves latency by responsibility unsupported. Scripted fixtures, live local services and hosted coding observations stay in separate summaries by scenario. Missing outcomes, failed checks, missed defects and incomplete or missing accounting remain in `retained_cases` with the affected conclusions listed in `unsupported`. This check covers only supplied fixture structure; it establishes no model quality, cost or live-service result.
 
 ## Replay Auto tier decisions
 

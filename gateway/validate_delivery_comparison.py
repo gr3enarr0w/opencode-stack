@@ -30,12 +30,15 @@ inference, change routing, or claim readiness. Accepted input has this shape:
 
 OUTCOME contains starting_files_digest, prompt_digest, acceptance_digest,
 first_pass, final_acceptance, missed_defects (null allowed), receipts and
-usage. Receipts and usage reuse delivery_accounting.reconcile. Missing or
+usage. Acceptance criteria, held-out examples and development examples stay
+separate, and acceptance digests must differ from prompt and starting-file
+digests. Receipts and usage reuse delivery_accounting.reconcile. Missing or
 failed observations are retained in the report with unsupported conclusions;
-scripted, live local service and hosted coding evidence are grouped separately
-by scenario. JSON input comes from one optional file path or stdin. The result
-is JSON on stdout: exit 0 for structurally valid evidence, 1 for rejection and
-2 for bad CLI usage.
+unattributed, conflicting or missing latency rows stay unknown and leave
+latency by responsibility unsupported. Scripted, live local service and hosted
+coding evidence are grouped separately by scenario. JSON input comes from one
+optional file path or stdin. The result is JSON on stdout: exit 0 for
+structurally valid evidence, 1 for rejection and 2 for bad CLI usage.
 """
 from __future__ import annotations
 
@@ -186,17 +189,33 @@ def _parse(raw: bytes):
         _fail("invalid-json", "/")
 
 
-def _validate_acceptance(acceptance, task, path: str, development: set, held_out: set):
+def _validate_acceptance(acceptance, task, path: str, development: set, held_out: set,
+                         criteria_seen: set):
     _fields(acceptance, ACCEPTANCE_FIELDS, path)
     _boolean(acceptance["trusted"], f"{path}/trusted")
     _require(acceptance["trusted"] is True, "acceptance-not-trusted", f"{path}/trusted")
     _text(acceptance["digest"], f"{path}/digest")
     _require(
-        acceptance["digest"] != task["prompt_digest"],
+        acceptance["digest"] not in (task["prompt_digest"], task["starting_files_digest"]),
         "acceptance-not-independent",
         f"{path}/digest",
     )
-    _string_list(acceptance["criteria"], f"{path}/criteria", nonempty=True)
+    criteria = _string_list(acceptance["criteria"], f"{path}/criteria", nonempty=True)
+    _require(
+        criteria.isdisjoint(development),
+        "criteria-overlap",
+        f"{path}/criteria",
+    )
+    _require(
+        criteria.isdisjoint(held_out),
+        "criteria-overlap",
+        f"{path}/criteria",
+    )
+    _require(
+        criteria.isdisjoint(criteria_seen),
+        "criteria-overlap",
+        f"{path}/criteria",
+    )
     examples = _string_list(
         acceptance["held_out_examples"], f"{path}/held_out_examples", nonempty=True
     )
@@ -210,6 +229,17 @@ def _validate_acceptance(acceptance, task, path: str, development: set, held_out
         "held-out-overlap",
         f"{path}/held_out_examples",
     )
+    _require(
+        examples.isdisjoint(criteria_seen),
+        "held-out-overlap",
+        f"{path}/held_out_examples",
+    )
+    _require(
+        examples.isdisjoint(criteria),
+        "held-out-overlap",
+        f"{path}/held_out_examples",
+    )
+    criteria_seen.update(criteria)
     held_out.update(examples)
 
 
@@ -260,7 +290,8 @@ def _validate_outcome(outcome, task, path: str):
     _validate_accounting_rows(outcome["usage"], f"{path}/usage", usage=True)
 
 
-def _validate_task(task, path: str, development: set, held_out: set, task_ids: set):
+def _validate_task(task, path: str, development: set, held_out: set, criteria_seen: set,
+                   task_ids: set):
     _fields(task, TASK_FIELDS, path)
     _text(task["task_id"], f"{path}/task_id")
     _require(
@@ -287,7 +318,8 @@ def _validate_task(task, path: str, development: set, held_out: set, task_ids: s
         f"{path}/prompt_mode",
     )
     _validate_acceptance(
-        task["acceptance"], task, f"{path}/acceptance", development, held_out
+        task["acceptance"], task, f"{path}/acceptance", development, held_out,
+        criteria_seen,
     )
     arms = task["arms"]
     _fields(arms, ARMS, f"{path}/arms")
@@ -311,15 +343,19 @@ def _validate_document(document):
     )
     tasks = document["tasks"]
     _require(type(tasks) is list and bool(tasks), "tasks-required", "/tasks")
-    held_out, task_ids = set(), set()
+    held_out, criteria_seen, task_ids = set(), set(), set()
     for index, task in enumerate(tasks):
         _validate_task(
-            task, f"/tasks/{index}", development, held_out, task_ids
+            task, f"/tasks/{index}", development, held_out, criteria_seen, task_ids
         )
 
 
 def _latency(receipts, usage):
-    """Match the accounting attribution rules and summarize timing by role."""
+    """Match the accounting attribution rules and summarize timing by role.
+
+    Usage rows that cannot be attributed or have conflicting copies are counted
+    as unknown latency instead of being silently dropped.
+    """
     expected = {}
     for row in receipts:
         key = row.get("dispatch")
@@ -330,16 +366,25 @@ def _latency(receipts, usage):
         ):
             expected.setdefault(key, row)
     attempts = {}
+    conflicted = set()
+    unidentified = 0
     for row in usage:
         attempt = row.get("attempt_id")
         if not isinstance(attempt, str) or not ATTEMPT_ID.fullmatch(attempt):
+            unidentified += 1
             continue
         normalized = {k: v for k, v in row.items() if k != "at"}
         if attempt in attempts:
+            if attempts[attempt] != normalized:
+                conflicted.add(attempt)
             continue
         attempts[attempt] = normalized
     stats = defaultdict(lambda: [0, 0, Decimal("0")])
-    for row in attempts.values():
+    unattributed = unidentified
+    for attempt, row in attempts.items():
+        if attempt in conflicted:
+            unattributed += 1
+            continue
         key = row.get("dispatch")
         receipt = expected.get(key) if valid_id(key) else None
         classifier = row.get("kind") == "classifier"
@@ -348,6 +393,7 @@ def _latency(receipts, usage):
             receipt.get(k) == row.get(k) for k in ("parent", "assignment", "task")
         )
         if not matches or role != ("classifier" if classifier else receipt["responsibility"]):
+            unattributed += 1
             continue
         seconds = row.get("response_time_seconds")
         if type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0:
@@ -355,7 +401,7 @@ def _latency(receipts, usage):
             stats[role][2] += Decimal(str(seconds))
         else:
             stats[role][1] += 1
-    return {
+    result = {
         role: {
             "sample_count": samples,
             "missing_count": missing,
@@ -363,6 +409,7 @@ def _latency(receipts, usage):
         }
         for role, (samples, missing, total) in sorted(stats.items())
     }
+    return result, unattributed
 
 
 def _arm_report(outcome):
@@ -378,7 +425,12 @@ def _arm_report(outcome):
             "unsupported_conclusions": sorted(METRICS),
         }
     accounting = reconcile(outcome["receipts"], outcome["usage"])
-    latency = _latency(outcome["receipts"], outcome["usage"])
+    latency, unattributed = _latency(outcome["receipts"], outcome["usage"])
+    unattributed += (
+        len(accounting["missing_dispatches"])
+        + accounting["problems"].get("missing_failed_attempt", 0)
+        + accounting["problems"].get("conflicting_receipt", 0)
+    )
     issues, unsupported = [], set()
     if outcome["first_pass"] != "passed":
         issues.append({"code": f"first-pass-{outcome['first_pass']}"})
@@ -413,8 +465,11 @@ def _arm_report(outcome):
     if samples == 0:
         issues.append({"code": "missing-latency"})
         unsupported.add("latency_by_responsibility")
-    elif missing:
-        issues.append({"code": "incomplete-latency", "missing_count": missing})
+    elif missing or unattributed:
+        issues.append({
+            "code": "incomplete-latency",
+            "missing_count": missing + unattributed,
+        })
         unsupported.add("latency_by_responsibility")
     return {
         "present": True,
