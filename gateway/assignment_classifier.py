@@ -253,7 +253,9 @@ class AssignmentClassifier:
             if not previous or next(turns, None) is not None:
                 return "MEDIUM"
             choice = await choose(previous, resume=False)
-        return choice if choice in CRITERIA else None
+        # An unknown or abstained choice is an uncertain assignment, not an
+        # outage. Default it to MEDIUM while preserving recognized tiers.
+        return choice if choice in CRITERIA else "MEDIUM"
 
 
 stamp = Stamp()
