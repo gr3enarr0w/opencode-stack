@@ -473,6 +473,377 @@ class AssignmentHandoffFeedbackTests(IsolatedAsyncioTestCase):
             [planning, worker],
         )
 
+    async def test_fresh_execution_and_escalation_return_keep_tier_boundaries(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        project = Path(tmp.name).resolve()
+        (project / "source.txt").write_text("source body\n", encoding="utf-8")
+        (project / "one.txt").write_text("seed body\n", encoding="utf-8")
+        (project / "sibling.txt").write_text("sibling body\n", encoding="utf-8")
+        approved = {"source.txt", "one.txt", "sibling.txt"}
+        plan = [
+            {"id": "a1", "reads": ["source.txt"], "writes": ["one.txt"], "depends_on": []},
+            {"id": "a2", "reads": [], "writes": ["sibling.txt"], "depends_on": []},
+        ]
+        item = {
+            "id": "a1",
+            "objective": "deliver one.txt",
+            "reads": ["source.txt"],
+            "writes": ["one.txt"],
+            "depends_on": [],
+            "decisions": ["seed decision"],
+            "evidence": ["seed evidence"],
+            "criteria": ["one.txt exists", "one.txt contains delivered"],
+            "prerequisites": ["source.txt is readable"],
+            "expected_result": "one.txt contains delivered value",
+        }
+        event_one = {
+            "kind": "new_interaction",
+            "question": "which interaction?",
+            "evidence": "interaction failed",
+        }
+        event_two = {
+            "kind": "new_competing",
+            "question": "which format?",
+            "evidence": "two formats",
+        }
+        ruling_one = {"decision": "use first", "evidence": "approved dependency"}
+        ruling_two = {"decision": "use second", "evidence": "tradeoff resolved"}
+        responses = iter([
+            json.dumps({"planning_event": event_one}),
+            json.dumps(ruling_one),
+            json.dumps({"planning_event": event_two}),
+            json.dumps(ruling_two),
+            "delivered one.txt",
+        ])
+        calls = []
+
+        def run(project_arg, agent, prompt, config, timeout):
+            self.assertIs(project_arg, project)
+            calls.append((agent, prompt, config, timeout))
+            return next(responses)
+
+        original_item = deepcopy(item)
+        original_plan = deepcopy(plan)
+        accepted = set()
+        with patch.object(dispatch, "_run", side_effect=run), \
+                patch.object(dispatch, "_choose", return_value=None) as choose:
+            resolved, raw = dispatch._execute(
+                project, item, plan, approved, accepted, "auto",
+            )
+
+        self.assertEqual(
+            [call[0] for call in calls],
+            [
+                dispatch.DELIVERY,
+                dispatch.PLANNER,
+                dispatch.DELIVERY,
+                dispatch.PLANNER,
+                dispatch.DELIVERY,
+            ],
+        )
+        self.assertEqual([call[3] for call in calls], [900, 600, 900, 600, 900])
+        self.assertEqual(choose.call_count, 2)
+        for call, tier in zip(choose.call_args_list, (TierHint.COMPLEX, TierHint.REASONING)):
+            self.assertEqual(call.args, ("auto", "consult"))
+            self.assertEqual(call.kwargs, {"tier": tier, "fallback": False})
+
+        expected_worker_prompts = [deepcopy(item)]
+        after_one = deepcopy(item)
+        after_one["decisions"].append(ruling_one["decision"])
+        after_one["evidence"].extend((event_one["evidence"], ruling_one["evidence"]))
+        expected_worker_prompts.append(after_one)
+        after_two = deepcopy(after_one)
+        after_two["decisions"].append(ruling_two["decision"])
+        after_two["evidence"].extend((event_two["evidence"], ruling_two["evidence"]))
+        expected_worker_prompts.append(after_two)
+
+        for index, expected in zip((0, 2, 4), expected_worker_prompts):
+            agent, prompt, config, timeout = calls[index]
+            self.assertEqual(agent, dispatch.DELIVERY)
+            self.assertEqual(timeout, 900)
+            self.assertEqual(json.loads(prompt), expected)
+            self.assertEqual(config["default_agent"], dispatch.DELIVERY)
+            worker = config["agents"][dispatch.DELIVERY]
+            self.assertEqual(worker["mode"], "primary")
+            self.assertEqual(worker["model"], "local-gateway/auto")
+            self.assertEqual(worker["permissions"], [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "read", "resource": "one.txt", "effect": "allow"},
+                {"action": "read", "resource": "source.txt", "effect": "allow"},
+                {"action": "edit", "resource": "one.txt", "effect": "allow"},
+            ])
+            self.assertNotIn(
+                {"action": "read", "resource": "sibling.txt", "effect": "allow"},
+                worker["permissions"],
+            )
+            self.assertNotIn(
+                {"action": "edit", "resource": "sibling.txt", "effect": "allow"},
+                worker["permissions"],
+            )
+            self.assertFalse(any(
+                rule["effect"] == "allow" and rule["action"] in ("shell", "subagent")
+                for rule in worker["permissions"]
+            ))
+
+        for index, prompt, expected in (
+            (2, calls[2][1], after_one),
+            (4, calls[4][1], after_two),
+        ):
+            returned = json.loads(prompt)
+            self.assertEqual(returned, expected)
+            for key in (
+                "id", "objective", "reads", "writes", "depends_on",
+                "prerequisites", "criteria", "expected_result",
+            ):
+                self.assertEqual(returned[key], item[key])
+        self.assertNotIn("which interaction?", calls[2][1])
+        self.assertNotIn("which interaction?", calls[4][1])
+        self.assertNotIn("which format?", calls[4][1])
+
+        for index, event, prior, role in (
+            (1, event_one, ["seed decision"],
+             "Investigate the unresolved interaction across components."),
+            (3, event_two, ["seed decision", "use first"],
+             "Resolve the design tradeoff between competing requirements."),
+        ):
+            agent, prompt, config, timeout = calls[index]
+            self.assertEqual(agent, dispatch.PLANNER)
+            self.assertEqual(timeout, 600)
+            self.assertEqual(config["default_agent"], dispatch.PLANNER)
+            planner = config["agents"][dispatch.PLANNER]
+            self.assertEqual(planner["model"], "local-gateway/auto")
+            self.assertEqual(planner["permissions"], [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "read", "resource": "one.txt", "effect": "allow"},
+                {"action": "read", "resource": "source.txt", "effect": "allow"},
+            ])
+            self.assertEqual(json.loads(prompt), {
+                "request": role,
+                "blocker": event,
+                "assignment": "a1",
+                "objective": "deliver one.txt",
+                "prior": prior,
+                "paths": ["one.txt", "source.txt"],
+            })
+
+        planning = {
+            "role": "user",
+            "content": "Decide the export retention strategy under competing requirements.",
+        }
+        subagent_call = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_handoff",
+                "type": "function",
+                "function": {"name": "subagent", "arguments": "{}"},
+            }],
+        }
+        background = {
+            "role": "tool",
+            "tool_call_id": "call_handoff",
+            "content": [{
+                "type": "text",
+                "text": f"The subagent is working in the background (sessionID: {self.session}).",
+            }],
+        }
+        wrapper = {
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": (
+                    f'<background-result kind="subagent" sessionID="{self.session}" '
+                    'state="completed" description="Scoped handoff">\n'
+                    "child data\n</background-result>"
+                ),
+            }],
+        }
+        handoff_transcript = [planning, subagent_call, background, wrapper]
+
+        def read_round(call_id):
+            return [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{}"},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": call_id, "content": "fixture"},
+            ]
+
+        worker_message = {"role": "user", "content": calls[0][1]}
+        worker_transcript = [*handoff_transcript, worker_message]
+        worker_continuation = [*worker_transcript, *read_round("call_read_worker")]
+
+        planner_message_one = {"role": "user", "content": calls[1][1]}
+        escalation_one = [
+            *worker_continuation,
+            {"role": "assistant", "content": json.dumps({"planning_event": event_one})},
+            planner_message_one,
+        ]
+        return_message_one = {"role": "user", "content": calls[2][1]}
+        return_transcript_one = [
+            *escalation_one,
+            {"role": "assistant", "content": json.dumps(ruling_one)},
+            return_message_one,
+        ]
+        return_continuation_one = [
+            *return_transcript_one, *read_round("call_read_return_one"),
+        ]
+
+        planner_message_two = {"role": "user", "content": calls[3][1]}
+        escalation_two = [
+            *return_continuation_one,
+            {"role": "assistant", "content": json.dumps({"planning_event": event_two})},
+            planner_message_two,
+        ]
+        return_message_two = {"role": "user", "content": calls[4][1]}
+        return_transcript_two = [
+            *escalation_two,
+            {"role": "assistant", "content": json.dumps(ruling_two)},
+            return_message_two,
+        ]
+        return_continuation_two = [
+            *return_transcript_two, *read_round("call_read_return_two"),
+        ]
+
+        def response(choice):
+            return SimpleNamespace(answers={"tier": SimpleNamespace(choice=choice)})
+
+        async def classify_fresh(messages, choice, expected_state):
+            self.evaluate.reset_mock()
+            self.evaluate.side_effect = [response(choice)]
+            self.context.raw_messages = messages
+            tier = await self.classifier.classify(self.context)
+            self.assertEqual(tier, choice)
+            self.assertEqual(self.evaluate.await_count, 1)
+            payload = self.evaluate.await_args.args[0].model_dump(mode="json")
+            self.assertEqual(payload["state"], expected_state)
+            return tier
+
+        async def classify_continuation(messages, choice):
+            self.evaluate.reset_mock()
+            self.evaluate.side_effect = AssertionError(
+                "an ordinary tool result must not repeat classification"
+            )
+            self.context.raw_messages = messages
+            tier = await self.classifier.classify(self.context)
+            self.assertEqual(tier, choice)
+            self.evaluate.assert_not_awaited()
+            return tier
+
+        planning_tier = await classify_fresh(
+            [planning], "REASONING", planning["content"],
+        )
+        worker_tier = await classify_fresh(
+            worker_transcript, "MEDIUM", calls[0][1],
+        )
+        self.assertNotEqual(planning_tier, worker_tier)
+        self.assertEqual(
+            await classify_continuation(worker_continuation, worker_tier),
+            worker_tier,
+        )
+        self.assertEqual(
+            await classify_fresh(escalation_one, "REASONING", calls[1][1]),
+            "REASONING",
+        )
+        return_tier_one = await classify_fresh(
+            return_transcript_one, "MEDIUM", calls[2][1],
+        )
+        self.assertEqual(
+            await classify_continuation(return_continuation_one, return_tier_one),
+            return_tier_one,
+        )
+        self.assertEqual(
+            await classify_fresh(escalation_two, "REASONING", calls[3][1]),
+            "REASONING",
+        )
+        return_tier_two = await classify_fresh(
+            return_transcript_two, "MEDIUM", calls[4][1],
+        )
+        self.assertEqual(
+            await classify_continuation(return_continuation_two, return_tier_two),
+            return_tier_two,
+        )
+
+        async def pin(messages, session=self.session):
+            data = {
+                "model": "auto",
+                "proxy_server_request": {"headers": {"x-opencode-session-id": session}},
+                "messages": deepcopy(messages),
+            }
+            await assignment_classifier.stamp.async_pre_call_hook(
+                None, None, data, "completion",
+            )
+            return data["proxy_server_request"]["headers"].get("x-stack-assignment")
+
+        planning_pin = await pin([planning])
+        worker_pin = await pin(worker_transcript)
+        worker_continuation_pin = await pin(worker_continuation)
+        escalation_pin_one = await pin(escalation_one)
+        return_pin_one = await pin(return_transcript_one)
+        return_continuation_pin_one = await pin(return_continuation_one)
+        escalation_pin_two = await pin(escalation_two)
+        return_pin_two = await pin(return_transcript_two)
+        return_continuation_pin_two = await pin(return_continuation_two)
+        sibling_pin = await pin(worker_transcript, session="ses_handoff_sibling")
+
+        self.assertIsNotNone(planning_pin)
+        self.assertNotEqual(planning_pin, worker_pin)
+        self.assertEqual(worker_continuation_pin, worker_pin)
+        self.assertNotEqual(escalation_pin_one, worker_pin)
+        self.assertNotEqual(return_pin_one, escalation_pin_one)
+        self.assertNotEqual(return_pin_one, worker_pin)
+        self.assertEqual(return_continuation_pin_one, return_pin_one)
+        self.assertNotEqual(escalation_pin_two, return_pin_one)
+        self.assertNotEqual(return_pin_two, escalation_pin_two)
+        self.assertNotEqual(return_pin_two, return_pin_one)
+        self.assertEqual(return_continuation_pin_two, return_pin_two)
+        self.assertNotEqual(sibling_pin, worker_pin)
+
+        self.assertEqual(raw, "delivered one.txt")
+        self.assertEqual(resolved["decisions"], ["seed decision", "use first", "use second"])
+        self.assertEqual(resolved["evidence"], [
+            "seed evidence", "interaction failed", "approved dependency",
+            "two formats", "tradeoff resolved",
+        ])
+        self.assertEqual(item, original_item)
+        self.assertEqual(plan, original_plan)
+        self.assertEqual(approved, {"source.txt", "one.txt", "sibling.txt"})
+
+        expected_criteria = tuple(dict.fromkeys(
+            [resolved["expected_result"], *resolved["criteria"]]
+        ))
+        reviewed = []
+
+        def review(project_arg, reviewed_item, criteria, gateway_alias):
+            reviewed.append((project_arg, reviewed_item, tuple(criteria), gateway_alias))
+            return json.dumps({"checks": [
+                {"index": index, "status": "passed",
+                 "observation": "verified " + criterion}
+                for index, criterion in enumerate(criteria)
+            ]})
+
+        gate = Mock(return_value="accepted")
+        with patch.object(dispatch, "_verify", side_effect=review) as verify:
+            self.assertIsNone(dispatch._accept(
+                project, resolved, raw, "auto", approved, gate, plan, accepted,
+            ))
+        verify.assert_called_once()
+        self.assertEqual(len(reviewed), 1)
+        project_arg, reviewed_item, criteria, gateway_alias = reviewed[0]
+        self.assertIs(project_arg, project)
+        self.assertIs(reviewed_item, resolved)
+        self.assertEqual(criteria, expected_criteria)
+        self.assertEqual(gateway_alias, "auto")
+        gate.assert_called_once()
+        self.assertIs(gate.call_args.args[0], resolved)
+        self.assertTrue(gate.call_args.args[1].startswith(raw + "\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
