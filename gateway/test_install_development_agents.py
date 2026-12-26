@@ -197,6 +197,20 @@ class ProjectRoles(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertTrue(self.target.parent.is_dir())
 
+    def test_adaptive_stops_after_developer_and_tester_paths_complete(self):
+        result = subprocess.run(
+            [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+             "preview", "--project", self.project, "--adaptive", "--assignment", self.assignment],
+            capture_output=True, text=True, timeout=8,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        system = json.loads(result.stdout)["agents"]["stack-auto"]["system"]
+        self.assertIn("Do not re-dispatch or resume a role for an already-successful edit", system)
+        self.assertIn("Once both the developer and tester paths have completed successfully", system)
+        self.assertIn("inspect the readback and evidence, report the result, and stop", system)
+        self.assertIn("do not make duplicate subagent calls for verification", system)
+        self.assertIn("Changed outcomes and legitimate additional approved checks remain permitted", system)
+
     def test_adaptive_contract_excludes_pending_and_executable_check_scripts(self):
         def preview(*flags, expected=0):
             result = subprocess.run(
