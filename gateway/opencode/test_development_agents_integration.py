@@ -10,10 +10,12 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
+from time import monotonic
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -2499,8 +2501,48 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
+class InterruptedDeliveryProvider(DevelopmentProvider):
+    write_observed = Event()
+    release = Event()
+    requests = []
+
+    def dispatch_reply(self, data, messages, users, systems, tools, calls):
+        self.requests.append(tuple(call["function"]["name"] for call in calls))
+        if any(f"Role: {DIRECT_AGENT}." in line for line in systems) and any(
+                message["role"] == "tool" for message in messages):
+            assert [call["function"]["name"] for call in calls] == ["write"], calls
+            # OpenCode has executed the write and sent its result, but cannot
+            # receive the worker's final reply before the process is killed.
+            self.write_observed.set()
+            self.release.wait(60)
+            return
+        return super().dispatch_reply(data, messages, users, systems, tools, calls)
+
+
+def interrupt_delivery(command, env):
+    provider = InterruptedDeliveryProvider
+    deadline = monotonic() + 45
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            while not provider.write_observed.wait(0.1):
+                if process.poll() is not None or monotonic() >= deadline:
+                    break
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            provider.release.set()
+            stdout, stderr = process.communicate(timeout=10)
+    assert provider.write_observed.is_set(), ("No native write result before interruption", stdout, stderr)
+    assert process.returncode == -signal.SIGKILL, (stdout, stderr)
+    assert "operator verdict" not in stdout and "accepted:" not in stdout, (stdout, stderr)
+
+
 def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
-                      parallel=False):
+                      parallel=False, interrupted=False):
     entries = [
         {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
          "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
@@ -2522,7 +2564,8 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
              "expected_result": "delivered:second\n"},
         ]
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
-        "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject and not parallel,
+        "dispatch": "plan", "expected_model": "fixture-light",
+        "replan": not (reject or parallel or interrupted),
         "reopen": reopen, "progression": progression,
         "deny_review": deny_review,
         "entries": entries,
@@ -2548,10 +2591,10 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         if os.environ.get("OPENCODE_TEST_BINARY"):
             env["OPENCODE_TEST_BINARY"] = os.environ["OPENCODE_TEST_BINARY"]
         calls_log = None
-        if parallel:
+        if parallel or interrupted:
             real = env.get("OPENCODE_TEST_BINARY") or shutil.which("opencode")
             if not real:
-                raise AssertionError("native OpenCode binary is required for dispatch preflight")
+                raise AssertionError("native OpenCode binary is required for the dispatch fixture")
             real = str(Path(real).resolve())
             calls_log = root / "binary-calls.jsonl"
             wrapper = root / "opencode-wrapper"
@@ -2564,7 +2607,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             )
             wrapper.chmod(0o755)
             env["OPENCODE_TEST_BINARY"] = str(wrapper)
-        if deny_review:
+        if deny_review or interrupted:
             # Seed the trusted journal boundary; the native worker still produces the edit.
             db = root / "delivery.sqlite"
             assignment = "ca548b55-ea63-49ad-8a35-8b2cc755cebe"
@@ -2576,6 +2619,37 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
+        if interrupted:
+            # SIGKILL bypasses dispatch's TemporaryDirectory cleanup.
+            scratch = root / "tmp"
+            scratch.mkdir()
+            env["TMPDIR"] = str(scratch)
+            before = snapshot(project)
+            journal_before = db.read_bytes()
+            interrupt_delivery(command, env)
+            provider = InterruptedDeliveryProvider
+            requests = list(provider.requests)
+            assert requests == [(), (), ("write",)], requests
+            native_calls = calls_log.read_bytes()
+            invocations = [json.loads(line) for line in native_calls.splitlines()]
+            agents = [args[args.index("--agent") + 1] for args in invocations]
+            assert agents == [PLANNER, DIRECT_AGENT], agents
+            after = snapshot(project)
+            verify_changes(before, after, {"one.txt": b"delivered:first\n"})
+            recovery = [sys.executable, "-B", str(DISPATCH), "--recover", str(db),
+                        "--assignment", assignment, "--owner", "stack-delivery",
+                        "--project", str(project), "--approved", "one.txt",
+                        "--confirm-current-authorization"]
+            resumed = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=10)
+            assert (resumed.returncode, resumed.stdout) == (2, ""), resumed
+            assert "reconcile" in resumed.stderr, resumed.stderr
+            assert snapshot(project) == after
+            assert db.read_bytes() == journal_before
+            assert calls_log.read_bytes() == native_calls
+            assert provider.requests == requests, provider.requests
+            print("Interrupted native write paused for reconciliation without another provider request or edit.")
+            return
         result = subprocess.run(
             command, env=env,
             input=("accepted\n" * 2 if parallel else
@@ -2650,6 +2724,14 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         assert (project / "two.txt").read_text() == "delivered:second\n"
         assert "verified:verify" in result.stdout, result.stdout
         return result
+
+
+def exercise_interrupted_delivery():
+    InterruptedDeliveryProvider.write_observed.clear()
+    InterruptedDeliveryProvider.release.clear()
+    InterruptedDeliveryProvider.requests.clear()
+    with gateway_session(InterruptedDeliveryProvider) as fixture:
+        exercise_dispatch(fixture, interrupted=True)
 
 
 def exercise_dispatch_alias():
@@ -2811,6 +2893,9 @@ def exercise_claude_dispatch_alias(dispatch, root):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--interrupted-recovery"]:
+        exercise_interrupted_delivery()
+        raise SystemExit(0)
     exercise_dispatch_alias()
     with gateway_session(DevelopmentProvider) as fixture:
         exercise_repeated_denial(fixture)
