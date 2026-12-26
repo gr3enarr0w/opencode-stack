@@ -136,6 +136,8 @@ def overlap_runs(output):
                 tail = frame.get("read_tail")
                 if valid_read_tail(tail, selected):
                     selected["read_tail"] = [[entry[0], entry[1]] for entry in tail]
+                if selected["turn"] in (1, 2) and type(frame.get("screen_reply_seen")) is bool:
+                    selected["screen_reply_seen"] = frame["screen_reply_seen"]
                 frame = selected
             else:
                 frame = None

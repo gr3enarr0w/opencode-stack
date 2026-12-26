@@ -93,7 +93,8 @@ if stage == "overlap":
                 if case == "missing-reply":
                     frame.update(elapsed_ms=45_001, reads=2, eof=0, raw_bytes=20, stripped_bytes=12,
                                  raw_hits=0, stripped_hits=0, prior_summaries=0, later_summaries=0,
-                                 rows=36, columns=120, read_tail=[[50, 8], [44_990, 12]])
+                                 rows=36, columns=120, read_tail=[[50, 8], [44_990, 12]],
+                                 screen_reply_seen=True)
                     sessions[-1].update(missing_reply=True, received=True, committed=True)
                 else:
                     sessions[-1]["missing_summary"] = True
@@ -358,7 +359,10 @@ class VerificationRecordTest(unittest.TestCase):
             ])
             return verification_record.overlap_runs(json.dumps(row).encode())[0]["sessions"][0]["frame"]
 
-        self.assertEqual(project(read_tail=tail, private="private PTY text"), dict(frame, read_tail=tail))
+        self.assertEqual(project(read_tail=tail, screen_reply_seen=True, private="private PTY text"),
+                         dict(frame, read_tail=tail, screen_reply_seen=True))
+        self.assertEqual(project(screen_reply_seen=False), dict(frame, screen_reply_seen=False))
+        self.assertEqual(project(screen_reply_seen="private PTY text"), frame)
         self.assertEqual(project(), frame)
         for invalid in (
             [[50, 8], [44_990, "private PTY text"]],  # Non-numeric payload.
@@ -368,7 +372,7 @@ class VerificationRecordTest(unittest.TestCase):
             with self.subTest(tail=invalid):
                 self.assertEqual(project(read_tail=invalid), frame)
 
-    def test_overlap_cli_preserves_read_timing_on_committed_but_missing_reply(self):
+    def test_overlap_cli_retains_screen_replay_without_passing_failed_turn(self):
         script = self.root / "gateway/verification_record.py"
         shutil.copyfile(verification_record.__file__, script)
         result = subprocess.run(
@@ -389,6 +393,7 @@ class VerificationRecordTest(unittest.TestCase):
         self.assertFalse(session["visible_turns_verified"])
         self.assertNotIn("private frame text", result.stdout)
         self.assertEqual(session["frame"].get("read_tail"), [[50, 8], [44_990, 12]])
+        self.assertIs(session["frame"].get("screen_reply_seen"), True)
 
     def test_overlap_keeps_native_failure_and_peer_after_failed_tree_check(self):
         report = record(self.root, {**self.env, "FAKE_OVERLAP": "failure", "FAKE_FAIL": "overlap",
