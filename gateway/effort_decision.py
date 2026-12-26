@@ -8,8 +8,6 @@ evaluation described in #191. Explicit selections and provider defaults are
 preserved when automatic selection cannot confirm a supported setting.
 """
 
-from __future__ import annotations
-
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass

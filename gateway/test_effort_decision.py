@@ -3,6 +3,8 @@
 import copy
 import json
 import math
+from pathlib import Path
+import sys
 import unittest
 
 from effort_decision import (
@@ -461,6 +463,20 @@ class EffortDecisionTests(unittest.TestCase):
         ):
             with self.subTest(alias=invalid["alias"]), self.assertRaises(ValueError):
                 Deployment.from_route(invalid)
+
+    def test_litellm_config_loader_loads_selector_without_preloaded_module(self):
+        from litellm.proxy.types_utils.utils import get_instance_fn
+
+        config_path = str(Path(__file__).with_name("config.yaml"))
+        original = sys.modules.pop("effort_decision", None)
+        try:
+            loaded = get_instance_fn(
+                "effort_decision.selector", config_file_path=config_path)
+        finally:
+            if original is not None:
+                sys.modules["effort_decision"] = original
+        self.assertEqual(type(loaded).__name__, "EffortSelector")
+        self.assertTrue(callable(loaded.async_pre_call_deployment_hook))
 
     def test_record_keeps_requested_confirmed_fallback_and_safe_usage(self):
         deployment = Deployment.from_route(route("backup", ("low", "high")))
