@@ -31,6 +31,10 @@ def run(binary, *, live=False):
     env = {**os.environ, "OPENCODE_TEST_BINARY": str(binary)}
     # The child fixtures run OpenCode in a fresh home and pass only fixture settings.
     env.pop("PYTHONOPTIMIZE", None)
+    with gateway_session(effort_routing=True) as gateway_env:
+        subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
+                        "--mode", "run", "--generated", "--effort-routing"],
+                       check=True, env={**env, **gateway_env}, timeout=120)
     with gateway_session() as gateway_env:
         cli_env = {**env, **gateway_env}
         for mode in ("run", "mini", "mini-stream", "tui"):
@@ -52,11 +56,13 @@ def run(binary, *, live=False):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
-                 "allowance", "paid_fallback", "decision_review", "prompt_prefix",
+                 "allowance", "paid_fallback", "auto_cache_recovery", "decision_review", "prompt_prefix",
                  "role_developer", "engram_form"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
+        if name == "auto_cache_recovery":
+            args.extend(["--binary", binary])
         subprocess.run(args, check=True, env=env, timeout=240)
     subprocess.run([sys.executable, "-B", HERE / "test_scope_prompt.py"], check=True, env=env, timeout=150)
     subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
