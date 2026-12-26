@@ -1,6 +1,6 @@
 """Offline fixtures for the native Claude session companion."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import claude_quota as cq
 import claude_session as cs
 import personal_calibration as pc
 
@@ -484,6 +485,114 @@ class ClaudeSessionTests(unittest.TestCase):
         state_text = state_file.read_text()
         for forbidden in ("fixture@example.edu", "RAW_LOGIN_OUTPUT", str(home), "fixture-override"):
             self.assertNotIn(forbidden, state_text)
+
+    def test_quota_readout_is_optional_and_preserves_unknown(self):
+        result = self.observe(FakeCLI())
+        quota = result["quota"]
+        self.assertIsNotNone(quota)
+        self.assertIsNone(quota["observed_at"])
+        for window in cq.WINDOWS:
+            self.assertEqual(quota["windows"][window], {
+                "used_percent": None, "resets_at": None, "source": None,
+                "observed_at": None,
+            })
+        default_line = cs.format_result(result, quiet=True)
+        self.assertNotIn("quota.", default_line)
+        quiet = cs.format_result(result, quiet=True, show_quota=True)
+        for window in cq.WINDOWS:
+            self.assertIn(f"quota.{window}=unknown", quiet)
+        self.assertNotIn("=0%", quiet)
+        human = cs.format_result(result, show_quota=True)
+        self.assertIn("Claude quota:", human)
+        self.assertIn("five_hour=unknown", human)
+        self.assertIn("Claude session:", cs.format_result(result))
+        self.assertNotIn("quota.", cs.format_result(result, quiet=True))
+        self.assert_clean(result)
+
+    def test_quota_capture_uses_private_sibling_and_cli_readout(self):
+        quota_state = self.state.parent / "quota.json"
+        captured = cq.capture_statusline(
+            {"rate_limits": {
+                "five_hour": {"used_percentage": 0, "resets_at": 1893456000},
+                "seven_day": {"used_percentage": 42.5},
+            }},
+            state=quota_state, now=NOW,
+        )
+        self.assertIsNotNone(captured)
+        self.assertEqual(cs.quota_state_path(state=self.state), quota_state)
+        result = self.observe(FakeCLI())
+        self.assertEqual(result["quota"]["windows"]["five_hour"]["used_percent"], 0.0)
+        self.assertEqual(
+            result["quota"]["windows"]["five_hour"]["observed_at"],
+            "2026-12-24T12:00:00Z",
+        )
+        self.assertEqual(result["quota"]["windows"]["seven_day"]["used_percent"], 42.5)
+        self.assertIsNone(result["quota"]["windows"]["seven_day_opus"]["used_percent"])
+        quiet = cs.format_result(result, quiet=True, show_quota=True)
+        self.assertIn("status=signed_in", quiet)
+        self.assertIn("quota.five_hour=0%", quiet)
+        self.assertIn("quota.seven_day=42.5%", quiet)
+        self.assertIn("quota.seven_day_opus=unknown", quiet)
+        human = cs.format_result(result, show_quota=True)
+        self.assertIn("five_hour=0%", human)
+        self.assertIn("seven_day_opus=unknown", human)
+        self.assertNotIn(str(self.root), quiet + human)
+        self.assert_clean(result)
+
+        cq.capture_rate_limit_event(
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "rate_limit_type": "seven_day_opus", "utilization": 0.5,
+                "resets_at": 1893456060,
+            }},
+            state=quota_state, now=NOW,
+        )
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+        code = cs.main(
+            ["status", "--quiet", "--quota"], run=FakeCLI(), binary=BINARY,
+            now=NOW, state=self.state, stdout=self.stdout, stderr=self.stderr,
+        )
+        self.assertEqual(code, 0)
+        output = self.stdout.getvalue()
+        self.assertIn("status=signed_in", output)
+        self.assertIn("quota.five_hour=0%", output)
+        self.assertIn("quota.seven_day_opus=50%", output)
+        self.assertIn("quota.seven_day_sonnet=unknown", output)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assert_clean(result)
+
+    def test_quota_expiry_uses_observation_time(self):
+        quota_state = self.state.parent / "quota.json"
+        reset = int((NOW + timedelta(hours=1)).timestamp())
+        cq.capture_statusline(
+            {"rate_limits": {"five_hour": {
+                "used_percentage": 33, "resets_at": reset,
+            }}},
+            state=quota_state, now=NOW,
+        )
+        current = self.observe(FakeCLI(), now=NOW)
+        self.assertEqual(current["quota"]["windows"]["five_hour"]["used_percent"], 33.0)
+        expired = self.observe(FakeCLI(), now=NOW + timedelta(hours=2))
+        self.assertIsNone(expired["quota"]["windows"]["five_hour"]["used_percent"])
+        quiet = cs.format_result(expired, quiet=True, show_quota=True)
+        self.assertIn("quota.five_hour=unknown", quiet)
+        self.assertNotIn("quota.five_hour=33%", quiet)
+        self.assert_clean(expired)
+
+    def test_preflight_reads_quota_without_changing_healthy_silence(self):
+        quota_state = self.state.parent / "quota.json"
+        cq.capture_statusline(
+            {"rate_limits": {"five_hour": {"used_percentage": 33}}},
+            state=quota_state, now=NOW,
+        )
+        result = cs.preflight(
+            binary=BINARY, run=FakeCLI(), now=NOW, state=self.state, stderr=self.stderr,
+        )
+        self.assertEqual(result["status"], "signed_in")
+        self.assertTrue(result["state_recorded"])
+        self.assertEqual(result["quota"]["windows"]["five_hour"]["used_percent"], 33.0)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assert_clean(result)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,19 @@ State lives at `~/.local/state/opencode/claude-session/state.json` (or under `$X
 
 On a later signed-out or expired observation, the diagnosis compares the observation time with the prior expiry bounds and reports `within_prior_expiry_window`, `unexpected_early_logout`, `after_prior_expiry_estimate`, or `prior_expiry_unknown`. It does not claim a cause. The first logout diagnosis is retained until a signed-in recovery records a new expiry window.
 
+## Optional subscription quota capture and readout
+
+Quota readout starts unknown and is opt-in. Capture only supported quota observations from a local statusline JSON payload or Claude SDK `RateLimitEvent` JSON/JSONL, never credentials or whole transcripts.
+
+```sh
+python3 gateway/claude_quota.py status --quiet
+python3 gateway/claude_quota.py capture --source statusline --input /path/to/statusline.json
+python3 gateway/claude_quota.py capture --source rate-limit-event < /path/to/events.jsonl
+python3 gateway/claude_session.py status --quiet --quota
+```
+
+Stored observations live in the private sibling `quota.json` (`0600` in a `0700` directory). Each window records its own observation time, and a window past its reset time is reported unknown instead of as a current reading. Missing values stay unknown and are never treated as zero. `--source rate_limit_event` is accepted as an alias; capture writes no state when no supported observation is found. Readout never writes state or reads credentials.
+
 ## Scoped native Claude SDK selection and fallback
 
 `gateway/opencode/dispatch.py` has a scoped native Claude SDK path for four read-only stages: `plan`, `consult`, `review`, and `verify`. `--gateway-alias` is a CLI option of this scoped dispatcher only; other providers, routes, and generated settings are unaffected.
