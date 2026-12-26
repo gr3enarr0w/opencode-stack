@@ -91,6 +91,33 @@ class CriterionPreviewTests(unittest.TestCase):
         tracker.git.assert_not_called()
 
 
+class ReopenedIssueTests(unittest.TestCase):
+    def test_preclosure_review_cannot_authorize_reclosing_an_unchanged_issue(self):
+        commit = "1" * 40
+        reviewed = {"number": 91, "title": "Reconcile tracker", "state": "open",
+                    "updated_at": "2026-12-01T00:00:00Z", "body": "Reviewed criteria"}
+        reopened = dict(reviewed, updated_at="2026-12-03T00:00:00Z")
+        tracker = Mock(spec=Tracker, repo=REPO)
+        tracker.api.return_value = reopened
+        tracker.successful_checks.return_value = {42}
+        oid = "2" * 40
+        criterion = {"id": "works", "description": "Feature works", "note": "Previously verified",
+                     "status": "met", "implementation": {"feature.py": oid},
+                     "tests": {"test_feature.py": oid}, "checks": [42]}
+        entry = {"number": 91, "snapshot": issue_snapshot(reviewed)["snapshot"],
+                 "complete": True, "criteria": [criterion]}
+        review = Reconciliation(tracker, commit, {"repo": REPO, "main_sha": commit}, {91: entry})
+
+        with patch.object(review, "blob", return_value=oid) as blob:
+            with self.assertRaisesRegex(ReconcileError, "cannot close"):
+                review.apply(91)
+            blob.assert_not_called()
+
+        tracker.api.assert_called_once_with("issues/91")
+        tracker.successful_checks.assert_not_called()
+        tracker.verify_main.assert_not_called()
+
+
 class ApplyRaceTests(unittest.TestCase):
     def test_issue_edit_during_main_recheck_blocks_patch(self):
         commit = "1" * 40
@@ -298,6 +325,46 @@ class ReconcileTrackerTests(unittest.TestCase):
         ])
         self.routes["GET issues/91"] = [self.closed]
         self.assertEqual(self.invoke("--apply", "91")["result"], "already_closed")
+        self.assert_no_write()
+
+    def test_reopened_issue_requires_fresh_review_on_the_same_merge(self):
+        initial = self.invoke()
+        self.assertEqual(initial["roadmap"]["ready_for_authorized_close"], [91])
+        self.assert_no_write()
+
+        self.routes[f"GET {ISSUES}"] = [[[self.closed], []]]
+        closed = self.invoke()
+        self.assertEqual(closed["open_issues"], [])
+        self.assertEqual(closed["closed_issues"], [issue_snapshot(self.closed)])
+        self.assert_no_write()
+
+        # Reopening changes the issue revision, but not the issue text or main.
+        reopened = dict(self.closed, state="open", updated_at="2026-12-03T00:00:00Z")
+        self.routes[f"GET {ISSUES}"] = [[[reopened], []]]
+        self.routes["GET issues/91"] = [reopened]
+        preview = self.invoke()
+        self.assertEqual(preview["main_sha"], initial["main_sha"])
+        self.assertEqual(preview["closed_issues"], [])
+        self.assertEqual(preview["roadmap"]["needs_review"], [91])
+        self.assertEqual(preview["roadmap"]["ready_for_authorized_close"], [])
+        issue, = preview["open_issues"]
+        self.assertEqual(issue["number"], 91)
+        self.assertEqual(issue["state"], "open")
+        self.assertEqual(issue["verified_criteria"], [])
+        unfinished, = issue["unfinished_criteria"]
+        self.assertEqual(unfinished["id"], self.criterion["id"])
+        self.assertEqual(unfinished["reasons"], ["criterion evidence is stale"])
+        self.assert_no_write()
+
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+        self.assertEqual([row["key"] for row in self.requests], [f"GET {REF}", "GET issues/91"])
+
+        # Simulate a new review of the reopened issue without authorizing a write.
+        self.entry["snapshot"] = issue["snapshot"]
+        refreshed = self.invoke()
+        self.assertEqual(refreshed["roadmap"]["needs_review"], [])
+        self.assertEqual(refreshed["roadmap"]["ready_for_authorized_close"], [91])
+        self.assertEqual(refreshed["open_issues"][0]["verified_criteria"], [self.criterion])
         self.assert_no_write()
 
     def test_requires_explicit_evidence_and_complete_review(self):
