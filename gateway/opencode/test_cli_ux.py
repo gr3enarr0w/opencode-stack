@@ -34,6 +34,7 @@ MANAGED = Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
 MINI_READ_TAIL = 8
 PTY_READ_SIZE = 65536
+CURSOR_QUERY = b"\x1b[6n"
 
 
 # Tokens are per process so a different concurrent session cannot satisfy this one.
@@ -211,18 +212,43 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
 
     raw = bytearray()
     cursor_scan = 0
+    cursor_screen = MiniScreen()
+    screen_offset = 0
 
     def expect(marker, *, turn_number=0):
-        nonlocal cursor_scan
+        nonlocal cursor_scan, screen_offset
         ready = turn_number == 0
         start = time.monotonic()
         started_ms = time.time_ns() // 1_000_000
         deadline = start + 45
         offset = len(raw)
         reads = 0
+        cursor_queries = cursor_responses = 0
         read_tail = deque(maxlen=MINI_READ_TAIL) if "mini" in command and turns is None else None
         replay_ends = [] if read_tail is not None and not ready else None
         eof = False
+
+        def answer_cursor_queries():
+            nonlocal cursor_scan, screen_offset, cursor_queries, cursor_responses
+            while True:
+                request = raw.find(CURSOR_QUERY, cursor_scan)
+                if request < 0:
+                    cursor_scan = max(cursor_scan, len(raw) - (len(CURSOR_QUERY) - 1))
+                    break
+                end = request + len(CURSOR_QUERY)
+                if screen_offset < end:
+                    cursor_screen.feed(bytes(raw[screen_offset:end]))
+                    screen_offset = end
+                row = min(ROWS, cursor_screen.row + 1)
+                column = min(COLUMNS, cursor_screen.column + 1)
+                cursor_queries += 1
+                os.write(master, f"\x1b[{row};{column}R".encode())
+                cursor_responses += 1
+                cursor_scan = end
+            if screen_offset < len(raw):
+                cursor_screen.feed(bytes(raw[screen_offset:]))
+                screen_offset = len(raw)
+
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.2)[0]:
                 if child.poll() is not None:
@@ -244,13 +270,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
             raw.extend(chunk)
             if replay_ends is not None:
                 replay_ends.append(len(raw))
-            while True:
-                request = raw.find(b"\x1b[6n", cursor_scan)
-                if request < 0:
-                    cursor_scan = max(cursor_scan, len(raw) - 3)
-                    break
-                os.write(master, b"\x1b[1;1R")
-                cursor_scan = request + 4
+            answer_cursor_queries()
             visible = ANSI.sub(b"", raw)
             if "mini" in command and not ready:
                 if mini_turn_complete(visible, marker, display_model.encode()):
@@ -276,6 +296,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                          raw_hits=turn.count(marker), stripped_hits=stripped.count(marker),
                          prior_summaries=len(re.findall(summary, before if found else stripped)),
                          later_summaries=len(re.findall(summary, after)) if found else 0,
+                         cursor_queries=cursor_queries, cursor_responses=cursor_responses,
                          rows=ROWS, columns=COLUMNS, turn=turn_number, read_tail=list(read_tail))
             if replay_ends is not None:
                 # Replay only on failure: a diff can assemble a marker from

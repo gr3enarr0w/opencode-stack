@@ -230,6 +230,56 @@ class MiniTerminalTests(unittest.TestCase):
                         self.assertEqual(read.call_count, len(chunks) + bool(missing))
                         self.assertEqual([call.args[1] for call in write.call_args_list], [ux.BETA.encode(), b"\r"])
 
+    def test_terminal_cursor_reports_follow_incremental_screen_position(self):
+        marker = ux.FIRST.encode() + b" Work \xc2\xb7 14ms"
+
+        def run(chunks):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                    patch.object(ux.select, "select", return_value=([1], [], [])), \
+                    patch.object(ux.os, "read", side_effect=[*chunks, b""]) as read, \
+                    patch.object(ux.os, "write") as write, patch.object(ux.time, "sleep"):
+                launch.return_value.poll.return_value = 0
+                ux.terminal(["cli", *ux.terminal_flags("mini")], Path(tmp), {}, [],
+                            turns=[(ux.ALPHA, ux.FIRST)])
+            self.assertEqual(read.call_count, len(chunks))
+            return [call.args[1] for call in write.call_args_list]
+
+        multiple = (b"\x1b[5;7Hone\x1b[6n" + b"\x1b[12;3Hxy\x1b[6n"
+                    + b"\x1b[2;40H\x1b[6n" + marker)
+        self.assertEqual(run([multiple]),
+                         [b"\x1b[5;10R", b"\x1b[12;5R", b"\x1b[2;40R"])
+
+        split_stream = b"\x1b[5;7Hone\x1b[6n" + marker
+        query_start = split_stream.index(b"\x1b[6n")
+        for cut in range(1, len(b"\x1b[6n")):
+            with self.subTest(split=cut):
+                end = query_start + cut
+                self.assertEqual(run([split_stream[:end], split_stream[end:]]),
+                                 [b"\x1b[5;10R"])
+
+    def test_cursor_report_counts_are_redacted_and_turn_specific(self):
+        from contextlib import redirect_stdout
+        from opencode.diagnose_mini import evidence
+
+        output = io.StringIO()
+        first = b"\x1b[3;4Habc\x1b[6n" + ux.FIRST.encode() + b" Work \xc2\xb7 14ms"
+        second = b"\x1b[5;7Hprivate-value\x1b[6"
+        third = b"n\x1b[2;4Hx\x1b[6n"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                patch.object(ux.select, "select", return_value=([1], [], [])), \
+                patch.object(ux.os, "read", side_effect=[first, second, third, b""]), \
+                patch.object(ux.os, "write") as write, patch.object(ux.time, "sleep"), \
+                redirect_stdout(output):
+            launch.return_value.poll.return_value = 0
+            with self.assertRaisesRegex(AssertionError, "Missing visible reply"):
+                ux.terminal(["cli", *ux.terminal_flags("mini")], Path(tmp), {}, [])
+        self.assertEqual([call.args[1] for call in write.call_args_list],
+                         [b"\x1b[3;7R", ux.BETA.encode(), b"\r",
+                          b"\x1b[5;20R", b"\x1b[2;5R"])
+        self.assertNotIn("private-value", output.getvalue())
+        frame = evidence(output.getvalue().encode())["frame"]
+        self.assertEqual((frame["turn"], frame["cursor_queries"], frame["cursor_responses"]), (2, 2, 2))
+
     def test_trace_distinguishes_receipt_from_assistant_rendering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -347,6 +397,11 @@ class MiniDiagnosticsTest(unittest.TestCase):
         self.assertEqual(parse(screen_reply_seen=False), dict(frame, screen_reply_seen=False))
         for invalid in (0, 1, "private-value", None):
             self.assertEqual(parse(screen_reply_seen=invalid), frame)
+        counts = dict(cursor_queries=2, cursor_responses=2)
+        self.assertEqual(parse(**counts), dict(frame, **counts))
+        for key in counts:
+            for invalid in (True, -1, "private-value", None):
+                self.assertEqual(parse(**{key: invalid}), frame)
         valid = [[0, 5], [100, 7]]
         self.assertEqual(parse(read_tail=valid), dict(frame, read_tail=valid))
         for tail in ([[0, 5], [100, "private"]], [[0, 5], [100, 7, "private"]],

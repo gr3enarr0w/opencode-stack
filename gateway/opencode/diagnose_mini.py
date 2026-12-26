@@ -42,6 +42,10 @@ def frame_counts(output):
                 result["read_tail"] = tail
             if result["turn"] in (1, 2) and type(frame.get("screen_reply_seen")) is bool:
                 result["screen_reply_seen"] = frame["screen_reply_seen"]
+            for key in ("cursor_queries", "cursor_responses"):
+                value = frame.get(key)
+                if type(value) is int and value >= 0:
+                    result[key] = value
             return result
     return None
 
