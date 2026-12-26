@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -464,6 +465,77 @@ class TrialTest(unittest.TestCase):
         self.assertIn("ARGS:run --standalone hello", result.stdout)
         self.assertNotEqual(self.call("--", "run", "hello").returncode, 0)
 
+    def test_nonprivate_trial_parent_is_refused_before_changes(self):
+        self.ordinary_profile()
+        history = self.home / ".local/state/opencode/session"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"ordinary history")
+        parent = self.path.parent
+        parent.mkdir(parents=True, mode=0o700)
+        parent.chmod(0o750)
+
+        def snapshot():
+            return {
+                str(path.relative_to(self.home)): (
+                    path.stat().st_mode & 0o777,
+                    path.read_bytes() if path.is_file() else None,
+                )
+                for path in self.home.rglob("*")
+            }
+
+        before = snapshot()
+        for args in (("--preflight",), ()):
+            result = self.call(*args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("trial parent is not private", result.stderr)
+            self.assertEqual(snapshot(), before)
+            self.assertFalse((parent / ".trial.lock").exists())
+            self.assertFalse((parent / "trial").exists())
+        parent.chmod(0o700)
+        self.assertEqual(self.call().returncode, 0)
+        parent.chmod(0o750)
+        existing = snapshot()
+        for args, answer in (
+            (("--preflight",), ""),
+            (("--continue",), ""),
+            (("--discard",), "discard\n"),
+            (("--adopt",), "adopt\n"),
+        ):
+            result = self.call(*args, answer=answer)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("trial parent is not private", result.stderr)
+            self.assertFalse(self.path.with_name("trial.discarded").exists())
+            self.assertEqual(snapshot(), existing)
+
+    def test_trial_directories_must_remain_private(self):
+        self.assertEqual(self.call().returncode, 0)
+        config = self.path / "config/opencode/opencode.json"
+        before = config.read_bytes()
+        quarantine = self.path.with_name("trial.discarded")
+        for relative in ("", "config", "config/opencode", "data", "cache", "state"):
+            directory = self.path / relative if relative else self.path
+            original_mode = stat.S_IMODE(directory.stat().st_mode)
+            with self.subTest(directory=relative or "trial root"):
+                directory.chmod(0o755)
+                try:
+                    for args, answer in (
+                        (("--preflight",), ""),
+                        ((), ""),
+                        (("--continue",), ""),
+                        (("--discard",), "discard\n"),
+                        (("--adopt",), "adopt\n"),
+                    ):
+                        result = self.call(*args, answer=answer)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("trial directory is not private", result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertFalse(quarantine.exists())
+                        self.assertEqual(config.read_bytes(), before)
+                        self.assertTrue(self.path.is_dir())
+                finally:
+                    directory.chmod(original_mode)
+        self.assertEqual(self.call().returncode, 0)
+
     def test_preflight_reports_isolation_without_changing_existing_installation(self):
         target = self.ordinary_profile()
         history = self.home / ".local/state/opencode/session"
@@ -664,7 +736,8 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(self.call().returncode, 2)
 
     def test_unknown_and_drift(self):
-        self.path.mkdir(parents=True)
+        self.path.parent.mkdir(parents=True, mode=0o700)
+        self.path.mkdir(mode=0o700)
         self.assertEqual(self.call().returncode, 2)
         self.path.rmdir()
         self.assertEqual(self.call().returncode, 0)
@@ -672,7 +745,7 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(self.call().returncode, 2)
 
     def test_symlink(self):
-        self.path.parent.mkdir(parents=True)
+        self.path.parent.mkdir(parents=True, mode=0o700)
         self.path.symlink_to(self.home, target_is_directory=True)
         self.assertEqual(self.call().returncode, 2)
 
