@@ -99,6 +99,39 @@ class SetupMacTest(unittest.TestCase):
         rendered = plistlib.loads((agents / self.template.name).read_bytes())
         self.assertEqual(rendered['ProgramArguments'][1], str(self.gateway / 'run.sh'))
 
+    def test_profile_subscription_only_filters_fallbacks_and_keeps_direct_rows(self):
+        self.profile.write_text(json.dumps({
+            'profiles': [
+                {'id': 'local', 'connected': True, 'operator': 'local operator',
+                 'account': 'test account', 'endpoint': 'http://127.0.0.1:12345/v1',
+                 'api_key_env': 'SETUP_TEST_PROVIDER_KEY'},
+                {'id': 'claude', 'connected': True, 'paid': False,
+                 'operator': 'anthropic operator', 'account': 'subscription account',
+                 'endpoint': 'https://api.anthropic.com/v1'},
+            ],
+            'routes': [
+                {'alias': 'local-chat', 'profile': 'local', 'model': 'openai/local-chat',
+                 'fallbacks': ['claude-sonnet']},
+                {'alias': 'claude-sonnet', 'profile': 'claude',
+                 'model': 'anthropic/claude-sonnet-5-5'},
+            ],
+            'subscription_only': True,
+        }), encoding='utf-8')
+        self.run_cli('--profile', self.profile, '--prepare', self.destination)
+        litellm = json.loads((self.destination / 'litellm.json').read_bytes())
+        rows = {row['model_name']: row for row in litellm['model_list']}
+        self.assertEqual(rows['claude-sonnet']['litellm_params']['model'],
+                         'anthropic/claude-sonnet-5-5')
+        self.assertNotIn('api_key', rows['claude-sonnet']['litellm_params'])
+        fallbacks = litellm['router_settings']['fallbacks']
+        self.assertTrue(all(not target.startswith('claude-')
+                            for entry in fallbacks
+                            for targets in entry.values()
+                            for target in targets))
+        plan = json.loads(self.run_cli('--stage', self.destination,
+                                       '--profile', self.profile).stdout)
+        self.assertEqual(plan['staged_configs'], 'match generated profile')
+
     def test_existing_install_requires_explicit_trial_and_is_preserved(self):
         # Existing installation detection must not rely on finding an OpenCode profile.
         private = self.home / '.config/rex/gateway-private'

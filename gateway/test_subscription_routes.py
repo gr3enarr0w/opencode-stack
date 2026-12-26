@@ -279,6 +279,61 @@ class ProviderProfilesSubscriptionPolicyTests(unittest.TestCase):
         self.assertEqual(client["model"], "local-gateway/auto")
         self.assertEqual(default_client["model"], "local-gateway/auto")
 
+    def test_subscription_only_skips_preflight_for_removed_subscription_edges(self):
+        routes = [
+            {"alias": "primary", "profile": "local", "model": "openai/primary",
+             "name": "Primary display", "effort": "high",
+             "capabilities": {"image": True, "tools": True},
+             "fallbacks": ["claude-sonnet", "backup"]},
+            {"alias": "backup", "profile": "local", "model": "openai/backup",
+             "capabilities": {"image": True, "tools": True}},
+            {"alias": "claude-sonnet", "profile": "claude", "model": "anthropic/claude-sonnet-5-5",
+             "capabilities": {"image": False, "tools": False},
+             "fallbacks": ["primary"]},
+        ]
+        helpers = {"image": ["primary", "claude-sonnet"]}
+        with self.assertRaisesRegex(ValueError, "fallback claude-sonnet lacks image capability"):
+            generate(self.profiles, routes, helpers, environ={}, allow_paid=False)
+        gateway, client = generate(self.profiles, routes, helpers, environ={},
+                                   allow_paid=False, subscription_only=True)
+        fallbacks = gateway["router_settings"]["fallbacks"]
+        self.assertIn({"primary": ["backup"]}, fallbacks)
+        self.assertIn({"claude-sonnet": ["primary"]}, fallbacks)
+        self.assertFalse(any("image-helper" in entry for entry in fallbacks))
+        self.assertTrue(all(not target.startswith("claude-") for _, target in self.targets(gateway)))
+        rows = {row["model_name"]: row for row in gateway["model_list"]}
+        self.assertEqual(rows["claude-sonnet"]["litellm_params"]["model"], "anthropic/claude-sonnet-5-5")
+        self.assertNotIn("api_key", rows["claude-sonnet"]["litellm_params"])
+        self.assertEqual(rows["primary"]["litellm_params"]["reasoning_effort"], "high")
+        self.assertEqual(client["providers"]["local-gateway"]["models"]["primary"]["name"],
+                         "Primary display")
+
+    def test_subscription_only_rejects_auto_routing_to_subscription_rows(self):
+        fixed = [
+            {"alias": "claude-sonnet", "profile": "claude", "model": "anthropic/claude-sonnet-5-5"},
+            {"alias": "backup", "profile": "local", "model": "openai/backup"},
+        ]
+        with self.assertRaisesRegex(
+                ValueError, r"subscription-only Auto cannot use anthropic/claude-\* route work"):
+            generate(self.profiles, fixed, environ={}, allow_paid=False, subscription_only=True)
+        dynamic = [
+            {"alias": "backup", "profile": "local", "model": "openai/backup"},
+            {"alias": "claude-sonnet", "profile": "claude", "model": "anthropic/claude-sonnet-5-5"},
+            {"alias": "classifier", "profile": "local",
+             "model": "strands_decider/strands-decider:2b-nvfp4"},
+        ]
+        routing = {
+            "classifier": "classifier",
+            "default": "backup",
+            "tiers": {"SIMPLE": ["backup"], "MEDIUM": ["backup"],
+                      "COMPLEX": ["backup"], "REASONING": ["claude-sonnet"]},
+        }
+        with self.assertRaisesRegex(
+                ValueError,
+                r"subscription-only Auto cannot use anthropic/claude-\* route claude-sonnet"):
+            generate(self.profiles, dynamic, environ={}, allow_paid=False,
+                     routing=routing, subscription_only=True)
+
     def test_invalid_boolean_policy_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "subscription_only must be a boolean"):
             generate(self.profiles, self.routes, environ={}, allow_paid=False, subscription_only="yes")
