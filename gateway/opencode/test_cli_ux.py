@@ -24,6 +24,11 @@ import threading
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 
+if __package__:
+    from .mini_screen import COLUMNS, ROWS, MiniScreen
+else:
+    from mini_screen import COLUMNS, ROWS, MiniScreen
+
 HERE = Path(__file__).resolve().parent
 MANAGED = Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode"
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
@@ -198,7 +203,7 @@ def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") ->
 def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
     master, slave = pty.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
         child = subprocess.Popen(command, cwd=root / "project", env=env,
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     finally:
@@ -216,6 +221,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
         offset = len(raw)
         reads = 0
         read_tail = deque(maxlen=MINI_READ_TAIL) if "mini" in command and turns is None else None
+        replay_ends = [] if read_tail is not None and not ready else None
         eof = False
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.2)[0]:
@@ -236,6 +242,8 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
             if read_tail is not None:
                 read_tail.append((int((time.monotonic() - start) * 1000), len(chunk)))
             raw.extend(chunk)
+            if replay_ends is not None:
+                replay_ends.append(len(raw))
             while True:
                 request = raw.find(b"\x1b[6n", cursor_scan)
                 if request < 0:
@@ -268,7 +276,17 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
                          raw_hits=turn.count(marker), stripped_hits=stripped.count(marker),
                          prior_summaries=len(re.findall(summary, before if found else stripped)),
                          later_summaries=len(re.findall(summary, after)) if found else 0,
-                         rows=36, columns=120, turn=turn_number, read_tail=list(read_tail))
+                         rows=ROWS, columns=COLUMNS, turn=turn_number, read_tail=list(read_tail))
+            if replay_ends is not None:
+                # Replay only on failure: a diff can assemble a marker from
+                # cells written in separate updates. This does not change the verdict.
+                screen = MiniScreen()
+                screen.feed(raw[:offset])
+                seen, begin = False, offset
+                for end in replay_ends:
+                    seen |= screen.feed(raw[begin:end], marker.decode())
+                    begin = end
+                frame["screen_reply_seen"] = seen
             print("MINI_FRAME " + json.dumps(frame), flush=True)
             missing = "turn summary after" if found else "visible reply"
             raise AssertionError(f"Missing {missing} {marker!r}; exit={child.poll()}; calls={observed}; {trace}")

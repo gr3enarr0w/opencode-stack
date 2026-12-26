@@ -130,6 +130,39 @@ class MiniTerminalTests(unittest.TestCase):
         frame["reads"] = "private-value"
         self.assertIsNone(evidence(b"MINI_FRAME " + json.dumps(frame).encode())["frame"])
 
+    def test_failed_mini_turn_replays_cursor_addressed_reply(self):
+        from contextlib import redirect_stdout
+        from opencode.diagnose_mini import suite_evidence
+        from opencode.test_parallel_cli import report_worker
+
+        marker = ux.SECOND.encode()
+        # The terminal keeps the prefix in its cells and rewrites only the suffix.
+        # If the synchronized redraw never closes, the reply is not painted.
+        base = b"\x1b[5;1H" + marker[:3] + b"private-old"
+        update = b"\x1b[?2026h\x1b[5;4H\x1b[K" + marker[3:]
+        first = ux.FIRST.encode() + " Work · 14ms".encode() + base
+        for closed in (True, False):
+            with self.subTest(closed=closed):
+                chunks = [first, update]
+                if closed:
+                    chunks.extend([b"\x1b[?20", b"26l\x1b[2J"])
+                worker = io.StringIO()
+                with tempfile.TemporaryDirectory() as tmp, patch.object(ux.subprocess, "Popen") as launch, \
+                        patch.object(ux.select, "select", return_value=([1], [], [])), \
+                        patch.object(ux.os, "read", side_effect=[*chunks, b""]), \
+                        patch.object(ux.os, "write"), patch.object(ux.time, "sleep"), redirect_stdout(worker):
+                    launch.return_value.poll.return_value = 1
+                    with self.assertRaisesRegex(AssertionError, "Missing visible reply"):
+                        ux.terminal(["cli", *ux.terminal_flags("mini-stream")], Path(tmp), {}, [])
+                report = io.StringIO()
+                with redirect_stdout(report):
+                    report_worker(6, 1, "exited", worker.getvalue().encode())
+                row = suite_evidence(report.getvalue().encode())["sessions"][0]
+                self.assertEqual((row["exit"], row["frame"]["stripped_hits"]), (1, 0))
+                self.assertIs(row["frame"]["screen_reply_seen"], closed)
+                self.assertEqual(row["failure"], "screen-reply-without-text-match" if closed else "missing-visible-reply")
+                self.assertNotIn("private-old", worker.getvalue() + report.getvalue())
+
     def test_failed_mini_turn_retains_only_recent_pty_read_metadata(self):
         from contextlib import redirect_stdout
         from itertools import count
@@ -310,6 +343,10 @@ class MiniDiagnosticsTest(unittest.TestCase):
             return frame_counts(b"MINI_FRAME " + json.dumps(dict(frame, **extras)).encode())
 
         self.assertEqual(parse(), frame)
+        self.assertEqual(parse(screen_reply_seen=True), dict(frame, screen_reply_seen=True))
+        self.assertEqual(parse(screen_reply_seen=False), dict(frame, screen_reply_seen=False))
+        for invalid in (0, 1, "private-value", None):
+            self.assertEqual(parse(screen_reply_seen=invalid), frame)
         valid = [[0, 5], [100, 7]]
         self.assertEqual(parse(read_tail=valid), dict(frame, read_tail=valid))
         for tail in ([[0, 5], [100, "private"]], [[0, 5], [100, 7, "private"]],

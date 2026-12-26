@@ -40,6 +40,8 @@ def frame_counts(output):
             tail = frame.get("read_tail")
             if valid_read_tail(tail, result):
                 result["read_tail"] = tail
+            if result["turn"] in (1, 2) and type(frame.get("screen_reply_seen")) is bool:
+                result["screen_reply_seen"] = frame["screen_reply_seen"]
             return result
     return None
 
@@ -128,6 +130,8 @@ def mini_failure(frame):
         failure = "startup-incomplete"
     elif frame["stripped_hits"]:
         failure = "incomplete-turn-summary"
+    elif frame.get("screen_reply_seen") is True:
+        failure = "screen-reply-without-text-match"
     elif stop == "deadline":
         failure = "timeout-before-visible-reply"
     else:

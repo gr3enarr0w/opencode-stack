@@ -153,8 +153,14 @@ after ANSI removal, summaries before and after the last marker, and PTY
 closure (`eof`) versus a timeout. `read_tail` preserves up to the last eight
 nonempty PTY reads for the failed wait as `[elapsed_ms, byte_count]` pairs.
 Compare the last read time with `elapsed_ms` to tell whether bytes were still
-arriving near the timeout or the PTY had gone quiet. These are capture
-diagnostics, not proof of a rendering bug. The report omits raw terminal contents.
+arriving near the timeout or the PTY had gone quiet. Failed reply waits also
+report `screen_reply_seen`: the fixture replays cursor-addressed PTY updates
+and checks for the reply in screen cells, not just in the stripped byte stream.
+A true value with zero `stripped_hits` points to a text-matcher discrepancy
+(`screen-reply-without-text-match` in overlap reports). A false value only
+means this limited replay did not see the reply; it does not prove a rendering
+bug. Replay neither verifies the completed summary nor changes the verdict.
+The report omits raw terminal contents.
 
 Each round runs immediate and streamed replies separately, then launches both
 clients together with independent local gateways. Each client checks two visible
@@ -180,8 +186,8 @@ reported results; unreported sessions are counted separately, not assumed to
 have passed or failed. A rate is `null` when no results were reported.
 
 For a failed Mini session, `failure` distinguishes a PTY deadline without a
-visible marker, a visible marker without a completed turn summary, and
-`no-capture` (no valid `MINI_FRAME`). The report infers `pty_stop` from EOF and
+matched marker, a screen reply without a text match, a matched marker without
+a completed turn summary, and `no-capture` (no valid `MINI_FRAME`). The report infers `pty_stop` from EOF and
 the 45-second wait recorded in the frame; a runner or worker timeout is not
 evidence of a PTY deadline. The report keeps only redacted evidence,
 including numeric frame counts and timing and a validated numeric `read_tail`
