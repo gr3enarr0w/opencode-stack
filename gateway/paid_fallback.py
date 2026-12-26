@@ -5,7 +5,6 @@ from contextlib import closing
 from contextvars import ContextVar
 from functools import lru_cache
 import json
-import math
 import os
 from pathlib import Path
 import sqlite3
@@ -44,11 +43,6 @@ def _require_opt_in(env):
                        ('OPENCODE_STACK_PROFILE', 'OPENCODE_ALLOWANCE_POLICY'))):
         raise ValueError('paid fallback requires OPENCODE_PAID_FALLBACK=1, '
                          'OPENCODE_STACK_PROFILE and OPENCODE_ALLOWANCE_POLICY')
-
-
-def _policy_binding(policy):
-    return {**{k: policy[k] for k in ('alias', 'account', 'terms', *BOUNDS)},
-            'included': sorted(policy.get('included', []))}
 
 
 def _bind(mapping, key, value):
@@ -152,10 +146,18 @@ def generate_guarded(profile, policies, environ=None):
     if by_alias.keys() != rows.keys():
         raise ValueError('every concrete deployment needs exactly one policy')
 
+    admission = _admission_module()
+    _, _, paid_ids = admission._validate_policies(policies, paid_guard=True)
+    if paid_ids != {by_alias[alias][0] for alias in paid}:
+        raise ValueError('allowance meters do not match the profile paid status')
+    # Preserve the existing primary account/credential binding. Additional
+    # meter IDs describe shared balances and need not map to one credential.
     peers = {ident for alias, (ident, _) in by_alias.items() if alias not in paid}
     for alias, (_, policy) in by_alias.items():
         original = by_alias[origins[alias]][1]
-        if any(policy[k] != original[k] for k in ('account', 'terms', *BOUNDS)):
+        if any(policy.get(k, default) != original.get(k, default) for k, default in
+               [(k, None) for k in ('account', 'terms', *BOUNDS)] +
+               [('snapshot_managed', False), ('additional_meters', [])]):
             raise ValueError('deployment copies must share their account and bounds')
         included = policy.get('included', [])
         expected = peers if alias in paid else set()
@@ -163,9 +165,9 @@ def generate_guarded(profile, policies, environ=None):
                 or len(included) != len(expected) or set(included) != expected):
             raise ValueError('metered policy must list all nonpaid concrete deployment IDs')
 
-    _admission_module().profile_config(gateway, policies)
+    admission.profile_config(gateway, policies)
     for alias, (_, policy) in by_alias.items():
-        rows[alias]['model_info']['stack_allowance'] = _policy_binding(policy)
+        rows[alias]['model_info']['stack_allowance'] = admission.policy_binding(policy)
     gateway['litellm_settings']['callbacks'].insert(0, 'paid_fallback.fallback_only')
     gateway['router_settings']['num_retries'] = 0
     for alias in paid:
@@ -182,22 +184,21 @@ def generate_guarded(profile, policies, environ=None):
 
 def _check_observations(ledger, policies):
     """Preflight the shared ledger without consuming any allowance."""
+    admission = _admission_module()
+    meters, multi, _ = admission._validate_policies(policies, paid_guard=True)
     with closing(sqlite3.connect(Path(ledger).as_uri() + '?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
         db.execute('BEGIN')
         now = time.time()
-        for policy in policies.values():
-            row = db.execute('SELECT terms, limit_units, used, reset_at, source, observed_at, '
-                             'remaining_kind FROM accounts WHERE account=?', (policy['account'],)).fetchone()
-            if row is None:
-                raise ValueError('allowance account has no observed balance')
-            terms, limit, used, reset, source, observed, kind = row
-            if (terms != policy['terms'] or kind != 'observed'
-                    or not isinstance(source, str) or not source.strip()
-                    or type(observed) not in (int, float) or not 0 <= now - observed <= policy['max_age_seconds']
-                    or (reset is not None and (not math.isfinite(reset) or not now < reset))
-                    or type(used) is not int or used < 0
-                    or (terms in {'included', 'metered'} and (type(limit) is not int or limit < 0))):
-                raise ValueError('allowance account requires a fresh observed balance in integer units')
+        for ident, route in meters.items():
+            for account, (_, terms, age) in route.items():
+                if not db.execute('SELECT 1 FROM accounts WHERE account=?', (account,)).fetchone():
+                    raise ValueError('allowance account has no observed balance')
+                try:
+                    admission.AllowanceLedger._meter(db, account, now, {terms}, age,
+                                                     observed=True, multi=ident in multi)
+                except admission.AllowanceDenied as exc:
+                    raise ValueError(f'allowance account requires a fresh observed balance: {exc}') from exc
 
 
 @lru_cache(maxsize=1)
@@ -214,7 +215,7 @@ def _fallback_guard():
     allowed = nonpaid | {'auto', 'work'}
     roster = allowed | metered
     request_token = ContextVar('guarded_fallback_token', default=None)
-    bindings = {ident: _policy_binding(p) for ident, p in policies.items()}
+    bindings = {ident: admission.policy_binding(p) for ident, p in policies.items()}
 
     def check_binding(ident):
         row = admission._lookup(ident)
@@ -264,15 +265,13 @@ def _fallback_guard():
             if (not (nonpaid | {policy['alias']}) <= scope(auth)
                     or request_token.get() != auth.token):
                 admission._deny()
-            for deployment_id, expected in policies.items():
-                row = admission._lookup(deployment_id)
-                if (not row or (row.get('model_info') or {}).get('stack_allowance')
-                        != _policy_binding(expected)):
+            for deployment_id in policies:
+                check_binding(deployment_id)
+            if not policy.get('snapshot_managed'):
+                try:
+                    await asyncio.to_thread(_check_observations, ledger, policies)
+                except (OSError, ValueError, TypeError, sqlite3.Error):
                     admission._deny()
-            try:
-                await asyncio.to_thread(_check_observations, ledger, policies)
-            except (OSError, ValueError, TypeError, sqlite3.Error):
-                admission._deny()
             return None
 
     return FallbackOnly()

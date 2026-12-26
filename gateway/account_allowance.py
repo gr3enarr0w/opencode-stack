@@ -105,7 +105,8 @@ class AllowanceLedger:
                        (account, terms, limit_units, used, reset_at, generation, source, observed_at, remaining_kind))
             db.execute('UPDATE reservations SET reflected=1 WHERE account=?', (account,))
 
-    def _meter(self, db, account, now, expected, max_age, *, observed=False, multi=False):
+    @staticmethod
+    def _meter(db, account, now, expected, max_age, *, observed=False, multi=False):
         row = db.execute('''SELECT a.*, s.cutoff, i.cutoff AS invalidated
                             FROM accounts a LEFT JOIN snapshots s USING(account)
                             LEFT JOIN invalidations i USING(account) WHERE a.account=?''', (account,)).fetchone()
@@ -115,13 +116,14 @@ class AllowanceLedger:
         if row['terms'] in BOUNDED and snapshot_managed != multi:
             raise AllowanceDenied('bounded meter requires its configured admission mode')
         cutoff = row['cutoff'] if snapshot_managed else row['observed_at']
-        if (row['remaining_kind'] == 'unknown'
-                or (observed and row['remaining_kind'] != 'observed')
-                or now < cutoff or now < row['observed_at']
-                or (max_age is not None and not now - cutoff <= max_age)
-                or (row['reset_at'] is not None and now >= row['reset_at'])
-                or (row['invalidated'] is not None and cutoff <= row['invalidated'])
+        if (row['remaining_kind'] == 'unknown' or (observed and row['remaining_kind'] != 'observed')
                 or (row['terms'] in BOUNDED and row['limit_units'] is None)):
+            raise AllowanceDenied('allowance requires complete observed balance evidence')
+        if row['invalidated'] is not None and cutoff <= row['invalidated']:
+            raise AllowanceDenied('allowance requires a newer balance after quota denial or conflicting evidence')
+        if (now < cutoff or now < row['observed_at']
+                or (max_age is not None and not now - cutoff <= max_age)
+                or (row['reset_at'] is not None and now >= row['reset_at'])):
             raise AllowanceDenied('allowance requires fresh evidence')
         return row
 
