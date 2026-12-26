@@ -47,7 +47,7 @@ rules require a runtime user decision and may be allowed or denied. Runtime user
 denials remain `unknown` before launch.
 
 The command reads configuration only. It does not prompt, open a form, write
-files, change permissions, or start OpenCode. It does not resolve native
+profiles, change permissions, or start OpenCode. It does not resolve native
 wildcard matching, source merge order or built-in defaults, and does not infer
 grants from visible tools. Unreadable, JSONC, symlinked, conflicting or
 otherwise unsupported configuration produces `unknown` rather than guessed
@@ -55,20 +55,37 @@ scope. When `OPENCODE_DISABLE_PROJECT_CONFIG` disables project configuration,
 the report says so and does not read project configuration files.
 
 Ordinary interactive OpenCode sessions for the `build` agent with
-`local-gateway/auto` offer this scope through the supported local form once per
-session when routing signals are enabled, adaptive delivery is not disabled,
-and project configuration is enabled or trusted. The form lists only the
-pending or saved permission rules reported by OpenCode, with their actions,
-resources or patterns, and effects, and explicitly states the unknowns listed
-above. It offers **Use scoped Auto workflow** or **Keep native behavior**;
-neither choice grants or changes permissions, and **Keep native behavior**
-disables Auto scoped delivery only for that session. Headless commands such as
-`run`, `mini`, `serve`, `attach`, `web`, and `acp`, non-terminal sessions,
-explicit agent or model choices, denied Auto tools, differing build and general
-permissions, `adaptiveDelivery: false`, and disabled or unverifiable project
-configuration do not prompt. Dismissing the form or an unavailable form leaves
-existing behavior and permissions unchanged. Use this preflight when you want a
-read-only report before launch without opening a form.
+`local-gateway/auto` are offered this scope by the stack CLI entrypoint
+(`gateway/opencode/opencode_stack.py`) in the terminal before it executes
+OpenCode. The entrypoint runs the read-only resolver and only offers when the
+report is verified ordinary Auto with complete configured rules and enabled
+project configuration. The offer lists only the pending or saved permission
+rules reported by OpenCode, with redacted resources or patterns, effects, and
+explicit unknowns. It states that it does not grant, change, or widen
+permissions. Choose `use` to keep the scoped Auto workflow, or `keep-native` to
+leave native behavior active for that session; neither choice changes settings
+or permissions, and `keep-native` only disables Auto scoped delivery for that
+session. The entrypoint marks an attached standalone session with the
+non-secret `OPENCODE_STACK_INTERACTIVE_SCOPE` process flag and adds
+`--standalone` when absent so the session does not share an OpenCode service
+daemon. The plugin honors the explicit `keep-native` flag only in the isolated
+standalone stdio serve process. Absent or unknown flags preserve prior
+behavior. Run the entrypoint from the intended project directory, or set
+`OPENCODE_STACK_OPENCODE_BINARY` to the real executable when it is not found in
+the managed runtime or on `PATH`:
+
+```sh
+python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py
+```
+
+Headless commands such as `run`, `mini`, `serve`, `attach`, `web`, and `acp`,
+non-terminal sessions, explicit `--agent` or `--model` choices, disabled or
+unverifiable project configuration, unknown or incomplete configured
+permissions, `adaptiveDelivery: false`, and non-ordinary Auto models or agents
+skip the terminal offer. The offer never prints prompt content or raw
+configuration. If the terminal reaches EOF before a valid choice, OpenCode
+starts with existing behavior unchanged. Use the read-only preflight when you
+want a JSON report before launch without a terminal offer.
 
 ## Work in a user-directed OpenCode session
 

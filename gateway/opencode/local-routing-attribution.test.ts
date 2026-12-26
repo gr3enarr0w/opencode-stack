@@ -29,10 +29,11 @@ test("typed actor roles attribute children on first request and parents only aft
     const toolHooks = new Map<string, Hook[]>()
     let finishEvents: (() => void) | undefined
     const eventsDone = new Promise<void>((resolve) => { finishEvents = resolve })
-    const editPermissions = [
-      { action: "edit", resource: "src/**", effect: "allow" },
-      { action: "edit", resource: "tests/**", effect: "allow" },
-    ]
+    let rolePermissions: Record<string, Array<Record<string, string>>> = {
+      "stack-developer": [{ action: "edit", resource: "src/calc.py", effect: "allow" }],
+      "stack-tester": [{ action: "edit", resource: "tests/test_calc.py", effect: "allow" }],
+      "stack-reviewer": [],
+    }
     const ctx = {
       options: { routingSignals: true },
       location: { directory: join(root, "project") },
@@ -58,7 +59,7 @@ test("typed actor roles attribute children on first request and parents only aft
       agent: {
         get: async ({ agentID }: { agentID: string }) => ({
           data: {
-            permissions: agentID === "stack-reviewer" ? [] : editPermissions,
+            permissions: rolePermissions[agentID] ?? [],
           },
         }),
       },
@@ -80,6 +81,7 @@ test("typed actor roles attribute children on first request and parents only aft
           tools: { read: {}, write: {}, edit: {}, subagent: {} },
         }
         await run(sessionHooks, "context", context)
+        return context
       }
       const request = async (sessionID: string, kind = "primary") => {
         const event = {
@@ -124,7 +126,7 @@ test("typed actor roles attribute children on first request and parents only aft
 
       const parent = "ses_AttributionParent1"
       const parentAgent = "stack-orchestrator"
-      await beginTurn(parent, parentAgent, "Implement the requested source change", "msg_parent_1")
+      const parentContext = await beginTurn(parent, parentAgent, "Implement the requested source change", "msg_parent_1")
       await expectRole(parent, "direct", "no handoff yet")
 
       const auto = "ses_AttributionAuto1"
@@ -163,8 +165,117 @@ test("typed actor roles attribute children on first request and parents only aft
         ["src/calc.py"], "worker")
       await typedChild("call_tester", "stack-tester", "ses_AttributionTester1",
         ["tests/test_calc.py"], "worker")
+      const contextTools = async (text?: string) => {
+        const context = {
+          sessionID: parent,
+          agent: parentAgent,
+          model: { id: "auto" },
+          system: [] as Array<{ type: "text"; text: string }>,
+          messages: text === undefined
+            ? parentContext.messages
+            : [{ role: "user", content: [{ type: "text", text }], metadata: {} }],
+          tools: { read: {}, write: {}, edit: {}, subagent: {} },
+        }
+        await run(sessionHooks, "context", context)
+        return context.tools
+      }
+      const childEdit = async (sessionID: string, agent: string, path: string) => {
+        await run(toolHooks, "execute.after", {
+          sessionID, agent, tool: "write", status: "completed", input: { path }, result: {},
+        })
+      }
+      await childEdit("ses_AttributionDeveloper1", "stack-developer", "src/calc.py")
+      assert.ok("subagent" in await contextTools(),
+        "partial completion keeps legitimate continuation delegation available")
+      await childEdit("ses_AttributionTester1", "stack-tester", "tests/test_calc.py")
+      assert.equal("subagent" in await contextTools(), false,
+        "completed developer and tester path edits hide duplicate delegation for the turn")
+      assert.ok("subagent" in await contextTools(
+        "Fix src/calc.py and tests/test_calc.py, then review the change."),
+        "requested review keeps delegation available on the same turn")
+      assert.ok("subagent" in await contextTools(
+        "Fix src/calc.py and tests/test_calc.py, then run the approved checks."),
+        "requested checks keep delegation available on the same turn")
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/calc.py", effect: "allow" }],
+        "stack-tester": [
+          { action: "edit", resource: "tests/test_calc.py", effect: "allow" },
+          { action: "shell", resource: "python3 -I -B tests/test_calc.py", effect: "allow" },
+        ],
+        "stack-reviewer": [],
+      }
+      assert.ok("subagent" in await contextTools(),
+        "approved dependent checks keep delegation available")
+      assert.equal("subagent" in await contextTools(
+        "Fix the add function in sum.py so it returns a + b. In tests/test_sum.py add a regression assertion "
+        + "for add(2, 3) == 5. Only change these two files. No commands or other edits."), false,
+        "the explicit edit-only request still hides delegation after both required edits")
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/**", effect: "allow" }],
+        "stack-tester": [{ action: "edit", resource: "tests/**", effect: "allow" }],
+        "stack-reviewer": [],
+      }
+      assert.ok("subagent" in await contextTools(),
+        "broad edit grants keep delegation available")
+      rolePermissions = {
+        "stack-developer": [
+          { action: "edit", resource: "*", effect: "allow" },
+          { action: "shell", resource: "*", effect: "allow" },
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "edit", resource: "src/calc.py", effect: "allow" },
+        ],
+        "stack-tester": [
+          { action: "edit", resource: "*", effect: "allow" },
+          { action: "shell", resource: "*", effect: "allow" },
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "edit", resource: "tests/test_calc.py", effect: "allow" },
+        ],
+        "stack-reviewer": [],
+      }
+      assert.equal("subagent" in await contextTools(), false,
+        "role wildcard deny overrides broad configured grants before exact completion")
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/calc.py", effect: "allow" }],
+        "stack-tester": [{ action: "edit", resource: "tests/test_calc.py", effect: "allow" }],
+        "stack-reviewer": [],
+      }
+      assert.equal("subagent" in await contextTools(), false,
+        "exact scope restores hiding after both required edits")
+      const backgroundContext = {
+        sessionID: parent,
+        agent: parentAgent,
+        model: { id: "auto" },
+        system: [] as Array<{ type: "text"; text: string }>,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "Fix src/calc.py and tests/test_calc.py. No commands or other edits." }],
+            metadata: {},
+          },
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: '\n<background-result kind="subagent" sessionID="ses_child" state="completed">'
+                + "review check run tests</background-result>",
+            }],
+            metadata: {},
+          },
+        ],
+        tools: { read: {}, write: {}, edit: {}, subagent: {} },
+      }
+      await run(sessionHooks, "context", backgroundContext)
+      assert.equal("subagent" in backgroundContext.tools, false,
+        "background results do not replace the edit-only user intent")
       await typedChild("call_reviewer", "stack-reviewer", "ses_AttributionReviewer1",
         [], "review")
+      assert.ok("subagent" in await contextTools(),
+        "a turn with review work keeps delegation available")
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/calc.py", effect: "allow" }],
+        "stack-tester": [{ action: "edit", resource: "tests/test_calc.py", effect: "allow" }],
+        "stack-reviewer": [],
+      }
 
       await expectRole(parent, "planning", "parent after a recorded typed handoff")
 
@@ -174,6 +285,8 @@ test("typed actor roles attribute children on first request and parents only aft
       await expectRole(otherParent, "direct", "planning does not leak across parent sessions")
 
       await beginTurn(parent, parentAgent, "Change one assigned source file", "msg_parent_2")
+      assert.ok("subagent" in await contextTools(),
+        "new parent turn restores delegation after completed edits")
       await expectRole(parent, "direct", "new parent turn without handoff")
 
       // Unrelated roles stay direct and never inherit a parent's planning handoff.
@@ -193,6 +306,11 @@ test("typed actor roles attribute children on first request and parents only aft
       await expectRole(auto, "direct", "old actor role does not leak into the next turn")
 
       // A completed typed dispatch from an earlier turn must not mark a new turn as planning.
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/late.py", effect: "allow" }],
+        "stack-tester": [],
+        "stack-reviewer": [],
+      }
       const lateParent = "ses_AttributionLateParent1"
       const lateChild = "ses_AttributionLateChild1"
       await beginTurn(lateParent, parentAgent, "First late-parent turn", "msg_late_1")
@@ -218,6 +336,11 @@ test("typed actor roles attribute children on first request and parents only aft
       await expectRole(lateChild, "worker", "late child remains attributed after completion")
 
       // A completed dispatch cannot hijack a child session owned by another parent.
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/foreign.py", effect: "allow" }],
+        "stack-tester": [],
+        "stack-reviewer": [],
+      }
       const foreignParent = "ses_AttributionForeignParent1"
       await beginTurn(foreignParent, parentAgent, "Foreign parent turn", "msg_foreign_1")
       const foreignInput = typedInput("stack-developer", ["src/foreign.py"])
@@ -237,6 +360,11 @@ test("typed actor roles attribute children on first request and parents only aft
       await expectRole("ses_AttributionDeveloper1", "worker", "existing child keeps its attribution")
 
       // Failed typed dispatches do not mark planning; a retry that completes does.
+      rolePermissions = {
+        "stack-developer": [],
+        "stack-tester": [{ action: "edit", resource: "tests/test_retry.py", effect: "allow" }],
+        "stack-reviewer": [],
+      }
       const retryParent = "ses_AttributionRetryParent1"
       const retryChild = "ses_AttributionRetryChild1"
       await beginTurn(retryParent, parentAgent, "Retry parent turn", "msg_retry_1")

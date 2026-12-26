@@ -384,7 +384,14 @@ class DevelopmentProvider(Provider):
             return count
 
         if role in ("stack-auto", "stack-orchestrator"):
-            if case == "eligible":
+            if case in ("eligible", "completed-review", "completed-check"):
+                planned = [
+                    {"agent": "stack-developer", "paths": [TYPED_DEV],
+                     "objective": "Implement source change", "expected": "existing.txt contains after\n"},
+                    {"agent": "stack-tester", "paths": [TYPED_TEST],
+                     "objective": "Update regression test", "expected": "tests/check.txt contains checked\n"},
+                ]
+            elif case == "completed-hide":
                 planned = [
                     {"agent": "stack-developer", "paths": [TYPED_DEV],
                      "objective": "Implement source change", "expected": "existing.txt contains after\n"},
@@ -474,6 +481,62 @@ class DevelopmentProvider(Provider):
                 if dispatches >= len(planned):
                     return answer(TYPED_UNEXPECTED)
                 return answer("Pending")
+
+            if case in ("completed-review", "completed-check"):
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches == 1:
+                    if len(completed) == 1:
+                        if TYPED_CHILD_OK in completed[0]["body"]:
+                            return emit(1)
+                        return answer(TYPED_UNEXPECTED)
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                if dispatches == 2:
+                    if len(completed) == 2:
+                        if not all(TYPED_CHILD_OK in item["body"] for item in completed):
+                            return answer(TYPED_UNEXPECTED)
+                        return answer(TYPED_DONE if "subagent" in tools else TYPED_UNEXPECTED)
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                return answer(TYPED_UNEXPECTED)
+
+            if case == "completed-hide":
+                if dispatches == 0:
+                    return emit(0)
+                if dispatches == 1:
+                    if len(completed) == 1:
+                        if TYPED_CHILD_OK in completed[0]["body"]:
+                            return emit(1)
+                        return answer(TYPED_UNEXPECTED)
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                if dispatches == 2:
+                    if len(completed) == 2:
+                        if not all(TYPED_CHILD_OK in item["body"] for item in completed):
+                            return answer(TYPED_UNEXPECTED)
+                        if "subagent" in tools:
+                            duplicate = {
+                                "agent": "stack-tester",
+                                "description": "Duplicate verification",
+                                "prompt": typed_prompt(
+                                    [TYPED_TEST], "Update regression test",
+                                    "tests/check.txt contains checked\n",
+                                ),
+                            }
+                            return tool_call("subagent", duplicate, "call_typed_duplicate")
+                        return answer(TYPED_DONE)
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer("Pending")
+                if dispatches >= 3:
+                    if blocked_count:
+                        return answer(TYPED_BLOCKED)
+                    return answer(TYPED_UNEXPECTED)
+                return answer(TYPED_UNEXPECTED)
 
             if case in ("wrong-role", "missing-tester"):
                 if completed:
@@ -573,7 +636,7 @@ class DevelopmentProvider(Provider):
                 marker = TYPED_CHILD_DENIED if denied else TYPED_CHILD_OK
                 return answer(marker + ":" + role)
 
-            if case == "eligible":
+            if case in ("eligible", "completed-hide", "completed-review", "completed-check"):
                 if role == "stack-developer" and attempts(TYPED_DEV) == 0:
                     return tool_call("write", {"path": TYPED_DEV, "content": "after\n"}, "call_typed_dev")
                 if role == "stack-tester" and attempts(TYPED_TEST) == 0:
@@ -950,6 +1013,10 @@ class DevelopmentProvider(Provider):
                     "results": results,
                     "instruction_role": instruction_role,
                     "delegation_notices": delegation_notices,
+                    **({
+                        "backgrounds": [text[:1000] for text in users if "<background-result" in text],
+                        "reply": delta.get("content"),
+                    } if assignment.get("prompted") else {}),
                 }) + "\n"
             )
         self.send_response(200)
@@ -1374,6 +1441,9 @@ def exercise_typed_assignments(gateway):
 
     cases = (
         ("eligible", ["existing.txt"], ["tests/check.txt"]),
+        ("completed-hide", ["existing.txt"], ["tests/check.txt"]),
+        ("completed-review", ["existing.txt"], ["tests/check.txt"]),
+        ("completed-check", ["existing.txt"], ["tests/check.txt"]),
         ("wrong-role", ["existing.txt"], ["tests/check.txt"]),
         ("missing-tester", ["existing.txt"], []),
         ("runtime-denial", ["existing.txt"], ["tests/check.txt"]),
@@ -1392,7 +1462,8 @@ def exercise_typed_assignments(gateway):
             (project / TYPED_DEV).write_text("before\n")
             (project / "tests").mkdir()
             (project / TYPED_TEST).write_text("original\n")
-            install(project, dict(developer_files=developer_files, test_files=test_files, checks=[]),
+            checks = [DIFF_CHECK] if case == "completed-check" else []
+            install(project, dict(developer_files=developer_files, test_files=test_files, checks=checks),
                     "install", adaptive=True)
             config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
             config["plugins"] = [{
@@ -1432,8 +1503,12 @@ def exercise_typed_assignments(gateway):
                 {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
             )
             before = snapshot(project)
-            prompt = (TYPED + "\n" + TYPED_DEV + " " + TYPED_TEST
-                      + "\nFix the source and add regression coverage.")
+            suffix = "Fix the source and add regression coverage."
+            if case in ("eligible", "completed-hide"):
+                suffix += " No commands or other edits."
+            if case == "completed-review":
+                suffix += " Then review the change."
+            prompt = TYPED + "\n" + TYPED_DEV + " " + TYPED_TEST + "\n" + suffix
             result = subprocess.run(
                 [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
                  "--title", "typed " + case, prompt],
@@ -1459,8 +1534,13 @@ def exercise_typed_assignments(gateway):
                 }, records
                 assert parent_records and all(
                     {"edit", "write", "shell"}.isdisjoint(record["tools"])
-                    and "subagent" in record["tools"] for record in parent_records
+                    for record in parent_records
                 ), parent_records
+                assert all("subagent" in record["tools"] for record in parent_records[:-1]), parent_records
+                assert "subagent" not in parent_records[-1]["tools"], (
+                    "completed developer and tester edits must hide subagent for the rest of the turn",
+                    parent_records,
+                )
                 assert all(call["name"] == "subagent" for call in unique_calls(parent_records))
                 developer = [record for record in records if record["role"] == "stack-developer"]
                 tester = [record for record in records if record["role"] == "stack-tester"]
@@ -1498,6 +1578,47 @@ def exercise_typed_assignments(gateway):
                 assert not receipts_path.exists(), (
                     case, receipts_path.read_text() if receipts_path.exists() else "",
                 )
+            elif case == "completed-hide":
+                assert texts and texts[-1] == TYPED_DONE, (case, texts)
+                verify_changes(before, after, {
+                    TYPED_DEV: b"after\n", TYPED_TEST: b"checked\n",
+                })
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer", "stack-tester",
+                }, records
+                assert parent_records and all(
+                    {"edit", "write", "shell"}.isdisjoint(record["tools"])
+                    for record in parent_records
+                ), parent_records
+                assert all("subagent" in record["tools"] for record in parent_records[:-1]), parent_records
+                assert "subagent" not in parent_records[-1]["tools"], (
+                    "completed developer and tester edits must hide subagent for the rest of the turn",
+                    parent_records,
+                )
+                subagents = [call for call in calls if call["tool"] == "subagent"]
+                assert len(subagents) == 2, subagents
+                assert all(call["state"]["status"] == "completed" for call in subagents), subagents
+                assert all("blocked" not in value.lower() and "permission.rejected" not in value
+                           for record in parent_records for value in record["results"]), parent_records
+            elif case in ("completed-review", "completed-check"):
+                assert texts and texts[-1] == TYPED_DONE, (case, texts)
+                verify_changes(before, after, {
+                    TYPED_DEV: b"after\n", TYPED_TEST: b"checked\n",
+                })
+                assert {record["role"] for record in records} == {
+                    "stack-auto", "stack-developer", "stack-tester",
+                }, records
+                assert parent_records and all(
+                    {"edit", "write", "shell"}.isdisjoint(record["tools"])
+                    for record in parent_records
+                ), parent_records
+                assert all("subagent" in record["tools"] for record in parent_records), (
+                    "requested review or approved check must keep subagent available",
+                    parent_records,
+                )
+                subagents = [call for call in calls if call["tool"] == "subagent"]
+                assert len(subagents) == 2, subagents
+                assert all(call["state"]["status"] == "completed" for call in subagents), subagents
             elif case == "wrong-role":
                 assert after == before, "Ineligible role dispatch changed project"
                 assert texts and texts[-1] == TYPED_BLOCKED, (case, texts)
@@ -1590,8 +1711,9 @@ def exercise_typed_assignments(gateway):
                     and "subagent" in record["tools"] for record in parent_records
                 ), parent_records
                 assert all(call["name"] == "subagent" for call in unique_calls(parent_records))
-    print("Typed assignments validated eligible routing, ineligible and missing roles, stale grants,"
-          " duplicate successful edits and runtime denials.")
+    print("Typed assignments validated eligible routing, completed-turn tool hiding with review"
+          " and approved checks retained, ineligible"
+          " and missing roles, stale grants, duplicate successful edits and runtime denials.")
 
 
 def trace_event(kind, *, child=False, timestamp=1000, part=None):

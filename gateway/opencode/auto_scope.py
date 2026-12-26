@@ -8,10 +8,12 @@ without writing configuration, prompting, opening a form, or changing
 permissions. It never resolves native wildcard matching or configuration merge
 precedence and reports unsupported or unavailable facts as unknown.
 
-Ordinary interactive ``opencode`` sessions offer the reported configured scope
-through a supported local form and state that pending or saved rules are not
-the full effective permissions. Headless runs do not prompt. The preflight
-command itself remains read-only and never opens a form.
+Ordinary interactive TUI sessions launched through the stack CLI entrypoint
+(``opencode_stack.py``) show the read-only configured scope in the terminal
+before exec and ask for an explicit interactive choice; pending or saved rules
+are not the full effective permissions. Headless, subcommand, explicit
+agent/model and non-terminal runs do not prompt. The preflight command itself
+remains read-only and never opens a form.
 """
 
 import argparse
@@ -563,7 +565,7 @@ def inspect(project, environ=None):
         "unknown": unknown,
         "prompts": False,
         "permissions_changed": False,
-        "surface": "read-only command preflight (ordinary interactive launches may offer a local form with reported rules and unknowns)",
+        "surface": "read-only command preflight (stack CLI interactive TUI launches may offer a terminal choice before exec with reported rules and unknowns)",
     }
 
 
