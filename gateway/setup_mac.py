@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import re
 import stat
+import subprocess
 import sys
 from xml.parsers.expat import ExpatError
 
@@ -33,6 +34,15 @@ STAGE_CONFIG_FILES = ('litellm.json', 'opencode.json')
 STAGE_CONFIG_MANIFEST = 'configs.ownership.json'
 STAGE_CONFIG_LIMIT = 10_000_000
 STAGE_MANIFEST_LIMIT = 1_000_000
+TRIAL_SCRIPT = Path(__file__).with_name('trial.py')
+TRIAL_COMMANDS = {
+    'preflight': 'python3 gateway/trial.py --preflight',
+    'launch': 'python3 gateway/trial.py',
+    'continue': 'python3 gateway/trial.py --continue',
+    'discard': 'python3 gateway/trial.py --discard',
+    'adopt': 'python3 gateway/trial.py --adopt',
+    'rollback_adoption': 'python3 gateway/trial.py --rollback-adoption',
+}
 
 
 class SetupError(ValueError):
@@ -166,6 +176,209 @@ def verify_generated(bundle, outputs):
             raise SetupError('Staged provider configs differ from the generated profile. Nothing was replaced.')
 
 
+def lifecycle_handoff(preflight):
+    """Describe safe lifecycle handoff without running launchctl or trial commands."""
+    jobs = preflight['managed_launchagents']
+    journal = preflight['managed_lifecycle']
+    status = journal['status']
+    active = bool(journal['active'])
+    pending = list(journal['pending'])
+    managed = jobs['status']
+    next_steps = []
+    manual = False
+    allow_rollback = False
+    if status in ('drift', 'unverified'):
+        manual = True
+        message = ('Cannot verify the managed service lifecycle state. Inspect launchd registrations, '
+                   'the retained backup and lifecycle journal manually; setup will not change them.')
+    elif status == 'interrupted':
+        message = ('A service lifecycle operation was interrupted. Preview and apply recover before '
+                   'any other lifecycle action.')
+        next_steps.append({
+            'preview': 'python3 gateway/service_lifecycle.py recover',
+            'apply': 'python3 gateway/service_lifecycle.py recover --apply',
+            'reason': 'restore registrations to the state recorded before the interrupted operation',
+        })
+    elif status == 'valid':
+        if managed == 'rolled-back' and not active and not pending:
+            allow_rollback = True
+            message = ('The managed batch was uninstalled; its retained backup and lifecycle journal '
+                       'must be archived before provisioning a new batch.')
+        elif active:
+            message = ('Managed jobs are registered with launchd. Use service_lifecycle.py to roll '
+                       'back registrations or uninstall the verified batch; setup rollback is refused.')
+            next_steps.extend([
+                {
+                    'preview': 'python3 gateway/service_lifecycle.py rollback',
+                    'apply': 'python3 gateway/service_lifecycle.py rollback --apply',
+                    'reason': 'boot out the managed jobs and leave their verified plist files in place',
+                },
+                {
+                    'preview': 'python3 gateway/service_lifecycle.py uninstall',
+                    'apply': 'python3 gateway/service_lifecycle.py uninstall --apply',
+                    'reason': 'boot out the managed jobs and remove only their verified plist files',
+                },
+            ])
+        else:
+            message = ('The managed batch has a valid lifecycle journal with inactive registrations. '
+                       'Preview activate to load it again or uninstall to remove verified files.')
+            next_steps.extend([
+                {
+                    'preview': 'python3 gateway/service_lifecycle.py activate',
+                    'apply': 'python3 gateway/service_lifecycle.py activate --apply',
+                    'reason': 'bootstrap the verified managed batch into the logged-in GUI domain',
+                },
+                {
+                    'preview': 'python3 gateway/service_lifecycle.py uninstall',
+                    'apply': 'python3 gateway/service_lifecycle.py uninstall --apply',
+                    'reason': 'boot out any registrations and remove verified managed plist files',
+                },
+            ])
+    elif managed == 'applied':
+        allow_rollback = True
+        message = ('Managed job files are provisioned but not registered with launchd. Preview and '
+                   'apply activation through service_lifecycle.py; setup never calls launchctl.')
+        next_steps.append({
+            'preview': 'python3 gateway/service_lifecycle.py activate',
+            'apply': 'python3 gateway/service_lifecycle.py activate --apply',
+            'reason': 'bootstrap the verified managed batch into the logged-in GUI domain',
+        })
+    elif managed == 'ready':
+        allow_rollback = True
+        message = ('A retained managed backup is ready without verified live files. Finish managed '
+                   'provisioning or roll back before considering lifecycle activation.')
+    elif managed == 'interrupted':
+        allow_rollback = True
+        message = ('Managed provisioning was interrupted. Preview the retained batch and rerun setup '
+                   'apply to finish or setup rollback to remove verified live files; lifecycle '
+                   'activation is not ready.')
+    elif managed in ('drift', 'unverified'):
+        allow_rollback = True
+        manual = True
+        message = ('Managed LaunchAgent files or their backup cannot be verified. Inspect them '
+                   'manually before lifecycle activation or setup rollback.')
+    elif managed == 'rolled-back':
+        allow_rollback = True
+        message = ('The managed batch was rolled back; archive its retained backup before '
+                   'provisioning a new batch.')
+    else:
+        allow_rollback = True
+        message = ('No managed LaunchAgent batch is provisioned. Apply a verified stage before '
+                   'requesting lifecycle activation.')
+    return {
+        'status': status,
+        'active': active,
+        'pending': pending,
+        'managed_jobs': managed,
+        'manual_review': manual,
+        'setup_rollback_allowed': allow_rollback,
+        'next': next_steps,
+        'message': message,
+    }
+
+
+def rollback_refusal(preflight):
+    handoff = lifecycle_handoff(preflight)
+    if handoff['setup_rollback_allowed']:
+        return None
+    if handoff['status'] == 'valid':
+        if handoff['active']:
+            return ('Managed LaunchAgents are registered with launchd. Preview and use '
+                    'gateway/service_lifecycle.py uninstall (or rollback) instead of setup rollback; '
+                    'nothing was changed.')
+        return ('Managed LaunchAgents use the service lifecycle journal. Preview and use '
+                'gateway/service_lifecycle.py uninstall to remove verified files; nothing was changed.')
+    if handoff['status'] == 'interrupted':
+        return ('Service lifecycle operation is interrupted. Preview and run '
+                'gateway/service_lifecycle.py recover before rolling back files; nothing was changed.')
+    return ('Cannot verify the managed service lifecycle journal. Inspect launchd registrations and '
+            'retained files manually; nothing was changed.')
+
+
+def trial_handoff(home):
+    result = {
+        'required_environment': ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'],
+        'commands': TRIAL_COMMANDS,
+        'note': ('The trial keeps separate client paths and needs a dedicated, already-running '
+                 'loopback gateway. Setup does not start a gateway, launch a trial, transfer '
+                 'ordinary state, or print credential values.'),
+    }
+    key = os.environ.get('OPENCODE_TRIAL_GATEWAY_KEY', '')
+    if not os.environ.get('OPENCODE_TRIAL_GATEWAY_URL'):
+        result.update(
+            state='not-configured',
+            gateway_key='present' if key.strip() else 'missing',
+            message=('Set OPENCODE_TRIAL_GATEWAY_URL to a dedicated loopback endpoint other than '
+                     'port 4412 and OPENCODE_TRIAL_GATEWAY_KEY privately, then preview with '
+                     'gateway/trial.py --preflight.'),
+        )
+        return result
+    try:
+        completed = subprocess.run(
+            [sys.executable, '-B', str(TRIAL_SCRIPT), '--home', str(home), '--preflight'],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result.update(
+            state='unavailable',
+            message=('Cannot inspect trial state with gateway/trial.py --preflight. Run it '
+                     'separately before launching; setup changed nothing.'),
+        )
+        return result
+    if completed.returncode != 0:
+        result.update(
+            state='unverified',
+            message=('Trial preflight refused the configured endpoint or found conflicting trial '
+                     'state. Resolve it with gateway/trial.py --preflight before launching; setup '
+                     'changed nothing.'),
+        )
+        return result
+    try:
+        report = json.loads(completed.stdout)
+        state = report['trial_state']
+        if state not in ('fresh', 'existing', 'staging'):
+            raise ValueError('unexpected trial state')
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        result.update(
+            state='unavailable',
+            message=('Trial preflight returned an unrecognized report. Inspect it separately with '
+                     'gateway/trial.py --preflight; setup changed nothing.'),
+        )
+        return result
+    result['state'] = state
+    if report.get('gateway_key') in ('present', 'missing'):
+        result['gateway_key'] = report['gateway_key']
+    staging = report.get('verified_interrupted_staging')
+    if (isinstance(staging, list) and all(isinstance(name, str) for name in staging)):
+        result['verified_interrupted_staging'] = sorted(staging)
+    result['message'] = {
+        'fresh': ('The configured trial endpoint is valid and no trial exists yet. Launch from a '
+                  'fresh process with the required environment; setup does not import ordinary '
+                  'settings or credentials.'),
+        'existing': ('A verified trial exists for this endpoint. Continue, discard, adopt, or roll '
+                     'back adoption with the explicit trial commands; none were run.'),
+        'staging': ('Verified interrupted trial staging exists and the next launcher or discard '
+                    'will clear it. Review the trial preflight before continuing.'),
+    }[state]
+    return result
+
+
+def build_handoff(home):
+    try:
+        state = preview(home)
+    except (OSError, ValueError, RecursionError):
+        return {
+            'error': ('Cannot inspect lifecycle and trial handoff state. Review both commands '
+                      'manually; nothing was changed by this inspection.'),
+        }
+    return {
+        'note': ('Read-only handoff only; no lifecycle registration, service activation, trial '
+                 'launch, adoption, or discard was performed.'),
+        'lifecycle': lifecycle_handoff(state),
+        'trial': trial_handoff(home),
+    }
+
+
 def manage_jobs(home, jobs, mode):
     try:
         return manage(home, jobs, mode)
@@ -223,7 +436,14 @@ def main():
 
     try:
         if args.rollback:
-            print(json.dumps({'mode': 'rollback', 'managed_jobs': manage_jobs(args.home, None, 'rollback')}))
+            preflight = preview(args.home)
+            refusal = rollback_refusal(preflight)
+            if refusal is not None:
+                raise SetupError(refusal)
+            report = {'mode': 'rollback',
+                      'managed_jobs': manage_jobs(args.home, None, 'rollback')}
+            report['handoff'] = build_handoff(args.home)
+            print(json.dumps(report, indent=2, sort_keys=True))
             return 0
         preflight = preview(args.home)
     except SetupError as exc:
@@ -249,6 +469,7 @@ def main():
             'trial': 'Use --trial with --prepare to write only to a new isolated stage.',
         }
         if args.prepare is not None and not args.trial:
+            report['handoff'] = build_handoff(args.home)
             print(json.dumps(report, indent=2, sort_keys=True))
             print('Existing installation detected. Review the options or explicitly select --trial.', file=sys.stderr)
             return 1
@@ -256,6 +477,7 @@ def main():
         if args.prerequisites:
             findings, status = inspect_prerequisites(args.home, os.environ)
             report.update(mode='prerequisites', findings=findings)
+            report['handoff'] = build_handoff(args.home)
             print(json.dumps(report, indent=2, sort_keys=True))
             return status
         if args.stage is not None:
@@ -291,6 +513,7 @@ def main():
     except KeyboardInterrupt:
         print('Setup interrupted. Inspect the stage or retained backup before retrying.', file=sys.stderr)
         return 1
+    report['handoff'] = build_handoff(args.home)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
