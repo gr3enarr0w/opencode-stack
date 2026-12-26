@@ -11,9 +11,46 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import random
+import re
 
 TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
 OUTCOMES = ("selected", "fallback", "routing_failure")
+REASONS = (
+    "singleton",
+    "adaptive_state_unavailable",
+    "adaptive_weighted",
+    "adaptive_cold_uniform",
+    "no_eligible_primary",
+    "no_authorized_route",
+)
+_REASONS_BY_OUTCOME = {
+    "selected": {
+        "singleton",
+        "adaptive_state_unavailable",
+        "adaptive_weighted",
+        "adaptive_cold_uniform",
+    },
+    "fallback": {"no_eligible_primary"},
+    "routing_failure": {"no_authorized_route"},
+}
+_MAX_ALIAS_LENGTH = 128
+_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+_CREDENTIAL_LIKE = re.compile(
+    r"(?i)(?:"
+    r"(?:^|[._/-])(?:sk|pk|rk)[_-][a-z0-9_-]{8,}"
+    r"|(?:^|[._/-])gh[pousr]_[a-z0-9]{8,}"
+    r"|(?:^|[._/-])github_pat_[a-z0-9_]{8,}"
+    r"|(?:^|[._/-])glpat-[a-z0-9_-]{8,}"
+    r"|(?:^|[._/-])xox[baprs]-[a-z0-9-]{8,}"
+    r"|(?:^|[._/-])hf_[a-z0-9]{8,}"
+    r"|(?:^|[._/-])npm_[a-z0-9]{8,}"
+    r"|(?:^|[._/-])pypi-[a-z0-9_-]{8,}"
+    r"|(?:^|[._/-])bearer[_-][a-z0-9._-]{8,}"
+    r"|(?:^|[._/-])(?:akia|asia)[a-z0-9]{12,}"
+    r"|(?:^|[._/-])aiza[a-z0-9_-]{20,}"
+    r"|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}"
+    r")"
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +74,58 @@ class Selection:
     eligible: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Trace:
+    """Privacy-safe selection trace with no prompt or message fields."""
+
+    classifier_verdict: str | None
+    effective_tier: str
+    outcome: str
+    selection_reason: str
+    selected_model: str | None
+    dispatched_model: str | None
+
+    def __post_init__(self):
+        if not isinstance(self.outcome, str) or self.outcome not in OUTCOMES:
+            raise ValueError("unknown selection outcome")
+        if (not isinstance(self.selection_reason, str)
+                or self.selection_reason not in REASONS):
+            raise ValueError("invalid selection reason")
+        if self.selection_reason not in _REASONS_BY_OUTCOME[self.outcome]:
+            raise ValueError("selection reason does not match outcome")
+        if (not isinstance(self.effective_tier, str)
+                or self.effective_tier not in TIERS):
+            raise ValueError("unknown effective tier")
+        if self.classifier_verdict is not None and (
+                not isinstance(self.classifier_verdict, str)
+                or self.classifier_verdict not in TIERS):
+            raise ValueError("unknown classifier verdict")
+        if self.outcome == "selected":
+            if self.selected_model is None:
+                raise ValueError("selected outcome requires a model")
+            _checked_alias(self.selected_model, "selected model")
+        else:
+            if self.selected_model is not None:
+                raise ValueError("non-selected outcome cannot include a model")
+        if self.dispatched_model is not None:
+            _checked_alias(self.dispatched_model, "dispatched model")
+        if self.outcome == "routing_failure" and self.dispatched_model is not None:
+            raise ValueError("routing failure cannot dispatch to a provider")
+
+
+def _checked_alias(value, label):
+    """Accept a bounded, model-alias-shaped token, never private free text."""
+    if not isinstance(value, str) or not 0 < len(value) <= _MAX_ALIAS_LENGTH:
+        raise ValueError(f"invalid {label}")
+    if _ALIAS.fullmatch(value) is None:
+        raise ValueError(f"invalid {label}")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError(f"invalid {label}")
+    if _CREDENTIAL_LIKE.search(value):
+        raise ValueError(f"invalid {label}")
+    return value
+
+
 def _checked_candidates(candidates):
     rows = []
     seen = set()
@@ -46,12 +135,12 @@ def _checked_candidates(candidates):
         if not isinstance(candidate.model, str) or not candidate.model:
             raise ValueError("candidate model must be nonempty text")
         if candidate.model in seen:
-            raise ValueError(f"duplicate candidate model: {candidate.model}")
+            raise ValueError("duplicate candidate model")
         if candidate.tier not in TIERS:
-            raise ValueError(f"unknown candidate tier: {candidate.tier}")
+            raise ValueError("unknown candidate tier")
         if any(type(getattr(candidate, name)) is not bool
                for name in ("primary", "authorized", "eligible")):
-            raise ValueError(f"candidate flags must be booleans for {candidate.model}")
+            raise ValueError("candidate flags must be booleans")
         seen.add(candidate.model)
         rows.append(candidate)
     return rows
@@ -87,8 +176,8 @@ def select(tier, candidates, *, state=None, rng=None):
     ``rng`` only needs a ``random()`` method and is never called for a
     singleton.
     """
-    if tier not in TIERS:
-        raise ValueError(f"unknown routing tier: {tier}")
+    if not isinstance(tier, str) or tier not in TIERS:
+        raise ValueError("unknown routing tier")
     rows = _checked_candidates(candidates)
     in_tier = [candidate for candidate in rows if candidate.tier == tier]
     eligible = [candidate for candidate in in_tier
@@ -122,3 +211,25 @@ def select(tier, candidates, *, state=None, rng=None):
             return Selection("selected", candidate.model, reason, models)
     reason = "adaptive_weighted" if weights else "adaptive_cold_uniform"
     return Selection("selected", eligible[-1].model, reason, models)
+
+
+def trace(selection, *, classifier_verdict, effective_tier, dispatched_model=None):
+    """Record verdict, effective tier, selection reason and actual dispatch.
+
+    Only fixed fields are accepted, so prompt or message content cannot enter a
+    trace. Selection reasons are limited to the constants emitted by ``select``
+    and aliases must be bounded model identifiers. ``classifier_verdict`` is
+    ``None`` when the configured policy ran without a verdict;
+    ``dispatched_model`` records the provider attempt independently of the
+    selected model.
+    """
+    if not isinstance(selection, Selection):
+        raise TypeError("selection must be a Selection instance")
+    return Trace(
+        classifier_verdict=classifier_verdict,
+        effective_tier=effective_tier,
+        outcome=selection.outcome,
+        selection_reason=selection.reason,
+        selected_model=selection.model,
+        dispatched_model=dispatched_model,
+    )

@@ -5,7 +5,28 @@ import math
 import random
 import unittest
 
-from fixed_tier_selection import TIERS, Candidate, select
+from fixed_tier_selection import (
+    REASONS, TIERS, Candidate, Selection, Trace, select, trace,
+)
+
+UNSAFE_ALIASES = (
+    "private payload",
+    "user note with spaces",
+    "/Users/alice/private.txt",
+    "C:/Users/alice/private.txt",
+    "C:\\Users\\alice\\private.txt",
+    "../private/token",
+    "routes/../private",
+    "~/private",
+    "route\nleaked-line",
+    "route\x00leaked",
+    "sk-proj-1234567890abcdef",
+    "bearer-abcdef123456",
+    "ghp_1234567890abcdef",
+    "AKIA1234567890ABCDEF",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
+    "route" * 40,
+)
 
 
 class NeverCalled:
@@ -78,6 +99,169 @@ class FixedTierSelectionTests(unittest.TestCase):
                       rng=random.Random(3))
         self.assertEqual(cold.reason, "adaptive_cold_uniform")
         self.assertEqual(warm.reason, "adaptive_weighted")
+
+    def test_trace_separates_verdict_correction_selection_and_dispatch(self):
+        selection = select("MEDIUM", [Candidate("peer-a", "MEDIUM")],
+                           state={}, rng=NeverCalled())
+        record = trace(selection, classifier_verdict="SIMPLE",
+                       effective_tier="MEDIUM", dispatched_model="provider-fallback")
+        self.assertEqual(record, Trace(
+            classifier_verdict="SIMPLE", effective_tier="MEDIUM",
+            outcome="selected", selection_reason="singleton",
+            selected_model="peer-a", dispatched_model="provider-fallback"))
+        self.assertEqual(set(Trace.__dataclass_fields__), {
+            "classifier_verdict", "effective_tier", "outcome",
+            "selection_reason", "selected_model", "dispatched_model",
+        })
+        with self.assertRaises(TypeError):
+            trace(selection, classifier_verdict="SIMPLE", effective_tier="MEDIUM",
+                  prompt="sensitive prompt content")
+        with self.assertRaises(TypeError):
+            trace(selection, classifier_verdict="SIMPLE", effective_tier="MEDIUM",
+                  messages=[{"role": "user", "content": "sensitive prompt content"}])
+
+    def test_trace_records_policy_fallback_and_missing_verdict(self):
+        selection = select("COMPLEX", [
+            Candidate("cooled", "COMPLEX", eligible=False),
+            Candidate("fallback-only", "COMPLEX", primary=False),
+        ], state={}, rng=NeverCalled())
+        record = trace(selection, classifier_verdict=None, effective_tier="COMPLEX",
+                       dispatched_model="fallback-route")
+        self.assertEqual(record.outcome, "fallback")
+        self.assertIsNone(record.selected_model)
+        self.assertEqual(record.dispatched_model, "fallback-route")
+        self.assertEqual(record.selection_reason, "no_eligible_primary")
+        self.assertIsNone(record.classifier_verdict)
+
+    def test_trace_rejects_dispatch_after_routing_failure(self):
+        selection = select("REASONING", [
+            Candidate("ungranted", "REASONING", authorized=False),
+        ], state={}, rng=NeverCalled())
+        self.assertEqual(selection.outcome, "routing_failure")
+        record = trace(selection, classifier_verdict="REASONING",
+                       effective_tier="REASONING")
+        self.assertIsNone(record.dispatched_model)
+        with self.assertRaises(ValueError):
+            trace(selection, classifier_verdict="REASONING",
+                  effective_tier="REASONING", dispatched_model="ungranted")
+
+    def test_trace_rejects_invalid_inputs(self):
+        selection = select("SIMPLE", [Candidate("route", "SIMPLE")], rng=NeverCalled())
+        with self.assertRaises(TypeError):
+            trace({"outcome": "selected"}, classifier_verdict="SIMPLE",
+                  effective_tier="SIMPLE")
+        with self.assertRaises(ValueError):
+            trace(selection, classifier_verdict="SIMPLE", effective_tier="UNKNOWN")
+        with self.assertRaises(ValueError):
+            trace(selection, classifier_verdict="UNKNOWN", effective_tier="SIMPLE")
+        with self.assertRaises(ValueError):
+            trace(selection, classifier_verdict="SIMPLE", effective_tier="SIMPLE",
+                  dispatched_model="")
+        with self.assertRaises(ValueError):
+            trace(selection, classifier_verdict="SIMPLE", effective_tier="SIMPLE",
+                  dispatched_model=7)
+
+    def test_trace_rejects_free_form_selection_reason_without_reflecting_it(self):
+        secret = "private payload from the user's prompt"
+        selection = Selection("selected", "peer-a", secret, ("peer-a",))
+        with self.assertRaises(ValueError) as raised:
+            trace(selection, classifier_verdict="MEDIUM", effective_tier="MEDIUM")
+        self.assertEqual(raised.exception.args, ("invalid selection reason",))
+        self.assertNotIn(secret, str(raised.exception))
+
+    def test_trace_limits_reasons_to_emitted_constants(self):
+        selection = select("SIMPLE", [Candidate("route", "SIMPLE")], rng=NeverCalled())
+        for reason in REASONS:
+            with self.subTest(reason=reason):
+                if reason in {
+                    "singleton", "adaptive_state_unavailable",
+                    "adaptive_weighted", "adaptive_cold_uniform",
+                }:
+                    result = Selection("selected", "route", reason, ("route",))
+                elif reason == "no_eligible_primary":
+                    result = Selection("fallback", None, reason, ())
+                else:
+                    result = Selection("routing_failure", None, reason, ())
+                record = trace(result, classifier_verdict="SIMPLE",
+                               effective_tier="SIMPLE")
+                self.assertEqual(record.selection_reason, reason)
+        with self.assertRaises(ValueError):
+            trace(Selection("selected", "route", "no_eligible_primary", ("route",)),
+                  classifier_verdict="SIMPLE", effective_tier="SIMPLE")
+        with self.assertRaises(ValueError):
+            trace(Selection("fallback", None, "singleton", ()),
+                  classifier_verdict="SIMPLE", effective_tier="SIMPLE")
+        self.assertEqual(selection.reason, "singleton")
+
+    def test_trace_rejects_unsafe_dispatched_aliases_without_reflecting_them(self):
+        selection = select("SIMPLE", [Candidate("route", "SIMPLE")], rng=NeverCalled())
+        for value in UNSAFE_ALIASES:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    trace(selection, classifier_verdict="SIMPLE",
+                          effective_tier="SIMPLE", dispatched_model=value)
+                self.assertEqual(raised.exception.args, ("invalid dispatched model",))
+                self.assertNotIn(value, str(raised.exception))
+
+    def test_trace_rejects_unsafe_selected_aliases_without_reflecting_them(self):
+        for value in UNSAFE_ALIASES:
+            with self.subTest(value=value):
+                selection = Selection("selected", value, "singleton", ())
+                with self.assertRaises(ValueError) as raised:
+                    trace(selection, classifier_verdict="SIMPLE",
+                          effective_tier="SIMPLE")
+                self.assertEqual(raised.exception.args, ("invalid selected model",))
+                self.assertNotIn(value, str(raised.exception))
+
+    def test_trace_accepts_model_alias_shapes_and_checks_outcome_consistency(self):
+        for alias in (
+            "peer-a", "work-simple-muse", "gpt-6.1-terra",
+            "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+        ):
+            with self.subTest(alias=alias):
+                result = select("SIMPLE", [Candidate(alias, "SIMPLE")],
+                                rng=NeverCalled())
+                record = trace(result, classifier_verdict="SIMPLE",
+                               effective_tier="SIMPLE", dispatched_model=alias)
+                self.assertEqual(record.selected_model, alias)
+                self.assertEqual(record.dispatched_model, alias)
+        with self.assertRaises(ValueError):
+            trace(Selection("selected", None, "singleton", ()),
+                  classifier_verdict="SIMPLE", effective_tier="SIMPLE")
+        with self.assertRaises(ValueError):
+            trace(Selection("fallback", "route", "no_eligible_primary", ()),
+                  classifier_verdict="SIMPLE", effective_tier="SIMPLE")
+        with self.assertRaises(ValueError):
+            trace(Selection("selected", "route", "singleton", ()),
+                  classifier_verdict="SIMPLE", effective_tier="SIMPLE",
+                  dispatched_model="sk-proj-1234567890abcdef")
+
+    def test_validation_errors_do_not_echo_private_inputs(self):
+        secret = "private payload from the user's prompt"
+        selection = select("SIMPLE", [Candidate("route", "SIMPLE")], rng=NeverCalled())
+        calls = (
+            lambda: trace(Selection(secret, "route", "singleton", ("route",)),
+                          classifier_verdict="SIMPLE", effective_tier="SIMPLE"),
+            lambda: trace(selection, classifier_verdict=secret,
+                          effective_tier="SIMPLE"),
+            lambda: trace(selection, classifier_verdict="SIMPLE",
+                          effective_tier=secret),
+            lambda: Trace(classifier_verdict="SIMPLE", effective_tier="SIMPLE",
+                          outcome="selected", selection_reason=secret,
+                          selected_model="route", dispatched_model=None),
+            lambda: Trace(classifier_verdict="SIMPLE", effective_tier="SIMPLE",
+                          outcome="selected", selection_reason="singleton",
+                          selected_model="route", dispatched_model=secret),
+            lambda: select(secret, [Candidate("route", "SIMPLE")]),
+            lambda: select("SIMPLE", [Candidate(secret, "SIMPLE"),
+                                      Candidate(secret, "SIMPLE")]),
+            lambda: select("SIMPLE", [Candidate("route", secret)]),
+        )
+        for call in calls:
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError) as raised:
+                    call()
+                self.assertNotIn(secret, str(raised.exception))
 
     def test_fallback_only_route_is_never_sampled(self):
         candidates = [
