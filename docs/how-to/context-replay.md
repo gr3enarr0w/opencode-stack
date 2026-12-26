@@ -1,15 +1,16 @@
 # Replay matched context policies offline
 
 Use this harness to compare context accounting and constraint retention on two
-synthetic multi-turn tasks. It uses only the Python standard library. It does
-not call a model, gateway, OpenCode, or provider, and does not benchmark live
-DCP or production routing.
+scripted multi-turn tasks and an evidence-position and size sweep. It uses only
+the Python standard library. It does not call a model, gateway, OpenCode, or
+provider, and does not benchmark live DCP or production routing.
 
 From the repository root:
 
 ```sh
 python3 gateway/context_replay.py run
 python3 gateway/context_replay.py run --fixed-history-tokens 48
+python3 gateway/context_replay.py sweep
 python3 -m unittest discover -s gateway -p test_context_replay.py
 ```
 
@@ -66,6 +67,19 @@ configuration) and missing, reordered, or modified replay rows. Use the same
 fixed-cap setting for all three runs, even though only `fixed` uses that cap.
 Request fingerprints bind cost observations to a specific policy and replayed
 request; they are not signatures or proof of a live measurement.
+
+## Sweep evidence positions and sizes
+
+`sweep` replays one recall task with the tool evidence at the front, middle, or
+back of an increasing number of filler history blocks (short, medium, long).
+After a native-style compaction turn and a fallback handoff that does not
+restate the constraints, the final dispatch checks both the order rule and the
+tool-loaded limit in local executable examples. Every fixture stays within the
+synthetic primary and fallback route limits, so overflow is reported separately
+from recall failure. `--policy` limits the report to one policy and
+`--fixed-history-tokens` changes the fixed cap for all policies. The report
+keeps per-fixture summaries, retained constraints, reserves, overflow and every
+turn; it uses the same synthetic counts as `run`.
 
 ## Exercise OpenCode compaction and resume on loopback
 
@@ -126,5 +140,5 @@ scripted, bytes are not tokens, and there is no measured provider cost.
 
 Do not compare these counts with the synthetic `baseline-dcp` replay or treat
 passing results as model quality, route capacity, or token savings. This
-experiment does not test a real DCP policy, fallback fit, varying task sizes
-or evidence positions, or paid deployments.
+experiment does not test a real DCP policy, targeted rereads or expansion
+policies, paid deployments, or model attention over real token positions.

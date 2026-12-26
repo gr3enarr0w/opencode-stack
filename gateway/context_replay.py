@@ -70,6 +70,53 @@ FIXTURES = (
 )
 
 
+POSITIONS = ("front", "middle", "back")
+SWEEP_SIZES = (("short", 2), ("medium", 3), ("long", 4))
+FILLER_TOKENS = 10
+RECALL_CHECKS = (
+    (("z", "b", "a"), ["z", "b"]),
+    (("only",), ["only"]),
+    ((), []),
+)
+
+
+def recall_fixtures():
+    fixtures = []
+    for position in POSITIONS:
+        for size, fillers in SWEEP_SIZES:
+            turns = [Turn("user", Block(
+                "preserve insertion order", 20, (("order", "insertion"),)
+            ), schema=12, output=16)]
+            filler_turns = [
+                Turn("tool", Block(f"archived note {index}", FILLER_TOKENS), schema=8, output=12)
+                for index in range(fillers)
+            ]
+            split = {"front": 0, "middle": fillers // 2, "back": fillers}[position]
+            turns.extend(filler_turns[:split])
+            turns.append(Turn(
+                "tool", Block("read recall profile", 24, (("limit", 2),), "recall-profile"),
+                schema=12, output=16,
+            ))
+            turns.extend(filler_turns[split:])
+            turns.append(Turn(
+                "compaction", Block("inspect archived recall notes", 16), schema=16,
+                output=20, compact=True,
+            ))
+            turns.append(Turn(
+                "handoff", Block("resume recall without restating constraints", 20),
+                schema=12, output=16, dispatch="fallback",
+            ))
+            turns.append(Turn(
+                "user", Block("produce recall preview", 23), schema=20, output=20,
+                dispatch="fallback",
+            ))
+            fixtures.append(Fixture(
+                f"recall-{position}-{size}", tuple(turns), Block("recall summary", 20),
+                ("order", "limit"), RECALL_CHECKS,
+            ))
+    return tuple(fixtures)
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -78,14 +125,14 @@ def fingerprint(value):
     return sha256(canonical(value).encode()).hexdigest()
 
 
-def manifest(fixed_history):
+def manifest(fixed_history, fixtures=FIXTURES):
     if type(fixed_history) is not int or fixed_history < 0:
         raise ValueError("fixed history budget must be a nonnegative integer")
     return {
         "version": VERSION,
         "data": "synthetic offline fixture replay",
         "token_units": "fixture-assigned synthetic tokens",
-        "fixtures_sha256": fingerprint([asdict(fixture) for fixture in FIXTURES]),
+        "fixtures_sha256": fingerprint([asdict(fixture) for fixture in fixtures]),
         "route_limits": ROUTE_LIMITS,
         "fixed_history_tokens": fixed_history,
     }
@@ -101,7 +148,7 @@ def tokens(blocks):
 
 def grade(fixture, visible):
     # Run local fixture consumers against literal expected outputs, not retention flags.
-    if fixture.name == "dispatch-preview":
+    if fixture.name == "dispatch-preview" or fixture.name.startswith("recall-"):
         def execute(items):
             ordered = items if visible.get("order") == "insertion" else sorted(items)
             return list(ordered[:visible.get("limit", 1)])
@@ -116,9 +163,9 @@ def grade(fixture, visible):
     return {"passed": passed, "total": len(fixture.checks), "success": passed == len(fixture.checks)}
 
 
-def replay(policy, matched):
+def replay(policy, matched, fixtures=FIXTURES):
     rows = []
-    for fixture in FIXTURES:
+    for fixture in fixtures:
         history = []
         required = {}
         for index, turn in enumerate(fixture.turns, 1):
@@ -275,6 +322,72 @@ def compare(runs):
     }
 
 
+def sweep_summary(rows):
+    final = rows[-1]
+    check = final["executable_check"]
+    return {
+        "final_executable_check": check,
+        "final_executable_success": None if check is None else check["success"],
+        "final_retained_constraints": final["retained_constraints"],
+        "required_constraints": final["required_constraints"],
+        "constraints_retained": sum(len(row["retained_constraints"]) for row in rows),
+        "constraints_required": sum(len(row["required_constraints"]) for row in rows),
+        "overflow_turns_by_route": {
+            route: sum(row["overflow_tokens_by_route"][route] > 0 for row in rows)
+            for route in ROUTE_LIMITS
+        },
+        "context_tokens": sum(row["context_tokens"] for row in rows),
+        "tool_schema_reserve_tokens": sum(row["tool_schema_reserve_tokens"] for row in rows),
+        "output_reserve_tokens": sum(row["output_reserve_tokens"] for row in rows),
+        "reserved_total_tokens": sum(row["reserved_total_tokens"] for row in rows),
+    }
+
+
+def sweep_totals(rows, fixture_count):
+    observed = [row["executable_check"] for row in rows if row["executable_check"] is not None]
+    return {
+        "fixtures": fixture_count,
+        "fixtures_observed": len(observed),
+        "fixtures_succeeded": sum(check["success"] for check in observed),
+        "constraints_retained": sum(len(row["retained_constraints"]) for row in rows),
+        "constraints_required": sum(len(row["required_constraints"]) for row in rows),
+        "overflow_turns_by_route": {
+            route: sum(row["overflow_tokens_by_route"][route] > 0 for row in rows)
+            for route in ROUTE_LIMITS
+        },
+        "context_tokens": sum(row["context_tokens"] for row in rows),
+        "tool_schema_reserve_tokens": sum(row["tool_schema_reserve_tokens"] for row in rows),
+        "output_reserve_tokens": sum(row["output_reserve_tokens"] for row in rows),
+        "reserved_total_tokens": sum(row["reserved_total_tokens"] for row in rows),
+    }
+
+
+def sweep(fixed_history, policies=POLICIES):
+    fixtures = recall_fixtures()
+    matched = manifest(fixed_history, fixtures)
+    matched["data"] = "synthetic offline evidence position and size sweep"
+    reports = {}
+    for policy in policies:
+        rows = replay(policy, matched, fixtures)["turns"]
+        fixture_reports = {}
+        for fixture in fixtures:
+            fixture_rows = [row for row in rows if row["fixture"] == fixture.name]
+            position, size = fixture.name.removeprefix("recall-").rsplit("-", 1)
+            fixture_reports[fixture.name] = {
+                "position": position,
+                "size": size,
+                "summary": sweep_summary(fixture_rows),
+                "turns": fixture_rows,
+            }
+        reports[policy] = {"summary": sweep_totals(rows, len(fixtures)), "fixtures": fixture_reports}
+    return {
+        "manifest": matched,
+        "positions": list(POSITIONS),
+        "sizes": [{"name": name, "filler_turns": fillers} for name, fillers in SWEEP_SIZES],
+        "policies": reports,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -284,10 +397,20 @@ def main(argv=None):
     run.add_argument("--costs", type=Path, help="optional measured costs keyed by request_sha256")
     comparison = commands.add_parser("compare", help="compare three matched single-policy reports")
     comparison.add_argument("reports", nargs=3, type=Path)
+    sweep_command = commands.add_parser(
+        "sweep", help="replay evidence positions at increasing context sizes"
+    )
+    sweep_command.add_argument("--policy", choices=POLICIES)
+    sweep_command.add_argument("--fixed-history-tokens", type=int, default=DEFAULT_FIXED_HISTORY)
     args = parser.parse_args(argv)
     try:
         if args.command == "compare":
             result = compare([read_json(path) for path in args.reports])
+        elif args.command == "sweep":
+            result = sweep(
+                args.fixed_history_tokens,
+                (args.policy,) if args.policy else POLICIES,
+            )
         else:
             matched = manifest(args.fixed_history_tokens)
             runs = [replay(policy, matched) for policy in ((args.policy,) if args.policy else POLICIES)]
