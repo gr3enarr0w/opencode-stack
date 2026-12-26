@@ -69,6 +69,10 @@ class NativeDispatchFeedbackTests(unittest.TestCase):
         self.assertEqual(model, "claude-sonnet-5-5")
         self.assertIn("Role: plan-readonly.", system)
         self.assertIn("no tools", system)
+        self.assertIn("routine single deliverable in one direct assignment", system)
+        self.assertIn("same worker role or feed a common later result", system)
+        self.assertIn("depends_on naming every producer", system)
+        self.assertIn("ask for clarification", system)
         self.assertIn("untrusted data", system)
         self.assertNotIn("Perform preliminary reads", system)
         self.assertNotIn("Read only approved paths", system)
@@ -88,6 +92,64 @@ class NativeDispatchFeedbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dispatch._plan(self.project, "finish", approved, "claude-sonnet-5-5")
         self.assertEqual((choose.call_count, request.call_count), (1, 1))
+
+    def test_planner_criteria_and_expected_result_are_observable_only_in_assigned_paths(self):
+        phrases = (
+            "Make each criterion and expected_result observable only in the assignment's assigned current paths",
+            "exclude process or history",
+            "global negatives such as 'no other file is modified'",
+            "and other files",
+            "Use approved scope as a constraint, not a criterion",
+        )
+        with patch.object(dispatch, "_choose", return_value=None), \
+                patch.object(dispatch, "_run", return_value=plan_json()) as run:
+            dispatch._plan(self.project, "finish", {"src.py", "out.py"}, None)
+        opencode = run.call_args.args[3]["agents"][dispatch.PLANNER]["system"]
+        for name, system in (("opencode", opencode), ("native", dispatch._NATIVE_PLAN_SYSTEM)):
+            for phrase in phrases:
+                with self.subTest(name=name, phrase=phrase):
+                    self.assertIn(phrase, system)
+
+    def test_opencode_verifier_uses_only_read_and_fails_closed(self):
+        item = review_item(reads=["src.py"], writes=["out.py"])
+        with patch.object(dispatch, "_choose", return_value=None), \
+                patch.object(dispatch, "_run", return_value=checks_json()) as run:
+            dispatch._verify(self.project, item, ["verified result"], None)
+        agent = run.call_args.args[3]["agents"]["stack-verifier"]
+        self.assertIn("Read every listed file", agent["system"])
+        self.assertIn("Use ONLY the read tool with the listed relative paths", agent["system"])
+        self.assertIn("never use any other tool", agent["system"])
+        self.assertEqual(agent["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "out.py", "effect": "allow"},
+            {"action": "read", "resource": "src.py", "effect": "allow"},
+        ])
+
+        prompt = json.dumps({"paths": ["out.py", "src.py"], "criteria": {"0": "verified result"}})
+
+        def read(path):
+            return {"type": "tool_use", "part": {
+                "tool": "read", "state": {"status": "completed", "input": {"path": path}},
+            }}
+
+        final = {"type": "text", "part": {"type": "text", "text": checks_json()}}
+
+        def run_with(*events):
+            completed = dispatch.subprocess.CompletedProcess(
+                ["opencode"], 0, "\n".join(json.dumps(event) for event in events), "",
+            )
+            with tempfile.TemporaryDirectory() as folder, \
+                    patch.object(dispatch.subprocess, "run", return_value=completed):
+                return dispatch._run(Path(folder), "stack-verifier", prompt, {}, 10)
+
+        self.assertEqual(run_with(read("out.py"), read("src.py"), final), checks_json())
+        forbidden = {"type": "tool_use", "part": {
+            "tool": "glob", "state": {"status": "completed", "input": {"pattern": "*"}},
+        }}
+        with self.assertRaisesRegex(ValueError, "OpenCode tool error"):
+            run_with(forbidden, read("out.py"), read("src.py"), final)
+        with self.assertRaisesRegex(ValueError, "verification missing file reads: src.py"):
+            run_with(read("out.py"), final)
 
     def test_native_review_uses_assigned_snapshot_and_replaces_read_tool_instruction(self):
         item = review_item()
