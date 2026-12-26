@@ -385,9 +385,12 @@ def _deliver(project, item, gateway_alias, approved):
             "checks": [],
         }, gateway_alias=alias or "auto", direct=True))
         config["agents"][DELIVERY]["system"] += (
-            ' Only for an unresolved interaction, competing design requirements or a contradiction,'
-            ' stop and return just {"planning_event":{"kind":"new_interaction","question":"...",'
-            '"evidence":"..."}}. Use new_interaction, new_competing or contradiction for kind.'
+            ' Only for an unresolved interaction, competing design requirements, a changed scope,'
+            ' a resolved dependency that needs a new local step, a worker blocker or a'
+            ' contradiction, stop and return just'
+            ' {"planning_event":{"kind":"new_interaction","question":"...","evidence":"..."}}.'
+            ' Use new_interaction, new_competing, contradiction, scope_change,'
+            ' dependency_resolved or worker_blocker for kind.'
             ' Use concrete observations. Never turn a denial or missing permission into a planning event.'
             ' Otherwise report your result as plain text.'
         )
@@ -444,6 +447,8 @@ def _consult(project, item, event, tier, gateway_alias):
         return _consult_native(model, tier, event)
     paths = sorted(set(item["reads"] + item["writes"]))
     role = {
+        "SIMPLE": "Check the exact prerequisite and report the result.",
+        "MEDIUM": "Plan the local steps for the settled design.",
         "COMPLEX": "Investigate the unresolved interaction across components.",
         "REASONING": "Resolve the design tradeoff between competing requirements.",
         None: "Reassess the prior decision against the contradictory evidence.",

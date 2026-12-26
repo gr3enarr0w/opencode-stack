@@ -57,6 +57,73 @@ class PlanningDispatchTest(unittest.TestCase):
                          accepted={"P"})
         self.assertEqual(replay.actions, ())
 
+    def test_routine_planning_tiers_record_trigger_reason_and_evidence(self):
+        cases = (
+            (EventKind.SCOPE_CHANGE, TierHint.MEDIUM),
+            (EventKind.DEPENDENCY_RESOLVED, TierHint.SIMPLE),
+            (EventKind.WORKER_BLOCKER, TierHint.MEDIUM),
+        )
+        for kind, tier in cases:
+            with self.subTest(kind=kind):
+                r = self.go(
+                    self.state(self.dec()),
+                    self.ev(kind, reason="routine reason", evidence="proof"),
+                )
+                self.assertEqual(len(r.actions), 1)
+                a = r.actions[0]
+                self.assertEqual(
+                    (a.kind, a.tier_hint, a.trigger, a.reason),
+                    (ActionKind.REASSESS, tier, kind, "routine reason"),
+                )
+                self.assertEqual(a.evidence, ("proof",))
+                self.assertEqual(r.state.decisions["d1"].reasons, ("routine reason",))
+                self.assertFalse(r.state.decisions["d1"].settled)
+                for field in ("model", "provider", "deployment"):
+                    self.assertFalse(hasattr(a, field))
+
+    def test_routine_step_down_and_renewed_escalation_preserve_evidence(self):
+        r = self.go(
+            self.state(self.dec(evidence=("seed",))),
+            self.ev(EventKind.SCOPE_CHANGE, reason="scope changed", evidence="scope note"),
+        )
+        a = r.actions[0]
+        self.assertEqual(
+            (a.tier_hint, a.trigger, a.reason),
+            (TierHint.MEDIUM, EventKind.SCOPE_CHANGE, "scope changed"),
+        )
+        r = self.go(
+            r.state,
+            self.ev(
+                EventKind.RESOLUTION,
+                reason="local plan accepted",
+                evidence="ruling",
+                version=1,
+            ),
+            accepted={"P"},
+        )
+        a = r.actions[0]
+        self.assertEqual(
+            (a.kind, a.tier_hint, a.assignment_id),
+            (ActionKind.FRESH_ROUTING, None, "A"),
+        )
+        self.assertEqual(a.evidence, ("seed", "scope note", "ruling"))
+        r = self.go(
+            r.state,
+            self.ev(
+                EventKind.NEW_COMPETING,
+                reason="constraint changed",
+                evidence="new limit",
+                version=2,
+            ),
+            accepted={"P"},
+        )
+        a = r.actions[0]
+        self.assertEqual(
+            (a.tier_hint, a.trigger, a.reason),
+            (TierHint.REASONING, EventKind.NEW_COMPETING, "constraint changed"),
+        )
+        self.assertEqual(a.evidence, ("seed", "scope note", "ruling", "new limit"))
+
     def test_blocked_settlement_isolated_and_released_once(self):
         s = self.state(self.dec("dA", "A", settled=False), self.dec("dB", "B", settled=False))
         r = self.go(s, self.ev(EventKind.RESOLUTION, "dA", evidence="a", version=0))
