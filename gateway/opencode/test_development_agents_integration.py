@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2368,22 +2369,33 @@ def exercise_decision_trace():
     assert "SENTINEL" not in raw
 
 
-def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False):
-    (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
-        "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject,
-        "reopen": reopen, "progression": progression,
-        "deny_review": deny_review,
-        "entries": [
+def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
+                      parallel=False):
+    entries = [
+        {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
+         "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
+         "expected_result": "delivered:first\n"},
+        {"id": "a2", "objective": "second", "decisions": [], "evidence": [], "criteria": [],
+         "reads": [], "writes": ["two.txt"], "depends_on": ["a1"], "prerequisites": [],
+         "expected_result": "delivered:second\n"},
+        {"id": "a3", "objective": "verify", "decisions": [], "evidence": [], "criteria": [],
+         "reads": ["one.txt", "two.txt"], "writes": [], "depends_on": ["a1", "a2"],
+         "prerequisites": [], "expected_result": "verified:verify\n"},
+    ]
+    if parallel:
+        entries = [
             {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
              "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
              "expected_result": "delivered:first\n"},
             {"id": "a2", "objective": "second", "decisions": [], "evidence": [], "criteria": [],
-             "reads": [], "writes": ["two.txt"], "depends_on": ["a1"], "prerequisites": [],
+             "reads": [], "writes": ["two.txt"], "depends_on": [], "prerequisites": [],
              "expected_result": "delivered:second\n"},
-            {"id": "a3", "objective": "verify", "decisions": [], "evidence": [], "criteria": [],
-             "reads": ["one.txt", "two.txt"], "writes": [], "depends_on": ["a1", "a2"],
-             "prerequisites": [], "expected_result": "verified:verify\n"},
-        ],
+        ]
+    (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
+        "dispatch": "plan", "expected_model": "fixture-light", "replan": not reject and not parallel,
+        "reopen": reopen, "progression": progression,
+        "deny_review": deny_review,
+        "entries": entries,
     }))
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2405,6 +2417,23 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         }
         if os.environ.get("OPENCODE_TEST_BINARY"):
             env["OPENCODE_TEST_BINARY"] = os.environ["OPENCODE_TEST_BINARY"]
+        calls_log = None
+        if parallel:
+            real = env.get("OPENCODE_TEST_BINARY") or shutil.which("opencode")
+            if not real:
+                raise AssertionError("native OpenCode binary is required for dispatch preflight")
+            real = str(Path(real).resolve())
+            calls_log = root / "binary-calls.jsonl"
+            wrapper = root / "opencode-wrapper"
+            wrapper.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as record:\n"
+                "    record.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n"
+            )
+            wrapper.chmod(0o755)
+            env["OPENCODE_TEST_BINARY"] = str(wrapper)
         if deny_review:
             # Seed the trusted journal boundary; the native worker still produces the edit.
             db = root / "delivery.sqlite"
@@ -2419,9 +2448,23 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
         result = subprocess.run(
             command, env=env,
-            input="reject\naccepted\naccepted\n" if reject else "accepted\naccepted\naccepted\n",
+            input=("accepted\n" * 2 if parallel else
+                   "reject\naccepted\naccepted\n" if reject else "accepted\naccepted\naccepted\n"),
             capture_output=True, text=True, timeout=90,
         )
+        if parallel:
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert (project / "one.txt").read_text() == "delivered:first\n", result.stderr
+            assert (project / "two.txt").read_text() == "delivered:second\n", result.stderr
+            calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+            preflight = ["session", "list", "--max-count", "1", "--standalone", "--format", "json"]
+            # The read-only planner must produce the wave before dispatch initializes it.
+            assert calls[0][0] == "run" and "plan-readonly" in calls[0]
+            assert calls[1] == preflight and calls.count(preflight) == 1
+            assert all(call[0] == "run" for call in calls[2:])
+            assert sum("stack-delivery" in call for call in calls[2:]) == 2
+            print("Dispatch preflight initialized isolated state before concurrent workers.")
+            return result
         if reject or deny_review:
             if deny_review:
                 assert "denied" in result.stderr and "operator verdict" not in result.stdout, (result.stdout, result.stderr)
@@ -2659,6 +2702,7 @@ if __name__ == "__main__":
         exercise_dispatch(fixture, deny_review=True)
         exercise_dispatch(fixture, reopen=True)
         exercise_dispatch(fixture, progression=True)
+        exercise_dispatch(fixture, parallel=True)
     exercise_consult_fallback()
     exercise_decision_trace()
     print("Decision trace filter sanitized parent choices, native calls and controls.")

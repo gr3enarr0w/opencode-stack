@@ -508,8 +508,29 @@ def _gate(item, raw):
     return input(f"[{item['id']}] operator verdict (accepted): ")
 
 
+_PREFLIGHT_TIMEOUT = 120
+
+
+def _startup_preflight(project):
+    env = os.environ.copy()
+    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
+    command = [env.get("OPENCODE_TEST_BINARY") or "opencode", "session", "list",
+               "--max-count", "1", "--standalone", "--format", "json"]
+    try:
+        completed = subprocess.run(
+            command, cwd=project, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=_PREFLIGHT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("OpenCode startup preflight failed") from exc
+    if completed.returncode != 0:
+        raise ValueError("OpenCode startup preflight failed")
+
+
 def _dispatch(project, plan, approved, gateway_alias, gate):
     accepted = set()
+    preflighted = False
     while True:
         pending = [item for item in _project(plan) if item["id"] not in accepted]
         if not pending:
@@ -518,6 +539,9 @@ def _dispatch(project, plan, approved, gateway_alias, gate):
         if not ready:
             raise ValueError("unresolved assignments: " + ", ".join(i["id"] for i in pending))
         wave = [item for item in plan if item["id"] in ready]
+        if len(wave) > 1 and not preflighted:
+            _startup_preflight(project)
+            preflighted = True
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(lambda item: _execute(project, item, plan, approved,
                                                           accepted, gateway_alias), wave))
