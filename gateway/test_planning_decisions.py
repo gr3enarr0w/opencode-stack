@@ -37,6 +37,9 @@ class TransitionTests(unittest.TestCase):
         for kind in (
             EventKind.NEW_INTERACTION,
             EventKind.NEW_COMPETING,
+            EventKind.SCOPE_CHANGE,
+            EventKind.DEPENDENCY_RESOLVED,
+            EventKind.WORKER_BLOCKER,
             EventKind.CONTRADICTION,
         ):
             with self.subTest(kind=kind):
@@ -113,6 +116,187 @@ class TransitionTests(unittest.TestCase):
                 self.assertIs(result.decisions["a"], self.a)
                 self.assertIs(result.decisions["b"], self.b)
                 self.assertEqual(self.state, {"a": self.a, "b": self.b})
+
+    def test_direct_delivery_and_tool_calls_leave_settled_plans_unchanged(self):
+        tool_result = event(
+            EventKind.UNRELATED, reason="read tool returned a file", seen_version=2,
+        )
+        result = transition(self.state, tool_result)
+        self.assertEqual(result.actions, ())
+        self.assertIs(result.decisions["a"], self.a)
+        self.assertIs(result.decisions["b"], self.b)
+        self.assertEqual(result.decisions, self.state)
+
+    def test_design_review_steps_down_and_renews_with_recorded_reasons(self):
+        initial = {
+            "design": Decision("design", "work-a", settled=True, evidence=("brief",)),
+            "local": Decision("local", "work-a", settled=True, evidence=("read",)),
+        }
+        reviewed = transition(
+            initial,
+            event(
+                EventKind.NEW_COMPETING,
+                "design",
+                reason="competing constraints",
+                evidence="latency versus durability",
+                seen_version=0,
+            ),
+        )
+        action = reviewed.actions[0]
+        self.assertEqual(
+            (action.kind, action.trigger, action.reason),
+            (
+                ActionKind.REASSESS,
+                EventKind.NEW_COMPETING,
+                "competing constraints",
+            ),
+        )
+        self.assertFalse(reviewed.decisions["design"].settled)
+        self.assertIs(reviewed.decisions["local"], initial["local"])
+
+        decided = transition(
+            reviewed.decisions,
+            event(
+                EventKind.RESOLUTION,
+                "design",
+                reason="chose durability",
+                evidence="measured write loss",
+                seen_version=1,
+            ),
+        )
+        action = decided.actions[0]
+        self.assertEqual(
+            (action.kind, action.trigger, action.reason),
+            (ActionKind.FRESH_ROUTING, EventKind.RESOLUTION, "chose durability"),
+        )
+        decided_design = decided.decisions["design"]
+        self.assertTrue(decided_design.settled)
+        self.assertEqual(decided_design.version, 2)
+        self.assertEqual(
+            (decided_design.reasons, decided_design.evidence),
+            (
+                ("competing constraints", "chose durability"),
+                ("brief", "latency versus durability", "measured write loss"),
+            ),
+        )
+        self.assertIs(decided.decisions["local"], initial["local"])
+
+        renewed = transition(
+            decided.decisions,
+            event(
+                EventKind.CONTRADICTION,
+                "design",
+                reason="durability limit exceeded",
+                evidence="check failed at 2x load",
+                seen_version=2,
+            ),
+        )
+        action = renewed.actions[0]
+        self.assertEqual(
+            (action.kind, action.trigger),
+            (ActionKind.REASSESS, EventKind.CONTRADICTION),
+        )
+        self.assertEqual(action.evidence, (
+            "brief",
+            "latency versus durability",
+            "measured write loss",
+            "check failed at 2x load",
+        ))
+        self.assertIs(renewed.decisions["local"], initial["local"])
+
+    def test_repeated_escalation_and_step_down_preserve_prior_rounds(self):
+        state = {"design": Decision("design", "work-b")}
+        steps = (
+            (EventKind.NEW_INTERACTION, "interface changed", "a1", 0,
+             ActionKind.REASSESS, False),
+            (EventKind.RESOLUTION, "interface agreed", "a2", 1,
+             ActionKind.FRESH_ROUTING, True),
+            (EventKind.NEW_COMPETING, "new constraint", "a3", 2,
+             ActionKind.REASSESS, False),
+            (EventKind.RESOLUTION, "tradeoff accepted", "a4", 3,
+             ActionKind.FRESH_ROUTING, True),
+        )
+        reasons, evidence = [], []
+        for kind, reason, proof, version, expected, settled in steps:
+            result = transition(
+                state,
+                event(kind, "design", reason, proof, version),
+            )
+            self.assertEqual(len(result.actions), 1)
+            action = result.actions[0]
+            self.assertEqual((action.kind, action.trigger), (expected, kind))
+            updated = result.decisions["design"]
+            reasons.append(reason)
+            evidence.append(proof)
+            self.assertEqual(updated.settled, settled)
+            self.assertEqual(updated.version, version + 1)
+            self.assertEqual(updated.reasons, tuple(reasons))
+            self.assertEqual(updated.evidence, tuple(evidence))
+            state = result.decisions
+
+    def test_transitions_do_not_select_models_or_providers(self):
+        result = transition(
+            self.state,
+            event(EventKind.WORKER_BLOCKER, reason="blocked", seen_version=2),
+        )
+        records = (result.decisions["a"], result.actions[0])
+        for record in records:
+            for field in ("model", "provider", "deployment"):
+                with self.subTest(record=record, field=field):
+                    self.assertFalse(hasattr(record, field))
+
+    def test_malformed_events_and_decisions_are_rejected(self):
+        invalid_events = (
+            event("unrelated", reason="tool result"),
+            event("stale", reason="old"),
+            event("new_interaction", reason="changed", seen_version=2),
+            event("resolution", reason="done", seen_version=2),
+            event(None, reason="changed", seen_version=2),
+            event(EventKind.NEW_INTERACTION, "", reason="changed", seen_version=2),
+            event(EventKind.NEW_INTERACTION, reason="changed", evidence="", seen_version=2),
+            event(EventKind.NEW_INTERACTION, reason="changed", evidence="  ", seen_version=2),
+            event(EventKind.NEW_INTERACTION, reason="changed", evidence=7, seen_version=2),
+            event(EventKind.NEW_INTERACTION, reason="changed", seen_version=True),
+            event(EventKind.NEW_INTERACTION, reason="changed", seen_version="2"),
+            event(EventKind.NEW_INTERACTION, reason="changed", seen_version=-1),
+            event(EventKind.NEW_INTERACTION, reason="changed", seen_version=2.0),
+            event(EventKind.NEW_INTERACTION, reason=None, seen_version=2),
+            event("unrelated", "missing", reason="tool result"),
+        )
+        for invalid in invalid_events:
+            with self.subTest(event=invalid), self.assertRaises(ValueError):
+                transition(self.state, invalid)
+        with self.assertRaises(ValueError):
+            transition(self.state, event(EventKind.STALE, reason="old", seen_version=True))
+
+        malformed_decisions = (
+            Decision("a", "work-a", settled=1, version=2),
+            Decision("a", "work-a", version=True),
+            Decision("a", "work-a", version=-1),
+            Decision("a", "work-a", version="2"),
+            Decision("a", "work-a", evidence=["local-check"], version=2),
+            Decision("a", "work-a", reasons=["change"], version=2),
+            Decision("a", "work-a", evidence=("",), version=2),
+            Decision("a", " ", version=2),
+        )
+        for decision in malformed_decisions:
+            state = {"a": decision}
+            with self.subTest(decision=decision), self.assertRaises(ValueError):
+                transition(
+                    state,
+                    event(EventKind.NEW_INTERACTION, reason="changed", seen_version=2),
+                )
+        with self.assertRaises(ValueError):
+            transition(
+                {"a": Decision("b", "work-a", version=2)},
+                event(EventKind.STALE, reason="old", seen_version=2),
+            )
+        for malformed in ({"a": None}, {"a": "not a decision"}):
+            with self.subTest(state=malformed), self.assertRaises(ValueError):
+                transition(
+                    malformed,
+                    event(EventKind.UNRELATED, reason="tool result"),
+                )
 
 
 if __name__ == "__main__":
