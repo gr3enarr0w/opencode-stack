@@ -355,7 +355,7 @@ def check_pin_isolation(server, endpoint, token):
 
 
 @contextmanager
-def gateway_session(provider=Provider, *, assignment_routing=False):
+def gateway_session(provider=Provider, *, assignment_routing=False, effort_routing=False):
     if __package__:
         from .fixture_proxy import proxy
     else:
@@ -371,12 +371,14 @@ def gateway_session(provider=Provider, *, assignment_routing=False):
         try:
             server.assignment_routing = assignment_routing
             server.votes = []
-            with proxy(root, upstream, KEY, assignment_routing=assignment_routing) as (endpoint, token):
+            with proxy(root, upstream, KEY, assignment_routing=assignment_routing,
+                       effort_routing=effort_routing) as (endpoint, token):
                 (root / "identity").write_bytes(hashlib.sha256((endpoint + token).encode()).digest())
                 if assignment_routing:
                     check_pin_isolation(server, endpoint, token)
                 yield {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": token,
                        "OPENCODE_FIXTURE_READ": "1" if assignment_routing else "",
+                       "OPENCODE_FIXTURE_EFFORT": "1" if effort_routing else "",
                        "OPENCODE_FIXTURE_DIR": str(root)}
                 if assignment_routing:
                     if server.votes != ["alpha", "beta"]:
@@ -385,10 +387,13 @@ def gateway_session(provider=Provider, *, assignment_routing=False):
             server.shutdown()
 
 
-def run(binary, mode, generated=False):
+def run(binary, mode, generated=False, effort_routing=False):
     if "OPENCODE_FIXTURE_GATEWAY" not in os.environ:
-        with gateway_session() as gateway:
+        with gateway_session(effort_routing=effort_routing) as gateway:
             return run_client(binary, mode, generated, gateway)
+    configured = os.environ.get("OPENCODE_FIXTURE_EFFORT") == "1"
+    if effort_routing and not configured:
+        raise ValueError("Expected a fixture gateway configured with effort routing")
     return run_client(binary, mode, generated, os.environ)
 
 
@@ -410,6 +415,7 @@ def run_client(binary, mode, generated, gateway):
     identity = hashlib.sha256((endpoint + gateway["OPENCODE_FIXTURE_KEY"]).encode()).digest()
     if (directory / "identity").read_bytes() != identity:
         raise ValueError("Mismatched temporary gateway")
+    effort_routing = gateway.get("OPENCODE_FIXTURE_EFFORT") == "1"
     requests = directory / "requests"
     if mode == "probe":
         before = len(requests.read_text().splitlines())
@@ -596,9 +602,10 @@ def run_client(binary, mode, generated, gateway):
             assert models["work"]["limit"] == models["auto"]["limit"]
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
             # Both reachable deployments keep the provider default when no
-            # variant is selected.
-            assert (directory / (ALPHA + ".effort")).read_text() == "absent"
-            assert (directory / (BETA + ".effort")).read_text() == "absent"
+            # variant is selected, unless opt-in automatic selection runs.
+            automatic = "low" if effort_routing else "absent"
+            assert (directory / (ALPHA + ".effort")).read_text() == automatic
+            assert (directory / (BETA + ".effort")).read_text() == automatic
             for level in ("low", "high"):
                 result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/auto#" + level, ALPHA], **opts)
                 assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
@@ -615,10 +622,12 @@ def run_client(binary, mode, generated, gateway):
             assert not (directory / (ALPHA + ".effort")).exists()
             assert len(requests.read_text().splitlines()) == before
             # The same level works on the direct model, then a fresh request
-            # without a variant must revert to the provider default.
+            # without a variant keeps the provider default unless opt-in
+            # automatic selection runs.
             (directory / direct).write_text(json.dumps([FIRST, SECOND, direct, BETA, False]))
             effort = directory / (direct + ".effort")
-            for model, level in (("deep#medium", "medium"), ("deep", "absent")):
+            for model, level in (("deep#medium", "medium"),
+                                 ("deep", "low" if effort_routing else "absent")):
                 effort.unlink(missing_ok=True)
                 result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/" + model, direct], **opts)
                 assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
@@ -638,7 +647,9 @@ if __name__ == "__main__":
     parser.add_argument("--binary", default=str(MANAGED) if MANAGED.exists() else shutil.which("opencode"))
     parser.add_argument("--mode", choices=("mini", "mini-stream", "run", "tui", "interactive", "probe"), default="mini")
     parser.add_argument("--generated", action="store_true", help="Also test the provider profile generator from PR #21")
+    parser.add_argument("--effort-routing", action="store_true",
+                        help="Enable opt-in automatic reasoning effort selection for the fixture gateway")
     args = parser.parse_args()
     if not args.binary:
         parser.error("Pass --binary /path/to/opencode")
-    run(Path(args.binary).absolute(), args.mode, args.generated)
+    run(Path(args.binary).absolute(), args.mode, args.generated, args.effort_routing)

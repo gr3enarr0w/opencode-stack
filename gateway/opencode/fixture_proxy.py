@@ -17,7 +17,7 @@ from provider_profiles import generate
 
 
 @contextmanager
-def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None, assignment_routing=False):
+def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None, assignment_routing=False, effort_routing=False):
     root = Path(root)
     url = urlparse(upstream_url)
     if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/v1"
@@ -39,7 +39,8 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
          {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"}],
         environ={"FIXTURE_UPSTREAM_KEY": upstream_key, "FIXTURE_BACKUP_KEY": recovery_key},
         allow_paid=False, recovery=bool(recovery_key),
-        routing={"assignment_routing": assignment_routing, "classifier": "decider", "default": "light",
+        routing={"assignment_routing": assignment_routing, "effort_routing": effort_routing,
+                 "classifier": "decider", "default": "light",
                  "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]}},
     )
     if config["router_settings"].get("model_group_alias", {}).get("work") != "auto":
@@ -61,12 +62,13 @@ def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None
     (root / "opencode.json").write_text(json.dumps(client_config))
     path = root / ("profile-litellm.json" if recovery_key else "proxy.json")
     path.write_text(json.dumps(config))
-    with serve_proxy(root, path, upstream_key, recovery_key, assignment_routing=assignment_routing) as gateway:
+    with serve_proxy(root, path, upstream_key, recovery_key, assignment_routing=assignment_routing,
+                     effort_routing=effort_routing) as gateway:
         yield gateway
 
 
 @contextmanager
-def serve_proxy(root, path, upstream_key, recovery_key=None, *, assignment_routing=False):
+def serve_proxy(root, path, upstream_key, recovery_key=None, *, assignment_routing=False, effort_routing=False):
     """Serve a generated loopback fixture, isolated from ambient credentials."""
     token = "sk-" + secrets.token_hex(24)
     with socket.socket() as sock:
@@ -79,7 +81,7 @@ def serve_proxy(root, path, upstream_key, recovery_key=None, *, assignment_routi
     settings = {"PATH": os.environ["PATH"], "HOME": str(root / "home"),
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_MASTER_KEY": token,
                 "FIXTURE_UPSTREAM_KEY": upstream_key, "LITELLM_TELEMETRY": "False"}
-    if recovery_key or assignment_routing:
+    if recovery_key or assignment_routing or effort_routing:
         settings["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
     if recovery_key:
         settings["STACK_RECOVERY_DIR"] = str(root)

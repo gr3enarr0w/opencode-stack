@@ -234,21 +234,29 @@ with unknown support removes those shared choices. Changing a profile
 does not change the installed gateway until you deploy it. Keep the
 previous client and gateway files together for rollback.
 
-### Inactive per-task effort decision
+### Opt in to per-task effort decisions
 
-The standalone [effort decision module](../../gateway/effort_decision.py)
-evaluates structured assignment evidence against the resolved deployment's
-declared capabilities. It does not map routing tiers to effort levels, keeps an
-explicit route default or override, preserves effort during continuation of the
-same known assignment on the same resolved deployment, and otherwise reassesses
-on handoff, retry, a new turn or fallback. It returns no automatic selection for
-unknown, fixed or toggle capabilities and never automatically requests `none` or
-`off`. Its record keeps requested, confirmed and observed effort distinct and
-accepts only allowlisted usage counters without prompt contents.
+The [effort decision module](../../gateway/effort_decision.py) evaluates
+structured assignment evidence against the resolved deployment's declared
+capabilities when explicitly enabled. It does not map routing tiers to effort
+levels. It keeps an explicit route default on that resolved deployment, carries
+an explicit developer override across reassessment, preserves effort during
+continuation of the same known assignment on the same resolved deployment, and
+otherwise reassesses on handoff, retry, a new turn or fallback. It returns no
+automatic selection for unknown, fixed or toggle capabilities and never
+automatically requests `none` or `off`. Its record keeps requested, confirmed
+and observed effort distinct and accepts only allowlisted usage counters without
+prompt contents.
 
-Nothing in gateway routing or OpenCode imports this module yet. Automatic effort
-selection remains inactive until #190 is accepted and the bounded quality,
-latency and token comparison for #191 is complete.
+Enable it with `--effort-routing`, `"effort_routing": true` in the input JSON,
+or `"effort_routing": true` inside the `routing` object. These options combine
+with OR; omit them to preserve the existing profile without automatic effort
+selection. Opt-in generation stamps normalized deployment metadata and registers
+`effort_decision.selector` once in the gateway callbacks. As with assignment
+routing, use the gateway launcher or add the checkout's `gateway` directory to
+the proxy's `PYTHONPATH` so LiteLLM can import the module. Regenerate, restart
+and verify before relying on automatic selection; the default remains opt-in
+while the bounded quality, latency and token comparison in #191 is pending.
 
 ### Verified live coverage
 
@@ -257,5 +265,6 @@ DeepSeek V4.1 Flash through a disposable LiteLLM fixture. The default request,
 `low`, `high` and the `off` and `on` thinking controls were accepted. The `off`
 request reported zero reasoning tokens; one run missed an expected text marker
 and a retry passed. Other DeepSeek routes, providers, models and gateways have
-not been verified live. Automatic effort selection is tracked separately in
-[#191](https://github.com/gr3enarr0w/opencode-stack/issues/191).
+not been verified live. Opt-in automatic effort selection is tracked separately
+in [#191](https://github.com/gr3enarr0w/opencode-stack/issues/191) and exercised
+locally through the generated fixture profile.

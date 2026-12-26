@@ -68,6 +68,26 @@ def effort_options(route):
     return (body(default) if default else {}), {level: body(level) for level in levels}
 
 
+EFFORT_CALLBACK = 'effort_decision.selector'
+
+
+def stamp_effort_decision(entry, route, default_body, variants):
+    """Record normalized deployment capabilities without changing request defaults."""
+    try:
+        from .effort_decision import Deployment
+    except ImportError:
+        from effort_decision import Deployment
+    deployment = Deployment.from_route(route)
+    entry['model_info']['effort_decision'] = {
+        'mode': deployment.mode,
+        'levels': list(deployment.levels),
+        'controls': list(deployment.controls),
+        'default': deployment.default,
+        'default_body': dict(default_body),
+        'bodies': {level: dict(body) for level, body in variants.items()},
+    }
+
+
 def configure_variants(client_models, options, fallbacks, targets, clones=None):
     """Resolve a safe intersection across every reachable deployment."""
     clones = clones or {}
@@ -127,7 +147,7 @@ def register_callbacks(config, names):
         callbacks[:] = kept
 
 
-def configure_auto(config, tiers, classifier, default, *, assignment_routing=False):
+def configure_auto(config, tiers, classifier, default, *, assignment_routing=False, effort_routing=False):
     """Install one dynamic Auto route and a compatibility alias."""
     models = config['model_list']
     names = {row['model_name'] for row in models}
@@ -166,6 +186,8 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
                   'max_tokens_from_tier_model': 'clamp'}}
     if type(assignment_routing) is not bool:
         raise ValueError('assignment_routing must be a boolean')
+    if type(effort_routing) is not bool:
+        raise ValueError('effort_routing must be a boolean')
     auto = {'model_name': 'auto', 'litellm_params': params}
     if assignment_routing:
         policy = params['complexity_router_config']
@@ -174,15 +196,32 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
                       classifier_plugin_timeout_ms=10000, classification_mode='user_turn',
                       conversation_header='x-stack-assignment')
         auto['model_info'] = {'assignment_classifier': classifier}
-        register_callbacks(config, ['assignment_classifier.stamp', 'work_routing.task_meter'])
+    callbacks = []
+    if assignment_routing:
+        callbacks += ['assignment_classifier.stamp', 'work_routing.task_meter']
+    if effort_routing:
+        callbacks.append(EFFORT_CALLBACK)
+    if callbacks:
+        register_callbacks(config, callbacks)
     models.append(auto)
     config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False, subscription_only=False):
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False, subscription_only=False, effort_routing=False):
     """Generate configs only after validating every enabled route and helper."""
     if type(subscription_only) is not bool:
         raise ValueError('subscription_only must be a boolean')
+    if type(effort_routing) is not bool:
+        raise ValueError('effort_routing must be a boolean')
+    if routing is not None:
+        if not isinstance(routing, dict):
+            raise ValueError('routing must be an object')
+        routing = dict(routing)
+        if 'effort_routing' in routing:
+            nested = routing.pop('effort_routing')
+            if type(nested) is not bool:
+                raise ValueError('effort_routing must be a boolean')
+            effort_routing = effort_routing or nested
     environ = os.environ if environ is None else environ
     helpers = helpers or {}
     if recovery and allow_paid:
@@ -257,6 +296,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         defaults, options[alias] = effort_options(route)
         params.update(defaults)
         entry = {'model_name': alias, 'litellm_params': params, 'model_info': {'mode': 'chat', 'supports_vision': capabilities.get('image') is True}}
+        if effort_routing:
+            stamp_effort_decision(entry, route, defaults, options[alias])
         oauth = model.startswith('chatgpt/')
         if recovery and (key or oauth) and not model.startswith('strands_decider/'):
             identity = json.dumps([profile['operator'], profile['account']]).encode()
@@ -352,7 +393,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
                 classifier == alias or classifier in route.get('fallbacks', [])
                 for alias, (route, _) in active.items() if route.get('fallbacks')):
             raise ValueError('classifier cannot be a helper or fallback')
-        configure_auto(gateway, **routing)
+        configure_auto(gateway, effort_routing=effort_routing, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
         if any(target not in active for target in targets):
@@ -437,6 +478,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
                 row['model_info'] = dict(row['model_info'], id=f"stack.{account}.{alias}")
         gateway['router_settings']['num_retries'] = 0
         gateway.setdefault('litellm_settings', {}).setdefault('callbacks', []).append('account_recovery.guard')
+    if effort_routing and routing is None:
+        register_callbacks(gateway, [EFFORT_CALLBACK])
     configure_mcp(gateway, opencode, [] if connectors is None else connectors)
     return gateway, opencode
 
@@ -449,6 +492,8 @@ def main():
     parser.add_argument('--no-paid', action='store_true', help='Reject enabled paid routes')
     parser.add_argument('--subscription-only', action='store_true',
                         help='Keep anthropic/claude-* rows but remove them from fallback lists')
+    parser.add_argument('--effort-routing', action='store_true',
+                        help='Opt in to per-task reasoning effort decisions on resolved deployments')
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     subscription_only = args.subscription_only
@@ -456,9 +501,14 @@ def main():
         if type(data['subscription_only']) is not bool:
             raise ValueError('subscription_only must be a boolean')
         subscription_only = subscription_only or data['subscription_only']
+    effort_routing = args.effort_routing
+    if 'effort_routing' in data:
+        if type(data['effort_routing']) is not bool:
+            raise ValueError('effort_routing must be a boolean')
+        effort_routing = effort_routing or data['effort_routing']
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
                                  allow_paid=not args.no_paid, recovery=args.recovery, routing=data.get('routing'), connectors=data.get('connectors'),
-                                 subscription_only=subscription_only)
+                                 subscription_only=subscription_only, effort_routing=effort_routing)
     if data.get('routing') is None:
         print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]
