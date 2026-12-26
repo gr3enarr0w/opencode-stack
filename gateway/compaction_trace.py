@@ -286,14 +286,12 @@ def _classify_session(requests):
         if compaction:
             add(request, "summary", background=background)
         elif stage == "first_resumed":
-            if not active["first_resumed"]:
-                add(request, "first_resumed", background=background)
-                active["first_resumed"] = True
-            else:
-                add(request, "next_ordinary", background=background)
-                last_primary = request
-                cycles.append(active)
-                active = None
+            # A repeated explicit resumed stage is a retry of the resumed
+            # request, not evidence of the next ordinary turn. Keep the
+            # declared stage and leave the cycle open until an explicit
+            # next_ordinary request closes it.
+            add(request, "first_resumed", background=background)
+            active["first_resumed"] = True
         elif stage == "next_ordinary":
             add(request, "next_ordinary", background=background)
             last_primary = request
