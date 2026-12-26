@@ -7,7 +7,7 @@ import unittest
 from assignment_cases import MATCHED
 from assignment_classifier import assignment
 from assignment_rubric import CRITERIA, INSTRUCTIONS, RESUME, question
-from auto_holdout import CASES
+from auto_holdout import CASES, EDIT, TRACE
 from replay_assignments import evaluate
 from replay_auto import grade, replay
 
@@ -47,6 +47,15 @@ class AssignmentTierRegressionTests(unittest.TestCase):
         self.assertTrue(bounded.startswith(first))
         self.assertTrue(bounded.endswith(last))
         self.assertIn("\n…\n", bounded)
+
+    def test_long_diagnostic_payload_collapses_repeated_frames_before_bounding(self):
+        content = EDIT + "\nTraceback (most recent call last):\n" + TRACE
+        state = assignment({"content": content})
+        self.assertTrue(state.startswith(EDIT))
+        self.assertTrue(state.endswith("AssertionError: utc_date != date"))
+        self.assertIn("\n…\n", state)
+        self.assertEqual(state.count('File "exports.py"'), 1)
+        self.assertLess(len(state), 1000)
 
     def test_grade_marks_any_higher_tier_as_over_and_complex_shortfall_as_missed(self):
         for expected, tier in (

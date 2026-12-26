@@ -226,12 +226,40 @@ def local_deployment(router):
     return None
 
 
+def _collapse_repeated_lines(content):
+    lines = content.splitlines(keepends=True)
+    kept = []
+    index = 0
+    while index < len(lines):
+        for width in (1, 2):
+            block = lines[index:index + width]
+            if len(block) < width or not block[-1].endswith("\n"):
+                continue
+            end = index + width
+            while lines[end:end + width] == block:
+                end += width
+            if end >= index + 3 * width:
+                kept.extend(block)
+                kept.append("…\n")
+                index = end
+                break
+        else:
+            kept.append(lines[index])
+            index += 1
+    return "".join(kept)
+
+
 def assignment(message):
     content = message_text(message)
     if not isinstance(content, str) or not content.strip():
         return None
-    # Retain instructions on either side of pasted output.
-    return content if len(content) <= 2400 else content[:1198] + "\n…\n" + content[-1198:]
+    if len(content) <= 2400:
+        return content
+    # Keep the task and diagnostic edges without repeated frames dominating.
+    compact = _collapse_repeated_lines(content)
+    if len(compact) <= 2400:
+        return compact
+    return compact[:1198] + "\n…\n" + compact[-1198:]
 
 
 def _session_header(headers):

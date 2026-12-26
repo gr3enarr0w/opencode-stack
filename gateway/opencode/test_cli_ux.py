@@ -35,6 +35,12 @@ ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
 MINI_READ_TAIL = 8
 PTY_READ_SIZE = 65536
 CURSOR_QUERY = b"\x1b[6n"
+DIAGNOSTIC_EDIT = "In test_export.py replace only the expected header 'date' with 'utc_date'."
+DIAGNOSTIC_PROMPT = (
+    DIAGNOSTIC_EDIT + "\nTraceback (most recent call last):\n"
+    + '  File "exports.py", line 71, in emit\n    return self.child.emit(row)\n' * 64
+    + "AssertionError: utc_date != date"
+)
 
 
 # Tokens are per process so a different concurrent session cannot satisfy this one.
@@ -57,12 +63,19 @@ class Provider(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if getattr(self, "path", "") == "/v1/systemone":
             state = json.dumps(data["state"])
+            diagnostic = (isinstance(data["state"], str)
+                          and data["state"].startswith(DIAGNOSTIC_EDIT))
             if getattr(self.server, "assignment_routing", False):
                 from assignment_rubric import question
                 if data["questions"] != {"tier": question(data["state"] != "beta-prior")}:
                     return self.send_error(400)
                 if data["state"] in ("alpha-isolation", "beta-isolation", "beta-plan", "beta-prior", "resume-now"):
                     self.server.isolation_votes.append(data["state"])
+                if diagnostic:
+                    if (len(data["state"]) > 2400
+                            or not data["state"].endswith("AssertionError: utc_date != date")):
+                        return self.send_error(400)
+                    self.server.isolation_votes.append("diagnostic")
                 if re.fullmatch(r"(alpha|beta)-[a-f0-9]{8}", data["state"]):
                     self.server.votes.append(data["state"].split("-")[0])
             if "probe_" in state:
@@ -70,7 +83,9 @@ class Provider(BaseHTTPRequestHandler):
                 (self.server.directory / "classifier-outage").touch()
                 return self.send_error(503)
             tier = "REASONING" if data["state"] == "beta-plan" else (
-                "COMPLEX" if "beta-" in state else "SIMPLE")
+                "COMPLEX" if "beta-" in state or (
+                    diagnostic and data["state"].count('File "exports.py"') > 1)
+                else "SIMPLE")
             if data["state"] == "resume-now":
                 tier = "RESUME"
             answer = {"type": "choice", "choice": tier, "confidence": 1.0,
@@ -95,7 +110,8 @@ class Provider(BaseHTTPRequestHandler):
             # or a wrong model must never produce a passing response.
             if not authorized or data.get("model") not in ("fixture-light", "fixture-deep") or self.path != "/v1/chat/completions":
                 return self.send_error(403)
-            if prompt in ("alpha-isolation", "beta-isolation", "beta-plan", "resume-now"):
+            if (prompt in ("alpha-isolation", "beta-isolation", "beta-plan", "resume-now")
+                    or prompt.startswith(DIAGNOSTIC_EDIT)):
                 self.server.isolation_models.append(data["model"])
             match = re.fullmatch(r"(?:alpha|beta|direct)-[a-f0-9]{8}", prompt)
             if match:
@@ -375,6 +391,7 @@ def check_pin_isolation(server, endpoint, token):
         ("ses_five", "beta-plan", []),
         ("ses_five", "alpha-isolation", [], *plan),
         ("ses_five", "alpha-isolation", tool, *plan),
+        ("ses_six", DIAGNOSTIC_PROMPT, []),
     ):
         header = prefix.pop(0) if prefix and isinstance(prefix[0], str) else "x-opencode-session-id"
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "x-session-id": "ses_one",
@@ -390,11 +407,12 @@ def check_pin_isolation(server, endpoint, token):
     if (server.isolation_votes != ["beta-isolation", "alpha-isolation", "alpha-isolation",
                                   "alpha-isolation", "resume-now", "beta-prior",
                                   "beta-isolation", "alpha-isolation",
-                                  "beta-plan", "alpha-isolation"]
+                                  "beta-plan", "alpha-isolation", "diagnostic"]
             or server.isolation_models != ["fixture-deep", "fixture-light", "fixture-light",
                                           "fixture-light", "fixture-deep", "fixture-deep",
                                           "fixture-deep", "fixture-light",
-                                          "fixture-deep", "fixture-light", "fixture-light"]):
+                                          "fixture-deep", "fixture-light", "fixture-light",
+                                          "fixture-light"]):
         raise AssertionError((server.isolation_votes, server.isolation_models))
 
 
