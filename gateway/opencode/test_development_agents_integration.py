@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
@@ -2539,6 +2540,7 @@ def interrupt_delivery(command, env):
     assert provider.write_observed.is_set(), ("No native write result before interruption", stdout, stderr)
     assert process.returncode == -signal.SIGKILL, (stdout, stderr)
     assert "operator verdict" not in stdout and "accepted:" not in stdout, (stdout, stderr)
+    return stdout
 
 
 def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
@@ -2607,7 +2609,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             )
             wrapper.chmod(0o755)
             env["OPENCODE_TEST_BINARY"] = str(wrapper)
-        if deny_review or interrupted:
+        if deny_review:
             # Seed the trusted journal boundary; the native worker still produces the edit.
             db = root / "delivery.sqlite"
             assignment = "ca548b55-ea63-49ad-8a35-8b2cc755cebe"
@@ -2621,12 +2623,18 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
         if interrupted:
             # SIGKILL bypasses dispatch's TemporaryDirectory cleanup.
+            db = root / "delivery.sqlite"
+            owner = pwd.getpwuid(os.geteuid()).pw_name
+            command += ["--journal", str(db), "--owner", owner,
+                        "--confirm-current-authorization"]
             scratch = root / "tmp"
             scratch.mkdir()
             env["TMPDIR"] = str(scratch)
             before = snapshot(project)
-            journal_before = db.read_bytes()
-            interrupt_delivery(command, env)
+            output = interrupt_delivery(command, env)
+            match = re.search(r"journal assignment=([0-9a-f-]{36})", output)
+            assert match, output
+            assignment = match.group(1)
             provider = InterruptedDeliveryProvider
             requests = list(provider.requests)
             assert requests == [(), (), ("write",)], requests
@@ -2636,8 +2644,10 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             assert agents == [PLANNER, DIRECT_AGENT], agents
             after = snapshot(project)
             verify_changes(before, after, {"one.txt": b"delivered:first\n"})
+            assert db.exists()
+            journal_before = db.read_bytes()
             recovery = [sys.executable, "-B", str(DISPATCH), "--recover", str(db),
-                        "--assignment", assignment, "--owner", "stack-delivery",
+                        "--assignment", assignment, "--owner", owner,
                         "--project", str(project), "--approved", "one.txt",
                         "--confirm-current-authorization"]
             resumed = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,

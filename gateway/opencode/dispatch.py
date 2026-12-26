@@ -6,11 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import child_brief
@@ -18,7 +21,9 @@ import claude_routes
 import claude_sdk
 import install_development_agents
 import plan_readiness as readiness
+from delivery_evidence import Candidate, ReviewEvidence
 from delivery_recovery import Journal, RecoveryConflict
+from delivery_revision import derive_delivery_binding
 from dispatch_planning import run_assignment
 from dispatch_evidence import verify_assignment
 
@@ -463,18 +468,26 @@ def _consult(project, item, event, tier, gateway_alias):
         return _consult_native(fallback_model, tier, event)
 
 
-def _execute(project, item, plan, approved, accepted, gateway_alias):
+def _execute(project, item, plan, approved, accepted, gateway_alias, *, feedback=None):
     resolved = item
+    if feedback is not None:
+        feedback.claim()
 
     def deliver(current):
         nonlocal resolved
+        if feedback is not None:
+            feedback.require_unchanged_claim()
         resolved = current
         return _deliver(project, current, gateway_alias, approved)
 
-    raw = run_assignment(
-        item, _project(plan), approved, accepted, deliver,
-        lambda current, event, tier: _consult(project, current, event, tier, gateway_alias),
-    )
+    def consult(current, event, tier):
+        if feedback is not None:
+            feedback.require_unchanged_claim()
+        return _consult(project, current, event, tier, gateway_alias)
+
+    raw = run_assignment(item, _project(plan), approved, accepted, deliver, consult)
+    if feedback is not None:
+        feedback.complete()
     return resolved, raw
 
 
@@ -529,15 +542,18 @@ def _verify(project, item, criteria, gateway_alias):
     return _scoped_run(run, gateway_alias, "verify", native)
 
 
-def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted):
+def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *, feedback=None):
     def review(current, criteria):
         return _verify(project, current, criteria, gateway_alias)
 
     for attempt in range(2):
-        result = verify_assignment(project, item, raw, review, gate)
+        options = {"feedback": feedback} if feedback is not None else {}
+        result = verify_assignment(project, item, raw, review, gate, **options)
         print(f"[{item['id']}] attempt={attempt + 1} status={result.status}", flush=True)
         if result.accepted:
             return
+        if feedback is not None:
+            raise RecoveryConflict("journaled delivery was not accepted")
         gaps = [{"name": gap.name, "reason": gap.reason} for gap in result.gaps]
         if (attempt or not item["writes"] or result.status != "failed"
                 or any(g.reason not in ("failed", "missing") for g in result.gaps)):
@@ -570,7 +586,48 @@ def _startup_preflight(project):
         raise ValueError("OpenCode startup preflight failed")
 
 
-def _dispatch(project, plan, approved, gateway_alias, gate):
+class _JournalFeedback:
+    def __init__(self, journal, owner, project, item):
+        self.journal = journal
+        self.assignment = str(uuid.uuid4())
+        self.context = dict(owner=owner, authorized=True, root=project,
+                            approved_paths=sorted(set(item["reads"] + item["writes"])))
+        journal.register_pending(self.assignment, owner, project, self.context["approved_paths"])
+        print(f"[{item['id']}] journal assignment={self.assignment}", flush=True)
+
+    def claim(self):
+        self.token = self.journal.claim_once(self.assignment, **self.context)
+
+    def require_unchanged_claim(self):
+        self.journal.require_unchanged_claim(self.assignment, self.token, **self.context)
+
+    def complete(self):
+        binding = derive_delivery_binding(self.context["root"], self.context["approved_paths"])
+        self.completion = self.journal.record_completion(
+            self.assignment, self.token, resulting_revision=binding.revision_digest, **self.context,
+        )
+
+    def require_completion(self):
+        if self.journal.recovery_action(self.assignment, **self.context) != "ready_for_verification":
+            raise RecoveryConflict("completion no longer matches the current workspace")
+
+    def candidate(self, criteria):
+        self.require_completion()
+        return Candidate(self.assignment, self.context["owner"], self.completion.scope_digest,
+                         self.completion.resulting_revision, criteria)
+
+    def cancel(self):
+        self.journal.cancel(self.assignment, owner=self.context["owner"], authorized=True)
+
+    def accept(self, candidate, checks):
+        # The scoped verifier supplies the checks; the operator gate approves their result.
+        review = ReviewEvidence(candidate.assignment, candidate.owner, candidate.approved_scope_digest,
+                                candidate.current_revision_digest, "agent:stack-verifier", "approved")
+        self.journal.record_acceptance(self.assignment, self.token, candidate=candidate,
+                                       evidence=checks, review=review, **self.context)
+
+
+def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, owner=None):
     _decomposition(plan, approved)
     accepted = set()
     preflighted = False
@@ -585,11 +642,19 @@ def _dispatch(project, plan, approved, gateway_alias, gate):
         if len(wave) > 1 and not preflighted:
             _startup_preflight(project)
             preflighted = True
+        feedback = {} if journal is None else {
+            item["id"]: _JournalFeedback(journal, owner, project, item) for item in wave
+        }
+
+        def execute(item):
+            options = {"feedback": feedback[item["id"]]} if journal is not None else {}
+            return _execute(project, item, plan, approved, accepted, gateway_alias, **options)
+
         with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda item: _execute(project, item, plan, approved,
-                                                          accepted, gateway_alias), wave))
+            results = list(pool.map(execute, wave))
         for item, raw in results:
-            _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted)
+            options = {"feedback": feedback[item["id"]]} if journal is not None else {}
+            _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, **options)
             accepted.add(item["id"])
 
 
@@ -635,16 +700,34 @@ def _recover(journal_path, assignment, owner, project, approved, *, authorized):
     return 2
 
 
+def _new_dispatch_journal(path, owner, project):
+    uid = os.geteuid()
+    if os.getuid() != uid or owner != pwd.getpwuid(uid).pw_name:
+        raise PermissionError("journal owner must match the local OS account")
+    parent = path.parent.resolve(strict=True)
+    info = parent.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise PermissionError("journal directory must be private and owned by the caller")
+    if parent.is_relative_to(project):
+        raise ValueError("journal must be outside the project")
+    # A journal names one invocation, not a plan to dispatch again on restart.
+    return Journal(parent / path.name, create_exclusive=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("objective", nargs="?")
     parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--approved", nargs="+", required=True, help="currently approved relative paths")
+    parser.add_argument("--approved", nargs="+", required=True,
+                        help="currently approved relative paths (the assignment's exact scope for --recover)")
     parser.add_argument("--gateway-alias")
-    parser.add_argument("--recover", type=Path, metavar="JOURNAL",
-                        help="inspect one existing private journal assignment without dispatching")
+    journal_mode = parser.add_mutually_exclusive_group()
+    journal_mode.add_argument("--recover", type=Path, metavar="JOURNAL",
+                              help="inspect one existing private journal assignment without dispatching")
+    journal_mode.add_argument("--journal", type=Path, metavar="NEW_FILE",
+                              help="record a fresh dispatch in a private directory outside the project")
     parser.add_argument("--assignment", metavar="UUID", help="journal assignment for --recover")
-    parser.add_argument("--owner", help="current assignment owner for --recover")
+    parser.add_argument("--owner", help="current assignment owner (local OS account for --journal)")
     parser.add_argument("--confirm-current-authorization", action="store_true",
                         help="attest that the owner and supplied scope are still authorized")
     args = parser.parse_args(argv)
@@ -654,9 +737,13 @@ def main(argv=None):
             parser.error("--recover requires --assignment and --owner, without objective or --gateway-alias")
         return _recover(args.recover, args.assignment, args.owner, args.project, args.approved,
                         authorized=args.confirm_current_authorization)
-    if (args.objective is None or args.assignment is not None or args.owner is not None
-            or args.confirm_current_authorization):
-        parser.error("dispatch requires an objective; recovery options require --recover")
+    if args.objective is None or args.assignment is not None:
+        parser.error("dispatch requires an objective, without --assignment")
+    if args.journal is not None:
+        if not args.owner or not args.confirm_current_authorization:
+            parser.error("--journal requires --owner and --confirm-current-authorization")
+    elif args.owner is not None or args.confirm_current_authorization:
+        parser.error("authorization options require --journal or --recover")
     try:
         if args.gateway_alias is not None and (
             not isinstance(args.gateway_alias, str)
@@ -667,13 +754,33 @@ def main(argv=None):
         approved = _approved(args.project, args.approved)
         if not args.objective.strip():
             raise ValueError("objective must be nonempty")
+        options = {}
+        if args.journal is not None:
+            try:
+                journal = _new_dispatch_journal(args.journal, args.owner, project)
+            except FileExistsError:
+                print("dispatch: paused; journal exists; use --recover to inspect it", file=sys.stderr)
+                return 2
+            except (KeyError, OSError, ValueError, RecoveryConflict, sqlite3.Error):
+                print("dispatch: paused; confirm local owner and use a new private journal outside the project",
+                      file=sys.stderr)
+                return 2
+            options = {"journal": journal, "owner": args.owner}
         _preflight(args.gateway_alias)
         plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
-        accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate)
+        accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate, **options)
         print("accepted:", ", ".join(sorted(accepted)))
         return 0
+    except (KeyError, RecoveryConflict, sqlite3.Error):
+        if args.journal is None:
+            raise
+        print("dispatch: paused; use --recover to inspect recorded work before continuing", file=sys.stderr)
+        return 2
     except (OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
-        print("dispatch:", exc, file=sys.stderr)
+        if args.journal is not None:
+            print("dispatch: paused; use --recover if a journal assignment was recorded", file=sys.stderr)
+        else:
+            print("dispatch:", exc, file=sys.stderr)
         return 2
 
 

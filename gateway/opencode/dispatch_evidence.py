@@ -26,17 +26,20 @@ def _checks(raw, criteria):
     return results
 
 
-def verify_assignment(project, item, raw, review, gate):
-    ident = item["id"]
+def verify_assignment(project, item, raw, review, gate, *, feedback=None):
     owner = "stack-delivery" if item["writes"] else "stack-reviewer"
     paths = sorted(set(item["reads"] + item["writes"]))
     criteria = tuple(dict.fromkeys([item["expected_result"], *item["criteria"]]))
     if not isinstance(raw, str) or not raw.strip():
         return Acceptance("blocked", owner, (Gap("delivery", "missing"),))
-    scope = derive_scope_digest(project, paths)
-    revision = derive_revision_digest(project, paths)
-    candidate = Candidate(ident, owner, scope, revision, criteria)
+    if feedback is None:
+        candidate = Candidate(item["id"], owner, derive_scope_digest(project, paths),
+                              derive_revision_digest(project, paths), criteria)
+    else:
+        candidate = feedback.candidate(criteria)
     rows = _checks(review(item, criteria), criteria)
+    ident, owner = candidate.assignment, candidate.owner
+    scope, revision = candidate.approved_scope_digest, candidate.current_revision_digest
     checks = [CriterionEvidence(criteria[i], ident, owner, scope, revision, row["status"])
               for i, row in rows.items()]
     # Check completeness before presenting the work for a human verdict.
@@ -45,8 +48,15 @@ def verify_assignment(project, item, raw, review, gate):
     if gaps:
         return Acceptance(preliminary.status, owner, gaps)
     observations = "\n".join(f"{name}: {rows[i]['observation']}" for i, name in enumerate(criteria))
+    if feedback is not None:
+        feedback.require_completion()
     verdict = gate(item, raw + "\n" + observations)
     if not isinstance(verdict, str) or verdict.strip().lower() != "accepted":
+        if feedback is not None:
+            feedback.cancel()
         return Acceptance("cancelled", owner, (Gap("review", "operator-rejected"),))
+    if feedback is not None:
+        feedback.accept(candidate, checks)
+        return Acceptance("accepted", owner, ())
     approval = ReviewEvidence(ident, owner, scope, revision, "operator", "approved")
     return check_delivery_acceptance(project, paths, candidate, checks, approval)
