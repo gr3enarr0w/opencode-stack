@@ -298,6 +298,27 @@ or sends a request from the automatic suites. No inference is sent by `--plan`.
    `--levels`, the automatic arm only sends evidence metadata to the callback;
    it is labelled `gateway_callback_unverified` and cannot be conclusive.
 
+   For the OpenCode Go MiniMax M4 route on documented values `low`, `medium`,
+   `high`, `xhigh` and `max`, run the separate redacted offline transport
+   validation before relying on a `--levels` comparison:
+
+   ```sh
+   "$runtime/litellm-venv/bin/python" -B gateway/effort_comparison.py \
+     --validate-transport --model opencode-go-minimax-m4 \
+     --levels low,medium,high,xhigh,max
+   ```
+
+   This sends no request and needs no gateway or key. It calls the installed
+   LiteLLM `get_optional_params` for provider `opencode_go`, model
+   `minimax-m4`, each explicitly declared level and
+   `allowed_openai_params: ["reasoning_effort"]`, then checks the transformed
+   request from `OpenCodeGoChatConfig().transform_request`. The redacted output
+   records requested, adapter-serialized and (always null) provider-observed
+   effort separately; it omits messages and keys. Exit 0 means every requested
+   level serialized as `reasoning_effort`; unsupported routes or levels fail
+   closed and return nonzero. Adapter serialization is not a selected decision
+   or proof that the provider observed or honored the setting.
+
 2. Put a scoped gateway inference key in a private shell environment variable,
    not `LITELLM_MASTER_KEY`, select one running gateway endpoint and a known
    capable deployment alias it advertises, and choose an explicit baseline
@@ -344,6 +365,21 @@ or sends a request from the automatic suites. No inference is sent by `--plan`.
    row lacks that field. The report does not establish billing, provider-side
    latency or production task quality.
 
+   With `--levels` the live report also carries a separate
+   `transport_validation` result and `route_readiness` summary. It keeps
+   selected effort, adapter-serialized effort and provider-observed effort
+   distinct. For the supported OpenCode Go MiniMax M4 route,
+   `route_readiness.ready` is true only when all explicitly declared documented
+   levels serialize through the installed LiteLLM adapter offline, the
+   comparison completed with quality passing on both arms, and no observed
+   provider effort mismatched the expected level. A missing provider effort
+   echo stays unproven absence: it does not create a mismatch, but it also
+   never counts as provider observation or proof, so the comparison itself
+   remains inconclusive. Unsupported routes or levels fail closed in both
+   fields. Route readiness is only for bounded controlled use of documented
+   values and does not enable effort routing or establish a provider's
+   behavior.
+
 4. Activate the opt-in path only after reviewing a conclusive comparison, and
    only if you choose to rely on automatic selection. In the private profile,
    add `"effort_routing": true` inside `routing` (or set it at the top level for
@@ -362,9 +398,10 @@ supplies deterministic evidence in each automatic request's metadata for this
 comparison. Gateway HTTP responses do not expose selector-confirmed effort, so
 `confirmed_effort` remains null; the runner relies on a provider-reported
 `reasoning_effort` response field as separate observed evidence and otherwise
-reports the run inconclusive. The runner is not connected to the launcher,
-migration, CLI or `./test.sh`, and it neither deploys profiles nor collects
-live evidence automatically.
+reports the run inconclusive. Passing calls and adapter serialization do not
+substitute for that response field. The runner is not connected to the
+launcher, migration, CLI or `./test.sh`, and it neither deploys profiles nor
+collects live evidence automatically.
 
 ### Verified live coverage
 
@@ -376,4 +413,6 @@ and a retry passed. Other DeepSeek routes, providers, models and gateways have
 not been verified live. Opt-in automatic effort selection is tracked separately
 in [#191](https://github.com/gr3enarr0w/opencode-stack/issues/191) and exercised
 locally through the generated fixture profile; its bounded comparison runner is
-covered by offline and loopback fixture tests, not a recorded live run.
+covered by offline and loopback fixture tests, not a recorded live run. The
+separate OpenCode Go MiniMax M4 adapter transport validation and route readiness
+are likewise offline checks; they do not record provider-observed effort.
