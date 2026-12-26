@@ -3,8 +3,9 @@
 A resolved tier fixes the candidate pool. This module filters that pool to the
 authorized, eligible primary deployments before any Adaptive weighting or
 sampling, so an out-of-tier or fallback-only favorite can never be chosen.
-Nothing in production routing imports it yet; enabling Adaptive waits on #140
-and the independently trained classifier.
+Feedback observations are attributed to the deployment that actually served
+the request. Nothing in production routing imports it yet; enabling Adaptive
+waits on #140 and the independently trained classifier.
 """
 
 from collections.abc import Mapping
@@ -111,6 +112,27 @@ class Trace:
             _checked_alias(self.dispatched_model, "dispatched model")
         if self.outcome == "routing_failure" and self.dispatched_model is not None:
             raise ValueError("routing failure cannot dispatch to a provider")
+
+
+@dataclass(frozen=True)
+class Feedback:
+    """One observation attributed to the deployment that actually served it."""
+
+    model: str
+    observation: bool | int | float
+
+    def __post_init__(self):
+        _checked_alias(self.model, "feedback model")
+        _checked_observation(self.observation)
+
+
+def _checked_observation(value):
+    """Accept a scalar learning signal, never free-form prompt text or payloads."""
+    if type(value) is bool:
+        return value
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("invalid feedback observation")
+    return value
 
 
 def _checked_alias(value, label):
@@ -233,3 +255,22 @@ def trace(selection, *, classifier_verdict, effective_tier, dispatched_model=Non
         selected_model=selection.model,
         dispatched_model=dispatched_model,
     )
+
+
+def attribute_feedback(record, observation, *, reported_model=None):
+    """Bind a LiteLLM feedback observation to the model that actually served it.
+
+    ``record`` must be the completion's privacy-safe ``Trace``. Attribution
+    always uses ``dispatched_model`` rather than the selected model, the
+    requested alias or ``reported_model``, so a provider fallback receives its
+    own observations. Requests that never reached a provider return ``None``
+    instead of creating unattributed or misattributed learning state.
+    """
+    if not isinstance(record, Trace):
+        raise TypeError("record must be a Trace instance")
+    if reported_model is not None and not isinstance(reported_model, str):
+        raise TypeError("reported model must be text or None")
+    value = _checked_observation(observation)
+    if record.dispatched_model is None:
+        return None
+    return Feedback(record.dispatched_model, value)
