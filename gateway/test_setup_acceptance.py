@@ -146,7 +146,8 @@ class SetupAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.snapshot(self.home), before)
         self.assertEqual(
             {entry.name for entry in self.stage.iterdir()},
-            {'LaunchAgents', 'LaunchAgents.ownership.json', 'litellm.json', 'opencode.json'},
+            {'LaunchAgents', 'LaunchAgents.ownership.json', 'configs.ownership.json',
+             'litellm.json', 'opencode.json'},
         )
         for name in ('opencode.json', 'litellm.json'):
             staged = self.stage / name
@@ -295,7 +296,8 @@ class SetupAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.snapshot(self.home), home_before)
         self.assertEqual(
             {entry.name for entry in self.stage.iterdir()},
-            {'LaunchAgents', 'LaunchAgents.ownership.json', 'litellm.json', 'opencode.json'},
+            {'LaunchAgents', 'LaunchAgents.ownership.json', 'configs.ownership.json',
+             'litellm.json', 'opencode.json'},
         )
         staged_before = self.snapshot(self.stage)
 

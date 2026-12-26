@@ -1,5 +1,6 @@
 """Exercise the setup CLI with disposable homes, profiles, and LaunchAgent templates."""
 
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -78,7 +79,8 @@ class SetupMacTest(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
         agents = self.destination / 'LaunchAgents'
         self.assertEqual({p.name for p in self.destination.iterdir()},
-                         {'LaunchAgents', 'LaunchAgents.ownership.json', 'litellm.json', 'opencode.json'})
+                         {'LaunchAgents', 'LaunchAgents.ownership.json', 'configs.ownership.json',
+                          'litellm.json', 'opencode.json'})
         self.assertEqual({p.name for p in agents.iterdir()}, {self.template.name})
         for directory in (self.destination, agents):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
@@ -234,6 +236,68 @@ class SetupMacTest(unittest.TestCase):
         self.run_cli(status=1)
         self.run_cli('--rollback', status=1)
         self.assertEqual(job.read_bytes(), b'user replacement')
+
+    def test_stage_config_manifest_refuses_edits_links_and_unsafe_files(self):
+        self.run_cli('--profile', self.profile, '--prepare', self.destination)
+        manifest = self.destination / 'configs.ownership.json'
+        self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+        record = json.loads(manifest.read_bytes())
+        self.assertEqual(set(record), {'version', 'files'})
+        self.assertEqual(record['version'], 1)
+        self.assertEqual(set(record['files']), {'litellm.json', 'opencode.json'})
+        for name, digest in record['files'].items():
+            self.assertEqual(
+                sha256((self.destination / name).read_bytes()).hexdigest(), digest
+            )
+        self.assertNotIn(SECRET, manifest.read_text(encoding='utf-8'))
+
+        home_before = list(self.home.iterdir())
+        preview = json.loads(self.run_cli('--stage', self.destination).stdout)
+        self.assertEqual(preview['staged_configs'], 'match stage manifest')
+        self.assertTrue(preview['managed_jobs'].startswith('Would provision:'))
+        self.assertEqual(list(self.home.iterdir()), home_before)
+
+        client = self.destination / 'opencode.json'
+        original = client.read_bytes()
+        client.write_bytes(original + b'\n')
+        for args in (('--stage', self.destination),
+                     ('--apply', '--stage', self.destination)):
+            result = self.run_cli(*args, status=1)
+            self.assertIn('Cannot verify staged configs', result.stderr)
+        self.assertEqual(client.read_bytes(), original + b'\n')
+        self.assertEqual(list(self.home.iterdir()), home_before)
+        client.write_bytes(original)
+
+        extra = self.root / 'extra-link'
+        os.link(client, extra)
+        self.run_cli('--stage', self.destination, status=1)
+        self.assertEqual(client.read_bytes(), original)
+        extra.unlink()
+
+        manifest.chmod(0o644)
+        result = self.run_cli('--stage', self.destination, status=1)
+        self.assertIn('Cannot verify staged configs', result.stderr)
+        self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o644)
+        manifest.chmod(0o600)
+
+        sentinel = self.root / 'sentinel'
+        sentinel.write_bytes(b'keep sentinel')
+        client.unlink()
+        client.symlink_to(sentinel)
+        self.run_cli('--stage', self.destination, status=1)
+        self.assertTrue(client.is_symlink())
+        self.assertEqual(sentinel.read_bytes(), b'keep sentinel')
+        client.unlink()
+        client.write_bytes(original)
+        client.chmod(0o600)
+        self.run_cli('--stage', self.destination)
+
+        manifest.write_text(json.dumps({'version': 1, 'files': {}}), encoding='utf-8')
+        self.run_cli('--stage', self.destination, status=1)
+        self.run_cli('--stage', self.destination, '--profile', self.profile, status=1)
+        manifest.unlink()
+        self.run_cli('--stage', self.destination, status=1)
+        self.assertEqual(list(self.home.iterdir()), home_before)
 
     def test_resumes_from_durable_transaction_markers(self):
         self.run_cli('--profile', self.profile, '--prepare', self.destination)
