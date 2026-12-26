@@ -328,6 +328,84 @@ class DispatchHandoffFeedbackTests(unittest.TestCase):
         self.assertEqual(resolved["objective"], "deliver one.txt")
         self.assertEqual(resolved["decisions"], ["seed decision", "use first"])
 
+    def test_routine_blockers_route_recorded_medium_and_simple_tiers(self):
+        event_one = {
+            "kind": "scope_change",
+            "question": "what scope changed?",
+            "evidence": "scope narrowed",
+        }
+        event_two = {
+            "kind": "dependency_resolved",
+            "question": "is dependency ready?",
+            "evidence": "dependency present",
+        }
+        ruling_one = {"decision": "local plan", "evidence": "scope note"}
+        ruling_two = {"decision": "use dependency", "evidence": "dependency checked"}
+        responses = iter([
+            json.dumps({"planning_event": event_one}),
+            json.dumps(ruling_one),
+            json.dumps({"planning_event": event_two}),
+            json.dumps(ruling_two),
+            "delivered one.txt",
+        ])
+        calls = []
+
+        def run(project, agent, prompt, config, timeout):
+            calls.append((agent, prompt, config, timeout))
+            return next(responses)
+
+        with patch.object(dispatch, "_run", side_effect=run), \
+                patch.object(dispatch, "_choose", return_value=None) as choose:
+            resolved, raw = dispatch._execute(
+                self.project, self.item, self.plan, self.approved, set(), "auto",
+            )
+
+        self.assertEqual(
+            [call[0] for call in calls],
+            [
+                dispatch.DELIVERY, dispatch.PLANNER, dispatch.DELIVERY,
+                dispatch.PLANNER, dispatch.DELIVERY,
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs for call in choose.call_args_list],
+            [
+                {"tier": TierHint.MEDIUM, "fallback": False},
+                {"tier": TierHint.SIMPLE, "fallback": False},
+            ],
+        )
+        for call in choose.call_args_list:
+            self.assertEqual(call.args, ("auto", "consult"))
+        for index in (0, 2, 4):
+            worker = calls[index][2]["agents"][dispatch.DELIVERY]
+            self.assertIn("planning_event", worker["system"])
+            for kind in (
+                "new_interaction", "new_competing", "contradiction",
+                "scope_change", "dependency_resolved", "worker_blocker",
+            ):
+                self.assertIn(kind, worker["system"])
+        for index, event, role, prior in (
+            (1, event_one, "Plan the local steps for the settled design.", ["seed decision"]),
+            (3, event_two, "Check the exact prerequisite and report the result.",
+             ["seed decision", "local plan"]),
+        ):
+            self.assertEqual(calls[index][0], dispatch.PLANNER)
+            planner_prompt = json.loads(calls[index][1])
+            self.assertEqual(planner_prompt["request"], role)
+            self.assertEqual(planner_prompt["blocker"], event)
+            self.assertEqual(planner_prompt["prior"], prior)
+        self.assertEqual(raw, "delivered one.txt")
+        self.assertEqual(
+            resolved["decisions"], ["seed decision", "local plan", "use dependency"],
+        )
+        self.assertEqual(
+            resolved["evidence"],
+            [
+                "seed evidence", "scope narrowed", "scope note",
+                "dependency present", "dependency checked",
+            ],
+        )
+
 
 class AssignmentHandoffFeedbackTests(IsolatedAsyncioTestCase):
     def setUp(self):

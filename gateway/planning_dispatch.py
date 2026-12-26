@@ -15,8 +15,22 @@ else:
 
 
 class TierHint(StrEnum):
+    SIMPLE = "SIMPLE"
+    MEDIUM = "MEDIUM"
     COMPLEX = "COMPLEX"
     REASONING = "REASONING"
+
+
+# The reassess action keeps the triggering event, reason and evidence so the
+# planner tier change is auditable. The hint names the required depth for that
+# event and never selects a provider, model or deployment.
+_TIER_HINTS = {
+    EventKind.NEW_INTERACTION: TierHint.COMPLEX,
+    EventKind.NEW_COMPETING: TierHint.REASONING,
+    EventKind.SCOPE_CHANGE: TierHint.MEDIUM,
+    EventKind.DEPENDENCY_RESOLVED: TierHint.SIMPLE,
+    EventKind.WORKER_BLOCKER: TierHint.MEDIUM,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +93,7 @@ def dispatch(
         raise ValueError("unknown affected assignment")
     pending = dict(state.pending)
     if action.kind is ActionKind.REASSESS:
-        tier_hint = {
-            EventKind.NEW_INTERACTION: TierHint.COMPLEX,
-            EventKind.NEW_COMPETING: TierHint.REASONING,
-        }.get(event.kind)
+        tier_hint = _TIER_HINTS.get(event.kind)
         pending.pop(assignment_id, None)
         return DispatchResult(DispatchState(moved.decisions, pending),
                               (_out(action, tier_hint),))

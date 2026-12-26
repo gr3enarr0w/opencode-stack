@@ -217,6 +217,23 @@ class DevelopmentProvider(Provider):
                         assert blocker["question"] == "which storage?"
                         assert blocker["evidence"] == "storage rejected"
                         content = json.dumps({"decision": "use third", "evidence": "reader compatibility"})
+                elif assignment.get("routine"):
+                    blocker = request["blocker"]
+                    assert request["assignment"] == "a1"
+                    if blocker["kind"] == "scope_change":
+                        assert request["request"] == "Plan the local steps for the settled design."
+                        assert request["prior"] == []
+                        assert blocker["question"] == "what scope changed?"
+                        assert blocker["evidence"] == "scope narrowed"
+                        content = json.dumps({"decision": "local plan", "evidence": "scope note"})
+                    else:
+                        assert blocker["kind"] == "dependency_resolved"
+                        assert request["request"] == "Check the exact prerequisite and report the result."
+                        assert request["prior"] == ["local plan"]
+                        assert blocker["question"] == "is dependency ready?"
+                        assert blocker["evidence"] == "dependency present"
+                        content = json.dumps(
+                            {"decision": "use dependency", "evidence": "dependency checked"})
                 elif request["blocker"]["kind"] == "contradiction":
                     assert assignment.get("reopen") and request["assignment"] == "a1"
                     assert request["prior"] == ["use first"]
@@ -257,6 +274,25 @@ class DevelopmentProvider(Provider):
                 if blocker is not None:
                     return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
                         {"planning_event": blocker})}, "stop")
+            elif prompt["id"] == "a1" and assignment.get("routine"):
+                if not prompt["decisions"]:
+                    assert prompt["evidence"] == []
+                    blocker = {"kind": "scope_change", "question": "what scope changed?",
+                               "evidence": "scope narrowed"}
+                    return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
+                        {"planning_event": blocker})}, "stop")
+                if prompt["decisions"] == ["local plan"]:
+                    assert prompt["evidence"] == ["scope narrowed", "scope note"]
+                    blocker = {"kind": "dependency_resolved",
+                               "question": "is dependency ready?",
+                               "evidence": "dependency present"}
+                    return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps(
+                        {"planning_event": blocker})}, "stop")
+                assert prompt["decisions"] == ["local plan", "use dependency"]
+                assert prompt["evidence"] == [
+                    "scope narrowed", "scope note",
+                    "dependency present", "dependency checked",
+                ]
             elif prompt["id"] == "a1" and assignment.get("replan"):
                 if not prompt["decisions"]:
                     blocker = {"kind": "new_competing", "question": "which format?", "evidence": "two formats"}
@@ -2544,7 +2580,7 @@ def interrupt_delivery(command, env):
 
 
 def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
-                      parallel=False, interrupted=False):
+                      routine=False, parallel=False, interrupted=False):
     entries = [
         {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
          "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
@@ -2567,8 +2603,8 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         ]
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light",
-        "replan": not (reject or parallel or interrupted),
-        "reopen": reopen, "progression": progression,
+        "replan": not (reject or parallel or interrupted or routine),
+        "reopen": reopen, "progression": progression, "routine": routine,
         "deny_review": deny_review,
         "entries": entries,
     }))
@@ -2937,6 +2973,7 @@ if __name__ == "__main__":
         exercise_dispatch(fixture, deny_review=True)
         exercise_dispatch(fixture, reopen=True)
         exercise_dispatch(fixture, progression=True)
+        exercise_dispatch(fixture, routine=True)
         exercise_dispatch(fixture, parallel=True)
     exercise_consult_fallback()
     exercise_decision_trace()

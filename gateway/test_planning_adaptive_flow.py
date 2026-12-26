@@ -229,6 +229,49 @@ class DispatchTierTransitionTest(unittest.TestCase):
             resolved_b.state.decisions["dA"], escalated.state.decisions["dA"]
         )
 
+    def test_routine_tiers_step_down_and_renew_escalation_with_recorded_reasons(self):
+        state = DispatchState({
+            "dA": decision("dA", "A", evidence=("seed-a",)),
+            "dB": decision("dB", "B", evidence=("seed-b",)),
+        })
+        unchanged = state.decisions["dB"]
+        steps = (
+            (EventKind.SCOPE_CHANGE, "scope narrowed", "s1", 0,
+             ActionKind.REASSESS, TierHint.MEDIUM),
+            (EventKind.RESOLUTION, "local plan set", "r1", 1,
+             ActionKind.FRESH_ROUTING, None),
+            (EventKind.DEPENDENCY_RESOLVED, "dependency ready", "d2", 2,
+             ActionKind.REASSESS, TierHint.SIMPLE),
+            (EventKind.RESOLUTION, "prerequisite checked", "r2", 3,
+             ActionKind.FRESH_ROUTING, None),
+            (EventKind.WORKER_BLOCKER, "local step blocked", "w3", 4,
+             ActionKind.REASSESS, TierHint.MEDIUM),
+            (EventKind.RESOLUTION, "local step chosen", "r3", 5,
+             ActionKind.FRESH_ROUTING, None),
+            (EventKind.NEW_COMPETING, "constraint changed", "c4", 6,
+             ActionKind.REASSESS, TierHint.REASONING),
+        )
+        expected_evidence = ["seed-a"]
+        expected_reasons = []
+        for kind, reason, proof, version, action_kind, tier in steps:
+            event = planning_event(
+                kind, reason=reason, evidence=proof, version=version,
+            )
+            result = dispatch_event(state, event)
+            action = result.actions[0]
+            self.assertEqual(
+                (action.kind, action.tier_hint, action.trigger, action.reason),
+                (action_kind, tier, kind, reason),
+            )
+            expected_evidence.append(proof)
+            expected_reasons.append(reason)
+            self.assertEqual(action.evidence, tuple(expected_evidence))
+            self.assertEqual(
+                result.state.decisions["dA"].reasons, tuple(expected_reasons),
+            )
+            self.assertIs(result.state.decisions["dB"], unchanged)
+            state = result.state
+
 
 def make_item(**changes):
     item = {
@@ -342,6 +385,64 @@ class ActualPlanningPathTest(unittest.TestCase):
             ],
         )
         self.assertEqual(item, original)
+
+    def test_routine_scope_change_then_renewed_design_escalation(self):
+        deliver = Mock(side_effect=[
+            worker_event("scope_change", "what scope changed?", "scope narrowed"),
+            worker_event("new_competing", "which design now?", "new constraint"),
+            "final report",
+        ])
+        consult = Mock(side_effect=[
+            ruling("narrow scope", "scope note"),
+            ruling("keep design", "design proof"),
+        ])
+
+        result = self.run_assignment(make_item(), deliver, consult)
+
+        self.assertEqual(result, "final report")
+        self.assertEqual((deliver.call_count, consult.call_count), (3, 2))
+        tiers = [argument(call, 2, "tier") for call in consult.call_args_list]
+        self.assertEqual(tiers, [TierHint.MEDIUM, TierHint.REASONING])
+        resumed = argument(deliver.call_args_list[2], 0, "item")
+        self.assertEqual(
+            resumed["decisions"], ["seed decision", "narrow scope", "keep design"],
+        )
+        self.assertEqual(
+            resumed["evidence"],
+            [
+                "seed evidence", "scope narrowed", "scope note",
+                "new constraint", "design proof",
+            ],
+        )
+
+    def test_worker_blocker_and_resolved_dependency_use_routine_tiers(self):
+        deliver = Mock(side_effect=[
+            worker_event("worker_blocker", "which local step?", "helper missing"),
+            worker_event("dependency_resolved", "is dependency ready?", "dependency present"),
+            "final report",
+        ])
+        consult = Mock(side_effect=[
+            ruling("use helper", "helper available"),
+            ruling("verify dependency", "dependency checked"),
+        ])
+
+        result = self.run_assignment(make_item(), deliver, consult)
+
+        self.assertEqual(result, "final report")
+        self.assertEqual((deliver.call_count, consult.call_count), (3, 2))
+        tiers = [argument(call, 2, "tier") for call in consult.call_args_list]
+        self.assertEqual(tiers, [TierHint.MEDIUM, TierHint.SIMPLE])
+        resumed = argument(deliver.call_args_list[2], 0, "item")
+        self.assertEqual(
+            resumed["decisions"], ["seed decision", "use helper", "verify dependency"],
+        )
+        self.assertEqual(
+            resumed["evidence"],
+            [
+                "seed evidence", "helper missing", "helper available",
+                "dependency present", "dependency checked",
+            ],
+        )
 
 
 if __name__ == "__main__":

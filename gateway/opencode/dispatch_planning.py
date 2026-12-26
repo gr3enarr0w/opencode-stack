@@ -11,6 +11,14 @@ _MAX_ROUNDS = 3
 _MAX_QUESTION_ROUNDS = 2
 _DELIVERY_ROLE = "stack-delivery"
 _REVIEW_ROLE = "stack-reviewer"
+_OPEN_KINDS = frozenset((
+    EventKind.NEW_INTERACTION,
+    EventKind.NEW_COMPETING,
+    EventKind.CONTRADICTION,
+    EventKind.SCOPE_CHANGE,
+    EventKind.DEPENDENCY_RESOLVED,
+    EventKind.WORKER_BLOCKER,
+))
 
 
 def _validate_brief(item, approved):
@@ -86,7 +94,7 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
         if event is None:
             return raw
         kind = EventKind(event["kind"])
-        if kind not in (EventKind.NEW_INTERACTION, EventKind.NEW_COMPETING, EventKind.CONTRADICTION):
+        if kind not in _OPEN_KINDS:
             raise ValueError("invalid blocker kind")
         key = " ".join(event["question"].casefold().split())
         proof = " ".join(event["evidence"].casefold().split())

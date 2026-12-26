@@ -181,6 +181,48 @@ class DispatchPlanningFeedbackTest(unittest.TestCase):
         self.assertEqual(self.run_assignment(make_item(), deliver, consult), "resolved")
         self.assertIsNone(arg(consult.call_args, 2, "tier"))
 
+    def test_non_blocker_event_kinds_are_rejected(self):
+        for kind in ("resolution", "stale", "unrelated"):
+            with self.subTest(kind=kind):
+                payload = event(kind, "not a worker blocker?")
+                consult = Mock()
+                with self.assertRaisesRegex(ValueError, "invalid blocker kind"):
+                    self.run_assignment(make_item(), Mock(return_value=payload), consult)
+                consult.assert_not_called()
+
+    def test_routine_blockers_keep_recorded_tiers_and_evidence(self):
+        deliver = Mock(side_effect=[
+            event("scope_change", "what scope changed?", "scope narrowed"),
+            event("worker_blocker", "which local step?", "helper missing"),
+            event("dependency_resolved", "is dependency ready?", "dependency present"),
+            "final report",
+        ])
+        consult = Mock(side_effect=[
+            ruling("narrow scope", "scope note"),
+            ruling("use helper", "helper available"),
+            ruling("verify dependency", "dependency checked"),
+        ])
+        result = self.run_assignment(make_item(), deliver, consult)
+        self.assertEqual(result, "final report")
+        self.assertEqual((deliver.call_count, consult.call_count), (4, 3))
+        self.assertEqual(
+            [arg(call, 2, "tier") for call in consult.call_args_list],
+            ["MEDIUM", "MEDIUM", "SIMPLE"],
+        )
+        resumed = arg(deliver.call_args_list[3], 0, "item")
+        self.assertEqual(
+            resumed["decisions"],
+            ["seed decision", "narrow scope", "use helper", "verify dependency"],
+        )
+        self.assertEqual(
+            resumed["evidence"],
+            [
+                "seed evidence", "scope narrowed", "scope note",
+                "helper missing", "helper available",
+                "dependency present", "dependency checked",
+            ],
+        )
+
     def test_resolution_preserves_original_inputs(self):
         original = make_item()
         before, plan_before, approved_before = deepcopy(original), deepcopy(PLAN), set(APPROVED)
