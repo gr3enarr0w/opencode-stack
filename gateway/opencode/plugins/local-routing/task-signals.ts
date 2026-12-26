@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer"
 import { createHash, randomUUID } from "node:crypto"
 
 export function requiresCoordination(text: string, developerFiles: string[], testFiles: string[]): boolean {
@@ -15,12 +16,13 @@ export function requestsTestChanges(text: string): boolean {
 }
 
 export function createWorkerAssignments(revision?: (path: string) => string) {
-  type Reservation = { path: string; checks: string[]; deps: string[] }
+  type DispatchMetadata = { briefBytes: number; dispatchOrder: number }
+  type Reservation = { path: string; checks: string[]; deps: string[]; dispatch: DispatchMetadata }
   type Scope = { task: string; revision: string; calls: Map<string, Reservation | undefined>; paths: Set<string> }
   type Assignment = Readonly<{
     id: string; owner: string; parent: string; parentSession: string; scopeRevision: string
     dependencies: readonly string[]; criteria: readonly string[]; path: string
-  }>
+  } & DispatchMetadata>
   type Owner = {
     record: Assignment; finished: boolean; blocker?: string; decision?: string
     reviewerFor?: string; reviewer?: Owner; seen: Set<string>
@@ -133,19 +135,23 @@ export function createWorkerAssignments(revision?: (path: string) => string) {
       }
       resolve(parentSession, deps)
       if (!checks.length) checks.push(brief.trim() || relativePath)
-      scope.calls.set(callID, { path: relativePath, checks, deps })
+      scope.calls.set(callID, {
+        path: relativePath, checks, deps,
+        dispatch: { briefBytes: Buffer.byteLength(brief, "utf8"), dispatchOrder: scope.calls.size + 1 },
+      })
       scope.paths.add(key)
     },
     bind(parentSession: string, callID: string, childSession: string): Assignment {
       const scope = active(parentSession)
       requireID(callID, "call ID")
       requireID(childSession, "child session")
-      const { path, checks, deps } = scope.calls.get(callID) ?? fail("call has no pending reservation")
+      const { path, checks, deps, dispatch } = scope.calls.get(callID) ?? fail("call has no pending reservation")
       if (owners.has(childSession) || retiredReviewers.has(childSession)) fail("child session already bound")
       if (owners.size + retiredReviewers.size >= sessionLimit) fail("child session limit reached")
       const record = Object.freeze({
         id: randomUUID(), owner: childSession, parent: scope.task, parentSession, scopeRevision: scope.revision,
         dependencies: Object.freeze(resolve(parentSession, deps)), criteria: Object.freeze(checks.map(() => randomUUID())), path,
+        ...dispatch,
       })
       scope.calls.set(callID, undefined) // Keep the call ID reserved until the revision changes.
       owners.set(childSession, { record, finished: false, seen: new Set(), checks })

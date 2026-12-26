@@ -30,6 +30,7 @@ FINAL = "final-" + secrets.token_hex(6)
 ACCEPTED = "accepted-" + secrets.token_hex(6)
 NATIVE_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
 NATIVE_CHILD = "native-child-" + secrets.token_hex(6)
+NATIVE_BRIEF = NATIVE_CHILD + "\nCriterion: write assigned content\nCriterion: leave sibling untouched"
 NATIVE_SUCCESS = "native-owned-" + secrets.token_hex(6)
 NATIVE_OWNED = "owned.txt"
 NATIVE_SIBLING = "sibling.txt"
@@ -275,7 +276,7 @@ class DelegationProvider(Provider):
                 args = {
                     "agent": "general",
                     "description": "EDIT owned.txt",
-                    "prompt": NATIVE_CHILD + "\nCriterion: write assigned content\nCriterion: leave sibling untouched",
+                    "prompt": NATIVE_BRIEF,
                 }
                 delta = {
                     "role": "assistant",
@@ -498,9 +499,14 @@ def exercise_native_cli_scope(gateway):
                 "scopeRevision",
                 "criteria",
                 "dependencies",
+                "briefBytes",
+                "dispatchOrder",
             }
             for entry in trace
         ), trace
+        assert trace[0]["briefBytes"] == len(NATIVE_BRIEF.encode("utf-8")), trace
+        assert trace[0]["dispatchOrder"] == 1, trace
+        assert {"briefBytes", "dispatchOrder"}.isdisjoint(trace[1]), trace
         serialized = json.dumps(trace)
         assert len(set(trace[0]["criteria"])) == 2, trace
         assert set(trace[1]["criteria"]) == set(trace[0]["criteria"]), trace
@@ -508,6 +514,7 @@ def exercise_native_cli_scope(gateway):
         assert trace[1]["dependencies"] == [], trace
         assert "write assigned content" not in serialized, trace
         assert "leave sibling untouched" not in serialized, trace
+        assert NATIVE_CHILD not in serialized and NATIVE_SCOPED_WRITE not in serialized, trace
         receipts = (project.parent / "state/opencode/routing/dispatches.jsonl").read_text()
         rows = [json.loads(line) for line in receipts.splitlines()]
         assert len({r["dispatch"] for r in rows}) == len(rows)

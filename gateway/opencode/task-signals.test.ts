@@ -36,6 +36,27 @@ test("worker assignments bind outcomes and wait for declared prerequisites", () 
   assert.throws(reserve)
 })
 
+test("worker brief metadata measures UTF-8 bytes and keeps dispatch order across out-of-order binds", () => {
+  const a = createWorkerAssignments()
+  a.begin("p", "t")
+  const firstBrief = "Criterion: preserve caf\u00e9"
+  assert.throws(() => a.reserve("p", "invalid", "first.py", "Criterion:"))
+  a.reserve("p", "one", "first.py", firstBrief)
+  a.reserve("p", "two", "second.py", "Criterion: verify result")
+  const second = a.bind("p", "two", "second-worker")
+  const first = a.bind("p", "one", "first-worker")
+  assert.equal(first.dispatchOrder, 1)
+  assert.equal(second.dispatchOrder, 2)
+  assert.equal(first.briefBytes, firstBrief.length + 1)
+  assert.equal(second.briefBytes, "Criterion: verify result".length)
+  assert.equal(JSON.stringify(first).includes(firstBrief), false)
+  a.begin("p", "next-task")
+  a.reserve("p", "one", "first.py")
+  const next = a.bind("p", "one", "next-worker")
+  assert.equal(next.dispatchOrder, 1)
+  assert.equal(next.briefBytes, 0)
+})
+
 test("an incomplete or blocked worker cannot satisfy a prerequisite", () => {
   for (const report of ["", "DELIVERED: ", blockerA, "failed"]) {
     const a = createWorkerAssignments()
