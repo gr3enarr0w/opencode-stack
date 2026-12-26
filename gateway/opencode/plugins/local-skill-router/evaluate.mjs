@@ -39,6 +39,7 @@ function loadCases(path) {
   const rows = JSON.parse(readFileSync(path, 'utf8'))
   if (!Array.isArray(rows) || !rows.length) throw new Error('Expected a nonempty JSON array of cases')
   const queries = new Set()
+  const scenarioStages = new Map()
   return rows.map((row, i) => {
     if (!row || typeof row.query !== 'string' || !row.query.trim() || !Array.isArray(row.required) ||
         !row.required.every(id => typeof id === 'string')) {
@@ -46,7 +47,27 @@ function loadCases(path) {
     }
     if (queries.has(row.query)) throw new Error(`Duplicate case query at case ${i + 1}`)
     queries.add(row.query)
-    return { query: row.query, required: row.required }
+    const stage = row.stage
+    const scenario = row.scenario_id
+    if (stage !== undefined && (typeof stage !== 'string' || !stage.trim())) {
+      throw new Error(`Invalid case ${i + 1}: stage must be a non-empty string`)
+    }
+    if (scenario !== undefined && (typeof scenario !== 'string' || !scenario.trim())) {
+      throw new Error(`Invalid case ${i + 1}: scenario_id must be a non-empty string`)
+    }
+    if (scenario !== undefined) {
+      if (stage === undefined) throw new Error(`Invalid case ${i + 1}: scenario_id requires a non-empty stage`)
+      const stages = scenarioStages.get(scenario) ?? new Set()
+      if (stages.has(stage)) throw new Error(`Duplicate stage "${stage}" for scenario "${scenario}" at case ${i + 1}`)
+      stages.add(stage)
+      scenarioStages.set(scenario, stages)
+    }
+    return {
+      query: row.query,
+      required: row.required,
+      ...(stage === undefined ? {} : { stage }),
+      ...(scenario === undefined ? {} : { scenario_id: scenario }),
+    }
   })
 }
 const casesPath = optionValue('--cases')
@@ -137,6 +158,8 @@ for (const example of cases) {
     Object.assign(row, {
       query: example.query,
       class: requiredCount === 0 ? 'abstention' : requiredCount === 1 ? 'single' : 'compound',
+      ...(example.stage === undefined ? {} : { stage: example.stage }),
+      ...(example.scenario_id === undefined ? {} : { scenario_id: example.scenario_id }),
       shortlist: shortlistIds,
       shortlist_recall: requiredCount
         ? example.required.filter(id => shortlistIds.includes(id)).length / requiredCount
@@ -190,6 +213,36 @@ function reportTaskSuccess() {
   return summary
 }
 const verifiedTaskSuccess = taskResults ? reportTaskSuccess() : null
+const sameSet = (left, right) => left.length === right.length && left.every(id => right.includes(id))
+function stageChanges() {
+  if (!heldOut) return []
+  const rows = new Map(detail.map(row => [row.query, row]))
+  const scenarios = new Map()
+  for (const example of cases) {
+    if (!example.scenario_id) continue
+    const group = scenarios.get(example.scenario_id) ?? []
+    group.push(example)
+    scenarios.set(example.scenario_id, group)
+  }
+  const changes = []
+  for (const [scenario_id, group] of [...scenarios].sort(([a], [b]) => a.localeCompare(b))) {
+    group.sort((a, b) => a.stage.localeCompare(b.stage) || a.query.localeCompare(b.query))
+    for (let i = 1; i < group.length; i++) {
+      const previous = group[i - 1], current = group[i]
+      const a = rows.get(previous.query), b = rows.get(current.query)
+      changes.push({
+        scenario_id,
+        stages: [previous.stage, current.stage],
+        queries: [previous.query, current.query],
+        expected_changed: !sameSet(previous.required, current.required),
+        selector_changed: !sameSet(a.chosen, b.chosen),
+        trigger_baseline_changed: !sameSet(a.previous, b.previous),
+        ...(compareRanker ? { skill_router_top_one_changed: !sameSet(a.ranker, b.ranker) } : {}),
+      })
+    }
+  }
+  return changes
+}
 console.log(JSON.stringify({
   mode: fixture ? 'oracle fixture' : 'local Strands',
   ...(heldOut ? { dataset: 'synthetic held-out' } : {}),
@@ -197,6 +250,7 @@ console.log(JSON.stringify({
   selector: report(totals),
   trigger_baseline: report(baseline),
   skill_router_top_one: compareRanker ? { ...report(ranker), elapsed_ms: Math.round(rankerMs) } : null,
+  ...(heldOut ? { stage_changes: stageChanges() } : {}),
   detail,
   classifier_payload_bytes: bytes,
   classifier_failures: classifierFailures,

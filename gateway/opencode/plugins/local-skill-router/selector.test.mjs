@@ -176,6 +176,60 @@ test('evaluate CLI exercises compound, hidden, unapproved and no-match fixture c
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+test('evaluate CLI reports ordered stage changes and validates scenario labels', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-stages-'))
+  try {
+    const catalog = [
+      { id: 'alpha', triggers: ['inspect service logs'] },
+      { id: 'beta', triggers: ['deploy the service'] },
+    ]
+    for (const [id, text] of [
+      ['alpha', 'Inspect service logs for the failure.'],
+      ['beta', 'Deploy the service to staging.'],
+    ]) {
+      mkdirSync(join(root, id))
+      writeFileSync(join(root, id, 'SKILL.md'), text)
+    }
+    writeFileSync(join(root, 'catalog.json'), JSON.stringify(catalog))
+    const casesPath = join(root, 'cases.json')
+    const diagnosis = 'Inspect service logs for the failure.'
+    const implementation = 'Deploy the service to staging.'
+    writeFileSync(casesPath, JSON.stringify([
+      { query: implementation, required: ['beta'], scenario_id: 'rollout', stage: 'implementation' },
+      { query: diagnosis, required: ['alpha'], scenario_id: 'rollout', stage: 'diagnosis' },
+    ]))
+
+    const report = runEvaluation(['--held-out', '--catalog', root, '--cases', casesPath])
+    assert.deepEqual(report.detail.map(row => [row.stage, row.scenario_id]), [
+      ['implementation', 'rollout'],
+      ['diagnosis', 'rollout'],
+    ])
+    assert.deepEqual(report.stage_changes, [{
+      scenario_id: 'rollout',
+      stages: ['diagnosis', 'implementation'],
+      queries: [diagnosis, implementation],
+      expected_changed: true,
+      selector_changed: true,
+      trigger_baseline_changed: true,
+    }])
+
+    for (const [rows, error] of [
+      [[{ query: diagnosis, required: [], stage: ' ' }], /stage must be a non-empty string/],
+      [[{ query: diagnosis, required: [], scenario_id: ' ', stage: 'diagnosis' }], /scenario_id must be a non-empty string/],
+      [[{ query: diagnosis, required: [], scenario_id: 'rollout' }], /scenario_id requires a non-empty stage/],
+      [[{ query: diagnosis, required: [], scenario_id: 'rollout', stage: 'diagnosis' },
+        { query: implementation, required: [], scenario_id: 'rollout', stage: 'diagnosis' }], /Duplicate stage/],
+    ]) {
+      const invalid = join(root, 'invalid-stages.json')
+      writeFileSync(invalid, JSON.stringify(rows))
+      const result = evaluate(['--held-out', '--catalog', root, '--cases', invalid])
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, error)
+      assert.equal(result.stdout, '')
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('evaluate CLI joins task evidence by exact query and selection for every strategy', () => {
   const root = mkdtempSync(join(tmpdir(), 'skill-task-results-'))
   const path = join(root, 'results.json')
