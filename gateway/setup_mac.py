@@ -201,9 +201,8 @@ def lifecycle_handoff(preflight):
         })
     elif status == 'valid':
         if managed == 'rolled-back' and not active and not pending:
-            allow_rollback = True
-            message = ('The managed batch was uninstalled; its retained backup and lifecycle journal '
-                       'must be archived before provisioning a new batch.')
+            message = ('The managed batch was already uninstalled; archive its retained backup and '
+                       'lifecycle journal before provisioning a new batch.')
         elif active:
             message = ('Managed jobs are registered with launchd. Use service_lifecycle.py to roll '
                        'back registrations or uninstall the verified batch; setup rollback is refused.')
@@ -286,6 +285,9 @@ def rollback_refusal(preflight):
             return ('Managed LaunchAgents are registered with launchd. Preview and use '
                     'gateway/service_lifecycle.py uninstall (or rollback) instead of setup rollback; '
                     'nothing was changed.')
+        if handoff['managed_jobs'] == 'rolled-back':
+            return ('Managed LaunchAgents were already uninstalled. Archive the retained backup and '
+                    'lifecycle journal before provisioning a new batch; nothing was changed.')
         return ('Managed LaunchAgents use the service lifecycle journal. Preview and use '
                 'gateway/service_lifecycle.py uninstall to remove verified files; nothing was changed.')
     if handoff['status'] == 'interrupted':

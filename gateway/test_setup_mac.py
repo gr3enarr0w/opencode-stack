@@ -509,13 +509,21 @@ class SetupMacTest(unittest.TestCase):
         self.assertEqual(self.snapshot_home(), before)
 
         service_lifecycle.manage(self.home, launchctl, 'uninstall', True)
+        before = self.snapshot_home()
         report = json.loads(self.run_cli().stdout)
         lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'valid')
+        self.assertFalse(lifecycle['active'])
         self.assertEqual(lifecycle['managed_jobs'], 'rolled-back')
-        self.assertTrue(lifecycle['setup_rollback_allowed'])
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertIn('already uninstalled', lifecycle['message'])
+        self.assertIn('archive', lifecycle['message'])
         self.assertEqual(lifecycle['next'], [])
-        report = json.loads(self.run_cli('--rollback').stdout)
-        self.assertEqual(report['managed_jobs'], 'Batch already rolled back.')
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('already uninstalled', result.stderr)
+        self.assertIn('Archive', result.stderr)
+        self.assertIn('nothing was changed', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
         self.assertFalse((self.home / 'Library/LaunchAgents' / self.template.name).exists())
 
     def test_interrupted_or_drifted_lifecycle_blocks_setup_rollback(self):
