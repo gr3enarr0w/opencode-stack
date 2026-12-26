@@ -173,6 +173,23 @@ class HarborReplayTest(unittest.TestCase):
             harbor_replay.run_replay(tampered, [fixture(digest=DIGEST_C)], agent=agent)
         self.assertEqual(calls, [])
 
+    def test_later_task_digest_mismatch_refuses_before_any_attempt(self):
+        manifest = frozen(((TASK_A, DIGEST_A), (TASK_B, DIGEST_B)))
+        calls = []
+
+        def agent(sandbox):
+            calls.append((sandbox.task_id, sandbox.variant, sandbox.run))
+            if sandbox.task_id == TASK_A and sandbox.variant == "reference":
+                return fixture(TASK_A, DIGEST_A)["reference_patch"]
+            return {}
+
+        with self.assertRaisesRegex(harbor_manifest.ManifestError,
+                                    f"image digest mismatch for {TASK_B}"):
+            harbor_replay.run_replay(manifest, [
+                fixture(TASK_A, DIGEST_A), fixture(TASK_B, DIGEST_C),
+            ], agent=agent)
+        self.assertEqual(calls, [])
+
     def test_failed_reference_or_passing_baseline_is_rejected(self):
         manifest = frozen()
         with self.assertRaisesRegex(harbor_manifest.ManifestError,
@@ -293,6 +310,7 @@ class HarborReplayTest(unittest.TestCase):
                 self.assertFixtureRejected([fixture(files={"solution.py": bad})],
                                            "invalid fixture files")
         for bad in ("../escape", "/absolute", "a//b", "a/./b", "a\\b", harbor_replay.HIDDEN_TEST,
+                    f"{harbor_replay.HIDDEN_TEST}/nested", f"dir/{harbor_replay.HIDDEN_TEST}",
                     "x" * 129):
             with self.subTest(path=bad):
                 self.assertFixtureRejected([fixture(files={"solution.py": SOLUTION, bad: "x"})],
@@ -329,6 +347,22 @@ class HarborReplayTest(unittest.TestCase):
         self.assertEqual(changed.stdout, b"")
         self.assertIn(f"rejected: image digest mismatch for {TASK_A}".encode(), changed.stderr)
         self.assertNotIn(b"return a + b", changed.stderr)
+
+        multi = frozen(((TASK_A, DIGEST_A), (TASK_B, DIGEST_B)))
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "earlier-task-ran.txt"
+            earlier = fixture(TASK_A, DIGEST_A, tests=(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+                + TESTS
+            ))
+            later_changed = self.cli(payload(
+                multi, [earlier, fixture(TASK_B, DIGEST_C)]), TRUSTED)
+            self.assertEqual(later_changed.returncode, 1)
+            self.assertEqual(later_changed.stdout, b"")
+            self.assertIn(f"rejected: image digest mismatch for {TASK_B}".encode(),
+                          later_changed.stderr)
+            self.assertFalse(marker.exists())
 
         bad_reference = self.cli(payload(
             manifest, [fixture(reference_patch={"solution.py": SOLUTION})]), TRUSTED)
