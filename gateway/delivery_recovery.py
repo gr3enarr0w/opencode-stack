@@ -100,10 +100,15 @@ def _result_binding(
 class Journal:
     """SQLite journal for a trusted coordinator; keep it in a private local directory."""
 
-    def __init__(self, path: str | os.PathLike[str], *, read_only: bool = False) -> None:
+    def __init__(self, path: str | os.PathLike[str], *, read_only: bool = False,
+                 create_exclusive: bool = False) -> None:
+        if read_only and create_exclusive:
+            raise ValueError("cannot create a read-only journal")
         self._path = os.fspath(path)
         self._read_only = read_only
         flags = (os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR)
+        if create_exclusive:
+            flags |= os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
         fd = os.open(self._path, flags, 0o600)
         try:
@@ -258,6 +263,19 @@ class Journal:
             if recovering is True:
                 self._increment(conn, aid, "recovered_assignments")
             return token
+
+    def require_unchanged_claim(
+        self, assignment: str, token: str, *, owner: str, authorized: bool,
+        root: str | os.PathLike[str], approved_paths: Sequence[str],
+    ) -> None:
+        """Check that a live claim has not changed files before fresh routing."""
+        with self._tx() as conn:
+            row = self._load(conn, _assignment(assignment))
+            _authorize(row, owner, authorized)
+            if row["state"] != "active" or row["token"] != token:
+                raise RecoveryConflict("assignment claim is no longer active")
+            if _matching_binding(row, root, approved_paths).revision_digest != row["base_revision"]:
+                raise RecoveryConflict("claimed files changed before fresh routing")
 
     def record_completion(
         self, assignment: str, token: str, *, owner: str, authorized: bool,
