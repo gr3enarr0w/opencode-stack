@@ -14,6 +14,11 @@ from urllib.parse import urlparse
 
 IDENTIFIER = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 PLACEHOLDER = re.compile(r'placeholder|change[_-]?me|your[_-]?(?:api[_-]?)?key|[<>{}]|\$[A-Za-z_]', re.I)
+CLAUDE_SUBSCRIPTION_PREFIX = 'anthropic/claude-'
+
+
+def is_subscription_model(model):
+    return isinstance(model, str) and model.startswith(CLAUDE_SUBSCRIPTION_PREFIX)
 
 
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
@@ -265,6 +270,10 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         client_models[alias] = {'name': name, 'capabilities': {'tools': capabilities.get('tools') is True, 'input': ['text'] + (['image'] if capabilities.get('image') is True else []), 'output': ['text']}}
     if not models:
         raise ValueError('no enabled routes')
+    subscription_models = {
+        alias for alias, (_, entry) in active.items()
+        if is_subscription_model(entry['litellm_params']['model'])
+    }
     fallbacks = []
     for alias, (route, _) in active.items():
         targets = route.get('fallbacks', [])
@@ -273,6 +282,10 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         for target in targets:
             if target not in active or target == alias:
                 raise ValueError(f'unavailable fallback {target} for {alias}')
+            if subscription_only and target in subscription_models:
+                # The subscription boundary removes this target after preflight.
+                # Its capability declaration must not reject an otherwise valid profile.
+                continue
             if route.get('capabilities', {}).get('image') and not active[target][0].get('capabilities', {}).get('image'):
                 raise ValueError(f'fallback {target} lacks image capability')
             if route.get('capabilities', {}).get('tools') and not active[target][0].get('capabilities', {}).get('tools'):
@@ -287,6 +300,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             return
         visiting.add(alias)
         for target in active[alias][0].get('fallbacks', []):
+            if subscription_only and target in subscription_models:
+                continue
             visit(target)
         visiting.remove(alias)
         visited.add(alias)
@@ -298,11 +313,16 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     for kind, targets in helpers.items():
         if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
             raise ValueError(f'{kind} helper requires distinct route aliases')
-        for target in targets:
-            if target not in active or (kind == 'image' and not active[target][0].get('capabilities', {}).get('image')):
+        for index, target in enumerate(targets):
+            filtered = index > 0 and subscription_only and target in subscription_models
+            if target not in active or (kind == 'image' and not filtered
+                                        and not active[target][0].get('capabilities', {}).get('image')):
                 raise ValueError(f'unavailable {kind} helper route: {target}')
         primary_caps = active[targets[0]][0].get('capabilities', {})
-        if primary_caps.get('tools') and any(not active[t][0].get('capabilities', {}).get('tools') for t in targets[1:]):
+        if primary_caps.get('tools') and any(
+                not active[t][0].get('capabilities', {}).get('tools')
+                and not (subscription_only and t in subscription_models)
+                for t in targets[1:]):
             raise ValueError(f'{kind} helper fallback lacks tools capability')
         alias = kind + '-helper'
         variant_targets[alias] = targets
@@ -335,6 +355,12 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         configure_auto(gateway, **routing)
         client_models.pop(routing['classifier'])
         targets = {t for values in routing['tiers'].values() for t in values} | {routing['default']}
+        if subscription_only:
+            blocked = sorted(row['model_name'] for row in models
+                             if row['model_name'] in targets
+                             and is_subscription_model(row['litellm_params']['model']))
+            if blocked:
+                raise ValueError(f'subscription-only Auto cannot use anthropic/claude-* route {blocked[0]}')
         variant_targets['work'] = targets
         caps = [active[target][0].get('capabilities', {}) for target in targets]
         client_models['work'] = {'name': 'Work', 'capabilities': {
@@ -345,6 +371,8 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         if 'auto' in active:
             raise ValueError('auto route collision')
         work = next(m for m in models if m['model_name'] == 'work')
+        if subscription_only and is_subscription_model(work['litellm_params']['model']):
+            raise ValueError('subscription-only Auto cannot use anthropic/claude-* route work')
         models.append({**work, 'model_name': 'auto'})
         accounts['auto'] = accounts.get('work')
         work_fallback = next((f['work'] for f in fallbacks if 'work' in f), [])
@@ -359,7 +387,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             from subscription_routes import filter_fallback_entries
         subscription_names = {
             row['model_name'] for row in models
-            if row['litellm_params']['model'].startswith('anthropic/claude-')}
+            if is_subscription_model(row['litellm_params']['model'])}
         filtered_fallbacks, _ = filter_fallback_entries(fallbacks, subscription_names)
         fallbacks[:] = filtered_fallbacks
     destinations = configure_variants(client_models, options, fallbacks, variant_targets, variant_clones)
