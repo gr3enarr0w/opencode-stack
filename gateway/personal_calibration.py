@@ -49,9 +49,13 @@ def private_file(path):
     return path.read_text().strip()
 
 
-def local_request(path, key, payload=None, session=False, timeout=12):
+def local_request(path, key, payload=None, session=False, timeout=12, session_key=None):
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-    if session:
+    if session_key is not None:
+        if not isinstance(session_key, str) or not session_key:
+            raise ValueError("session_key must be a non-empty string")
+        headers["x-litellm-session-id"] = session_key
+    elif session:
         headers["x-litellm-session-id"] = str(uuid4())
     req = Request(URL + path, data=json.dumps(payload).encode() if payload is not None else None,
                   headers=headers)
