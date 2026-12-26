@@ -274,6 +274,62 @@ class DelegationProgressFeedbackTest(unittest.TestCase):
             "SENTINEL_OTHER_SESSION", "SENTINEL_METADATA_TITLE",
         )
 
+    def test_resume_distinguishes_same_request_from_additional_checks(self):
+        tester = "ses_private_tester_5d4f"
+        initial_check = "SENTINEL_RUN_EXISTING_CHECK"
+        additional_check = "SENTINEL_RUN_ADDITIONAL_CHECK"
+
+        def dispatch(agent, prompt, child, index, *, resume=False):
+            args = {"agent": agent, "prompt": prompt, "description": "SENTINEL_DESCRIPTION"}
+            if resume:
+                args["sessionID"] = child
+            item = tool("subagent", args, call_id=f"private_dispatch_{index}",
+                        timestamp=1100 + index, output="SENTINEL_TOOL_RESULT")
+            item["part"]["state"]["metadata"] = {"metadata": {"sessionID": child}}
+            return item
+
+        events = [
+            dispatch("stack-developer", "SENTINEL_IMPLEMENTATION", CHILD_ID, 1),
+            dispatch("stack-tester", initial_check, tester, 2),
+            dispatch("stack-tester", initial_check, tester, 3, resume=True),
+            dispatch("stack-tester", additional_check, tester, 4, resume=True),
+            tool("shell", {"command": additional_check}, session=tester,
+                 parent=PARENT_ID, call_id="private_check", timestamp=1105),
+        ]
+        report = delegation_progress.analyze(events)
+        delegation = report["delegation"]
+        tester_ref = hashlib.sha256(f"session:{tester}".encode()).hexdigest()
+        self.assertEqual(len(delegation["children"]), 2)
+        self.assertEqual(delegation["completed"], 4)
+        self.assertEqual(delegation.get("resume_requests"), [
+            {"child": tester_ref, "comparison": "same_request", "outcome": "completed"},
+            {"child": tester_ref, "comparison": "changed_request", "outcome": "completed"},
+        ])
+        tester_report = next(row for row in report["sessions"] if row["identity"] == tester_ref)
+        self.assertEqual(tester_report["checks"], 1)
+        self.assertIsNone(report["progress"]["blocker"])
+        self.assert_not_authorized(report)
+        self.assert_private(
+            report, PARENT_ID, CHILD_ID, tester, initial_check, additional_check,
+            "SENTINEL_IMPLEMENTATION", "SENTINEL_DESCRIPTION", "SENTINEL_TOOL_RESULT",
+            "private_dispatch_", "private_check",
+        )
+
+    def test_resume_without_prior_request_is_unknown_and_keeps_denial(self):
+        report = delegation_progress.analyze([
+            tool("subagent", {"agent": "stack-tester", "sessionID": CHILD_ID,
+                              "prompt": "SENTINEL_CHECK"},
+                 status="denied", error="SENTINEL_DENIAL"),
+        ])
+        delegation = report["delegation"]
+        self.assertEqual(delegation["status"], "denied")
+        self.assertEqual(delegation["completed"], 0)
+        self.assertEqual(delegation.get("resume_requests"), [
+            {"child": hashlib.sha256(f"session:{CHILD_ID}".encode()).hexdigest(),
+             "comparison": "unknown", "outcome": "denied"},
+        ])
+        self.assert_private(report, PARENT_ID, CHILD_ID, "SENTINEL_CHECK", "SENTINEL_DENIAL")
+
     def test_metadata_lookup_ignores_root_and_unrelated_values(self):
         item = tool(
             "subagent",
