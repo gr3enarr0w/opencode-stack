@@ -182,7 +182,8 @@ visible marker, a visible marker without a completed turn summary, and
 `no-capture` (no valid `MINI_FRAME`). The report infers `pty_stop` from EOF and
 the 45-second wait recorded in the frame; a runner or worker timeout is not
 evidence of a PTY deadline. The report keeps only redacted evidence,
-including numeric frame counts and timing, not raw terminal output or secrets.
+including numeric frame counts and timing and a validated numeric `read_tail`
+of recent PTY read times and byte counts, not raw terminal output or secrets.
 
 Either suite failing still yields a nonzero exit, with no retries. This is a
 local fixture diagnostic for [#47](https://github.com/gr3enarr0w/opencode-stack/issues/47); it does not establish the cause of missing

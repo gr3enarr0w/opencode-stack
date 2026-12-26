@@ -45,9 +45,9 @@ suite fails, with elapsed time, exit codes, and per-session evidence. It require
 all six distinct session results from each suite, with zero exits and the
 existing fixture's successful verification of both visible replies and retained
 context. Missing, duplicate, skipped, or unverified results fail the stage even
-if the diagnostic exits zero. Mini frame counts and missing-reply or
-missing-summary flags help distinguish terminal failures without retaining any
-terminal text. `first_failed_suite` identifies the first failed suite in suite
+if the diagnostic exits zero. Mini frame counts, bounded numeric read timing,
+and missing-reply or missing-summary flags help distinguish terminal failures
+without retaining any terminal text. `first_failed_suite` identifies the first failed suite in suite
 number order, not completion order. There is no automatic retry or serial
 fallback. The final Git check cannot replace a recorded overlap failure.
 
