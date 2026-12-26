@@ -163,11 +163,68 @@ class DevelopmentProvider(Provider):
     active = set()
     overlap = Condition()
 
+    def split_count_reply(self, data, users, systems, tools, results, assignment):
+        request = json.loads(users[-1])
+        if any("Role: " + PLANNER + "." in line for line in systems):
+            system = " ".join(systems)
+            assert not tools & {"edit", "write", "shell", "subagent"}, tools
+            assert request["approved_paths"] == ["left.json", "right.json", "sum.json"], request
+            assert "same worker role or feed a common later result" in system, system
+            assert "depends_on naming every producer" in system, system
+            self.server.count_workers = set()
+            return self.send_chunks(data["model"], {"role": "assistant", "content": json.dumps({
+                "assignments": assignment["entries"],
+            })}, "stop")
+
+        def tool(name, **arguments):
+            return self.send_chunks(data["model"], {"role": "assistant", "tool_calls": [{
+                "index": 0, "id": f"count_{name}_{len(results)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]}, "tool_calls")
+
+        counts = {"left.json": 2, "right.json": 3, "sum.json": 5}
+        verifier = any("Role: stack-verifier." in line for line in systems)
+        if verifier:
+            assert not tools & {"edit", "write", "shell", "subagent"}, tools
+            reads = request["paths"]
+        else:
+            assert any("Role: " + DIRECT_AGENT + "." in line for line in systems), systems
+            path, = request["writes"]
+            reads = request["reads"]
+            if path != "sum.json" and not results:
+                # Neither producer can return its first tool call until both are in flight.
+                with self.overlap:
+                    assert path not in self.server.count_workers, path
+                    self.server.count_workers.add(path)
+                    self.overlap.notify_all()
+                    assert self.overlap.wait_for(lambda: len(self.server.count_workers) == 2,
+                                                 timeout=20), self.server.count_workers
+        if len(results) < len(reads):
+            return tool("read", path=reads[len(results)])
+        observed = [int(re.search(r'"count"\s*:\s*(\d+)', result)[1])
+                    for result in results[:len(reads)]]
+        if verifier:
+            assert observed == [counts[path] for path in reads], (reads, observed)
+            content = json.dumps({"checks": [
+                {"index": int(i), "status": "passed", "observation": f"read {dict(zip(reads, observed))}"}
+                for i in request["criteria"]
+            ]})
+        elif len(results) == len(reads):
+            assert len(observed) == (2 if path == "sum.json" else 1), request
+            count = sum(observed) if path == "sum.json" else observed[0] + 1
+            assert count == counts[path], (path, observed)
+            return tool("write", path=path, content=json.dumps({"count": count}) + "\n")
+        else:
+            content = SUCCESS
+        return self.send_chunks(data["model"], {"role": "assistant", "content": content}, "stop")
+
     def dispatch_reply(self, data, messages, users, systems, tools, calls):
         assignment = json.loads((self.server.directory / "assignment").read_text())
         if data["model"] != assignment["expected_model"]:
             return self.send_error(403)
         results = [str(m["content"]) for m in messages if m["role"] == "tool"]
+        if assignment.get("split_counts"):
+            return self.split_count_reply(data, users, systems, tools, results, assignment)
         direct = any("Role: " + DIRECT_AGENT + "." in line for line in systems)
         reviewer = any("Role: stack-reviewer." in line for line in systems)
         if any("Role: stack-verifier." in line for line in systems):
@@ -2609,18 +2666,21 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
     ]
     if parallel:
         entries = [
-            {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
-             "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
-             "expected_result": "delivered:first\n"},
-            {"id": "a2", "objective": "second", "decisions": [], "evidence": [], "criteria": [],
-             "reads": [], "writes": ["two.txt"], "depends_on": [], "prerequisites": [],
-             "expected_result": "delivered:second\n"},
+            {"id": ident, "objective": objective, "decisions": [], "evidence": [], "criteria": [],
+             "reads": reads, "writes": [f"{ident}.json"], "depends_on": depends,
+             "prerequisites": [], "expected_result": f"{ident}.json has count {count}"}
+            for ident, objective, reads, depends, count in (
+                ("left", "increment the left count", ["left.json"], [], 2),
+                ("right", "increment the right count", ["right.json"], [], 3),
+                ("sum", "store the sum of the updated counts", ["left.json", "right.json"],
+                 ["left", "right"], 5),
+            )
         ]
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light",
         "replan": not (reject or parallel or interrupted or interrupted_verification or routine),
         "reopen": reopen, "progression": progression, "routine": routine,
-        "deny_review": deny_review,
+        "deny_review": deny_review, "split_counts": parallel,
         "entries": entries,
     }))
     with tempfile.TemporaryDirectory() as tmp:
@@ -2672,6 +2732,12 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
+        if parallel:
+            for path, count in (("left.json", 1), ("right.json", 2)):
+                (project / path).write_text(json.dumps({"count": count}) + "\n")
+            before = snapshot(project)
+            command[2] = "Increment the counts in left.json and right.json, then store their sum in sum.json."
+            command[-2:] = ["left.json", "right.json", "sum.json"]
         if interrupted or interrupted_verification:
             # SIGKILL bypasses dispatch's TemporaryDirectory cleanup.
             db = root / "delivery.sqlite"
@@ -2749,22 +2815,32 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             return
         result = subprocess.run(
             command, env=env,
-            input=("accepted\n" * 2 if parallel else
-                   "reject\naccepted\naccepted\n" if reject else "accepted\naccepted\naccepted\n"),
+            input=("reject\naccepted\naccepted\n" if reject else "accepted\n" * 3),
             capture_output=True, text=True, timeout=90,
         )
         if parallel:
             assert result.returncode == 0, (result.stdout, result.stderr)
-            assert (project / "one.txt").read_text() == "delivered:first\n", result.stderr
-            assert (project / "two.txt").read_text() == "delivered:second\n", result.stderr
+            verify_changes(before, snapshot(project), {
+                f"{name}.json": (json.dumps({"count": count}) + "\n").encode()
+                for name, count in (("left", 2), ("right", 3), ("sum", 5))
+            })
+            assert "accepted: left, right, sum" in result.stdout, result.stdout
             calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
             preflight = ["session", "list", "--max-count", "1", "--standalone", "--format", "json"]
-            # The read-only planner must produce the wave before dispatch initializes it.
-            assert calls[0][0] == "run" and "plan-readonly" in calls[0]
+            assert calls[0][0] == "run" and PLANNER in calls[0]
             assert calls[1] == preflight and calls.count(preflight) == 1
-            assert all(call[0] == "run" for call in calls[2:])
-            assert sum("stack-delivery" in call for call in calls[2:]) == 2
-            print("Dispatch preflight initialized isolated state before concurrent workers.")
+            runs = calls[2:]
+            assert all(call[0] == "run" and "--continue" not in call for call in runs), runs
+            assert [call[call.index("--agent") + 1] for call in runs] == [
+                DIRECT_AGENT, DIRECT_AGENT, "stack-verifier", "stack-verifier",
+                DIRECT_AGENT, "stack-verifier",
+            ], runs
+            assert {json.loads(call[-1])["id"] for call in runs[:2]} == {"left", "right"}
+            assert json.loads(runs[4][-1])["id"] == "sum"
+            for ident in ("left", "right"):
+                assert result.stdout.index(f"[{ident}] attempt=1 status=accepted") < result.stdout.index(
+                    "[sum] result:")
+            print("Two independent count workers overlapped; the sum ran after both were verified and accepted.")
             return result
         if reject or deny_review:
             if deny_review:
