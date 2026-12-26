@@ -155,8 +155,9 @@ only bytes read while waiting for that turn. Compare marker hits before and
 after ANSI removal, summaries before and after the last marker, and PTY
 closure (`eof`) versus a timeout. `read_tail` preserves up to the last eight
 nonempty PTY reads for the failed wait as `[elapsed_ms, byte_count]` pairs.
-Compare the last read time with `elapsed_ms` to tell whether bytes were still
-arriving near the timeout or the PTY had gone quiet. Failed reply waits also
+`cursor_queries` and `cursor_responses` count cursor-position requests answered
+during the wait. Compare the last read time with `elapsed_ms` to tell whether
+bytes were still arriving near the timeout or the PTY had gone quiet. Failed reply waits also
 report `screen_reply_seen`: the fixture replays cursor-addressed PTY updates
 and checks for the reply in screen cells, not just in the stripped byte stream.
 A true value with zero `stripped_hits` points to a text-matcher discrepancy
