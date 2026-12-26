@@ -24,7 +24,8 @@ from development_agents import DIFF_CHECK_COMMANDS, REVIEW_DIFF_COMMAND, RUN_TES
 from trial import client_config
 from install_development_agents import install
 from handoff_verification import snapshot, verify_changes, verify_parent_calls
-from delivery_recovery import Journal
+from delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence
+from delivery_recovery import Journal, RecoveryConflict
 from delivery_revision import derive_delivery_binding
 
 DIFF = "git diff --no-ext-diff --no-textconv HEAD -- existing.txt"
@@ -2413,7 +2414,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             context = dict(owner="stack-delivery", authorized=True, root=project,
                            approved_paths=["one.txt"])
             journal = Journal(db)
-            journal.register_pending(assignment, "stack-delivery", project, ["one.txt"])
+            pending = journal.register_pending(assignment, "stack-delivery", project, ["one.txt"])
             token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
@@ -2454,10 +2455,20 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
                 assert db.read_bytes() == journal_before
                 recovery = recovery + ["--confirm-current-authorization"]
                 assert_paused("reconcile")
-                journal.record_completion(
-                    assignment, token, **context,
-                    resulting_revision=derive_delivery_binding(project, ["one.txt"]).revision_digest,
-                )
+                revision = derive_delivery_binding(project, ["one.txt"]).revision_digest
+                journal.record_completion(assignment, token, **context, resulting_revision=revision)
+                assert_paused("fresh verification")
+                # Replay a pre-edit candidate alongside evidence for the completed revision.
+                binding = (assignment, context["owner"], pending.scope_digest)
+                try:
+                    Journal(db).record_acceptance(
+                        assignment, token, **context,
+                        candidate=Candidate(*binding, pending.base_revision, ("verify",)),
+                        evidence=[CriterionEvidence("verify", *binding, revision, "passed")],
+                        review=ReviewEvidence(*binding, revision, "operator", "approved"),
+                    )
+                except RecoveryConflict:
+                    pass
                 assert_paused("fresh verification")
                 (project / "one.txt").write_text("changed after completion\n")
                 assert_paused("reconcile")
