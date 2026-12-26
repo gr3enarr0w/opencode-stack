@@ -557,6 +557,192 @@ class QuotaCliTests(unittest.TestCase):
         self.assertIn("Claude quota:", out.getvalue())
         self.assertIn("seven_day=12%", out.getvalue())
 
+    def test_statusline_command_capture_short_line_and_no_leaks(self):
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"], stdin=io.StringIO(""), stdout=out, stderr=err,
+            state=self.state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h unknown | 7d unknown\n")
+        self.assertFalse(self.state.exists())
+
+        payload = {
+            "cwd": "/RAW_STATUS_SECRET/path",
+            "prompt": "RAW_SESSION_SECRET",
+            "token": "RAW_TOKEN_SECRET",
+            "email": "RAW_EMAIL_SECRET",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 25, "resets_at": RESET},
+                "seven_day": {"used_percentage": 30.5},
+                "seven_day_opus": {"used_percentage": 88},
+            },
+        }
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"], stdin=io.StringIO(json.dumps(payload)),
+            stdout=out, stderr=err, state=self.state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h 25% | 7d 30.5%\n")
+        self.assertTrue(self.state.exists())
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o700)
+        state_text = self.state.read_text()
+        saved = json.loads(state_text)
+        self.assertEqual(set(saved["windows"]), {"five_hour", "seven_day"})
+        for secret in SECRETS:
+            self.assertNotIn(secret, out.getvalue() + err.getvalue() + state_text)
+
+        before = state_text
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"], stdin=io.StringIO("{invalid RAW_TOKEN_SECRET"),
+            stdout=out, stderr=err, state=self.state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h 25% | 7d 30.5%\n")
+        self.assertEqual(self.state.read_text(), before)
+        self.assertNotIn("RAW_TOKEN_SECRET", out.getvalue() + err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"], stdin=io.StringIO("{" + " " * cq.CAPTURE_LIMIT),
+            stdout=out, stderr=err, state=self.state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h 25% | 7d 30.5%\n")
+        self.assertEqual(self.state.read_text(), before)
+
+    def test_statusline_command_unknown_when_absent_or_expired(self):
+        reset = int((NOW + timedelta(hours=1)).timestamp())
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"],
+            stdin=io.StringIO(json.dumps({"rate_limits": {
+                "five_hour": {"used_percentage": 40, "resets_at": reset},
+                "seven_day": {"used_percentage": 60},
+            }})),
+            stdout=out, stderr=err, state=self.state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "Claude 5h 40% | 7d 60%\n")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"], stdin=io.StringIO(json.dumps({"rate_limits": {}})),
+            stdout=out, stderr=err, state=self.state, now=NOW + timedelta(hours=2),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "Claude 5h unknown | 7d 60%\n")
+
+        missing = self.root / "other/state/quota.json"
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"],
+            stdin=io.StringIO(json.dumps({
+                "prompt": "RAW_SESSION_SECRET", "rate_limits": {},
+            })),
+            stdout=out, stderr=err, state=missing, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "Claude 5h unknown | 7d unknown\n")
+        self.assertFalse(missing.exists())
+        self.assertNotIn("RAW_SESSION_SECRET", out.getvalue() + err.getvalue())
+
+    def test_statusline_command_state_errors_stay_unknown(self):
+        target = self.root / "victim"
+        target.write_text("do not overwrite RAW_SESSION_SECRET")
+        link = self.root / "link/quota.json"
+        link.parent.mkdir()
+        link.symlink_to(target)
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"],
+            stdin=io.StringIO(json.dumps({
+                "prompt": "RAW_SESSION_SECRET",
+                "rate_limits": {"five_hour": {"used_percentage": 25}},
+            })),
+            stdout=out, stderr=err, state=link, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h unknown | 7d unknown\n")
+        self.assertEqual(target.read_text(), "do not overwrite RAW_SESSION_SECRET")
+        self.assertTrue(link.is_symlink())
+        self.assertNotIn("RAW_SESSION_SECRET", out.getvalue() + err.getvalue())
+
+        directory_state = self.root / "dir"
+        directory_state.mkdir()
+        out, err = io.StringIO(), io.StringIO()
+        code = cq.main(
+            ["statusline"],
+            stdin=io.StringIO(json.dumps({"rate_limits": {
+                "seven_day": {"used_percentage": 50},
+            }})),
+            stdout=out, stderr=err, state=directory_state, now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue(), "Claude 5h unknown | 7d unknown\n")
+
+    def test_cli_statusline_subprocess_isolated_state(self):
+        home = self.root / "home"
+        home.mkdir()
+        xdg = self.root / "state-home"
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["XDG_STATE_HOME"] = str(xdg)
+        script = str(Path(cq.__file__).resolve())
+        state_file = xdg / "opencode" / "claude-session" / "quota.json"
+
+        initial = subprocess.run(
+            [sys.executable, "-B", script, "statusline"],
+            input="", env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        self.assertEqual(initial.stdout, "Claude 5h unknown | 7d unknown\n")
+        self.assertEqual(initial.stderr, "")
+        self.assertFalse(state_file.exists())
+
+        payload = {
+            "cwd": "/RAW_STATUS_SECRET",
+            "prompt": "RAW_SESSION_SECRET",
+            "token": "RAW_TOKEN_SECRET",
+            "email": "RAW_EMAIL_SECRET",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 25},
+                "seven_day": {"used_percentage": 30},
+            },
+        }
+        captured = subprocess.run(
+            [sys.executable, "-B", script, "statusline"],
+            input=json.dumps(payload), env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(captured.returncode, 0, captured.stderr)
+        self.assertEqual(captured.stdout, "Claude 5h 25% | 7d 30%\n")
+        self.assertEqual(captured.stderr, "")
+        self.assertTrue(state_file.exists())
+        self.assertEqual(stat.S_IMODE(state_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(state_file.parent.stat().st_mode), 0o700)
+        state_text = state_file.read_text()
+        for secret in SECRETS:
+            self.assertNotIn(secret, captured.stdout + captured.stderr + state_text)
+
+        invalid = subprocess.run(
+            [sys.executable, "-B", script, "statusline"],
+            input="{bad RAW_TOKEN_SECRET", env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(invalid.returncode, 0, invalid.stderr)
+        self.assertEqual(invalid.stdout, "Claude 5h 25% | 7d 30%\n")
+        self.assertEqual(invalid.stderr, "")
+        self.assertNotIn("RAW_TOKEN_SECRET", invalid.stdout + invalid.stderr)
+        self.assertEqual(state_file.read_text(), state_text)
+
     def test_cli_subprocess_isolated_state_and_exit_status(self):
         home = self.root / "home"
         home.mkdir()
