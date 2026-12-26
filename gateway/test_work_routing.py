@@ -47,6 +47,53 @@ class MeteringFieldsTests(unittest.TestCase):
         self.assertIsNone(row["billed_usd"])
         self.assertIsNone(row["allowance_usd"])
 
+    def test_provider_confirmed_cost_and_list_cost_are_separate(self):
+        from work_routing import metering_fields
+        usage = {
+            "cost": 0.2,
+            "opencode": {
+                "billing_source": "go-plus", "allowance": 0.12, "list_cost": 0.6,
+                "tokens": {"input": 10, "cache_read": 0,
+                           "cache_write_5m": 0, "cache_write_1h": 0},
+            },
+        }
+        row = metering_fields({"response_cost": 0.5}, {"usage": usage})
+        self.assertEqual((row["recorded_cost_usd"], row["billed_usd"],
+                          row["list_cost_usd"], row["allowance_usd"]),
+                         (0.5, 0.2, 0.6, 0.12))
+        for source in ("go", "balance", "free"):
+            usage["opencode"]["billing_source"] = source
+            row = metering_fields({}, {"usage": usage})
+            self.assertEqual((row["billed_usd"], row["list_cost_usd"]), (0.2, 0.6))
+
+        # A confirmed zero remains distinct from an absent amount.
+        usage["cost"] = 0
+        usage["opencode"].update(billing_source="go", list_cost=0)
+        row = metering_fields({"response_cost": 0.5}, {"usage": usage})
+        self.assertEqual((row["recorded_cost_usd"], row["billed_usd"], row["list_cost_usd"]),
+                         (0.5, 0, 0))
+
+        for cost, listed in ((None, None), (-1, -1), (True, "0.6"),
+                             (float("nan"), float("inf"))):
+            usage["cost"] = cost
+            usage["opencode"]["list_cost"] = listed
+            row = metering_fields({"response_cost": 0.5}, {"usage": usage})
+            self.assertEqual((row["recorded_cost_usd"], row["billed_usd"], row["list_cost_usd"]),
+                             (0.5, None, None))
+
+        usage["cost"] = 0.2
+        usage["opencode"]["list_cost"] = 0.6
+        for source, estimated in (("byok", False), ("go", True),
+                                  (None, False), ("other", False)):
+            usage["opencode"].update(billing_source=source, estimated=estimated)
+            row = metering_fields({"response_cost": 0.5}, {"usage": usage})
+            self.assertEqual((row["recorded_cost_usd"], row["billed_usd"],
+                              row["list_cost_usd"], row["allowance_usd"]),
+                             (0.5, None, None, None))
+        row = metering_fields({"response_cost": 0.5}, {"usage": {"cost": 0.2}})
+        self.assertEqual((row["recorded_cost_usd"], row["billed_usd"], row["list_cost_usd"]),
+                         (0.5, None, None))
+
     def test_unknown_cost_and_partial_cache(self):
         from work_routing import metering_fields
         for read in (True, -2, None, 0):
@@ -338,7 +385,7 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         kwargs = {"litellm_params": {"metadata": context([MUSE]).metadata},
                   "standard_logging_object": {"model_group": "auto", "response_cost": 0.5}}
         native = {"tokens": {"input": 1200, "cache_read": 8000, "cache_write_5m": 0, "cache_write_1h": 0},
-                  "billing_source": "go", "allowance": 0.12}
+                  "billing_source": "go", "allowance": 0.12, "list_cost": 0.4}
         sentinel = object()
 
         class Stream:
@@ -354,13 +401,16 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item async for item in stream], [sentinel, sentinel])
         response = {"usage": {"prompt_tokens": 1200, "completion_tokens": 300}}
         await meter.async_log_success_event(kwargs, response, None, None)
-        other = dict(kwargs, _auto_stream_usage={"billed_usd": 42, "secret": "private"})
+        other = dict(kwargs, _auto_stream_usage={"billed_usd": 42, "list_cost_usd": 42,
+                                                 "secret": "private"})
         await meter.async_log_success_event(other, response, None, None)
         one, two = map(json.loads, path.read_text().splitlines())
         self.assertEqual((one["prompt_tokens"], one["cache_read_input_tokens"]), (9200, 8000))
         self.assertEqual(one["fresh_input_tokens"], 1200)
-        self.assertEqual((one["recorded_cost_usd"], one["allowance_usd"], one["billed_usd"]), (0.5, 0.12, 0))
+        self.assertEqual((one["recorded_cost_usd"], one["allowance_usd"], one["billed_usd"],
+                          one["list_cost_usd"]), (0.5, 0.12, 0, 0.4))
         self.assertIsNone(two["billed_usd"])
+        self.assertIsNone(two["list_cost_usd"])
         self.assertIsNone(two["cache_read_input_tokens"])
         self.assertIsNone(two["fresh_input_tokens"])
         self.assertNotIn("private", path.read_text())
@@ -372,7 +422,7 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
                   "standard_logging_object": {"model_group": "auto", "response_cost": 0.5}}
         native = {"tokens": {"input": 14, "cache_read": 192, "cache_write_5m": 0,
                              "cache_write_1h": 0, "output": 30, "reasoning": 5},
-                  "billing_source": "go", "allowance": 0.1}
+                  "billing_source": "go", "allowance": 0.1, "list_cost": 0.25}
         sentinel = object()
 
         class Stream:
@@ -416,12 +466,14 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["prompt_tokens"], first["cache_read_input_tokens"]), (206, 192))
         self.assertEqual((first["fresh_input_tokens"], first["cache_write_input_tokens"]), (14, 0))
         self.assertEqual((first["output_tokens"], first["reasoning_tokens"]), (30, 5))
-        self.assertEqual((first["allowance_usd"], first["billed_usd"], first["recorded_cost_usd"]),
-                         (0.1, 0, 0.5))
+        self.assertEqual((first["allowance_usd"], first["billed_usd"],
+                          first["list_cost_usd"], first["recorded_cost_usd"]),
+                         (0.1, 0, 0.25, 0.5))
         self.assertIsNone(second["fresh_input_tokens"])
         self.assertIsNone(second["cache_write_input_tokens"])
         self.assertIsNone(second["reasoning_tokens"])
         self.assertIsNone(second["allowance_usd"])
+        self.assertIsNone(second["list_cost_usd"])
         self.assertEqual(second["cache_read_input_tokens"], 192)
         self.assertNotIn("private", path.read_text())
 
@@ -430,6 +482,35 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_usage_is_captured_when_iteration_ends_without_yield(self):
         await self.assert_stream_usage("stream-end.jsonl", tail=False)
+
+    async def test_stream_usage_drops_estimated_provider_costs(self):
+        path = self.path / "stream-estimated.jsonl"
+        meter = TaskMeter(path)
+        kwargs = {"litellm_params": {"metadata": context([MUSE]).metadata},
+                  "standard_logging_object": {"model_group": "auto", "response_cost": 0.5}}
+        native = {"billing_source": "go", "estimated": True, "allowance": 0.2,
+                  "list_cost": 0.6,
+                  "tokens": {"input": 1, "cache_read": 0,
+                             "cache_write_5m": 0, "cache_write_1h": 0}}
+        sentinel = object()
+
+        class Stream:
+            logging_obj = SimpleNamespace(model_call_details=kwargs)
+            chunks = []
+
+            async def __aiter__(self):
+                yield sentinel
+                self.chunks.append(SimpleNamespace(
+                    usage={"opencode": native, "cost": 0.3}))
+
+        stream = meter.async_post_call_streaming_iterator_hook(None, Stream(), {})
+        self.assertEqual([item async for item in stream], [sentinel])
+        await meter.async_log_success_event(kwargs, {"usage": {}}, None, None)
+        row = json.loads(path.read_text())
+        self.assertEqual(row["recorded_cost_usd"], 0.5)
+        self.assertIsNone(row["billed_usd"])
+        self.assertIsNone(row["list_cost_usd"])
+        self.assertIsNone(row["allowance_usd"])
 
     async def test_meter_explicit_fresh_input_reaches_compaction_trace(self):
         from compaction_trace import trace
@@ -505,6 +586,7 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         metadata["headers"]["x-local-session"] = "ses_child"
         metadata["headers"]["x-local-kind"] = "helper"
         response = {"usage": {"opencode": {"billing_source": "go", "allowance": 0.2,
+                                           "list_cost": 0.45,
                                            "tokens": {"cache_read": 6, "input": 2, "cache_write_5m": 1,
                                                       "cache_write_1h": 0, "output": 0, "reasoning": 0},
                                            "other": "private"}, "cost": 0}}
@@ -515,8 +597,10 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(helper["fresh_input_tokens"], 2)
         self.assertIsNone(row["fresh_input_tokens"])
         self.assertEqual((helper["output_tokens"], helper["reasoning_tokens"]), (0, 0))
-        self.assertEqual((helper["allowance_usd"], helper["billed_usd"]), (0.2, 0))
+        self.assertEqual((helper["allowance_usd"], helper["billed_usd"],
+                          helper["list_cost_usd"]), (0.2, 0, 0.45))
         self.assertIsNone(row["billed_usd"])
+        self.assertIsNone(row["list_cost_usd"])
         self.assertEqual(row["task"], helper["task"])
         self.assertEqual(row["task_hash"], helper["task_hash"])
         self.assertEqual(row["task"], metadata["headers"]["x-local-task"])

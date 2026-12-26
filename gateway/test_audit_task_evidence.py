@@ -193,6 +193,23 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(observation['deployment'], 'work-complex-glm-max')
         self.assertNotIn('deployment_id', observation)
 
+    def test_provider_costs_zero_and_missing_are_separate(self):
+        roster = [{'id': 'm'}]
+        evidence = {'intelligence': {'m': {'index': 25}}}
+        rows = [
+            dict(task='a', task_hash='owner', recorded_cost_usd=0.1, billed_usd=0,
+                 list_cost_usd=0.4, allowance_usd=0.3),
+            dict(task='b', task_hash='owner', recorded_cost_usd=0.2, billed_usd=0.15),
+        ]
+        totals = report(roster, evidence, rows)['overall_totals']
+        self.assertEqual(totals['recorded_cost_usd'], {'known_sum': 0.3, 'missing_count': 0})
+        self.assertEqual(totals['billed_usd'], {'known_sum': 0.15, 'missing_count': 0})
+        self.assertEqual(totals['list_cost_usd'], {'known_sum': 0.4, 'missing_count': 1})
+        self.assertEqual(totals['allowance_usd'], {'known_sum': 0.3, 'missing_count': 1})
+        for field in ('billed_usd', 'list_cost_usd', 'allowance_usd'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report(roster, evidence, [dict(rows[0], **{field: -1})])
+
     def test_missing_identity_rejected(self):
         with self.assertRaises(ValueError):
             report(['m'], {'intelligence': {}}, [{'task': 'a'}])

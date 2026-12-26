@@ -12,7 +12,7 @@ def evidence(seed, task):
                  classified_tier="SIMPLE", decision_reason="complexity", backend="test",
                  prompt_tokens=10, cache_read_input_tokens=0, cache_write_input_tokens=0,
                  output_tokens=5, reasoning_tokens=0, recorded_cost_usd=0.0,
-                 allowance_usd=0.0, billed_usd=0)
+                 allowance_usd=0.0, billed_usd=0, list_cost_usd=0)
     return receipt, usage
 
 
@@ -29,7 +29,8 @@ class DeliveryTests(unittest.TestCase):
             self.usage.append(dict(receipt, attempt_id=f"{i:064x}", status="succeeded", kind="primary",
                                    classified_tier=tier, decision_reason="complexity", backend="test",
                                    prompt_tokens=100, cache_read_input_tokens=60, output_tokens=output,
-                                   reasoning_tokens=2, recorded_cost_usd=0.1, allowance_usd=0.03, billed_usd=0))
+                                   reasoning_tokens=2, recorded_cost_usd=0.1, allowance_usd=0.03,
+                                   billed_usd=0, list_cost_usd=0.2))
         self.usage.insert(2, dict(self.usage[2], attempt_id="e"*64, output_tokens=5, status="attempt_failed",
                                   backend="fallback-source", fallback_depth=0))
         self.usage[3]["retry_index"] = 1
@@ -45,7 +46,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((r["output_tokens"], r["reasoning_in_output"], r["cache_read_input_tokens"]), (100, 10, 300))
         self.assertEqual((r["lower_output"], r["tiered_output"], r["lower_share"]), (75, 100, 0.75))
         self.assertEqual(r["by_role"], {"planning": 10, "worker": 75, "review": 15})
-        self.assertEqual((r["recorded_cost_usd"], r["allowance_usd"], r["billed_usd"]), (0.5, 0.15, 0))
+        self.assertEqual((r["recorded_cost_usd"], r["allowance_usd"], r["billed_usd"],
+                          r["list_cost_usd"]), (0.5, 0.15, 0, 1.0))
         self.assertEqual(len(r["by_parent"]), 1)
         workers = r["role_tiers"]["worker"]
         self.assertEqual(workers["by_tier"], {"SIMPLE": 30, "MEDIUM": 45})
@@ -144,6 +146,23 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(report["by_task"][absent]["fields"]["output_tokens"],
                          {"known_count": 0, "missing_count": 0, "total": None})
         json.dumps(report)
+
+    def test_provider_list_cost_zero_and_unknown_are_distinct(self):
+        zero, partial = "7"*32, "8"*32
+        r1, u1 = evidence(30, zero)
+        u1.update(list_cost_usd=0, billed_usd=0)
+        r2, u2 = evidence(31, partial)
+        u2.update(list_cost_usd=0.4, billed_usd=0.1)
+        r3, u3 = evidence(32, partial)
+        u3.pop("list_cost_usd")
+        report = reconcile([r1, r2, r3], [u1, u2, u3])
+        self.assertEqual(report["by_task"][zero]["fields"]["list_cost_usd"],
+                         {"known_count": 1, "missing_count": 0, "total": 0})
+        self.assertEqual(report["by_task"][partial]["fields"]["list_cost_usd"],
+                         {"known_count": 1, "missing_count": 1, "total": None})
+        self.assertEqual(report["by_task"][partial]["fields"]["billed_usd"],
+                         {"known_count": 2, "missing_count": 0, "total": 0.1})
+        self.assertIsNone(report["list_cost_usd"])
 
     def test_by_task_failed_attempts_retries_and_isolation(self):
         first, second, absent, exhausted = "d"*32, "e"*32, "f"*32, "1"*32

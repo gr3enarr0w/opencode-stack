@@ -10,7 +10,7 @@ import re
 ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 ROLES = ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
 TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
-MONEY = ("recorded_cost_usd", "allowance_usd", "billed_usd")
+MONEY = ("recorded_cost_usd", "allowance_usd", "billed_usd", "list_cost_usd")
 TOKEN_FIELDS = ("prompt_tokens", "output_tokens", "cache_read_input_tokens",
                 "cache_write_input_tokens", "reasoning_tokens")
 
