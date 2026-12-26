@@ -30,6 +30,38 @@ different permissions apart from questions, or if edit or delegation is
 disabled. Existing sessions may retain their selected agent. Trial launchers
 may disable project config. This does not remove installed roles.
 
+## Inspect ordinary Auto permission scope without starting a session
+
+From the OpenCode-stack checkout, run the read-only preflight against the
+project directory:
+
+```sh
+python3 gateway/opencode/auto_scope.py --project "$project"
+```
+
+The JSON report checks whether inspected settings identify the ordinary Auto
+target (`build` with `local-gateway/auto`) and lists only explicit configured
+permission rules. Resource paths and patterns are redacted. Configured `deny`
+rules are identified as configuration denials, not runtime user denials; `ask`
+rules require a runtime user decision and may be allowed or denied. Runtime user
+denials remain `unknown` before launch.
+
+The command reads configuration only. It does not prompt, open a form, write
+files, change permissions, or start OpenCode. It does not resolve native
+wildcard matching, source merge order or built-in defaults, and does not infer
+grants from visible tools. Unreadable, JSONC, symlinked, conflicting or
+otherwise unsupported configuration produces `unknown` rather than guessed
+scope. When `OPENCODE_DISABLE_PROJECT_CONFIG` disables project configuration,
+the report says so and does not read project configuration files.
+
+Ordinary interactive OpenCode sessions still do not display this scope summary.
+Official plugin UI documentation exposes toast notifications, but the available
+plugin permission data is pending or saved rather than the full effective
+permissions. That interactive surface remains a gap; use this preflight and the
+active rules described in
+[Run a task, attach a file, and preserve context](work-with-opencode.md#select-a-skill-and-check-permissions)
+before starting a new session.
+
 ## Work in a user-directed OpenCode session
 
 For ordinary project work, open OpenCode in the intended checkout and select
