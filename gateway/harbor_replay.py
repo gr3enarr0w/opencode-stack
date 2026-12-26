@@ -93,7 +93,8 @@ def _file_map(value, label, allow_empty):
             f"invalid {label}")
     result = {}
     for path, content in value.items():
-        require(_valid_path(path) and path != HIDDEN_TEST, f"invalid {label}")
+        require(_valid_path(path) and HIDDEN_TEST not in path.split("/"),
+                f"invalid {label}")
         require(type(content) is str and len(content) <= MAX_FILE_BYTES
                 and "\x00" not in content, f"invalid {label}")
         result[path] = content
@@ -319,6 +320,8 @@ def run_replay(manifest, fixtures, *, agent=None, host_env=None):
     """Run each fixture twice in fresh disposable directories and verify identical verdicts."""
     frozen = harbor_manifest.validate_manifest(manifest)
     validated = _fixtures(fixtures, frozen["task_ids"])
+    harbor_manifest.check_start(
+        frozen, {fixture["task_id"]: fixture["image_digest"] for fixture in validated})
     if agent is not None:
         require(callable(agent), "invalid agent")
     host = _host_env(host_env)
