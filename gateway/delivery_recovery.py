@@ -101,12 +101,15 @@ class Journal:
     """SQLite journal for a trusted coordinator; keep it in a private local directory."""
 
     def __init__(self, path: str | os.PathLike[str], *, read_only: bool = False,
-                 create_exclusive: bool = False) -> None:
-        if read_only and create_exclusive:
-            raise ValueError("cannot create a read-only journal")
+                 create_exclusive: bool = False, existing_only: bool = False) -> None:
+        if create_exclusive and (read_only or existing_only):
+            raise ValueError("conflicting journal open modes")
         self._path = os.fspath(path)
         self._read_only = read_only
-        flags = (os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR)
+        self._existing_only = existing_only
+        flags = os.O_RDONLY if read_only else os.O_RDWR
+        if not (read_only or existing_only):
+            flags |= os.O_CREAT
         if create_exclusive:
             flags |= os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
@@ -127,7 +130,7 @@ class Journal:
             if columns and not required.issubset(columns):
                 raise RecoveryConflict("incompatible recovery journal schema")
             if not columns:
-                if read_only:
+                if read_only or existing_only:
                     raise RecoveryConflict("recovery journal has no schema")
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS recovery ("
@@ -138,7 +141,12 @@ class Journal:
                     "('pending','active','completed','accepted','cancelled')), "
                     "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
                 )
-            if not read_only:
+            if not (read_only or existing_only):
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS verification_retry ("
+                    "assignment TEXT PRIMARY KEY, request_digest TEXT NOT NULL, "
+                    "phase TEXT NOT NULL CHECK (phase IN ('running','closed','retried')))"
+                )
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS recovery_counts ("
                     "assignment TEXT PRIMARY KEY, duplicate_attempts INTEGER NOT NULL, "
@@ -156,8 +164,10 @@ class Journal:
                 raise RecoveryConflict("journal file identity or permissions changed")
         finally:
             os.close(fd)
-        target = Path(self._path).absolute().as_uri() + "?mode=ro" if self._read_only else self._path
-        with closing(sqlite3.connect(target, uri=self._read_only, timeout=10.0,
+        use_uri = self._read_only or self._existing_only
+        mode = "ro" if self._read_only else "rw"
+        target = Path(self._path).absolute().as_uri() + f"?mode={mode}" if use_uri else self._path
+        with closing(sqlite3.connect(target, uri=use_uri, timeout=10.0,
                                      isolation_level=None)) as conn, conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
@@ -302,6 +312,62 @@ class Journal:
                 (revision, aid, token, owner),
             )
             if changed.rowcount != 1: raise RecoveryConflict("completion lost compare-and-set")
+            return _record(self._load(conn, aid))
+
+    def _verification_binding(self, row, token, owner, authorized, root, approved_paths):
+        _authorize(row, owner, authorized)
+        if row["state"] != "completed" or row["token"] != token or not token:
+            raise RecoveryConflict("verification requires current completion")
+        binding = _matching_binding(row, root, approved_paths)
+        if binding.revision_digest != row["resulting_revision"]:
+            raise RecoveryConflict("completed revision changed")
+
+    def begin_verification(self, assignment, token, request_digest, *, owner, authorized,
+                           root, approved_paths):
+        """Mark initial verifier dispatch, not an approval or provider result."""
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            self._verification_binding(row, token, owner, authorized, root, approved_paths)
+            conn.execute("INSERT INTO verification_retry VALUES (?, ?, 'running')", (aid, request_digest))
+
+    def require_current_completion(self, assignment, token, *, owner, authorized, root, approved_paths):
+        with self._tx() as conn:
+            row = self._load(conn, _assignment(assignment))
+            self._verification_binding(row, token, owner, authorized, root, approved_paths)
+
+    def close_verification(self, assignment, token, *, owner, authorized):
+        """Close the retry window before any original result can reach approval."""
+        aid = _assignment(assignment)
+        with self._counted_tx(aid) as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if row["state"] != "completed" or row["token"] != token or not token:
+                raise _CountedRejection("stale_results", "verification no longer owns completion")
+            changed = conn.execute("UPDATE verification_retry SET phase='closed' "
+                                   "WHERE assignment=? AND phase='running'", (aid,))
+            if changed.rowcount != 1:
+                raise RecoveryConflict("original verification is no longer running")
+
+    def claim_verification_retry(self, assignment, request_digest, *, owner, authorized,
+                                 root, approved_paths):
+        """Fence the old producer and spend the one read-only retry before dispatch."""
+        aid = _assignment(assignment)
+        with self._counted_tx(aid) as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            marker = conn.execute("SELECT * FROM verification_retry WHERE assignment=?", (aid,)).fetchone()
+            if marker is None or marker["request_digest"] != request_digest:
+                raise RecoveryConflict("original verification request cannot be confirmed")
+            if marker["phase"] == "retried" and row["state"] != "cancelled":
+                raise _CountedRejection("duplicate_attempts", "verification retry already spent")
+            if marker["phase"] != "running":
+                raise RecoveryConflict("original verification already returned")
+            self._verification_binding(row, row["token"], owner, authorized, root, approved_paths)
+            token = str(uuid.uuid4())
+            conn.execute("UPDATE verification_retry SET phase='retried' WHERE assignment=?", (aid,))
+            conn.execute("UPDATE recovery SET token=? WHERE assignment=?", (token, aid))
+            self._increment(conn, aid, "recovered_assignments")
             return _record(self._load(conn, aid))
 
     def record_acceptance(

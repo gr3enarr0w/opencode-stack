@@ -26,12 +26,26 @@ def _checks(raw, criteria):
     return results
 
 
+def verification_criteria(item):
+    return tuple(dict.fromkeys([item["expected_result"], *item["criteria"]]))
+
+
 def verify_assignment(project, item, raw, review, gate, *, feedback=None):
     owner = "stack-delivery" if item["writes"] else "stack-reviewer"
-    paths = sorted(set(item["reads"] + item["writes"]))
-    criteria = tuple(dict.fromkeys([item["expected_result"], *item["criteria"]]))
     if not isinstance(raw, str) or not raw.strip():
         return Acceptance("blocked", owner, (Gap("delivery", "missing"),))
+    return _verify_result(project, item, raw, review, gate, feedback)
+
+
+def verify_recovered_completion(project, item, review, gate, *, feedback):
+    return _verify_result(project, item, "Recorded completion; review fresh observations below.",
+                          review, gate, feedback)
+
+
+def _verify_result(project, item, raw, review, gate, feedback):
+    owner = "stack-delivery" if item["writes"] else "stack-reviewer"
+    paths = sorted(set(item["reads"] + item["writes"]))
+    criteria = verification_criteria(item)
     if feedback is None:
         candidate = Candidate(item["id"], owner, derive_scope_digest(project, paths),
                               derive_revision_digest(project, paths), criteria)

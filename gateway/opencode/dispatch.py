@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from delivery_evidence import Candidate, ReviewEvidence
 from delivery_recovery import Journal, RecoveryConflict
 from delivery_revision import derive_delivery_binding
 from dispatch_planning import run_assignment
-from dispatch_evidence import verify_assignment
+from dispatch_evidence import verify_assignment, verify_recovered_completion
 
 PLANNER = "plan-readonly"
 DELIVERY = "stack-delivery"
@@ -547,9 +548,27 @@ def _verify(project, item, criteria, gateway_alias):
     return _scoped_run(run, gateway_alias, "verify", native)
 
 
+def _verification_request(paths, criteria, alias):
+    request = json.dumps(["verify-v1", sorted(set(paths)), list(criteria), alias])
+    return hashlib.sha256(request.encode()).hexdigest()
+
+
 def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *, feedback=None):
     def review(current, criteria):
-        return _verify(project, current, criteria, gateway_alias)
+        if feedback is None:
+            return _verify(project, current, criteria, gateway_alias)
+        digest = _verification_request(feedback.context["approved_paths"], criteria, gateway_alias)
+        feedback.journal.begin_verification(feedback.assignment, feedback.token, digest,
+                                            **feedback.context)
+        try:
+            result = _verify(project, current, criteria, gateway_alias)
+        except Exception:
+            feedback.close_verification()
+            raise
+        # A process interruption leaves the marker open. A returned result, including
+        # an invalid report, closes it before any operator verdict can be requested.
+        feedback.close_verification()
+        return result
 
     for attempt in range(2):
         options = {"feedback": feedback} if feedback is not None else {}
@@ -612,9 +631,22 @@ class _JournalFeedback:
             self.assignment, self.token, resulting_revision=binding.revision_digest, **self.context,
         )
 
+    @classmethod
+    def from_retry(cls, journal, completion, context):
+        feedback = cls.__new__(cls)
+        feedback.journal = journal
+        feedback.assignment = completion.assignment
+        feedback.context = context
+        feedback.completion = completion
+        feedback.token = completion.token
+        return feedback
+
+    def close_verification(self):
+        self.journal.close_verification(self.assignment, self.token, owner=self.context["owner"],
+                                        authorized=self.context["authorized"])
+
     def require_completion(self):
-        if self.journal.recovery_action(self.assignment, **self.context) != "ready_for_verification":
-            raise RecoveryConflict("completion no longer matches the current workspace")
+        self.journal.require_current_completion(self.assignment, self.token, **self.context)
 
     def candidate(self, criteria):
         self.require_completion()
@@ -705,7 +737,36 @@ def _recover(journal_path, assignment, owner, project, approved, *, authorized):
     return 2
 
 
-def _new_dispatch_journal(path, owner, project):
+def _retry_verification(journal_path, assignment, owner, project, approved, criteria, alias, *, authorized):
+    try:
+        if authorized is not True or project.is_symlink():
+            raise PermissionError("current authorization and a real project are required")
+        project = project.resolve(strict=True)
+        # Validate permissions using the same path contract as a fresh dispatch.
+        if _approved(project, approved) != set(approved) or len(set(approved)) != len(approved):
+            raise ValueError("expected exact canonical scope")
+        path = _private_journal_path(journal_path, owner, project)
+        journal = Journal(path, existing_only=True)
+        context = dict(owner=owner, authorized=authorized, root=project, approved_paths=approved)
+        digest = _verification_request(approved, criteria, alias)
+        completion = journal.claim_verification_retry(assignment, digest, **context)
+        feedback = _JournalFeedback.from_retry(journal, completion, context)
+        item = dict(id=completion.assignment, reads=approved, writes=[],
+                    expected_result=criteria[0], criteria=criteria[1:])
+        result = verify_recovered_completion(
+            project, item, lambda current, checks: _verify(project, current, checks, alias),
+            _gate, feedback=feedback,
+        )
+        if result.accepted:
+            print("recovery: verification accepted")
+            return 0
+    except (KeyError, OSError, ValueError, RecoveryConflict, sqlite3.Error, EOFError, KeyboardInterrupt):
+        pass
+    print("recovery: paused; inspect the journal and reconcile before continuing", file=sys.stderr)
+    return 2
+
+
+def _private_journal_path(path, owner, project):
     uid = os.geteuid()
     if os.getuid() != uid or owner != pwd.getpwuid(uid).pw_name:
         raise PermissionError("journal owner must match the local OS account")
@@ -715,8 +776,12 @@ def _new_dispatch_journal(path, owner, project):
         raise PermissionError("journal directory must be private and owned by the caller")
     if parent.is_relative_to(project):
         raise ValueError("journal must be outside the project")
+    return parent / path.name
+
+
+def _new_dispatch_journal(path, owner, project):
     # A journal names one invocation, not a plan to dispatch again on restart.
-    return Journal(parent / path.name, create_exclusive=True)
+    return Journal(_private_journal_path(path, owner, project), create_exclusive=True)
 
 
 def main(argv=None):
@@ -731,11 +796,27 @@ def main(argv=None):
                               help="inspect one existing private journal assignment without dispatching")
     journal_mode.add_argument("--journal", type=Path, metavar="NEW_FILE",
                               help="record a fresh dispatch in a private directory outside the project")
+    parser.add_argument("--retry-verification", action="store_true",
+                        help="with --recover, retry an interrupted read-only verifier once")
+    parser.add_argument("--criterion", action="append", default=[],
+                        help="original verification outcome, repeat in original order for a retry")
     parser.add_argument("--assignment", metavar="UUID", help="journal assignment for --recover")
     parser.add_argument("--owner", help="current assignment owner (local OS account for --journal)")
     parser.add_argument("--confirm-current-authorization", action="store_true",
                         help="attest that the owner and supplied scope are still authorized")
     args = parser.parse_args(argv)
+    if args.retry_verification:
+        if (args.recover is None or args.objective is not None or not args.assignment or not args.owner
+                or not args.criterion or any(not criterion.strip() for criterion in args.criterion)
+                or len(set(args.criterion)) != len(args.criterion)):
+            parser.error("verification retry requires --recover, --assignment, --owner and original --criterion")
+        if args.gateway_alias is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.gateway_alias):
+            parser.error("expected a single local gateway alias")
+        return _retry_verification(args.recover, args.assignment, args.owner, args.project, args.approved,
+                                   args.criterion, args.gateway_alias,
+                                   authorized=args.confirm_current_authorization)
+    if args.criterion:
+        parser.error("--criterion requires --retry-verification")
     if args.recover is not None:
         if (args.objective is not None or args.gateway_alias is not None
                 or not args.assignment or not args.owner):

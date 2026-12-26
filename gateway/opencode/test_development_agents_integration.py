@@ -2556,14 +2556,29 @@ class InterruptedDeliveryProvider(DevelopmentProvider):
         return super().dispatch_reply(data, messages, users, systems, tools, calls)
 
 
-def interrupt_delivery(command, env):
-    provider = InterruptedDeliveryProvider
+class InterruptedVerificationProvider(DevelopmentProvider):
+    verifier_read = Event()
+    release = Event()
+    requests = []
+
+    def dispatch_reply(self, data, messages, users, systems, tools, calls):
+        self.requests.append(tuple(call["function"]["name"] for call in calls))
+        if (any("Role: stack-verifier." in line for line in systems)
+                and any(message["role"] == "tool" for message in messages)
+                and not self.verifier_read.is_set()):
+            self.verifier_read.set()
+            self.release.wait(60)
+            return
+        return super().dispatch_reply(data, messages, users, systems, tools, calls)
+
+
+def interrupt_delivery(command, env, observed, release):
     deadline = monotonic() + 45
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, start_new_session=True) as process:
         try:
-            while not provider.write_observed.wait(0.1):
+            while not observed.wait(0.1):
                 if process.poll() is not None or monotonic() >= deadline:
                     break
         finally:
@@ -2571,16 +2586,16 @@ def interrupt_delivery(command, env):
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            provider.release.set()
+            release.set()
             stdout, stderr = process.communicate(timeout=10)
-    assert provider.write_observed.is_set(), ("No native write result before interruption", stdout, stderr)
+    assert observed.is_set(), ("No native tool result before interruption", stdout, stderr)
     assert process.returncode == -signal.SIGKILL, (stdout, stderr)
     assert "operator verdict" not in stdout and "accepted:" not in stdout, (stdout, stderr)
     return stdout
 
 
 def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
-                      routine=False, parallel=False, interrupted=False):
+                      routine=False, parallel=False, interrupted=False, interrupted_verification=False):
     entries = [
         {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
          "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
@@ -2603,7 +2618,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         ]
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light",
-        "replan": not (reject or parallel or interrupted or routine),
+        "replan": not (reject or parallel or interrupted or interrupted_verification or routine),
         "reopen": reopen, "progression": progression, "routine": routine,
         "deny_review": deny_review,
         "entries": entries,
@@ -2629,7 +2644,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         if os.environ.get("OPENCODE_TEST_BINARY"):
             env["OPENCODE_TEST_BINARY"] = os.environ["OPENCODE_TEST_BINARY"]
         calls_log = None
-        if parallel or interrupted:
+        if parallel or interrupted or interrupted_verification:
             real = env.get("OPENCODE_TEST_BINARY") or shutil.which("opencode")
             if not real:
                 raise AssertionError("native OpenCode binary is required for the dispatch fixture")
@@ -2657,7 +2672,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
-        if interrupted:
+        if interrupted or interrupted_verification:
             # SIGKILL bypasses dispatch's TemporaryDirectory cleanup.
             db = root / "delivery.sqlite"
             owner = pwd.getpwuid(os.geteuid()).pw_name
@@ -2667,17 +2682,22 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             scratch.mkdir()
             env["TMPDIR"] = str(scratch)
             before = snapshot(project)
-            output = interrupt_delivery(command, env)
+            provider = InterruptedVerificationProvider if interrupted_verification else InterruptedDeliveryProvider
+            observed = provider.verifier_read if interrupted_verification else provider.write_observed
+            output = interrupt_delivery(command, env, observed, provider.release)
             match = re.search(r"journal assignment=([0-9a-f-]{36})", output)
             assert match, output
             assignment = match.group(1)
-            provider = InterruptedDeliveryProvider
             requests = list(provider.requests)
-            assert requests == [(), (), ("write",)], requests
+            expected_requests = [(), (), ("write",)]
+            if interrupted_verification:
+                expected_requests += [(), ("read",)]
+            assert requests == expected_requests, requests
             native_calls = calls_log.read_bytes()
             invocations = [json.loads(line) for line in native_calls.splitlines()]
             agents = [args[args.index("--agent") + 1] for args in invocations]
-            assert agents == [PLANNER, DIRECT_AGENT], agents
+            expected_agents = [PLANNER, DIRECT_AGENT] + (["stack-verifier"] if interrupted_verification else [])
+            assert agents == expected_agents, agents
             after = snapshot(project)
             verify_changes(before, after, {"one.txt": b"delivered:first\n"})
             assert db.exists()
@@ -2689,12 +2709,43 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             resumed = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=10)
             assert (resumed.returncode, resumed.stdout) == (2, ""), resumed
-            assert "reconcile" in resumed.stderr, resumed.stderr
+            expected_pause = "fresh verification" if interrupted_verification else "reconcile"
+            assert expected_pause in resumed.stderr, resumed.stderr
             assert snapshot(project) == after
             assert db.read_bytes() == journal_before
             assert calls_log.read_bytes() == native_calls
             assert provider.requests == requests, provider.requests
-            print("Interrupted native write paused for reconciliation without another provider request or edit.")
+            retry = recovery + ["--retry-verification", "--criterion", entries[0]["expected_result"]]
+            if interrupted_verification:
+                retried = subprocess.run(retry, env=env, input="accepted\n", capture_output=True,
+                                         text=True, timeout=45)
+                assert retried.returncode == 0, (retried.stdout, retried.stderr)
+                assert "recovery: verification accepted" in retried.stdout, retried.stdout
+                assert retried.stdout.count("operator verdict") == 1, retried.stdout
+                assert "read assigned delivery" in retried.stdout, retried.stdout
+                native_after_retry = calls_log.read_bytes()
+                invocations = [json.loads(line) for line in native_after_retry.splitlines()]
+                agents = [args[args.index("--agent") + 1] for args in invocations]
+                assert agents == expected_agents + ["stack-verifier"], agents
+                assert provider.requests == requests + [(), ("read",)], provider.requests
+                reused = subprocess.run(recovery, env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=10)
+                assert (reused.returncode, reused.stdout) == (0, "recovery: reuse recorded acceptance\n"), reused
+            else:
+                native_after_retry = native_calls
+            duplicate = subprocess.run(retry, env=env, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=10)
+            assert (duplicate.returncode, duplicate.stdout) == (2, ""), duplicate
+            assert calls_log.read_bytes() == native_after_retry
+            assert snapshot(project) == after
+            if interrupted_verification:
+                counts = Journal(db, read_only=True).recovery_counts(assignment, owner=owner, authorized=True)
+                assert (counts.recovered_assignments, counts.duplicate_attempts) == (1, 1), counts
+                print("Interrupted native verification retried once without another edit or replayed approval.")
+            else:
+                assert db.read_bytes() == journal_before
+                assert provider.requests == requests, provider.requests
+                print("Interrupted native write paused for reconciliation without another provider request or edit.")
             return
         result = subprocess.run(
             command, env=env,
@@ -2778,6 +2829,14 @@ def exercise_interrupted_delivery():
     InterruptedDeliveryProvider.requests.clear()
     with gateway_session(InterruptedDeliveryProvider) as fixture:
         exercise_dispatch(fixture, interrupted=True)
+
+
+def exercise_interrupted_verification():
+    InterruptedVerificationProvider.verifier_read.clear()
+    InterruptedVerificationProvider.release.clear()
+    InterruptedVerificationProvider.requests.clear()
+    with gateway_session(InterruptedVerificationProvider) as fixture:
+        exercise_dispatch(fixture, interrupted_verification=True)
 
 
 def exercise_dispatch_alias():
@@ -2941,6 +3000,9 @@ def exercise_claude_dispatch_alias(dispatch, root):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--interrupted-recovery"]:
         exercise_interrupted_delivery()
+        raise SystemExit(0)
+    if sys.argv[1:] == ["--interrupted-verification"]:
+        exercise_interrupted_verification()
         raise SystemExit(0)
     exercise_dispatch_alias()
     with gateway_session(DevelopmentProvider) as fixture:
