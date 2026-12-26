@@ -14,7 +14,7 @@ GATEWAY_FILES = {
     "run-service.sh", "prepare-local.sh", "stage_launchagents.py", "resolve-postgres.sh", "skill-router-local.py", "codex-mcp.toml",
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
     "assignment_classifier.py", "assignment_rubric.py", "effort_decision.py", "select_classifier.py", "compare_local_classifiers.py",
-    "plan_readiness.py", "planning_decisions.py", "planning_dispatch.py", "child_brief.py",
+    "plan_readiness.py", "planning_decisions.py", "planning_dispatch.py", "planning_comparison.py", "child_brief.py",
     "service_lifecycle.py", "setup_mac.py", "managed_jobs.py", "refresh_tiers.py",
     "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py",
