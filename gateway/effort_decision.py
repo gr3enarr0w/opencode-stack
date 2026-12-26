@@ -12,8 +12,11 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+import importlib
 import math
+import os
 import re
+import sys
 from time import monotonic
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -871,4 +874,17 @@ def record(decision: Decision, *, usage=None, observed_effort: str | None = None
     }
 
 
-selector = EffortSelector()
+if (__name__ == "effort_decision"
+        and getattr(sys.modules.get(__name__), "__dict__", None) is not globals()):
+    _shared = None
+    try:
+        _canonical = importlib.import_module(__name__)
+        if (isinstance(__file__, str)
+                and isinstance(getattr(_canonical, "__file__", None), str)
+                and os.path.realpath(_canonical.__file__) == os.path.realpath(__file__)):
+            _shared = getattr(_canonical, "selector", None)
+    except Exception:
+        pass
+    selector = _shared if _shared is not None else EffortSelector()
+else:
+    selector = EffortSelector()

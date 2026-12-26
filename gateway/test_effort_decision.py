@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from effort_decision import (
@@ -1051,6 +1052,67 @@ class EffortSelectorTests(unittest.IsolatedAsyncioTestCase):
         await self.hook(selector, go_kwargs)
         self.assertEqual(go_kwargs["reasoning_effort"], "low")
         self.assertNotIn("allowed_openai_params", go_kwargs)
+
+    async def test_config_loader_selector_and_task_meter_share_decision_and_record(self):
+        from litellm.proxy.types_utils.utils import get_instance_fn
+
+        config_path = str(Path(__file__).with_name("config.yaml"))
+        row = deployment_row("fixture-model", ("low", "medium", "high"), ident="dep-effort")
+        kwargs = callback_kwargs(
+            "dep-effort", session="ses_effortloader", task=TASK_A,
+            evidence={"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7})
+        kwargs["metadata"].update({
+            "endpoint": "http://127.0.0.1:4412/v1/chat/completions",
+            "user_api_key_alias": "opencode-native-auto",
+        })
+        kwargs["metadata"]["headers"]["x-local-kind"] = "primary"
+        kwargs["standard_logging_object"] = {
+            "model_group": "auto", "model_id": "dep-effort",
+            "model": "openai/fixture-model",
+            "model_parameters": {"reasoning_effort": "medium"},
+        }
+        response = {"reasoning_effort": "medium", "usage": {
+            "prompt_tokens": 100, "completion_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 7}}}
+        original = sys.modules.pop("effort_decision", None)
+        try:
+            loaded = get_instance_fn(
+                "effort_decision.selector", config_file_path=config_path)
+            loaded_meter = get_instance_fn(
+                "work_routing.task_meter", config_file_path=config_path)
+            original_lookup = loaded.deployment_lookup
+            loaded.deployment_lookup = lambda ident: row if ident == "dep-effort" else None
+            try:
+                result = await loaded.async_pre_call_deployment_hook(kwargs, "acompletion")
+            finally:
+                loaded.deployment_lookup = original_lookup
+            self.assertIs(result, kwargs)
+            self.assertEqual(kwargs["reasoning_effort"], "medium")
+            decision = loaded.selection(kwargs)
+            self.assertIsNotNone(decision)
+            self.assertEqual((decision.confirmed, decision.reason),
+                             ("medium", "evidence_selection"))
+            self.assertIs(loaded_meter.selection_lookup(kwargs), decision)
+            with TemporaryDirectory() as directory:
+                meter = copy.copy(loaded_meter)
+                meter.path = Path(directory) / "effort-usage.jsonl"
+                meter.capture_dir = None
+                meter.deployment_lookup = lambda ident: row if ident == "dep-effort" else None
+                await meter.async_log_success_event(kwargs, response, None, None)
+                recorded = json.loads(meter.path.read_text())
+            self.assertEqual(recorded["effort_selection"], {
+                "deployment": "fixture-model", "requested_effort": "medium",
+                "confirmed_effort": "medium", "observed_effort": "medium",
+                "reason": "evidence_selection", "explicit": False,
+                "fallback": False, "previous_effort": None,
+                "usage": {"prompt_tokens": 100, "output_tokens": 20,
+                          "reasoning_tokens": 7},
+            })
+        finally:
+            if original is not None:
+                sys.modules["effort_decision"] = original
+            else:
+                sys.modules.pop("effort_decision", None)
 
 
 if __name__ == "__main__":
