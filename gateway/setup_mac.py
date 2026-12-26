@@ -2,11 +2,15 @@
 """Preview or stage macOS setup, manage inactive job files, and check local health."""
 
 import argparse
+from contextlib import ExitStack
+from hashlib import sha256
 from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
+import stat
 import sys
 from xml.parsers.expat import ExpatError
 
@@ -16,7 +20,8 @@ if __name__ == '__main__':
 
 from check_install import CheckError, check
 from install_inventory import PATHS, inspect, open_home
-from managed_jobs import BACKUP, manage
+from managed_jobs import (BACKUP, absolute_directory, directory as safe_directory, file_at,
+                          manage, private_file, read_json, require)
 from preview_install import preview
 from provider_profiles import generate
 from setup_preflight import inspect as inspect_prerequisites
@@ -24,6 +29,10 @@ from stage_launchagents import stage, verify_access, write_new
 
 
 CLIENT_OVERRIDES = ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME')
+STAGE_CONFIG_FILES = ('litellm.json', 'opencode.json')
+STAGE_CONFIG_MANIFEST = 'configs.ownership.json'
+STAGE_CONFIG_LIMIT = 10_000_000
+STAGE_MANIFEST_LIMIT = 1_000_000
 
 
 class SetupError(ValueError):
@@ -88,6 +97,13 @@ def prepare(home, gateway, destination, outputs):
                 raise SetupError('Staging path changed during preparation.')
             for name, content in outputs.items():
                 write_new(directory, name, content, created)
+            manifest = {
+                'version': 1,
+                'files': {name: sha256(content).hexdigest()
+                          for name, content in sorted(outputs.items())},
+            }
+            record = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('ascii')
+            write_new(directory, STAGE_CONFIG_MANIFEST, record, created)
             try:
                 return stage(gateway, destination / 'LaunchAgents', record_ownership=True)
             except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError,
@@ -109,6 +125,37 @@ def prepare(home, gateway, destination, outputs):
         if directory is not None:
             os.close(directory)
         os.close(parent)
+
+
+def verify_stage_configs(bundle):
+    """Validate generated configs against the private stage manifest, read-only."""
+    try:
+        with ExitStack() as stack:
+            parent = absolute_directory(stack, bundle.parent)
+            directory = safe_directory(stack, parent, bundle.name)
+            names = set(os.listdir(directory))
+            require(STAGE_CONFIG_MANIFEST in names, 'missing config manifest')
+            record = read_json(private_file(directory, STAGE_CONFIG_MANIFEST, STAGE_MANIFEST_LIMIT))
+            require(
+                isinstance(record, dict) and record.keys() == {'version', 'files'}
+                and type(record['version']) is int and record['version'] == 1,
+                'invalid config manifest',
+            )
+            files = record['files']
+            require(isinstance(files, dict) and files.keys() == set(STAGE_CONFIG_FILES),
+                    'invalid config manifest files')
+            for name in sorted(files):
+                require(name in names, f'missing staged config: {name}')
+                digest = files[name]
+                require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest),
+                        'invalid config manifest digest')
+                info, content = file_at(directory, name, STAGE_CONFIG_LIMIT)
+                require(info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
+                        f'unsafe staged config: {name}')
+                require(sha256(content).hexdigest() == digest, f'staged config differs: {name}')
+    except (OSError, ValueError, RecursionError):
+        raise SetupError('Cannot verify staged configs against the manifest. '
+                         'Review the stage and manifest before retrying.') from None
 
 
 def verify_generated(bundle, outputs):
@@ -212,6 +259,9 @@ def main():
             return status
         if args.stage is not None:
             check_destination(args.home, args.stage)
+            if not args.health:
+                verify_stage_configs(args.stage)
+                report['staged_configs'] = 'match stage manifest'
         if args.profile is not None:
             outputs, report['routing'] = generate_configs(args)
             if args.stage is not None:
