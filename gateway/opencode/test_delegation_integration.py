@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 
+from delegation_progress import analyze_jsonl
 from test_cli_ux import KEY, Provider, gateway_session, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -713,6 +714,15 @@ def exercise_followups(gateway):
         (e["part"]["tool"], e["part"]["state"]["status"]) for e in events if e["type"] == "tool_use"
     ]
     assert calls == [("subagent", "completed")] * 3, (stages, calls)
+    # These two resumes carry different decisions and must remain valid follow-ups.
+    delegation = analyze_jsonl(result.stdout)["delegation"]
+    assert delegation["completed"] == 3 and len(delegation["children"]) == 1, delegation
+    assert delegation.get("resume_requests") == [
+        {"child": delegation["children"][0], "comparison": "changed_request", "outcome": "completed"},
+        {"child": delegation["children"][0], "comparison": "changed_request", "outcome": "completed"},
+    ], delegation
+    serialized = json.dumps(delegation)
+    assert all(token not in serialized for token in (ASSIGNMENT, DECISION_ONE, DECISION_TWO, FINAL))
     texts = [e["part"]["text"] for e in events if e["type"] == "text"]
     assert texts and texts[-1] == ACCEPTED and ACCEPTED not in texts[:-1], (stages, texts)
     last = events[-1]

@@ -22,6 +22,11 @@ delegation. Distinct exploration, edits, checks and completed delegation count
 as progress. Child sessions are reported separately; children observed without
 a parent subagent call are attributed to an external actor, not autonomous
 parent delegation.
+
+Resumed subagent calls are summarized separately using only an opaque child
+reference and a prompt comparison (``same_request``, ``changed_request`` or
+``unknown``). Prompt text is hashed internally and never emitted, and the
+summary neither suppresses follow-ups nor changes permissions.
 """
 
 import hashlib
@@ -144,6 +149,8 @@ def _new_state():
             "attempted": 0, "completed": 0, "denied": 0,
             "failed": 0, "pending": 0, "unknown": 0,
         },
+        "requests": {},
+        "resume_requests": [],
         "version": 0,
         "state": "idle",
     }
@@ -272,6 +279,42 @@ def analyze(events, malformed_input=False):
                             value = source.get(name)
                             if isinstance(value, str) and value and value != root:
                                 child_ids.add(value)
+                    resumed_child = None
+                    if isinstance(tool_input, dict):
+                        for name in SESSION_INPUT_KEYS:
+                            value = tool_input.get(name)
+                            if isinstance(value, str) and value.strip():
+                                resumed_child = value
+                                break
+                    call_child = resumed_child
+                    if call_child is None:
+                        for source in sources:
+                            for name in SESSION_INPUT_KEYS:
+                                value = source.get(name)
+                                if isinstance(value, str) and value and value != root:
+                                    call_child = value
+                                    break
+                            if call_child is not None:
+                                break
+                    prompt = tool_input.get("prompt") if isinstance(tool_input, dict) else None
+                    request = _digest("request", prompt) if isinstance(prompt, str) else None
+                    if resumed_child is not None:
+                        prior = state["requests"].get(resumed_child)
+                        if request is None or prior is None:
+                            comparison = "unknown"
+                        elif request == prior:
+                            comparison = "same_request"
+                        else:
+                            comparison = "changed_request"
+                        state["resume_requests"].append({
+                            "child": _digest("session", resumed_child),
+                            "comparison": comparison,
+                            "outcome": outcome,
+                        })
+                        if request is not None:
+                            state["requests"][resumed_child] = request
+                    elif call_child is not None and request is not None:
+                        state["requests"][call_child] = request
                 if outcome == "completed":
                     state["version"] += 1
                     state["state"] = "progress"
@@ -377,6 +420,7 @@ def analyze(events, malformed_input=False):
             "pending": parent_counts["pending"],
             "unknown": parent_counts["unknown"],
             "unavailable_observed": unavailable_observed,
+            "resume_requests": list(parent_state["resume_requests"]),
         },
         "progress": progress,
         "sessions": session_reports,
