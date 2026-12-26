@@ -9,8 +9,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from score_personal_usage import compare
 
-FIELDS = ('prompt_tokens', 'output_tokens', 'cache_read_input_tokens',
-          'cache_write_input_tokens', 'reasoning_tokens', 'recorded_cost_usd')
+TOKEN_FIELDS = ('prompt_tokens', 'output_tokens', 'cache_read_input_tokens',
+                'cache_write_input_tokens', 'reasoning_tokens')
+MONEY_FIELDS = ('recorded_cost_usd', 'allowance_usd', 'billed_usd', 'list_cost_usd')
+FIELDS = TOKEN_FIELDS + MONEY_FIELDS
 FAILURE_SIGNALS = {'repeated_tool_failure', 'check_failed_after_repair'}
 INFERENCE_PATHS = {
     '/chat/completions', '/responses', '/messages',
@@ -43,11 +45,11 @@ def measure(rows):
         values = [r.get(field) for r in rows]
         if any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v < 0) for v in values):
             raise ValueError('Invalid ' + field)
-        if field != 'recorded_cost_usd' and any(v is not None and type(v) is not int for v in values):
+        if field in TOKEN_FIELDS and any(v is not None and type(v) is not int for v in values):
             raise ValueError('Token counts must be integers')
         total = sum((Decimal(str(v)) for v in values if v is not None), Decimal(0))
         totals[field] = {'known_sum': (None if all(v is None for v in values) else
-                                        float(total) if field == 'recorded_cost_usd' else int(total)),
+                                        float(total) if field in MONEY_FIELDS else int(total)),
                          'missing_count': sum(v is None for v in values)}
     return totals
 

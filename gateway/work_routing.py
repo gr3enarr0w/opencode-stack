@@ -247,7 +247,10 @@ def metering_fields(kwargs, response):
     completion = mapping(usage.get("completion_tokens_details"))
     opencode = mapping(usage.get("opencode"))
     tokens = mapping(opencode.get("tokens"))
-    known_source = opencode.get("billing_source") in ("go", "go-plus", "balance", "free") and not opencode.get("estimated")
+    # Only identified provider billing sources are trusted. Estimated values
+    # and unrecognized sources stay unknown rather than becoming debits.
+    confirmed_source = opencode.get("billing_source") in ("go", "go-plus", "balance", "free")
+    known_source = confirmed_source and not opencode.get("estimated")
 
     def first(*values):
         return next((v for v in values if count(v) is not None), None)
@@ -286,8 +289,10 @@ def metering_fields(kwargs, response):
                                   tokens.get("reasoning")),
         "recorded_cost_usd": number(standard.get("response_cost", kwargs.get("response_cost"))),
         "response_time_seconds": number(standard.get("response_time")),
-        "allowance_usd": number(opencode.get("allowance")) if opencode.get("billing_source") in ("go", "go-plus") else None,
+        "allowance_usd": (number(opencode.get("allowance"))
+                          if known_source and opencode.get("billing_source") in ("go", "go-plus") else None),
         "billed_usd": number(usage.get("cost")) if known_source else None,
+        "list_cost_usd": number(opencode.get("list_cost")) if known_source else None,
     }
 
 
