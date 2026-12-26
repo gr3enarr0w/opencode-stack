@@ -91,12 +91,12 @@ class Provider(BaseHTTPRequestHandler):
                 return self.send_error(403)
             if prompt in ("alpha-isolation", "beta-isolation", "beta-plan", "resume-now"):
                 self.server.isolation_models.append(data["model"])
-            match = re.fullmatch(r"(?:alpha|beta)-[a-f0-9]{8}", prompt)
+            match = re.fullmatch(r"(?:alpha|beta|direct)-[a-f0-9]{8}", prompt)
             if match:
                 expected = "fixture-light" if prompt.startswith("alpha-") else "fixture-deep"
                 if data["model"] != expected:
                     return self.send_error(400, "Unexpected complexity tier")
-                (directory / (prompt + ".effort")).write_text(str(data.get("reasoning_effort")))
+                (directory / (prompt + ".effort")).write_text(str(data.get("reasoning_effort", "absent")))
                 descriptor = directory / prompt
                 if not descriptor.is_file():
                     return self.send_error(400)
@@ -585,6 +585,8 @@ def run_client(binary, mode, generated, gateway):
         else:
             terminal(cmd + terminal_flags(mode), root, env, requests,
                      display_model=provider["models"][alias]["name"])
+        direct = "direct-" + secrets.token_hex(4)
+        expected = [ALPHA, BETA]
         if generated and mode == "run":
             models = provider["models"]
             assert config.get("custom") == {"keep": True}
@@ -595,8 +597,8 @@ def run_client(binary, mode, generated, gateway):
             assert [v["id"] for v in models["auto"]["variants"]] == ["low", "high"]
             # Both reachable deployments keep the provider default when no
             # variant is selected.
-            assert (directory / (ALPHA + ".effort")).read_text() == "None"
-            assert (directory / (BETA + ".effort")).read_text() == "None"
+            assert (directory / (ALPHA + ".effort")).read_text() == "absent"
+            assert (directory / (BETA + ".effort")).read_text() == "absent"
             for level in ("low", "high"):
                 result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/auto#" + level, ALPHA], **opts)
                 assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
@@ -612,8 +614,18 @@ def run_client(binary, mode, generated, gateway):
             assert b"medium" in rejected_output.lower(), rejected_output
             assert not (directory / (ALPHA + ".effort")).exists()
             assert len(requests.read_text().splitlines()) == before
-        observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA)]
-        if observed != [ALPHA, BETA] + ([ALPHA, ALPHA] if generated and mode == "run" else []):
+            # The same level works on the direct model, then a fresh request
+            # without a variant must revert to the provider default.
+            (directory / direct).write_text(json.dumps([FIRST, SECOND, direct, BETA, False]))
+            effort = directory / (direct + ".effort")
+            for model, level in (("deep#medium", "medium"), ("deep", "absent")):
+                effort.unlink(missing_ok=True)
+                result = subprocess.run(cmd + ["run", "--standalone", "-m", "local-gateway/" + model, direct], **opts)
+                assert result.returncode == 0 and FIRST.encode() in result.stdout + result.stderr, result.stderr
+                assert effort.read_text() == level
+            expected.extend([ALPHA, ALPHA, direct, direct])
+        observed = [line for line in requests.read_text().splitlines() if line in (ALPHA, BETA, direct)]
+        if observed != expected:
             raise AssertionError(f"Unexpected chat sequence through LiteLLM: {observed}")
         if generated:
             migrate("rollback")

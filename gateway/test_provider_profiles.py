@@ -78,6 +78,31 @@ class ProviderProfilesTest(unittest.TestCase):
         _, client = generate(self.profiles, self.routes, environ=self.env)
         self.assertNotIn('variants', client['providers']['local-gateway']['models']['auto'])
 
+    def test_shared_variants_require_matching_provider_bodies(self):
+        routes = [
+            {'alias': 'primary', 'profile': 'alpha', 'model': 'openai/shared',
+             'capabilities': {'reasoning': 'effort', 'efforts': ['none', 'high']}},
+            {'alias': 'backup', 'profile': 'beta', 'model': 'deepseek/deepseek-v4.1-flash',
+             'capabilities': {'reasoning': 'effort', 'efforts': ['none', 'high']}},
+        ]
+        high = {'id': 'high', 'body': {'reasoning_effort': 'high'}}
+        for with_fallback in (False, True):
+            with self.subTest(with_fallback=with_fallback):
+                if with_fallback:
+                    routes[0]['fallbacks'] = ['backup']
+                gateway, client = generate(self.profiles, routes, {'text': ['primary', 'backup']}, self.env)
+                models = client['providers']['local-gateway']['models']
+                self.assertEqual(models['text-helper']['variants'], [high])
+                for alias in ('primary', 'work', 'auto'):
+                    self.assertEqual(models[alias]['variants'], [high] if with_fallback else [
+                        {'id': 'none', 'body': {'reasoning_effort': 'none'}}, high])
+                self.assertEqual(models['backup']['variants'], [
+                    {'id': 'none', 'body': {'thinking': {'type': 'disabled'},
+                                            'allowed_openai_params': ['thinking']}}, high])
+                for row in gateway['model_list']:
+                    self.assertTrue({'reasoning_effort', 'thinking', 'allowed_openai_params'}.isdisjoint(
+                        row['litellm_params']))
+
     def test_effort_restrictions_and_deepseek_toggle(self):
         route = dict(self.routes[0], model='opencode_go/deepseek-v4.1-flash', fallbacks=[])
         del route['effort']
