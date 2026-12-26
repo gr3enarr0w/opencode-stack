@@ -212,6 +212,7 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertEqual(rows['auto']['model_info']['effort_decision'], expected_work)
         callbacks = opted['litellm_settings']['callbacks']
         self.assertEqual(callbacks.count(EFFORT_CALLBACK), 1)
+        self.assertEqual(callbacks.count('work_routing.task_meter'), 1)
 
         toggle_routes = [
             {'alias': 'deepseek', 'profile': 'alpha',
@@ -279,6 +280,7 @@ class ProviderProfilesTest(unittest.TestCase):
                     self.assertIn('effort_decision', rows[alias]['model_info'])
                 callbacks = config['litellm_settings']['callbacks']
                 self.assertEqual(callbacks.count(EFFORT_CALLBACK), 1)
+                self.assertEqual(callbacks.count('work_routing.task_meter'), 1)
 
         template, _ = generate([local], routes, environ={}, routing=dict(routing))
         base_rows = [copy.deepcopy(row) for row in template['model_list']
@@ -287,7 +289,7 @@ class ProviderProfilesTest(unittest.TestCase):
                       'litellm_settings': {'callbacks': ['existing.callback', EFFORT_CALLBACK]}}
         configure_auto(configured, tiers, 'classifier', 'backend', effort_routing=True)
         self.assertEqual(configured['litellm_settings']['callbacks'],
-                         ['existing.callback', EFFORT_CALLBACK])
+                         ['existing.callback', EFFORT_CALLBACK, 'work_routing.task_meter'])
         unconfigured = {'model_list': copy.deepcopy(base_rows)}
         configure_auto(unconfigured, tiers, 'classifier', 'backend')
         self.assertNotIn(EFFORT_CALLBACK,
