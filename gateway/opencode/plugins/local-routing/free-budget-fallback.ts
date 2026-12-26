@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { FREE_REPO_MODEL, LOCAL_LITELLM_ORIGIN } from "./task-signals.ts"
 
 const chatPath = "/v1/chat/completions"
@@ -45,7 +46,16 @@ async function nativeBudgetRejection(response: Response) {
   }
 }
 
-export function keepFreeAtBudgetCap(send: typeof fetch = fetch) {
+export function keepFreeAtBudgetCap(
+  send: typeof fetch = fetch,
+  observe?: (attempt: {
+    source: Request
+    request: Request
+    response: Response
+    started: number
+    completed: number
+  }) => void | Promise<void>,
+) {
   const originals = new WeakMap<Request, Request>()
 
   return {
@@ -67,13 +77,32 @@ export function keepFreeAtBudgetCap(send: typeof fetch = fetch) {
         headers.delete("x-local-outcome")
       headers.delete("x-local-outcome-id")
         headers.set("x-local-fallback", "budget")
-        const replacement = await send(original.url, {
+        if (headers.has("x-local-dispatch")) headers.set("x-local-dispatch", randomUUID())
+        const body = JSON.stringify(payload)
+        const replacementRequest = new Request(original.url, {
           method: "POST",
           headers,
-          body: JSON.stringify(payload),
+          body,
           signal: original.signal,
           redirect: "error",
         })
+        const started = Date.now()
+        const replacement = await send(original.url, {
+          method: "POST",
+          headers,
+          body,
+          signal: original.signal,
+          redirect: "error",
+        })
+        const completed = Date.now()
+        if (observe) {
+          try {
+            await observe({ source: request, request: replacementRequest,
+              response: replacement, started, completed })
+          } catch {
+            // Diagnostic receipts must not disturb the fallback response.
+          }
+        }
         void response.body?.cancel().catch(() => {})
         return replacement
       } catch {
