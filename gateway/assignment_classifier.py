@@ -97,35 +97,64 @@ def assignment_messages(messages):
     return _assignment_history(messages)[0]
 
 
-def _assignment_history(messages):
+def _assignment_state(messages):
     if not isinstance(messages, list):
-        return [], False
+        return [], False, False
     pending, outstanding, assigned = set(), {}, []
     last_consumed = False
+    tail_valid, pending_tools, saw_tool_result = True, set(), False
     for message in messages:
         if not isinstance(message, dict):
+            tail_valid, pending_tools, saw_tool_result = False, set(), False
             continue
         role = message.get("role")
         if role == "assistant":
             calls = message.get("tool_calls")
             if not isinstance(calls, list):
+                if pending_tools:
+                    tail_valid, pending_tools, saw_tool_result = False, set(), False
+                else:
+                    saw_tool_result = False
                 continue
+            valid_calls = bool(calls) and not pending_tools
+            call_ids = set()
             for call in calls:
                 if not isinstance(call, dict):
+                    valid_calls = False
                     continue
                 function = call.get("function")
                 name = function.get("name") if isinstance(function, dict) else call.get("name")
                 call_id = call.get("id")
+                if (not isinstance(name, str) or not name
+                        or not isinstance(call_id, str) or not call_id):
+                    valid_calls = False
+                if isinstance(call_id, str) and call_id:
+                    if call_id in call_ids:
+                        valid_calls = False
+                    call_ids.add(call_id)
                 if name == "subagent" and isinstance(call_id, str) and call_id:
                     pending.add(call_id)
+            if valid_calls:
+                pending_tools = call_ids
+            else:
+                tail_valid, pending_tools = False, set()
+            saw_tool_result = False
         elif role == "tool":
             call_id = message.get("tool_call_id")
-            if not isinstance(call_id, str) or call_id not in pending:
+            if not isinstance(call_id, str) or not call_id:
+                tail_valid, pending_tools, saw_tool_result = False, set(), False
                 continue
-            session = background_tool_session(message_text(message))
-            if session:
-                pending.discard(call_id)
-                outstanding[session] = outstanding.get(session, 0) + 1
+            if call_id in pending:
+                session = background_tool_session(message_text(message))
+                if session:
+                    pending.discard(call_id)
+                    outstanding[session] = outstanding.get(session, 0) + 1
+            if tail_valid:
+                if call_id in pending_tools:
+                    pending_tools.discard(call_id)
+                    saw_tool_result = True
+                else:
+                    tail_valid, pending_tools, saw_tool_result = False, set(), False
         elif role == "user":
             session = wrapper_session(message)
             last_consumed = bool(session and outstanding.get(session, 0) > 0)
@@ -135,6 +164,15 @@ def _assignment_history(messages):
                     del outstanding[session]
                 continue
             assigned.append(message)
+            tail_valid, pending_tools, saw_tool_result = True, set(), False
+        else:
+            tail_valid, pending_tools, saw_tool_result = False, set(), False
+    tool_continuation = tail_valid and saw_tool_result and not pending_tools
+    return assigned, last_consumed, tool_continuation
+
+
+def _assignment_history(messages):
+    assigned, last_consumed, _ = _assignment_state(messages)
     return assigned, last_consumed
 
 
@@ -215,12 +253,13 @@ class AssignmentClassifier:
     async def classify(self, context):
         from litellm.proxy.proxy_server import llm_router
 
-        history, last_consumed = _assignment_history(context.raw_messages)
+        history, last_consumed, tool_continuation = _assignment_state(context.raw_messages)
         metadata = context.metadata
         key = _tier_key(metadata, history)
         if key is not None:
             prior = self._prior_tiers.pop(key, None)
-            if last_consumed and prior is not None and monotonic() < prior[0]:
+            if ((last_consumed or tool_continuation) and prior is not None
+                    and monotonic() < prior[0]):
                 self._prior_tiers[key] = prior
                 return prior[1]
 

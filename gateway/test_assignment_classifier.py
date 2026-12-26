@@ -541,13 +541,16 @@ class AssignmentTests(IsolatedAsyncioTestCase):
     async def test_ordinary_edit_with_long_history_and_uncertain_choice_defaults_to_medium(self):
         from assignment_cases import MATCHED
         routine = MATCHED[0]
-        owner, session = "owner-uncertain-edit", "ses_uncertain_edit"
-        self.context.metadata = {
-            "trace_id": "trace-uncertain-edit",
-            "auto_call_id": "call-uncertain-edit",
-            "user_api_key_hash": owner,
-            "headers": {"x-opencode-session-id": session},
-        }
+        owner = "owner-uncertain-edit"
+
+        def metadata(session):
+            return {
+                "trace_id": "trace-uncertain-edit",
+                "auto_call_id": "call-uncertain-edit",
+                "user_api_key_hash": owner,
+                "headers": {"x-opencode-session-id": session},
+            }
+
         history = [{"role": "user", "content": routine.prompt}]
         for index in range(64):
             call_id = f"call_exec_{index}"
@@ -559,6 +562,7 @@ class AssignmentTests(IsolatedAsyncioTestCase):
                  "content": "traceback\n" + "frame\n" * 120},
             ])
         self.context.raw_messages = history
+        self.context.metadata = metadata("ses_uncertain_edit_unknown")
         # Installed JevChoiceAnswer carries choice/probabilities/optional
         # confidence; a choice outside the offered tiers is uncertain.
         self.answer.choice = "UNKNOWN"
@@ -572,6 +576,7 @@ class AssignmentTests(IsolatedAsyncioTestCase):
 
         for tier in ("COMPLEX", "REASONING"):
             with self.subTest(tier=tier):
+                self.context.metadata = metadata(f"ses_uncertain_edit_{tier.lower()}")
                 self.evaluate.reset_mock()
                 self.answer.choice = tier
                 self.answer.probabilities = {tier: 1.0}
@@ -582,3 +587,9 @@ class AssignmentTests(IsolatedAsyncioTestCase):
                     self.evaluate.await_args.args[0].model_dump(mode="json")["state"],
                     routine.prompt,
                 )
+                self.evaluate.reset_mock()
+                self.answer.choice = "UNKNOWN"
+                self.answer.probabilities = {}
+                self.answer.confidence = None
+                self.assertEqual(await classifier.classify(self.context), tier)
+                self.evaluate.assert_not_awaited()
