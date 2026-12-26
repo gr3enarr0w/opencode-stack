@@ -20,6 +20,8 @@ except PackageNotFoundError:
 SUITE_MODES = ("interactive",) * 4 + ("mini", "mini-stream")
 FRAME_FIELDS = ("started_ms", "elapsed_ms", "reads", "eof", "raw_bytes", "stripped_bytes",
                 "raw_hits", "stripped_hits", "prior_summaries", "later_summaries", "rows", "columns", "turn")
+MINI_READ_TAIL = 8
+PTY_READ_SIZE = 65536
 GIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 VERSION = re.compile(
     r"(?:(?:Python|opencode|engram)(?: version)?\s+)?v?(\d{1,6}(?:\.\d{1,6}){1,3}"
@@ -76,6 +78,24 @@ def session_evidence_gap(sessions):
     return None
 
 
+def valid_read_tail(tail, frame):
+    if not isinstance(tail, list) or len(tail) != min(frame["reads"], MINI_READ_TAIL):
+        return False
+    previous_ms = 0
+    total_bytes = 0
+    for entry in tail:
+        if not isinstance(entry, list) or len(entry) != 2 or any(type(v) is not int for v in entry):
+            return False
+        elapsed_ms, size = entry
+        if not previous_ms <= elapsed_ms <= frame["elapsed_ms"] or not 0 < size <= PTY_READ_SIZE:
+            return False
+        previous_ms = elapsed_ms
+        total_bytes += size
+    if frame["reads"] <= MINI_READ_TAIL:
+        return total_bytes == frame["raw_bytes"]
+    return total_bytes < frame["raw_bytes"]
+
+
 def overlap_runs(output):
     """Project diagnose_mini JSON lines onto fixed, public evidence fields."""
     suites = {}
@@ -112,7 +132,11 @@ def overlap_runs(output):
             code = session.get("exit")
             frame = session.get("frame")
             if isinstance(frame, dict) and all(type(frame.get(k)) is int for k in FRAME_FIELDS):
-                frame = {k: frame[k] for k in FRAME_FIELDS}
+                selected = {k: frame[k] for k in FRAME_FIELDS}
+                tail = frame.get("read_tail")
+                if valid_read_tail(tail, selected):
+                    selected["read_tail"] = [[entry[0], entry[1]] for entry in tail]
+                frame = selected
             else:
                 frame = None
             sessions.append({
