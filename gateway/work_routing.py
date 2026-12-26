@@ -527,21 +527,36 @@ class TaskMeter(CustomLogger):
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         # LiteLLM 1.113.4 rebuilds final usage without provider extensions.
         # Its SDK wrapper retains the original usage chunk on this attempt.
-        async for item in response:
+        cursor = 0
+
+        def capture():
+            nonlocal cursor
             try:
                 chunks = getattr(response, "chunks", None)
                 details = getattr(getattr(response, "logging_obj", None), "model_call_details", None)
-                if isinstance(chunks, list) and chunks and isinstance(details, dict):
-                    usage = mapping(getattr(chunks[-1], "usage", None))
-                    if usage.get("opencode") or "prompt_cache_hit_tokens" in usage:
-                        fields = metering_fields({}, {"usage": usage})
-                        details["_auto_stream_usage"] = _StreamUsage(
-                            (key, value) for key, value in fields.items() if value is not None
-                        )
+                if not (isinstance(chunks, list) and isinstance(details, dict)):
+                    return
+                while cursor < len(chunks):
+                    chunk = chunks[cursor]
+                    cursor += 1
+                    try:
+                        usage = mapping(getattr(chunk, "usage", None))
+                        if usage.get("opencode") or "prompt_cache_hit_tokens" in usage:
+                            fields = metering_fields({}, {"usage": usage})
+                            details["_auto_stream_usage"] = _StreamUsage(
+                                (key, value) for key, value in fields.items() if value is not None
+                            )
+                    except Exception:
+                        # One malformed chunk must not hide later usage or delivery.
+                        pass
             except Exception:
                 # An unfamiliar stream implementation must not disrupt delivery.
                 pass
+
+        async for item in response:
+            capture()
             yield item
+        capture()
 
     async def _record(self, kwargs, response, status, fallback_depth=None):
         metadata = metadata_from(kwargs)
