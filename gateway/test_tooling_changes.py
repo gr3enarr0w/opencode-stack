@@ -6,6 +6,7 @@ class ToolingChangeTests(unittest.TestCase):
     def test_tool_and_runtime_changes_select_cli_regressions(self):
         for path in ["test.sh", "gateway/account_recovery.py", "gateway/recover_account.py", "gateway/recovery_evidence.py", "gateway/handoff_verification.py", "gateway/delivery_revision.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
+                     "gateway/context_matrix.py", "gateway/opencode/test_auto_cache_recovery_integration.py",
                      "gateway/deployments.json", "gateway/ranking-policy.json", "gateway/rankings.py",
                      "gateway/broker.py", "gateway/versions.json", "gateway/work_routing.py", "gateway/provider_profiles.py", "gateway/subscription_routes.py", "gateway/mcp_profile.py", "gateway/check_install.py", "gateway/install_inventory.py", "gateway/preview_install.py", "gateway/migrate_profile.py", "gateway/migrate_auto.py"]:
             with self.subTest(path=path):
@@ -19,6 +20,7 @@ class ToolingChangeTests(unittest.TestCase):
 
     def test_classifier_changes_select_cli_regressions(self):
         for path in ("gateway/assignment_classifier.py", "gateway/assignment_rubric.py",
+                     "gateway/effort_decision.py",
                      "gateway/select_classifier.py", "gateway/compare_local_classifiers.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
@@ -94,6 +96,8 @@ class CandidateChecks(unittest.TestCase):
         # The forced outage trips the shared proxy's circuit breaker. No
         # later routing assertion may depend on its wall-clock cooldown.
         fixture = [args for args in commands if args[2].name in ("test_cli_ux.py", "test_parallel_cli.py")]
+        self.assertEqual(len([args for args in fixture
+                              if args[2].name == "test_cli_ux.py" and "--effort-routing" in args]), 1)
         # The opt-in classifier has a separate proxy and its own outage probe.
         self.assertEqual(sum("probe" in args for args in fixture), 2)
         self.assertIn("probe", fixture[-3])
@@ -107,3 +111,8 @@ class CandidateChecks(unittest.TestCase):
         self.assertIn("test_recovery_integration.py", [args[2].name for args in commands])
         self.assertIn("test_routing_integration.py", [args[2].name for args in commands])
         self.assertIn("test_tier_refresh_integration.py", scenarios)
+        self.assertIn("test_auto_cache_recovery_integration.py", scenarios)
+        auto_cache = next(args for args in commands
+                          if args[2].name == "test_auto_cache_recovery_integration.py")
+        self.assertIn("--binary", auto_cache)
+        self.assertEqual(auto_cache[auto_cache.index("--binary") + 1], candidate)
