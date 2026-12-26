@@ -401,8 +401,19 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
         })
         await harness.applyContext(target)
         assert.deepEqual(target.tools, { read: {}, subagent: {} })
-        assert.ok(target.system.some((part) =>
-          part.text.includes("On read-only producer/consumer file assignments")))
+        const guidance = target.system.find((part) =>
+          part.text.includes("On read-only producer/consumer file assignments"))
+        assert.ok(guidance, "producer/consumer guidance must be present")
+        assert.ok(guidance.text.includes("OMIT Depends-on entirely"),
+          "detected producer/consumer mode must require omitting Depends-on")
+        assert.ok(guidance.text.includes("trusted graph binds all verified producer inputs automatically"))
+        assert.ok(guidance.text.includes("NEVER copy producer session IDs"))
+        assert.ok(guidance.text.includes("Never pass sessionID input for EDIT or REVIEW"))
+        assert.ok(guidance.text.includes("add one Depends-on: <worker sessionID> line per verified prerequisite"),
+          "code-and-test guidance must keep explicit Depends-on behavior")
+        assert.ok(guidance.text.indexOf("On read-only producer/consumer file assignments")
+          < guidance.text.indexOf("On read-only code-and-test assignments"),
+          "producer/consumer guidance must precede code-and-test guidance")
         assert.deepEqual(target.system.slice(0, -1), ordinary.system.slice(0, -1),
           "task-specific delegation must not change the shared system prefix")
 

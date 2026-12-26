@@ -248,7 +248,7 @@ export function createWorkerAssignments(revision?: (path: string) => string) {
         if (expectedSet.size !== expected.length) fail("consumer producer session ambiguous")
         if (deps.length) {
           if (deps.length !== expectedSet.size || !deps.every((id) => expectedSet.has(id))) {
-            fail("consumer dependencies must name exactly all producer sessions")
+            fail("consumer dependencies must name exactly all producer sessions; detected consumer should omit Depends-on entirely so the trusted graph binds all verified inputs automatically")
           }
         } else {
           deps = expected
