@@ -260,11 +260,18 @@ def analyze(events, malformed_input=False):
                 counts = state["delegation"]
                 counts["attempted"] += 1
                 counts[outcome] += 1
-                if parent and isinstance(tool_input, dict):
-                    for name in SESSION_INPUT_KEYS:
-                        value = tool_input.get(name)
-                        if isinstance(value, str) and value and value != root:
-                            child_ids.add(value)
+                if parent and isinstance(tool_state, dict):
+                    sources = [tool_input] if isinstance(tool_input, dict) else []
+                    metadata = tool_state.get("metadata")
+                    if isinstance(metadata, dict):
+                        nested = metadata.get("metadata")
+                        if isinstance(nested, dict):
+                            sources.append(nested)
+                    for source in sources:
+                        for name in SESSION_INPUT_KEYS:
+                            value = source.get(name)
+                            if isinstance(value, str) and value and value != root:
+                                child_ids.add(value)
                 if outcome == "completed":
                     state["version"] += 1
                     state["state"] = "progress"

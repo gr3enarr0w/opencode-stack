@@ -1,5 +1,6 @@
 """Privacy-safe regressions for delegation and repeated-exploration diagnosis."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -223,6 +224,80 @@ class DelegationProgressFeedbackTest(unittest.TestCase):
             "SENTINEL_PROMPT", "SENTINEL_OUTPUT", "SENTINEL_RESOURCE_PATH",
             "SENTINEL_CHILD_PATH", "SENTINEL_TEST_PATH", "SENTINEL_OLD",
             "SENTINEL_NEW", "Pending",
+        )
+
+    def test_nested_metadata_session_ids_are_hashed_completed_children(self):
+        children = ("ses_live_child_one_4d19", "ses_live_child_two_8e27")
+        events = []
+        for index, child in enumerate(children):
+            item = tool(
+                "subagent",
+                {
+                    "agent": "SENTINEL_AGENT",
+                    "description": "SENTINEL_DESCRIPTION",
+                    "prompt": "SENTINEL_PROMPT",
+                },
+                call_id=f"call_subagent_{index}",
+                output='{"sessionID":"SENTINEL_OUTPUT_SESSION"}',
+            )
+            item["part"]["state"]["metadata"] = {
+                "metadata": {
+                    "sessionID": child,
+                    "otherSessionID": "SENTINEL_OTHER_SESSION",
+                    "title": "SENTINEL_METADATA_TITLE",
+                },
+                "sessionID": "SENTINEL_OUTER_METADATA_SESSION",
+            }
+            events.append(item)
+        report = delegation_progress.analyze_jsonl(
+            "\n".join(json.dumps(item) for item in events) + "\n"
+        )
+        delegation = report["delegation"]
+        self.assertEqual(delegation["status"], "completed")
+        self.assertEqual(delegation["attempted"], 2)
+        self.assertEqual(delegation["completed"], 2)
+        self.assertEqual(delegation["actor"], "parent")
+        self.assertEqual(
+            delegation["children"],
+            sorted(
+                hashlib.sha256(f"session:{child}".encode("utf-8")).hexdigest()
+                for child in children
+            ),
+        )
+        self.assertNotIn(delegation["parent"], delegation["children"])
+        self.assertEqual(report["progress"]["delegation_completed"], 2)
+        self.assertFalse(report["malformed"])
+        self.assert_private(
+            report, PARENT_ID, *children, "SENTINEL_AGENT",
+            "SENTINEL_DESCRIPTION", "SENTINEL_PROMPT",
+            "SENTINEL_OUTPUT_SESSION", "SENTINEL_OUTER_METADATA_SESSION",
+            "SENTINEL_OTHER_SESSION", "SENTINEL_METADATA_TITLE",
+        )
+
+    def test_metadata_lookup_ignores_root_and_unrelated_values(self):
+        item = tool(
+            "subagent",
+            {"agent": "SENTINEL_AGENT", "prompt": "SENTINEL_PROMPT"},
+            call_id="call_subagent_root",
+            output='{"sessionID":"SENTINEL_OUTPUT_SESSION"}',
+        )
+        item["part"]["state"]["metadata"] = {
+            "metadata": {
+                "sessionID": PARENT_ID,
+                "parentSessionID": PARENT_ID,
+                "nested": {"sessionID": "SENTINEL_NESTED_SESSION"},
+            },
+            "output": "SENTINEL_METADATA_OUTPUT",
+        }
+        report = delegation_progress.analyze([item])
+        self.assertEqual(report["delegation"]["status"], "completed")
+        self.assertEqual(report["delegation"]["completed"], 1)
+        self.assertEqual(report["delegation"]["actor"], "parent")
+        self.assertEqual(report["delegation"]["children"], [])
+        self.assert_private(
+            report, PARENT_ID, "SENTINEL_AGENT", "SENTINEL_PROMPT",
+            "SENTINEL_OUTPUT_SESSION", "SENTINEL_NESTED_SESSION",
+            "SENTINEL_METADATA_OUTPUT",
         )
 
     def test_external_children_do_not_count_as_autonomous_delegation(self):
