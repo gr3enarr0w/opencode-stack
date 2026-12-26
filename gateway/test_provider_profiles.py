@@ -170,6 +170,26 @@ class ProviderProfilesTest(unittest.TestCase):
             self.assertEqual(models[name]['variants'], [{'id': 'low', 'body': {'reasoning_effort': 'low'}}])
         self.assertEqual([v['id'] for v in models['second']['variants']], ['low', 'high'])
 
+    def test_dynamic_routing_rejects_helper_alias_targets(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'local',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        routes = [
+            {'alias': 'backend', 'profile': 'local', 'model': 'openai/backend',
+             'capabilities': {'image': True}},
+            {'alias': 'second', 'profile': 'local', 'model': 'openai/second'},
+            {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+        ]
+        tiers = {tier: ['backend', 'second'] for tier in ('SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING')}
+        routing = {'tiers': tiers, 'classifier': 'classifier', 'default': 'backend'}
+        helpers = {'text': ['backend'], 'image': ['backend']}
+        for helper in ('text-helper', 'image-helper'):
+            bad_tiers = copy.deepcopy(tiers)
+            bad_tiers['SIMPLE'][0] = helper
+            with self.subTest(target=helper, field='tier'), self.assertRaises(ValueError):
+                generate([local], routes, helpers, environ={}, routing=dict(routing, tiers=bad_tiers))
+            with self.subTest(target=helper, field='default'), self.assertRaises(ValueError):
+                generate([local], routes, helpers, environ={}, routing=dict(routing, default=helper))
+
     def test_reasoning_capability_modes_and_defaults(self):
         route = copy.deepcopy(self.routes[0])
         route.pop('fallbacks')
