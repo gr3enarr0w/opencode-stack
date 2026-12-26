@@ -1969,15 +1969,16 @@ def exercise_repeated_denial(gateway, *, adaptive=False, implicit=False):
         assert "permission.rejected" not in results[1], results
         texts = [event["part"]["text"] for event in events if event["type"] == "text"]
         assert texts and texts[-1] == SUCCESS, texts
-        if adaptive:
-            config_text = (project / ".opencode/opencode.json").read_text()
-            assert json.loads(config_text)["default_agent"] == "stack-auto", config_text
-            parent_records = [r for r in records if "subagent" in r["tools"]]
-            assert parent_records, records
-            # The provider derives instruction_role from the parent system prompt.
-            assert all(r["instruction_role"] == "stack-auto" for r in parent_records), parent_records
-            assert all({"edit", "write", "shell"}.isdisjoint(r["tools"]) and "subagent" in r["tools"]
-                       for r in parent_records), parent_records
+        parent_records = [r for r in records if "subagent" in r["tools"]]
+        expected_parent = "stack-auto" if adaptive else "stack-orchestrator"
+        config_text = (project / ".opencode/opencode.json").read_text()
+        assert json.loads(config_text)["default_agent"] == expected_parent, config_text
+        # An ordinary launch with no --agent selects the installed project default;
+        # the provider derives instruction_role from the parent system prompt.
+        assert parent_records and all(r["instruction_role"] == expected_parent
+                                      for r in parent_records), parent_records
+        assert all({"edit", "write", "shell"}.isdisjoint(r["tools"]) and "subagent" in r["tools"]
+                   for r in parent_records), parent_records
     print("Repeated forbidden write left the tester-only file unchanged after one denied write.")
 
 
