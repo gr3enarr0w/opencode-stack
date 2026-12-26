@@ -20,6 +20,7 @@ GATEWAY_FILES = {
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
+    "go_allowance.py",
 }
 
 
