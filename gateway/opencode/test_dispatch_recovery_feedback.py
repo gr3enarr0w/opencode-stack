@@ -112,6 +112,21 @@ class DispatchRecoveryTest(unittest.TestCase):
         self.assertEqual(self.target.read_text(), "written before interruption")
         self.assertIn("cancelled", self.recover()[2])
 
+    def test_interrupted_claim_stays_paused_even_if_files_match_the_base(self):
+        token = self.journal.claim_once(self.assignment, **self.context)
+        self.target.write_text("partial edit")
+        self.target.write_text("before")
+        before = self.db.read_bytes()
+        for _ in range(2):
+            status, out, error = self.recover()
+            self.assertEqual((status, out), (2, ""))
+            self.assertIn("reconcile", error)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(self.target.read_text(), "before")
+        record = Journal(self.db, read_only=True).read(
+            self.assignment, owner="worker", authorized=True)
+        self.assertEqual((record.state, record.token), ("active", token))
+
     def test_pending_recovery_does_not_claim(self):
         status, out, error = self.recover()
         self.assertEqual((status, out), (2, ""))
