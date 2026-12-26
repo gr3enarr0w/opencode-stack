@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from provider_profiles import generate, configure_auto
+from provider_profiles import EFFORT_CALLBACK, generate, configure_auto
 
 
 class ProviderProfilesTest(unittest.TestCase):
@@ -129,6 +129,199 @@ class ProviderProfilesTest(unittest.TestCase):
         mixed_default['effort'] = 'high'
         with self.assertRaisesRegex(ValueError, 'mixed DeepSeek'):
             generate(self.profiles, [mixed_default], environ=self.env)
+
+    def test_effort_routing_is_opt_in_and_stamps_deployment_metadata(self):
+        routes = [
+            {'alias': 'work', 'profile': 'alpha', 'model': 'openai/shared', 'effort': 'high',
+             'fallbacks': ['backup'],
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'medium', 'high']}},
+            {'alias': 'backup', 'profile': 'beta', 'model': 'openai/shared',
+             'capabilities': {'image': True, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'high']}},
+        ]
+        default, _ = generate(self.profiles, routes, environ=self.env)
+        for row in default['model_list']:
+            self.assertNotIn('effort_decision', row.get('model_info', {}))
+        self.assertNotIn(EFFORT_CALLBACK, default.get('litellm_settings', {}).get('callbacks', []))
+
+        opted, _ = generate(self.profiles, routes, environ=self.env, effort_routing=True)
+        rows = {row['model_name']: row for row in opted['model_list']}
+        expected_work = {
+            'mode': 'effort',
+            'levels': ['low', 'medium', 'high'],
+            'controls': [],
+            'default': 'high',
+            'default_body': {'reasoning_effort': 'high'},
+            'bodies': {level: {'reasoning_effort': level}
+                       for level in ('low', 'medium', 'high')},
+        }
+        expected_backup = {
+            'mode': 'effort',
+            'levels': ['low', 'high'],
+            'controls': [],
+            'default': None,
+            'default_body': {},
+            'bodies': {level: {'reasoning_effort': level} for level in ('low', 'high')},
+        }
+        self.assertEqual(rows['work']['model_info']['effort_decision'], expected_work)
+        self.assertEqual(rows['backup']['model_info']['effort_decision'], expected_backup)
+        self.assertEqual(rows['auto']['model_info']['effort_decision'], expected_work)
+        callbacks = opted['litellm_settings']['callbacks']
+        self.assertEqual(callbacks.count(EFFORT_CALLBACK), 1)
+
+        toggle_routes = [
+            {'alias': 'deepseek', 'profile': 'alpha',
+             'model': 'opencode_go/deepseek-v4.1-flash',
+             'capabilities': {'tools': True, 'reasoning': 'toggle'}},
+        ]
+        toggle, _ = generate(self.profiles, toggle_routes, environ=self.env, effort_routing=True)
+        toggle_row = next(row for row in toggle['model_list'] if row['model_name'] == 'deepseek')
+        self.assertEqual(toggle_row['model_info']['effort_decision'], {
+            'mode': 'toggle',
+            'levels': [],
+            'controls': ['off', 'on'],
+            'default': None,
+            'default_body': {},
+            'bodies': {
+                'off': {'thinking': {'type': 'disabled'}, 'allowed_openai_params': ['thinking']},
+                'on': {'thinking': {'type': 'enabled'}, 'allowed_openai_params': ['thinking']},
+            },
+        })
+        for mode in ('fixed', 'unknown'):
+            fixed_routes = [
+                {'alias': mode, 'profile': 'alpha', 'model': 'openai/shared',
+                 'capabilities': {'tools': True, 'reasoning': mode}},
+            ]
+            config, _ = generate(self.profiles, fixed_routes, environ=self.env,
+                                 effort_routing=True)
+            row = next(row for row in config['model_list'] if row['model_name'] == mode)
+            self.assertEqual(row['model_info']['effort_decision'], {
+                'mode': mode, 'levels': [], 'controls': [], 'default': None,
+                'default_body': {}, 'bodies': {},
+            })
+
+    def test_effort_routing_nested_routing_or_and_configure_auto_callbacks(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'local',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        routes = [
+            {'alias': 'backend', 'profile': 'local', 'model': 'openai/backend',
+             'capabilities': {'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'high']}},
+            {'alias': 'tail', 'profile': 'local', 'model': 'openai/tail',
+             'capabilities': {'tools': True, 'reasoning': 'effort', 'efforts': ['low']}},
+            {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+        ]
+        tiers = {'SIMPLE': ['backend'], 'MEDIUM': ['backend'],
+                 'COMPLEX': ['tail'], 'REASONING': ['tail']}
+        routing = {'classifier': 'classifier', 'default': 'backend', 'tiers': tiers}
+
+        plain, _ = generate([local], routes, environ={}, routing=dict(routing))
+        for row in plain['model_list']:
+            if row['model_name'] in ('backend', 'tail'):
+                self.assertNotIn('effort_decision', row['model_info'])
+        self.assertNotIn(EFFORT_CALLBACK,
+                         plain.get('litellm_settings', {}).get('callbacks', []))
+
+        cases = (
+            (dict(routing, effort_routing=True), False),
+            (dict(routing, effort_routing=False), True),
+            (dict(routing, effort_routing=True), True),
+        )
+        for nested, top_level in cases:
+            with self.subTest(nested=nested['effort_routing'], top_level=top_level):
+                config, _ = generate([local], routes, environ={}, routing=dict(nested),
+                                     effort_routing=top_level)
+                rows = {row['model_name']: row for row in config['model_list']}
+                for alias in ('backend', 'tail'):
+                    self.assertIn('effort_decision', rows[alias]['model_info'])
+                callbacks = config['litellm_settings']['callbacks']
+                self.assertEqual(callbacks.count(EFFORT_CALLBACK), 1)
+
+        template, _ = generate([local], routes, environ={}, routing=dict(routing))
+        base_rows = [copy.deepcopy(row) for row in template['model_list']
+                     if row['model_name'] in ('backend', 'tail', 'classifier')]
+        configured = {'model_list': copy.deepcopy(base_rows),
+                      'litellm_settings': {'callbacks': ['existing.callback', EFFORT_CALLBACK]}}
+        configure_auto(configured, tiers, 'classifier', 'backend', effort_routing=True)
+        self.assertEqual(configured['litellm_settings']['callbacks'],
+                         ['existing.callback', EFFORT_CALLBACK])
+        unconfigured = {'model_list': copy.deepcopy(base_rows)}
+        configure_auto(unconfigured, tiers, 'classifier', 'backend')
+        self.assertNotIn(EFFORT_CALLBACK,
+                         unconfigured.get('litellm_settings', {}).get('callbacks', []))
+
+        for invalid in ('true', None, 1):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    generate([local], routes, environ={}, routing=dict(routing),
+                             effort_routing=invalid)
+                with self.assertRaises(ValueError):
+                    generate([local], routes, environ={},
+                             routing=dict(routing, effort_routing=invalid))
+                with self.assertRaises(ValueError):
+                    configure_auto({'model_list': copy.deepcopy(base_rows)}, tiers,
+                                   'classifier', 'backend', effort_routing=invalid)
+
+    def test_cli_effort_routing_flag_and_input_precedence(self):
+        local = {'id': 'local', 'connected': True, 'operator': 'local', 'account': 'local',
+                 'endpoint': 'http://127.0.0.1:11434/v1'}
+        routes = [
+            {'alias': 'backend', 'profile': 'local', 'model': 'openai/backend',
+             'capabilities': {'tools': True, 'reasoning': 'effort', 'efforts': ['low', 'high']}},
+            {'alias': 'tail', 'profile': 'local', 'model': 'openai/tail',
+             'capabilities': {'tools': True, 'reasoning': 'effort', 'efforts': ['low']}},
+            {'alias': 'classifier', 'profile': 'local', 'model': 'strands_decider/local'},
+        ]
+        routing = {'classifier': 'classifier', 'default': 'backend',
+                   'tiers': {'SIMPLE': ['backend'], 'MEDIUM': ['backend'],
+                             'COMPLEX': ['tail'], 'REASONING': ['tail']}}
+        cases = [
+            ({}, {}, [], False),
+            ({'effort_routing': True}, {}, [], True),
+            ({'effort_routing': False}, {}, ['--effort-routing'], True),
+            ({}, {'effort_routing': True}, [], True),
+            ({'effort_routing': True}, {}, ['--effort-routing'], True),
+            ({'effort_routing': False}, {'effort_routing': False}, [], False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, (top, nested, flags, expected) in enumerate(cases):
+                with self.subTest(index=index):
+                    profile = root / f'input-{index}.json'
+                    profile.write_text(json.dumps({
+                        'profiles': [local], 'routes': routes,
+                        'routing': dict(routing, **nested), **top,
+                    }))
+                    output = root / f'out-{index}'
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(Path(__file__).with_name('provider_profiles.py')),
+                         str(profile), str(output), '--no-paid', *flags],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    config = json.loads((output / 'litellm.json').read_text())
+                    callbacks = config.get('litellm_settings', {}).get('callbacks', [])
+                    self.assertEqual(callbacks.count(EFFORT_CALLBACK), 1 if expected else 0)
+                    rows = {row['model_name']: row for row in config['model_list']}
+                    for alias in ('backend', 'tail'):
+                        self.assertEqual('effort_decision' in rows[alias]['model_info'], expected)
+
+            for index, (top, nested, flags) in enumerate((
+                ({'effort_routing': 'true'}, {}, []),
+                ({'effort_routing': 'true'}, {}, ['--effort-routing']),
+                ({}, {'effort_routing': 'yes'}, []),
+            )):
+                with self.subTest(invalid=index):
+                    profile = root / f'bad-{index}.json'
+                    profile.write_text(json.dumps({
+                        'profiles': [local], 'routes': routes,
+                        'routing': dict(routing, **nested), **top,
+                    }))
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(Path(__file__).with_name('provider_profiles.py')),
+                         str(profile), str(root / f'bad-out-{index}'), '--no-paid', *flags],
+                        capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('effort_routing must be a boolean', result.stderr)
 
     def test_reasoning_variants_cover_indirect_fallbacks_and_unknown(self):
         routes = [

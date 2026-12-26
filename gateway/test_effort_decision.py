@@ -1,5 +1,6 @@
-"""Unit and capability regressions for inactive per-task effort decisions."""
+"""Unit, callback and capability regressions for opt-in per-task effort decisions."""
 
+import copy
 import json
 import math
 import unittest
@@ -7,12 +8,13 @@ import unittest
 from effort_decision import (
     Decision,
     Deployment,
+    EffortSelector,
     Event,
     Evidence,
     decide,
     record,
 )
-from provider_profiles import effort_options, generate
+from provider_profiles import effort_options, generate, stamp_effort_decision
 
 
 def route(alias="primary", levels=("low", "medium", "high"), *, reasoning="effort", default=None):
@@ -33,6 +35,52 @@ ARCHITECTURE = Evidence("a3", uncertainty=0.9, risk=0.9, constraints=0.9)
 MID = Evidence("m1", uncertainty=0.7, risk=0.7, constraints=0.7)
 FAILED_ONCE = Evidence("a1", uncertainty=0.3, risk=0.4, constraints=0.1, failures=1)
 FAILED_TWICE = Evidence("a1", uncertainty=0.3, risk=0.4, constraints=0.1, failures=2)
+
+TASK_A = "a" * 32
+TASK_B = "b" * 32
+
+
+def deployment_row(alias="primary", levels=("low", "medium", "high"), *,
+                   reasoning="effort", default=None, model=None, ident=None):
+    if model is None:
+        model = ("opencode_go/deepseek-v4.1-flash" if reasoning == "toggle"
+                 else "openai/" + alias)
+    caps = {"tools": True}
+    route = {"alias": alias, "profile": "local", "model": model, "capabilities": caps}
+    if reasoning == "toggle":
+        caps["reasoning"] = "toggle"
+    elif reasoning in ("fixed", "unknown"):
+        caps["reasoning"] = reasoning
+    else:
+        caps["reasoning"] = reasoning
+        if levels:
+            caps["efforts"] = list(levels)
+    if default is not None:
+        route["effort"] = default
+    defaults, options = effort_options(route)
+    entry = {
+        "model_name": alias,
+        "litellm_params": {"model": model, "api_base": "http://127.0.0.1:1/v1", **defaults},
+        "model_info": {"id": ident or ("dep-" + alias)},
+    }
+    stamp_effort_decision(entry, route, defaults, options)
+    return entry
+
+
+def callback_kwargs(ident="dep-primary", *, session="ses_effortfixture", task=TASK_A,
+                    body=None, evidence=None, headers=None):
+    request_headers = {"x-local-session": session}
+    if task is not None:
+        request_headers["x-local-task"] = task
+    if headers:
+        request_headers.update(headers)
+    metadata = {"headers": request_headers, "user_api_key_hash": "fixture-owner"}
+    if evidence is not None:
+        metadata["effort_evidence"] = evidence
+    data = {"model_info": {"id": ident}, "metadata": metadata, "litellm_call_id": "call-fixture"}
+    if body is not None:
+        data["proxy_server_request"] = {"body": body, "headers": dict(request_headers)}
+    return data
 
 
 class EffortDecisionTests(unittest.TestCase):
@@ -201,6 +249,66 @@ class EffortDecisionTests(unittest.TestCase):
         self.assertEqual(only.supported, ("high",))
         preserved = decide(ROUTINE, only)
         self.assertEqual((preserved.confirmed, preserved.reason), ("high", "explicit_override"))
+
+    def test_explicit_override_survives_handoff_retry_new_turn_and_fallback(self):
+        primary = Deployment.from_route(route("primary", ("low", "medium", "high")))
+        backup = Deployment.from_route(route("backup", ("low", "high")))
+        unknown = Deployment("unknown", "unknown")
+        explicit = decide(ROUTINE, primary, override="high")
+        self.assertEqual((explicit.requested, explicit.confirmed), ("high", "high"))
+
+        handoff = decide(ROUTINE, primary, previous=explicit, event=Event.HANDOFF)
+        self.assertEqual(
+            (handoff.requested, handoff.confirmed, handoff.reason, handoff.explicit),
+            ("high", "high", "explicit_override", True),
+        )
+        self.assertEqual(handoff.previous, "high")
+
+        retry = decide(FAILED_TWICE, primary, previous=handoff, event=Event.RETRY)
+        self.assertEqual((retry.confirmed, retry.reason), ("high", "explicit_override"))
+
+        fresh = decide(ARCHITECTURE, primary, previous=retry, event=Event.NEW_TURN)
+        self.assertEqual((fresh.confirmed, fresh.reason), ("high", "explicit_override"))
+
+        fallback = decide(MID, backup, previous=fresh, event=Event.FALLBACK)
+        self.assertEqual(
+            (fallback.requested, fallback.confirmed, fallback.reason),
+            ("high", "high", "explicit_override"),
+        )
+        self.assertTrue(fallback.fallback)
+
+        degraded = decide(MID, unknown, previous=fallback, event=Event.FALLBACK)
+        self.assertEqual(
+            (degraded.requested, degraded.confirmed, degraded.reason),
+            ("high", None, "capabilities_unknown"),
+        )
+        self.assertTrue(degraded.explicit)
+        self.assertTrue(degraded.fallback)
+
+    def test_carried_override_reports_unsupported_request_and_route_default_does_not_leak(self):
+        primary = Deployment.from_route(route("primary", ("low", "medium", "high")))
+        backup = Deployment.from_route(route("backup", ("low", "high")))
+        unsupported = decide(ROUTINE, primary, override="max")
+        self.assertEqual((unsupported.requested, unsupported.confirmed), ("max", "high"))
+        adjusted = decide(ROUTINE, backup, previous=unsupported, event=Event.HANDOFF)
+        self.assertEqual(
+            (adjusted.requested, adjusted.confirmed, adjusted.reason),
+            ("max", "high", "explicit_unsupported"),
+        )
+        self.assertTrue(adjusted.explicit)
+
+        configured = decide(ROUTINE, Deployment.from_route(
+            route("primary", ("low", "medium", "high"), default="high")))
+        self.assertTrue(configured.explicit)
+        backup_default = Deployment.from_route(
+            route("backup", ("low", "medium", "high"), default="low"))
+        fallback = decide(
+            ARCHITECTURE, backup_default, previous=configured, event=Event.FALLBACK)
+        self.assertEqual(
+            (fallback.requested, fallback.confirmed, fallback.reason),
+            ("low", "low", "explicit_override"),
+        )
+        self.assertTrue(fallback.fallback)
 
     def test_unsupported_override_reports_requested_and_confirmed_separately(self):
         deployment = Deployment.from_route(route())
@@ -431,6 +539,12 @@ class EffortDecisionTests(unittest.TestCase):
             decide(ROUTINE, deployment, event="retry")
         with self.assertRaises(ValueError):
             decide(ROUTINE, deployment, override="")
+        bad_previous = Decision(
+            assignment="a1", deployment="primary", requested="high", confirmed="high",
+            supported=("high",), reason="explicit_override", override=" ",
+        )
+        with self.assertRaises(ValueError):
+            decide(ROUTINE, deployment, previous=bad_previous)
         with self.assertRaises(ValueError):
             Deployment("bad", "effort", ("low",), default="high")
         with self.assertRaises(ValueError):
@@ -439,6 +553,286 @@ class EffortDecisionTests(unittest.TestCase):
             record({})
         with self.assertRaises(TypeError):
             record(decide(ROUTINE, deployment), usage=[])
+
+
+class EffortSelectorTests(unittest.IsolatedAsyncioTestCase):
+    async def hook(self, selector, kwargs, call_type="acompletion"):
+        return await selector.async_pre_call_deployment_hook(kwargs, call_type)
+
+    async def test_callback_uses_resolved_deployment_and_skips_other_calls(self):
+        primary = deployment_row("primary", ("low", "medium", "high"), ident="dep-primary")
+        backup = deployment_row("backup", ("low", "high"), ident="dep-backup")
+        rows = {"dep-primary": primary, "dep-backup": backup}
+        seen = []
+
+        def lookup(ident):
+            seen.append(ident)
+            return rows.get(ident)
+
+        selector = EffortSelector(lookup)
+        mid = {"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7}
+        backup_kwargs = callback_kwargs("dep-backup", session="ses_backup", evidence=mid)
+        result = await self.hook(selector, backup_kwargs)
+        self.assertIs(result, backup_kwargs)
+        self.assertEqual(backup_kwargs["reasoning_effort"], "high")
+
+        primary_kwargs = callback_kwargs("dep-primary", session="ses_primary", evidence=mid)
+        await self.hook(selector, primary_kwargs)
+        self.assertEqual(primary_kwargs["reasoning_effort"], "medium")
+        self.assertEqual(seen, ["dep-backup", "dep-primary"])
+
+        untouched = callback_kwargs("dep-primary", session="ses_ignored")
+        snapshot = copy.deepcopy(untouched)
+        self.assertIsNone(await self.hook(selector, untouched, "text_completion"))
+        self.assertEqual(untouched, snapshot)
+        self.assertEqual(seen, ["dep-backup", "dep-primary"])
+
+        missing = {"metadata": {}, "model_info": {}}
+        self.assertIsNone(await self.hook(selector, missing))
+        self.assertEqual(missing, {"metadata": {}, "model_info": {}})
+        self.assertEqual(seen, ["dep-backup", "dep-primary"])
+
+    async def test_callback_malformed_lookup_or_metadata_leaves_request_untouched(self):
+        def raising(_ident):
+            raise RuntimeError("registry unavailable")
+
+        def rows(*mutators):
+            row = deployment_row("primary", ("low",), ident="dep-bad")
+
+            def metadata():
+                return row["model_info"]["effort_decision"]
+
+            for mutate in mutators:
+                mutate(row, metadata())
+            return lambda _ident: row
+
+        def set_metadata(value):
+            def mutate(_row, metadata):
+                value(metadata)
+                return metadata
+            return mutate
+
+        cases = [
+            raising,
+            lambda _ident: None,
+            lambda _ident: [],
+            rows(lambda row, _metadata: row["model_info"].update(effort_decision="broken")),
+            rows(lambda row, _metadata: row.update(model_info="broken")),
+            rows(set_metadata(lambda metadata: metadata.update(mode="adaptive"))),
+            rows(set_metadata(lambda metadata: metadata.update(levels="low"))),
+            rows(set_metadata(lambda metadata: metadata.update(levels=["turbo"]))),
+            rows(set_metadata(lambda metadata: metadata.update(default="max"))),
+            rows(set_metadata(lambda metadata: metadata.update(default_body={
+                "reasoning_effort": "low", "messages": []}))),
+            rows(set_metadata(lambda metadata: metadata.update(bodies="bad"))),
+            rows(set_metadata(lambda metadata: metadata.update(bodies={
+                "low": {"reasoning_effort": "low", "prompt": "private"}}))),
+            rows(set_metadata(lambda metadata: metadata.update(bodies={
+                "low": {"thinking": {"type": "maybe"}}}))),
+        ]
+        toggle = deployment_row("deepseek", (), reasoning="toggle", ident="dep-bad")
+        toggle["model_info"]["effort_decision"]["controls"] = ["off", "standby"]
+        cases.append(lambda _ident, row=toggle: row)
+        fixed = deployment_row("fixed", (), reasoning="fixed", ident="dep-bad")
+        fixed["model_info"]["effort_decision"]["levels"] = ["low"]
+        cases.append(lambda _ident, row=fixed: row)
+
+        for index, lookup in enumerate(cases):
+            with self.subTest(case=index):
+                selector = EffortSelector(lookup)
+                kwargs = callback_kwargs("dep-bad", session=f"ses_bad{index}")
+                kwargs["messages"] = [{"role": "user", "content": "fixture"}]
+                kwargs["temperature"] = 0.2
+                snapshot = copy.deepcopy(kwargs)
+                self.assertIsNone(await self.hook(selector, kwargs))
+                self.assertEqual(kwargs, snapshot)
+
+    async def test_callback_explicit_override_carries_across_retry_handoff_new_turn_and_fallback(self):
+        primary = deployment_row("primary", ("low", "medium", "high", "max"), ident="dep-primary")
+        backup = deployment_row("backup", ("low", "high"), ident="dep-backup")
+        rows = {"dep-primary": primary, "dep-backup": backup}
+        selector = EffortSelector(rows.get)
+        routine = {"uncertainty": 0.1, "risk": 0.1}
+
+        kwargs = callback_kwargs(
+            "dep-primary", session="ses_override", task=TASK_A,
+            body={"reasoning_effort": "high"}, evidence=routine)
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "high")
+
+        retry = copy.deepcopy(kwargs)
+        retry.pop("proxy_server_request")
+        retry["metadata"]["effort_evidence"] = {**routine, "failures": 2}
+        await self.hook(selector, retry)
+        self.assertEqual(retry["reasoning_effort"], "high")
+
+        handoff = callback_kwargs(
+            "dep-primary", session="ses_override", task=TASK_B, evidence=routine)
+        await self.hook(selector, handoff)
+        self.assertEqual(handoff["reasoning_effort"], "high")
+
+        new_turn = callback_kwargs(
+            "dep-primary", session="ses_override", task=None, evidence=routine)
+        await self.hook(selector, new_turn)
+        self.assertEqual(new_turn["reasoning_effort"], "high")
+
+        fallback = callback_kwargs(
+            "dep-backup", session="ses_override", task=None, evidence=routine)
+        await self.hook(selector, fallback)
+        self.assertEqual(fallback["reasoning_effort"], "high")
+
+    async def test_callback_route_default_switches_on_fallback_and_cleans_unknown(self):
+        primary = deployment_row(
+            "primary", ("low", "medium", "high"), default="high", ident="dep-primary")
+        backup = deployment_row(
+            "backup", ("low", "medium", "high"), default="low", ident="dep-backup")
+        unknown = deployment_row("mystery", (), reasoning="unknown", ident="dep-unknown")
+        rows = {"dep-primary": primary, "dep-backup": backup, "dep-unknown": unknown}
+        selector = EffortSelector(rows.get)
+        kwargs = callback_kwargs(
+            "dep-primary", session="ses_default", evidence={"uncertainty": 0.1})
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "high")
+
+        # The hook-injected route default is not a developer override on fallback.
+        kwargs["model_info"]["id"] = "dep-backup"
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "low")
+
+        # A deployment with unknown capabilities no longer injects the old field.
+        kwargs["model_info"]["id"] = "dep-unknown"
+        result = await self.hook(selector, kwargs)
+        self.assertIs(result, kwargs)
+        self.assertNotIn("reasoning_effort", kwargs)
+
+    async def test_callback_reassesses_retry_handoff_fallback_and_holds_continuation(self):
+        primary = deployment_row("primary", ("low", "medium", "high"), ident="dep-primary")
+        backup = deployment_row("backup", ("low", "high"), ident="dep-backup")
+        rows = {"dep-primary": primary, "dep-backup": backup}
+        selector = EffortSelector(rows.get)
+        routine = {"uncertainty": 0.1}
+        mid = {"uncertainty": 0.7, "risk": 0.7, "constraints": 0.7}
+
+        kwargs = callback_kwargs(
+            "dep-primary", session="ses_reassess", task=TASK_A, evidence=routine)
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "low")
+
+        retry = callback_kwargs(
+            "dep-primary", session="ses_reassess", task=TASK_A,
+            evidence={**routine, "failures": 1})
+        await self.hook(selector, retry)
+        self.assertEqual(retry["reasoning_effort"], "medium")
+
+        continuation = callback_kwargs(
+            "dep-primary", session="ses_reassess", task=TASK_A, evidence=routine)
+        await self.hook(selector, continuation)
+        self.assertEqual(continuation["reasoning_effort"], "medium")
+
+        handoff = callback_kwargs(
+            "dep-primary", session="ses_reassess", task=TASK_B, evidence=routine)
+        await self.hook(selector, handoff)
+        self.assertEqual(handoff["reasoning_effort"], "low")
+
+        fallback = callback_kwargs(
+            "dep-backup", session="ses_reassess", task=TASK_B, evidence=mid)
+        await self.hook(selector, fallback)
+        self.assertEqual(fallback["reasoning_effort"], "high")
+
+        recovered = callback_kwargs(
+            "dep-primary", session="ses_reassess", task=TASK_B, evidence=mid)
+        await self.hook(selector, recovered)
+        self.assertEqual(recovered["reasoning_effort"], "medium")
+
+    async def test_callback_never_auto_disables_thinking_and_handles_capability_modes(self):
+        rows = {
+            row["model_info"]["id"]: row
+            for row in (
+                deployment_row("mixed", ("none", "low", "high"), ident="dep-mixed"),
+                deployment_row("only-none", ("none",), ident="dep-none"),
+                deployment_row("off-high", ("none", "high"), ident="dep-none-high"),
+                deployment_row("unknown", (), reasoning="unknown", ident="dep-unknown"),
+                deployment_row("fixed", (), reasoning="fixed", ident="dep-fixed"),
+                deployment_row("deepseek", (), reasoning="toggle", ident="dep-toggle"),
+            )
+        }
+        selector = EffortSelector(rows.get)
+        routine = {"uncertainty": 0.1}
+
+        mixed = callback_kwargs(
+            "dep-mixed", session="ses_mixed", evidence=routine)
+        await self.hook(selector, mixed)
+        self.assertEqual(mixed["reasoning_effort"], "low")
+        self.assertNotIn(mixed["reasoning_effort"], ("none", "off"))
+        self.assertNotIn("thinking", mixed)
+
+        only_none = callback_kwargs(
+            "dep-none", session="ses_none", evidence=routine)
+        snapshot = copy.deepcopy(only_none)
+        self.assertIsNone(await self.hook(selector, only_none))
+        self.assertEqual(only_none, snapshot)
+        self.assertNotIn("reasoning_effort", only_none)
+
+        off_or_high = callback_kwargs(
+            "dep-none-high", session="ses_high", evidence=routine)
+        await self.hook(selector, off_or_high)
+        self.assertEqual(off_or_high["reasoning_effort"], "high")
+
+        for ident, session in (("dep-unknown", "ses_unknown"), ("dep-fixed", "ses_fixed")):
+            automatic = callback_kwargs(ident, session=session, evidence=routine)
+            snapshot = copy.deepcopy(automatic)
+            self.assertIsNone(await self.hook(selector, automatic))
+            self.assertEqual(automatic, snapshot)
+            explicit = callback_kwargs(
+                ident, session=session + "x", body={"reasoning_effort": "high"})
+            snapshot = copy.deepcopy(explicit)
+            self.assertIsNone(await self.hook(selector, explicit))
+            self.assertEqual(explicit, snapshot)
+            self.assertNotIn("reasoning_effort", explicit)
+
+        toggle_auto = callback_kwargs(
+            "dep-toggle", session="ses_toggleauto", evidence=routine)
+        snapshot = copy.deepcopy(toggle_auto)
+        self.assertIsNone(await self.hook(selector, toggle_auto))
+        self.assertEqual(toggle_auto, snapshot)
+        self.assertNotIn("thinking", toggle_auto)
+
+        toggle_on = callback_kwargs(
+            "dep-toggle", session="ses_toggleon", body={"thinking": {"type": "enabled"}})
+        await self.hook(selector, toggle_on)
+        self.assertEqual(toggle_on["thinking"], {"type": "enabled"})
+        self.assertEqual(toggle_on["allowed_openai_params"], ["thinking"])
+        self.assertNotIn("reasoning_effort", toggle_on)
+
+        toggle_off = callback_kwargs(
+            "dep-toggle", session="ses_toggleoff", body={"thinking": {"type": "disabled"}})
+        await self.hook(selector, toggle_off)
+        self.assertEqual(toggle_off["thinking"], {"type": "disabled"})
+        self.assertEqual(toggle_off["allowed_openai_params"], ["thinking"])
+
+    async def test_callback_explicit_override_replaces_and_cleans_applied_fields(self):
+        primary = deployment_row("primary", ("low", "high"), ident="dep-primary")
+        toggle = deployment_row("deepseek", (), reasoning="toggle", ident="dep-toggle")
+        rows = {"dep-primary": primary, "dep-toggle": toggle}
+        selector = EffortSelector(rows.get)
+        kwargs = callback_kwargs(
+            "dep-primary", session="ses_cleanup", evidence={"uncertainty": 0.1})
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "low")
+
+        kwargs["model_info"]["id"] = "dep-toggle"
+        kwargs["proxy_server_request"] = {"body": {"thinking": {"type": "enabled"}}}
+        await self.hook(selector, kwargs)
+        self.assertNotIn("reasoning_effort", kwargs)
+        self.assertEqual(kwargs["thinking"], {"type": "enabled"})
+        self.assertEqual(kwargs["allowed_openai_params"], ["thinking"])
+
+        kwargs["model_info"]["id"] = "dep-primary"
+        kwargs["proxy_server_request"] = {"body": {"reasoning_effort": "high"}}
+        await self.hook(selector, kwargs)
+        self.assertEqual(kwargs["reasoning_effort"], "high")
+        self.assertNotIn("thinking", kwargs)
+        self.assertNotIn("allowed_openai_params", kwargs)
 
 
 if __name__ == "__main__":
