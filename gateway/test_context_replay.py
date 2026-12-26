@@ -76,6 +76,77 @@ class ContextReplayCLI(unittest.TestCase):
         self.cli("compare", self.save("bad-route", runs[0]), *paths[1:], error="unmatched replay manifests")
         self.cli("run", "--fixed-history-tokens", -1, error="nonnegative integer")
 
+    def test_position_and_size_sweep_tracks_recall_within_route_limits(self):
+        report = self.cli("sweep")
+        self.assertEqual(report["positions"], ["front", "middle", "back"])
+        self.assertEqual(
+            [row["name"] for row in report["sizes"]], ["short", "medium", "long"]
+        )
+        baseline, fixed, adaptive = (report["policies"][name] for name in POLICIES)
+
+        for fixture, entry in baseline["fixtures"].items():
+            self.assertIs(entry["summary"]["final_executable_success"], True, fixture)
+            self.assertEqual(
+                entry["summary"]["final_retained_constraints"], ["limit", "order"], fixture
+            )
+        for fixture, entry in adaptive["fixtures"].items():
+            self.assertIs(entry["summary"]["final_executable_success"], True, fixture)
+            self.assertEqual(
+                entry["summary"]["final_retained_constraints"], ["limit", "order"], fixture
+            )
+
+        for fixture in (
+            "recall-front-short", "recall-middle-short", "recall-back-short",
+            "recall-front-medium", "recall-middle-medium", "recall-back-medium",
+            "recall-back-long",
+        ):
+            entry = fixed["fixtures"][fixture]
+            self.assertIs(entry["summary"]["final_executable_success"], True, fixture)
+            self.assertEqual(entry["summary"]["final_retained_constraints"], ["limit", "order"])
+
+        for fixture in ("recall-front-long", "recall-middle-long"):
+            summary = fixed["fixtures"][fixture]["summary"]
+            self.assertIs(summary["final_executable_success"], False, fixture)
+            self.assertEqual(summary["final_retained_constraints"], ["limit"], fixture)
+            self.assertEqual(
+                summary["final_executable_check"],
+                {"passed": 2, "total": 3, "success": False},
+            )
+        self.assertEqual(baseline["summary"]["fixtures_succeeded"], 9)
+        self.assertEqual(adaptive["summary"]["fixtures_succeeded"], 9)
+        self.assertEqual(fixed["summary"]["fixtures_succeeded"], 7)
+
+        for policy in report["policies"].values():
+            for fixture, entry in policy["fixtures"].items():
+                self.assertEqual(
+                    entry["summary"]["overflow_turns_by_route"],
+                    {"primary": 0, "fallback": 0},
+                    fixture,
+                )
+
+        sizes = [
+            baseline["fixtures"][f"recall-back-{size}"]["summary"]["reserved_total_tokens"]
+            for size in ("short", "medium", "long")
+        ]
+        self.assertLess(sizes[0], sizes[1])
+        self.assertLess(sizes[1], sizes[2])
+
+        entry = fixed["fixtures"]["recall-front-long"]
+        self.assertIn("compaction", [row["event"] for row in entry["turns"]])
+        handoff = next(row for row in entry["turns"] if row["event"] == "handoff")
+        self.assertEqual(handoff["dispatch"], "fallback")
+        self.assertIsNone(handoff["executable_check"])
+
+    def test_sweep_cli_filters_policy_and_rejects_invalid_fixed_cap(self):
+        report = self.cli("sweep", "--policy", "fixed", "--fixed-history-tokens", 64)
+        self.assertEqual(list(report["policies"]), ["fixed"])
+        self.assertIs(
+            report["policies"]["fixed"]["fixtures"]["recall-front-long"]["summary"]
+            ["final_executable_success"],
+            False,
+        )
+        self.cli("sweep", "--fixed-history-tokens", -1, error="nonnegative integer")
+
     def test_costs_distinguish_zero_unknown_and_paired_coverage(self):
         policies = self.cli("run")["policies"]
         costs = {policies[name]["turns"][0]["request_sha256"]: index
