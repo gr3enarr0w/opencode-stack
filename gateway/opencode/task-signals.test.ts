@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, requestsTestChanges, requiresCoordination, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
+import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, producerConsumerGraph, requestsTestChanges, requiresCoordination, requiresProducerConsumerDelegation, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
 import "./local-routing-attribution.test.ts"
 
 const parentSession = "parent-session"
@@ -344,6 +344,78 @@ test("worker assignments: traversal rejected and missing child has no grant", ()
   assert.throws(() => a.reserve(parentSession, "call-1", "/etc/passwd"))
   assert.throws(() => a.check("missing-child", "src/a.ts"))
   assert.throws(() => a.check("missing-child", "../secret.ts"))
+})
+
+test("worker assignments: consumer graph enforces fresh verified producers before reservation", () => {
+  const revisions = new Map([
+    ["src/east.json", "east-1"], ["src/west.json", "west-1"],
+    ["src/total.json", "total-1"], ["src/notes.txt", "notes-1"],
+  ])
+  const a = createWorkerAssignments((path) => revisions.get(path) ?? "rev")
+  const graph = { consumer: "src/total.json", producers: ["src/east.json", "src/west.json"] }
+  a.begin("p", "task", graph)
+  a.begin("p", "task")
+  assert.throws(() => a.reserve("p", "consumer", "src/total.json", "Criterion: sum"),
+    /producer session missing/)
+  assert.throws(() => a.reserve("p", "notes", "src/notes.txt", "Criterion: keep note"),
+    /outside coordinated assignment/)
+  a.reserve("p", "east-call", "src/east.json", "Criterion: east")
+  a.reserve("p", "west-call", "src/west.json", "Criterion: west")
+  const east = a.bind("p", "east-call", "east-worker")
+  const west = a.bind("p", "west-call", "west-worker")
+  assert.throws(() => a.reserve("p", "consumer", "src/total.json", "Criterion: sum"),
+    /dependency not verified/)
+  a.finish("p", "east-worker", "DELIVERED: east")
+  a.review("p", "east-worker", "east-review")
+  a.observedRead("east-review", "src/east.json", "east-1")
+  a.finish("p", "east-review", "VERIFIED: east")
+  assert.throws(() => a.reserve("p", "consumer", "src/total.json", "Criterion: sum"),
+    /dependency not verified/)
+  assert.throws(() => a.reserve("p", "consumer", "src/total.json",
+    "Depends-on: east-worker\nCriterion: sum"), /exactly/)
+  a.finish("p", "west-worker", "DELIVERED: west")
+  a.review("p", "west-worker", "west-review")
+  a.observedRead("west-review", "src/west.json", "west-1")
+  a.finish("p", "west-review", "VERIFIED: west")
+  for (const brief of [
+    "Depends-on: east-worker\nCriterion: sum",
+    "Depends-on: east-worker\nDepends-on: west-worker\nDepends-on: notes-worker\nCriterion: sum",
+    "Depends-on: east-worker\nDepends-on: missing-worker\nCriterion: sum",
+  ]) {
+    assert.throws(() => a.reserve("p", "consumer", "src/total.json", brief), /exactly/, brief)
+  }
+  revisions.set("src/west.json", "west-2")
+  assert.throws(() => a.reserve("p", "consumer", "src/total.json", "Criterion: sum"),
+    /dependency revision changed/)
+  revisions.set("src/west.json", "west-1")
+  a.reserve("p", "consumer", "src/total.json",
+    "Depends-on: east-worker\nDepends-on: west-worker\nCriterion: sum")
+  assert.deepEqual(a.bind("p", "consumer", "consumer-worker").dependencies, [east.id, west.id])
+})
+
+test("worker assignments: retained consumer graph infers omitted dependencies on the same task", () => {
+  const a = createWorkerAssignments(() => "rev")
+  const graph = { consumer: "total.txt", producers: ["left.txt", "right.txt"] }
+  a.begin("p", "task", graph)
+  a.begin("p", "task")
+  assert.throws(() => a.reserve("p", "consumer", "total.txt", "Criterion: total"),
+    /producer session missing/)
+  const produce = (call: string, path: string, worker: string) => {
+    a.reserve("p", call, path)
+    const record = a.bind("p", call, worker)
+    a.finish("p", worker, "DELIVERED: done")
+    a.review("p", worker, `${worker}-review`)
+    a.observedRead(`${worker}-review`, path, "rev")
+    a.finish("p", `${worker}-review`, "VERIFIED: evidence")
+    return record
+  }
+  const left = produce("left-call", "left.txt", "left-worker")
+  const right = produce("right-call", "right.txt", "right-worker")
+  a.reserve("p", "consumer", "total.txt", "Criterion: total")
+  assert.deepEqual(a.bind("p", "consumer", "consumer-worker").dependencies, [left.id, right.id])
+  a.begin("p", "next-task")
+  a.reserve("p", "consumer", "total.txt", "Criterion: ordinary")
+  assert.deepEqual(a.bind("p", "consumer", "next-worker").dependencies, [])
 })
 
 const firstTask = "43ccaaf6-1567-4af2-9a0e-0fc3ae887b40"
@@ -1196,4 +1268,46 @@ test("requestsTestChanges identifies explicit test-change requests in plain stri
   assert.equal(requestsTestChanges("Fix add"), false)
   assert.equal(requestsTestChanges("Run existing tests"), false)
   assert.equal(requestsTestChanges("Do not add tests"), false)
+})
+
+test("producer/consumer delegation requires explicit files and a result dependency", () => {
+  const target = "Set the count in east.json to 7 and in west.json to 8. "
+    + "Update total.json to reflect the sum of the resulting counts. "
+    + "Keep the existing JSON schema. Change nothing else."
+  assert.equal(requiresProducerConsumerDelegation(target), true)
+  assert.equal(requiresProducerConsumerDelegation(
+    "Set alpha.txt to 11 and beta.txt to 12. Update combined.txt with the sum of the resulting values."
+  ), true)
+  assert.equal(requiresProducerConsumerDelegation(
+    "Set alpha.txt to 11 and beta.txt to 12, then update combined.txt with the sum of the resulting values."
+  ), true)
+  assert.equal(requiresProducerConsumerDelegation(
+    "Set alpha.txt to 11. Set beta.txt to 12. Update combined.txt to equal the sum of the updated values."
+  ), true)
+})
+
+test("producer/consumer detection captures exact normalized paths safely", () => {
+  assert.deepEqual(producerConsumerGraph(
+    "Set  the count\tin `src/east.json` to 7 and (src/west.json) to 8, then update "
+    + "./src/total.json to reflect the sum of the resulting counts.",
+  ), { consumer: "src/total.json", producers: ["src/east.json", "src/west.json"] })
+  assert.equal(producerConsumerGraph(
+    "Set ../east.json to 7 and ../west.json to 8. "
+    + "Update ../total.json to reflect the sum of the resulting counts.",
+  ), undefined)
+})
+
+test("producer/consumer delegation does not trigger from file count or unrelated changes", () => {
+  for (const text of [
+    "Update east.json, west.json, and total.json to 0.",
+    "Set east.json to 7 and west.json to 8.",
+    "Set east.json to 7 and west.json to 8. Update total.json to 15.",
+    "Set east.json to 7. Update total.json to reflect the resulting count.",
+    "Set east.json to 7 and west.json to 8. Update total.json without changing the schema.",
+    "Set east.json to 7 and west.json to 8. Add regression coverage for total.json.",
+    "Set east.json to 7 based on west.json. Update total.json to reflect the sum of the resulting counts.",
+    "Set east.json to 7 and west.json to 8. Do not update total.json to reflect the sum of the resulting counts.",
+  ]) {
+    assert.equal(requiresProducerConsumerDelegation(text), false, text)
+  }
 })

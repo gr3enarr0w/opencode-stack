@@ -383,6 +383,58 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
         assert.ok(second.system.some((part) => part.text.startsWith("Auto delivery:")))
       })
 
+      const producerConsumerPrompt = "Set the count in east.json to 7 and in west.json to 8. "
+        + "Update total.json to reflect the sum of the resulting counts. "
+        + "Keep the existing JSON schema. Change nothing else."
+      await withScenario({ routingSignals: true }, {}, {}, async (harness) => {
+        const ordinary = contextEvent("ses_ProducerOrdinary1", {
+          messages: [{ role: "user", content: "Set east.json to 7 and west.json to 8." }],
+        })
+        await harness.applyContext(ordinary)
+        assert.ok("edit" in ordinary.tools && "write" in ordinary.tools)
+
+        const target = contextEvent("ses_ProducerConsumer1", {
+          messages: [{
+            role: "user", content: producerConsumerPrompt,
+            metadata: { localRoutingTask: "task-producer-consumer" },
+          }],
+        })
+        await harness.applyContext(target)
+        assert.deepEqual(target.tools, { read: {}, subagent: {} })
+        const guidance = target.system.find((part) =>
+          part.text.includes("On read-only producer/consumer file assignments"))
+        assert.ok(guidance, "producer/consumer guidance must be present")
+        assert.ok(guidance.text.includes("OMIT Depends-on entirely"),
+          "detected producer/consumer mode must require omitting Depends-on")
+        assert.ok(guidance.text.includes("trusted graph binds all verified producer inputs automatically"))
+        assert.ok(guidance.text.includes("NEVER copy producer session IDs"))
+        assert.ok(guidance.text.includes("Never pass sessionID input for EDIT or REVIEW"))
+        assert.ok(guidance.text.includes("add one Depends-on: <worker sessionID> line per verified prerequisite"),
+          "code-and-test guidance must keep explicit Depends-on behavior")
+        assert.ok(guidance.text.indexOf("On read-only producer/consumer file assignments")
+          < guidance.text.indexOf("On read-only code-and-test assignments"),
+          "producer/consumer guidance must precede code-and-test guidance")
+        assert.deepEqual(target.system.slice(0, -1), ordinary.system.slice(0, -1),
+          "task-specific delegation must not change the shared system prefix")
+
+        const fileCountOnly = contextEvent("ses_ProducerFileCount1", {
+          messages: [{ role: "user", content: "Update east.json, west.json, and total.json to 0." }],
+        })
+        await harness.applyContext(fileCountOnly)
+        assert.ok("edit" in fileCountOnly.tools && "write" in fileCountOnly.tools)
+
+        const noRead = contextEvent("ses_ProducerNoRead1", {
+          tools: { edit: {}, write: {}, shell: {}, subagent: {} },
+          messages: [{
+            role: "user", content: producerConsumerPrompt,
+            metadata: { localRoutingTask: "task-producer-no-read" },
+          }],
+        })
+        await harness.applyContext(noRead)
+        assert.ok("edit" in noRead.tools && !("read" in noRead.tools),
+          "missing read access must fall back to direct delivery without widening permissions")
+      })
+
       const markerScenarios: Array<{
         name: string; marker: string | undefined; offers: boolean; argv?: string[]
       }> = [
