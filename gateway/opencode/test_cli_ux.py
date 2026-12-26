@@ -451,8 +451,17 @@ def run_client(binary, mode, generated, gateway):
                         "auto": {"name": "Auto", "variants": [{"id": "turbo", "body": {}}]},
                         "work": {"name": "Work"}}}}},
                     {"providers": {"local-gateway": {"models": {
+                        "auto": {"name": "Auto"},
+                        "work": {"name": "Work"},
+                        "light": {"name": "Light", "variants": [
+                            {"id": "low", "body": {"reasoning_effort": "high"}}]}}}}},
+                    {"providers": {"local-gateway": {"models": {
                         "auto": {"name": "Auto", "variants": [
                             {"id": "low", "body": {}}, {"id": "low", "body": {}}]},
+                        "work": {"name": "Work"}}}}},
+                    {"providers": {"local-gateway": {"models": {
+                        "auto": {"name": "Auto", "variants": [
+                            {"id": "max", "body": {"reasoning_effort": "max"}}]},
                         "work": {"name": "Work"}}}}},
                 ))
                 for denied_config, reason in denied:

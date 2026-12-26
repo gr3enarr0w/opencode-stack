@@ -102,6 +102,145 @@ class ProfileMigrationTest(unittest.TestCase):
                     self.assertEqual(self.target.read_text(), original)
                     self.assertFalse(self.state.exists())
 
+    def test_direct_model_variants_are_validated(self):
+        self.target.parent.mkdir(parents=True)
+        for variants in (
+            None,
+            "low",
+            [None],
+            [{"id": "low"}],
+            [{"id": "low", "body": []}],
+            [{"id": "low", "body": {}}],
+            [{"id": "turbo", "body": {"reasoning_effort": "low"}}],
+            [{"id": "low", "body": {"reasoning_effort": "high"}}],
+            [{"id": "low", "body": {"apiKey": "skip"}}],
+            [{"id": "low", "body": {"reasoning_effort": "low"}},
+             {"id": "low", "body": {"reasoning_effort": "low"}}],
+        ):
+            existing = {"providers": {"local-gateway": {"models": {
+                "auto": {"name": "Auto"},
+                "work": {"name": "Work"},
+                "light": {"name": "Light", "variants": variants},
+            }}}}
+            original = json.dumps(existing)
+            self.target.write_text(original)
+            for action in ("preview", "apply"):
+                with self.subTest(action=action, variants=variants):
+                    result = self.run_tool(action, 1)
+                    self.assertIn("variants", result.stderr)
+                    self.assertEqual(self.target.read_text(), original)
+                    self.assertFalse(self.state.exists())
+
+    def test_generated_profile_direct_model_variants_are_validated(self):
+        for variants in (
+            [{"id": "turbo", "body": {"reasoning_effort": "low"}}],
+            [{"id": "low", "body": {"reasoning_effort": "high"}}],
+            [{"id": "low", "body": {"baseURL": "https://invalid.example"}}],
+        ):
+            defaults = json.loads(self.profile.read_text())
+            defaults["providers"]["local-gateway"]["models"]["light"] = {
+                "name": "Light",
+                "variants": variants,
+            }
+            self.profile.write_text(json.dumps(defaults))
+            for action in ("preview", "apply"):
+                with self.subTest(action=action, variants=variants):
+                    result = self.run_tool(action, 1)
+                    self.assertIn("variants", result.stderr)
+                    self.assertFalse(self.target.exists())
+                    self.assertFalse(self.state.exists())
+
+    def test_preserved_variants_must_match_generated_support(self):
+        self.target.parent.mkdir(parents=True)
+        for alias in ("auto", "work"):
+            existing = {"providers": {"local-gateway": {"models": {
+                "auto": {"name": "Auto"},
+                "work": {"name": "Work"},
+                alias: {
+                    "name": alias.title(),
+                    "variants": [{"id": "none", "body": {"reasoning_effort": "none"}}],
+                },
+            }}}}
+            original = json.dumps(existing)
+            self.target.write_text(original)
+            for action in ("preview", "apply"):
+                with self.subTest(action=action, alias=alias):
+                    result = self.run_tool(action, 1)
+                    self.assertIn("variants", result.stderr)
+                    self.assertEqual(self.target.read_text(), original)
+                    self.assertFalse(self.state.exists())
+        defaults = json.loads(self.profile.read_text())
+        for alias in ("auto", "work"):
+            defaults["providers"]["local-gateway"]["models"][alias].pop("variants")
+        self.profile.write_text(json.dumps(defaults))
+        existing = {"providers": {"local-gateway": {"models": {
+            "auto": {"name": "Auto", "variants": [
+                {"id": "low", "body": {"reasoning_effort": "low"}}]},
+            "work": {"name": "Work"},
+        }}}}
+        original = json.dumps(existing)
+        self.target.write_text(original)
+        for action in ("preview", "apply"):
+            with self.subTest(action=action, generated_without_variants=True):
+                result = self.run_tool(action, 1)
+                self.assertIn("variants", result.stderr)
+                self.assertEqual(self.target.read_text(), original)
+                self.assertFalse(self.state.exists())
+
+    def test_extra_existing_model_variants_are_preserved_and_validated(self):
+        self.target.parent.mkdir(parents=True)
+        original = {
+            "providers": {"local-gateway": {"models": {
+                "auto": {"name": "Auto"},
+                "work": {"name": "Work"},
+                "custom": {
+                    "name": "Custom",
+                    "variants": [{"id": "low", "body": {"reasoning_effort": "low"}}],
+                },
+            }}}
+        }
+        self.target.write_text(json.dumps(original))
+        self.run_tool("apply")
+        result = json.loads(self.target.read_text())
+        models = result["providers"]["local-gateway"]["models"]
+        self.assertEqual(models["custom"]["variants"], original["providers"]["local-gateway"]["models"]["custom"]["variants"])
+        self.assertEqual([v["id"] for v in models["auto"]["variants"]], ["low", "high"])
+        self.run_tool("rollback")
+        self.assertEqual(json.loads(self.target.read_text()), original)
+
+    def test_toggle_variants_are_validated_and_preserved(self):
+        disabled = {
+            "thinking": {"type": "disabled"},
+            "allowed_openai_params": ["thinking"],
+        }
+        enabled = {
+            "thinking": {"type": "enabled"},
+            "allowed_openai_params": ["thinking"],
+        }
+        defaults = json.loads(self.profile.read_text())
+        for alias in ("auto", "work"):
+            defaults["providers"]["local-gateway"]["models"][alias]["variants"] = [
+                {"id": "off", "body": disabled},
+                {"id": "on", "body": enabled},
+                {"id": "none", "body": disabled},
+            ]
+        self.profile.write_text(json.dumps(defaults))
+        self.target.parent.mkdir(parents=True)
+        existing = [{"id": "on", "body": enabled}]
+        original = {
+            "providers": {"local-gateway": {"models": {
+                "auto": {"name": "Auto", "variants": existing},
+                "work": {"name": "Work"},
+            }}}
+        }
+        self.target.write_text(json.dumps(original))
+        self.run_tool("apply")
+        models = json.loads(self.target.read_text())["providers"]["local-gateway"]["models"]
+        self.assertEqual(models["auto"]["variants"], existing)
+        self.assertEqual([v["id"] for v in models["work"]["variants"]], ["off", "on", "none"])
+        self.run_tool("rollback")
+        self.assertEqual(json.loads(self.target.read_text()), original)
+
     def test_preserves_compatible_provider_lists_and_model_customizations(self):
         self.target.parent.mkdir(parents=True)
         original = {

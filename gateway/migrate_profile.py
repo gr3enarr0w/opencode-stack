@@ -12,7 +12,19 @@ import hashlib
 import stat
 
 from install_inventory import validate_backup
-from provider_profiles import VARIANT_ORDER
+from provider_profiles import EFFORTS, VARIANT_ORDER
+
+
+def supported_variant_body(variant_id, body):
+    """Accept only reasoning controls that can be carried by a variant body."""
+    if variant_id in EFFORTS and body == {'reasoning_effort': variant_id}:
+        return True
+    if variant_id in ('none', 'off', 'on'):
+        return body == {
+            'thinking': {'type': 'enabled' if variant_id == 'on' else 'disabled'},
+            'allowed_openai_params': ['thinking'],
+        }
+    return False
 
 
 def validate_variants(model, alias):
@@ -30,7 +42,7 @@ def validate_variants(model, alias):
             or variant['id'] not in VARIANT_ORDER
             or variant['id'] in seen
             or not isinstance(variant['body'], dict)
-            or not variant['body']
+            or not supported_variant_body(variant['id'], variant['body'])
         ):
             raise ValueError(f'Invalid local-gateway/{alias} variants')
         seen.add(variant['id'])
@@ -71,7 +83,28 @@ def validate_access(config):
                 modes = capabilities[direction]
                 if not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes):
                     raise ValueError(f"Invalid local-gateway/{alias} {direction} capabilities")
-        validate_variants(model, alias)
+    for alias, model in models.items():
+        if isinstance(model, dict):
+            validate_variants(model, alias)
+
+
+def validate_supported_variants(defaults, result):
+    """Preserved variants must still be advertised by the generated profile."""
+    default_models = defaults.get("providers", {}).get("local-gateway", {}).get("models", {})
+    result_models = result.get("providers", {}).get("local-gateway", {}).get("models", {})
+    if not isinstance(default_models, dict) or not isinstance(result_models, dict):
+        return
+    for alias, default_model in default_models.items():
+        if not isinstance(default_model, dict):
+            continue
+        model = result_models.get(alias)
+        if not isinstance(model, dict) or "variants" not in model:
+            continue
+        supported = default_model.get("variants", [])
+        if not isinstance(supported, list):
+            supported = []
+        if any(variant not in supported for variant in model["variants"]):
+            raise ValueError(f"Unsupported local-gateway/{alias} variants")
 
 
 def budget_conflicts(defaults, result):
@@ -204,6 +237,7 @@ def migrate(args, directory):
         or settings.get("apiKey") != "{env:OPENCODE_GATEWAY_KEY}"
     ):
         raise ValueError("Use the generated loopback gateway and scoped environment key")
+    validate_access(defaults)
     if "model" in existing and existing["model"] != defaults["model"]:
         print("Conflict retained: model")
     result = merge(existing, defaults)
@@ -220,6 +254,7 @@ def migrate(args, directory):
     if not isinstance(provider, dict) or provider.get("settings") != settings:
         raise ValueError("Resolve gateway settings before migration")
     validate_access(result)
+    validate_supported_variants(defaults, result)
     if provider.get("package") != defaults["providers"]["local-gateway"].get("package"):
         raise ValueError("Resolve gateway adapter before migration")
     for path, current, expected in budget_conflicts(defaults, result):
