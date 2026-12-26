@@ -160,6 +160,12 @@ For binary success, report paired risk differences and intervals. For each resou
 
 Apply the quality-constrained comparison from CodeRouteBench to each ledger separately: display verified success against API spend and against subscription use, restrict savings claims to arms at or above the pre-registered quality floor, and report the incremental API spend or subscription units per additional verified success when success differs. Do not collapse the two ledgers into one ranking. Report paired success, calls, tokens, latency, and usage by task type with intervals; subgroup findings are explanatory unless pre-registered as primary. Report missing resource data and sensitivity analyses (outages, non-attributable subscription use, cache pricing, contamination, and harness deviations) alongside the primary result.
 
+### Structural evidence gate
+
+Before outcome analysis, pass the submitted B, C, and D evidence through the offline structural gate [`gateway/validate_adaptive_results.py`](../gateway/validate_adaptive_results.py). It checks only declared structure and internal consistency: identical pinned setup digests for OpenCode version and build, configuration, permissions, model pool, tasks, and acceptance; arm roles; distinct clean and warmed snapshots with zero clean learned records, positive declared development-set warm-up updates sent through the OpenCode–gateway–learner path without hand editing, and matching restore digests; complete B/C/D pairing by task and replicate; per-replicate snapshot restoration and runtime-cache clearing; and agreement between `verified_success` and trusted acceptance status with no prohibited side effect or policy violation.
+
+A valid result is a completeness gate, not outcome evidence. The gate does not authenticate digests or audit provenance, inspect arms A, E, or F, verify learned-row correctness, reconcile spend or tokens, or compute success, intervals, latency, or routing errors. A failure blocks analysis and is repaired in the registration, not by weakening validation.
+
 ## Decision criteria
 
 The final report must choose one of three dispositions and tie it to the pre-registered thresholds and observed intervals. A favorable point estimate alone is never adoption evidence.
