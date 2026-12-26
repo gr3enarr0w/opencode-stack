@@ -52,8 +52,43 @@ class MeteringFieldsTests(unittest.TestCase):
         for read in (True, -2, None, 0):
             row = metering_fields({"response_cost": 0.5}, {"usage": {"opencode": {"tokens": {"cache_read": read}}}})
             self.assertIsNone(row["prompt_tokens"])
+            self.assertIsNone(row["fresh_input_tokens"])
             self.assertIsNone(row["billed_usd"])
             self.assertEqual(row["cache_read_input_tokens"], 0 if type(read) is int and read == 0 else None)
+
+    def test_explicit_fresh_input_survives_incomplete_writes_and_unknown_total(self):
+        from work_routing import metering_fields
+        for fresh in (37, 0):
+            with self.subTest(fresh=fresh):
+                row = metering_fields({}, {"usage": {"opencode": {"tokens": {
+                    "input": fresh, "cache_read": 120, "cache_write_5m": 0}}}})
+                self.assertEqual(row["fresh_input_tokens"], fresh)
+                self.assertEqual(row["cache_read_input_tokens"], 120)
+                self.assertIsNone(row["cache_write_input_tokens"])
+                self.assertIsNone(row["prompt_tokens"])
+        row = metering_fields({}, {"usage": {"input_tokens": 37, "cache_read_input_tokens": 120}})
+        self.assertEqual(row["fresh_input_tokens"], 37)
+        self.assertEqual(row["cache_read_input_tokens"], 120)
+        self.assertIsNone(row["cache_write_input_tokens"])
+        self.assertIsNone(row["prompt_tokens"])
+
+    def test_fresh_input_only_from_explicit_native_fields(self):
+        from work_routing import metering_fields
+        cases = (
+            ({"opencode": {"tokens": {"input": 150, "cache_read": 800,
+                                      "cache_write_5m": 30, "cache_write_1h": 20}}}, 150),
+            ({"input_tokens": 150, "cache_read_input_tokens": 800,
+              "cache_creation_input_tokens": 50}, 150),
+            ({"input_tokens": 37, "cache_read_input_tokens": 120}, 37),
+            ({"input_tokens": 0, "cache_creation_input_tokens": 0}, 0),
+            ({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}}, None),
+            ({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800}}, None),
+            ({"prompt_cache_hit_tokens": 800, "prompt_cache_miss_tokens": 200}, None),
+            ({"opencode": {"tokens": {"input": True, "cache_read": 3}}}, None),
+        )
+        for usage, expected in cases:
+            with self.subTest(usage=usage):
+                self.assertEqual(metering_fields({}, {"usage": usage})["fresh_input_tokens"], expected)
 
 
 def context(models, *, outcome=None, kind="primary", endpoint="/v1/chat/completions",
@@ -323,10 +358,41 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         await meter.async_log_success_event(other, response, None, None)
         one, two = map(json.loads, path.read_text().splitlines())
         self.assertEqual((one["prompt_tokens"], one["cache_read_input_tokens"]), (9200, 8000))
+        self.assertEqual(one["fresh_input_tokens"], 1200)
         self.assertEqual((one["recorded_cost_usd"], one["allowance_usd"], one["billed_usd"]), (0.5, 0.12, 0))
         self.assertIsNone(two["billed_usd"])
         self.assertIsNone(two["cache_read_input_tokens"])
+        self.assertIsNone(two["fresh_input_tokens"])
         self.assertNotIn("private", path.read_text())
+
+    async def test_meter_explicit_fresh_input_reaches_compaction_trace(self):
+        from compaction_trace import trace
+        path = self.path / "fresh.jsonl"
+        meter = TaskMeter(path)
+        metadata = context([MUSE], kind="compaction").metadata
+        task = metadata["headers"]["x-local-task"]
+        metadata["headers"]["x-local-dispatch"] = task
+        kwargs = {"litellm_params": {"metadata": metadata}, "litellm_call_id": task,
+                  "standard_logging_object": {"model_group": "auto", "trace_id": task}}
+        response = {"usage": {"opencode": {"tokens": {
+            "input": 37, "cache_read": 120, "cache_write_5m": 0}}}}
+        await meter.async_log_success_event(kwargs, response, None, None)
+        row = json.loads(path.read_text())
+        self.assertEqual(row["fresh_input_tokens"], 37)
+        receipts = [
+            {"event": "request", "session": "ses_fixture", "id": "req-compaction",
+             "dispatch": task, "alias": "auto", "kind": "compaction"},
+            {"event": "response", "session": "ses_fixture", "id": "req-compaction",
+             "status": 200, "latency_ms": 100.0},
+        ]
+        report = trace(receipts, [row])
+        attempt = report["sessions"][0]["cycles"][0]["attempts"][0]
+        self.assertEqual(attempt["stage"], "summary")
+        self.assertEqual(attempt["usage"]["fresh_input_tokens"], 37)
+        self.assertEqual(attempt["usage"]["cache_read_input_tokens"], 120)
+        self.assertIsNone(attempt["usage"]["prompt_tokens"])
+        self.assertIsNone(attempt["usage"]["cache_write_input_tokens"])
+        self.assertIsNone(attempt["usage"]["cache_consistent"])
 
     async def test_dispatch_attribution_and_replay(self):
         path = self.path / "meter"
@@ -380,6 +446,8 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         text = meter_path.read_text()
         row, helper = map(json.loads, text.splitlines())
         self.assertEqual((helper["prompt_tokens"], helper["cache_read_input_tokens"]), (9, 6))
+        self.assertEqual(helper["fresh_input_tokens"], 2)
+        self.assertIsNone(row["fresh_input_tokens"])
         self.assertEqual((helper["output_tokens"], helper["reasoning_tokens"]), (0, 0))
         self.assertEqual((helper["allowance_usd"], helper["billed_usd"]), (0.2, 0))
         self.assertIsNone(row["billed_usd"])

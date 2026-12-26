@@ -102,12 +102,26 @@ def _receipt_dispatch(value):
     return dispatch_digest(value)
 
 
-def _fresh_input(prompt, reads, writes):
-    if None in (prompt, reads, writes):
+def _fresh_input(prompt, reads, writes, explicit=None):
+    if None not in (prompt, reads, writes):
+        if reads + writes > prompt:
+            return None, False
+        derived = prompt - reads - writes
+        if explicit is not None and explicit != derived:
+            return None, False
+        return (derived if explicit is None else explicit), True
+    if explicit is None:
         return None, None
-    if reads + writes > prompt:
-        return None, False
-    return prompt - reads - writes, True
+    # The provider's explicit fresh count can stand without a complete total
+    # or write bucket, but it still cannot exceed any known total component.
+    if prompt is not None:
+        if explicit > prompt:
+            return None, False
+        if reads is not None and explicit + reads > prompt:
+            return None, False
+        if writes is not None and explicit + writes > prompt:
+            return None, False
+    return explicit, None
 
 
 def _normalize_receipt(row, sequence):
@@ -178,7 +192,8 @@ def _normalize_usage(row):
     prompt = _count(row.get("prompt_tokens"))
     reads = _count(row.get("cache_read_input_tokens"))
     writes = _count(row.get("cache_write_input_tokens"))
-    fresh, cache_consistent = _fresh_input(prompt, reads, writes)
+    explicit = _count(row.get("fresh_input_tokens"))
+    fresh, cache_consistent = _fresh_input(prompt, reads, writes, explicit)
     raw_unused = row.get("unused")
     unused = raw_unused if type(raw_unused) is bool else None
     normalized = {
