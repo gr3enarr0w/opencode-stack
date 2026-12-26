@@ -21,6 +21,36 @@ from test_development_agents_integration import (
 
 OFFER_REQUEST = "Change the offered source value from 1 to 2."
 OFFER_CHILD = CHILD + "\nEdit only the newly assigned file: "
+CURSOR_QUERY = b"\x1b[6n"
+CURSOR_RESPONSE = b"\x1b[1;1R"
+
+
+def drain_cursor_queries(raw, cursor_scan):
+    """Count complete cursor reports, tolerating reports split across reads."""
+    responses = 0
+    while True:
+        request = raw.find(CURSOR_QUERY, cursor_scan)
+        if request < 0:
+            return responses, max(cursor_scan, len(raw) - (len(CURSOR_QUERY) - 1))
+        responses += 1
+        cursor_scan = request + len(CURSOR_QUERY)
+
+
+def check_cursor_synchronization():
+    stream = b"before" + CURSOR_QUERY + b"between" + CURSOR_QUERY + b"after"
+    for cut in range(1, len(stream)):
+        raw, scan, responses = bytearray(), 0, 0
+        for chunk in (stream[:cut], stream[cut:]):
+            raw.extend(chunk)
+            count, scan = drain_cursor_queries(raw, scan)
+            responses += count
+        assert responses == 2, ("Split cursor query lost a response", cut, responses)
+    raw, scan, responses = bytearray(), 0, 0
+    for byte in stream:
+        raw.append(byte)
+        count, scan = drain_cursor_queries(raw, scan)
+        responses += count
+    assert responses == 2, ("Bytewise cursor query lost a response", responses)
 
 
 def scope_question(path):
@@ -193,12 +223,15 @@ def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_so
             else:
                 assert target.read_bytes() == original, message
 
+        development_log = fixture / "development-requests"
+        development_start = development_log.stat().st_size if development_log.exists() else 0
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         try:
-            raw = b""
+            raw = bytearray()
+            cursor_scan = cursor_responses = 0
             prompt_offset = 0
             needs_scope = offer_source_dir is not None
             granted = read_approved = not needs_scope
@@ -219,9 +252,11 @@ def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_so
                     break
                 if not chunk:
                     break
-                raw += chunk
-                if b"\x1b[6n" in chunk:
-                    os.write(master, b"\x1b[1;1R")
+                raw.extend(chunk)
+                count, cursor_scan = drain_cursor_queries(raw, cursor_scan)
+                for _ in range(count):
+                    os.write(master, CURSOR_RESPONSE)
+                    cursor_responses += 1
                 visible = ANSI.sub(b"", raw[prompt_offset:])
                 if not granted:
                     if scope_question(write_path).encode() in visible:
@@ -254,7 +289,34 @@ def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_so
                     rejected = True
                 if answered and outcome in visible:
                     break
-            diagnostics = (stages() if needs_scope else [], ANSI.sub(b"", raw)[-4000:])
+            captured_tools = []
+            if development_log.exists():
+                with development_log.open("rb") as history:
+                    history.seek(min(development_start, development_log.stat().st_size))
+                    for line in history.read().splitlines()[-8:]:
+                        try:
+                            record = json.loads(line)
+                        except ValueError:
+                            captured_tools.append(line.decode(errors="replace"))
+                        else:
+                            captured_tools.append({
+                                key: record.get(key)
+                                for key in ("parent", "child_role", "nested", "tools", "results",
+                                            "instruction_role")
+                            })
+            diagnostics = {
+                "scope_stages": stages() if needs_scope and log.exists() else [],
+                "captured_tools": captured_tools,
+                "state": {
+                    "needs_scope": needs_scope, "granted": granted,
+                    "read_approved": read_approved, "answered": answered,
+                    "rejected": rejected, "prompt_offset": prompt_offset,
+                    "raw_bytes": len(raw), "cursor_responses": cursor_responses,
+                    "deadline_expired": time.monotonic() >= end, "exit": proc.poll(),
+                },
+                "terminal_tail": ANSI.sub(b"", raw)[-4000:],
+                "after_prompt": ANSI.sub(b"", raw[prompt_offset:])[-2000:],
+            }
             assert granted, ("Expected the exact scope question in Mini", diagnostics)
             assert read_approved, ("Expected a read request in Mini", diagnostics)
             assert answered, ("Expected an edit request in Mini", diagnostics)
@@ -290,6 +352,7 @@ def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_so
 
 
 if __name__ == "__main__":
+    check_cursor_synchronization()
     with gateway_session(ScopeProvider) as session:
         check(session, False)
         check(session, True)
