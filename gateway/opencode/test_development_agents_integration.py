@@ -2572,6 +2572,25 @@ class InterruptedVerificationProvider(DevelopmentProvider):
         return super().dispatch_reply(data, messages, users, systems, tools, calls)
 
 
+class InterruptedConsultationProvider(DevelopmentProvider):
+    waiting = Event()
+    release = Event()
+    requests = []
+
+    def dispatch_reply(self, data, messages, users, systems, tools, calls):
+        consultation = '"blocker":' in users[-1]
+        self.requests.append("consult" if consultation else
+                             "worker" if any(f"Role: {DIRECT_AGENT}." in line for line in systems)
+                             else "planner")
+        if consultation:
+            assert not tools & {"write", "edit", "shell", "subagent"}, tools
+            if not self.waiting.is_set():
+                self.waiting.set()
+                self.release.wait(60)
+                return
+        return super().dispatch_reply(data, messages, users, systems, tools, calls)
+
+
 def interrupt_delivery(command, env, observed, release):
     deadline = monotonic() + 45
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -2595,7 +2614,9 @@ def interrupt_delivery(command, env, observed, release):
 
 
 def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False, progression=False,
-                      routine=False, parallel=False, interrupted=False, interrupted_verification=False):
+                      routine=False, parallel=False, interrupted=False, interrupted_verification=False,
+                      interrupted_consultation=False):
+    interrupting = interrupted or interrupted_verification or interrupted_consultation
     entries = [
         {"id": "a1", "objective": "first", "decisions": [], "evidence": [], "criteria": [],
          "reads": [], "writes": ["one.txt"], "depends_on": [], "prerequisites": [],
@@ -2618,7 +2639,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         ]
     (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "assignment").write_text(json.dumps({
         "dispatch": "plan", "expected_model": "fixture-light",
-        "replan": not (reject or parallel or interrupted or interrupted_verification or routine),
+        "replan": interrupted_consultation or not (reject or parallel or interrupting or routine),
         "reopen": reopen, "progression": progression, "routine": routine,
         "deny_review": deny_review,
         "entries": entries,
@@ -2644,7 +2665,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         if os.environ.get("OPENCODE_TEST_BINARY"):
             env["OPENCODE_TEST_BINARY"] = os.environ["OPENCODE_TEST_BINARY"]
         calls_log = None
-        if parallel or interrupted or interrupted_verification:
+        if parallel or interrupting:
             real = env.get("OPENCODE_TEST_BINARY") or shutil.which("opencode")
             if not real:
                 raise AssertionError("native OpenCode binary is required for the dispatch fixture")
@@ -2672,7 +2693,7 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             token = journal.claim_once(assignment, **context)
         command = [sys.executable, str(DISPATCH), "write two files and verify",
                    "--project", str(project), "--approved", "one.txt", "two.txt"]
-        if interrupted or interrupted_verification:
+        if interrupting:
             # SIGKILL bypasses dispatch's TemporaryDirectory cleanup.
             db = root / "delivery.sqlite"
             owner = pwd.getpwuid(os.geteuid()).pw_name
@@ -2682,6 +2703,11 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
             scratch.mkdir()
             env["TMPDIR"] = str(scratch)
             before = snapshot(project)
+            if interrupted_consultation:
+                provider = InterruptedConsultationProvider
+                output = interrupt_delivery(command, env, provider.waiting, provider.release)
+                check_consultation_retry(env, project, db, owner, output, before, provider, calls_log)
+                return
             provider = InterruptedVerificationProvider if interrupted_verification else InterruptedDeliveryProvider
             observed = provider.verifier_read if interrupted_verification else provider.write_observed
             output = interrupt_delivery(command, env, observed, provider.release)
@@ -2821,6 +2847,56 @@ def exercise_dispatch(gateway, *, reject=False, deny_review=False, reopen=False,
         assert (project / "two.txt").read_text() == "delivered:second\n"
         assert "verified:verify" in result.stdout, result.stdout
         return result
+
+
+def check_consultation_retry(env, project, db, owner, output, before, provider, calls_log):
+    match = re.search(r"journal assignment=([0-9a-f-]{36})", output)
+    assert match, output
+    assignment = match.group(1)
+    assert provider.requests == ["planner", "worker", "consult"], provider.requests
+    assert snapshot(project) == before
+    recovery = [sys.executable, "-B", str(DISPATCH), "--recover", str(db),
+                "--assignment", assignment, "--owner", owner,
+                "--project", str(project), "--approved", "one.txt"]
+
+    def resume(*options):
+        return subprocess.run(recovery + list(options), env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=45)
+
+    confirm = "--confirm-current-authorization"
+    retry = "--retry-consultation"
+    journal_before = db.read_bytes()
+    paused = resume(confirm)
+    assert paused.returncode == 2 and "--retry-consultation" in paused.stderr, paused
+    denied = resume(retry)
+    assert (denied.returncode, denied.stdout) == (2, ""), denied
+    assert db.read_bytes() == journal_before
+    assert provider.requests == ["planner", "worker", "consult"], provider.requests
+    resumed = resume(confirm, retry)
+    assert resumed.returncode == 0 and "use first" in resumed.stdout, resumed
+    assert "operator verdict" not in resumed.stdout and "accepted:" not in resumed.stdout, resumed
+    duplicate = resume(confirm, retry)
+    assert (duplicate.returncode, duplicate.stdout) == (2, ""), duplicate
+    assert snapshot(project) == before
+    assert provider.requests == ["planner", "worker", "consult", "consult"], provider.requests
+    invocations = [json.loads(line) for line in calls_log.read_text().splitlines()]
+    agents = [args[args.index("--agent") + 1] for args in invocations]
+    assert agents == [PLANNER, DIRECT_AGENT, PLANNER, PLANNER], agents
+    assert invocations[-1][-1] == invocations[-2][-1], "retry changed the consultation request"
+    journal = Journal(db, read_only=True)
+    auth = dict(owner=owner, authorized=True)
+    counts = journal.recovery_counts(assignment, **auth)
+    assert (counts.recovered_assignments, counts.duplicate_attempts) == (1, 1), counts
+    assert journal.read(assignment, **auth).state == "active"
+    print("Interrupted native consultation retried once without re-running the worker or requesting approval.")
+
+
+def exercise_interrupted_consultation():
+    InterruptedConsultationProvider.waiting.clear()
+    InterruptedConsultationProvider.release.clear()
+    InterruptedConsultationProvider.requests.clear()
+    with gateway_session(InterruptedConsultationProvider) as fixture:
+        exercise_dispatch(fixture, interrupted_consultation=True)
 
 
 def exercise_interrupted_delivery():
@@ -3003,6 +3079,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if sys.argv[1:] == ["--interrupted-verification"]:
         exercise_interrupted_verification()
+        raise SystemExit(0)
+    if sys.argv[1:] == ["--interrupted-consultation"]:
+        exercise_interrupted_consultation()
         raise SystemExit(0)
     exercise_dispatch_alias()
     with gateway_session(DevelopmentProvider) as fixture:

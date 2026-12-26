@@ -65,6 +65,16 @@ def _report(raw):
     return event
 
 
+def consultation_answer(reply):
+    if not isinstance(reply, str):
+        raise ValueError("missing planning decision")
+    answer = json.loads(reply.strip().removeprefix("```json").removesuffix("```").strip())
+    if (not isinstance(answer, dict) or set(answer) != {"decision", "evidence"}
+            or any(not isinstance(v, str) or not v.strip() for v in answer.values())):
+        raise ValueError("unresolved planning decision")
+    return answer
+
+
 def run_assignment(item, plan, approved, accepted, deliver, consult):
     """Only a structured, evidenced blocker can start a new consultation."""
     _validate_brief(item, approved)
@@ -107,12 +117,7 @@ def run_assignment(item, plan, approved, accepted, deliver, consult):
         rounds += 1
         action = move(kind, event["question"], event["evidence"])
         reply = consult(current, event, action.tier_hint)
-        if not isinstance(reply, str):
-            raise ValueError("missing planning decision")
-        answer = json.loads(reply.strip().removeprefix("```json").removesuffix("```").strip())
-        if (not isinstance(answer, dict) or set(answer) != {"decision", "evidence"}
-                or any(not isinstance(v, str) or not v.strip() for v in answer.values())):
-            raise ValueError("unresolved planning decision")
+        answer = consultation_answer(reply)
         release = move(EventKind.RESOLUTION, answer["decision"], answer["evidence"])
         if release.kind != ActionKind.FRESH_ROUTING or release.assignment_id != ident:
             raise ValueError("wrong execution assignment")

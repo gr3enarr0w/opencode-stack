@@ -60,6 +60,63 @@ class JournalTests(unittest.TestCase):
             self.aid, owner=owner, authorized=authorized,
             root=self.root, approved_paths=self.paths)
 
+    def test_interrupted_consultation_retries_once_and_fences_old_acknowledgements(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        worker = self.claim()
+        original = self.journal.begin_consultation(self.aid, worker, "request", **context)
+        restarted = Journal(self.db, existing_only=True)
+        self.assertEqual(self.action(Journal(self.db, read_only=True)), "ready_for_consultation")
+        for overrides, error in (({"owner": "bob"}, PermissionError), ({"authorized": False}, PermissionError),
+                                 ({"approved_paths": ["one.txt"]}, RecoveryConflict)):
+            with self.assertRaises(error):
+                restarted.claim_consultation_retry(self.aid, **(context | overrides))
+        target = self.root / "one.txt"
+        target.write_text("changed")
+        self.assertEqual(self.action(), "reconcile")
+        with self.assertRaises(RecoveryConflict):
+            restarted.claim_consultation_retry(self.aid, **context)
+        target.write_text("base")
+
+        with patch.object(restarted, "_increment", side_effect=sqlite3.OperationalError("fixture rollback")):
+            with self.assertRaises(sqlite3.OperationalError):
+                restarted.claim_consultation_retry(self.aid, **context)
+        self.assertIsNone(restarted.read(self.aid, **auth).token)
+        self.assertEqual(self.action(), "ready_for_consultation")
+        retry, request = restarted.claim_consultation_retry(self.aid, **context)
+        self.assertEqual(request, "request")
+        self.assertNotEqual(retry, original)
+        with self.assertRaises(RecoveryConflict):
+            self.journal.close_consultation(self.aid, original, **context)
+        with self.assertRaises(RecoveryConflict):
+            self.complete(worker)
+        with self.assertRaises(RecoveryConflict):
+            self.complete(None)
+        self.assertIsNone(restarted.close_consultation(self.aid, retry, resume_delivery=True, **context))
+        self.assertIsNone(restarted.read(self.aid, **auth).token)
+        with self.assertRaises(RecoveryConflict):
+            restarted.close_consultation(self.aid, retry, **context)
+        with self.assertRaises(RecoveryConflict):
+            restarted.claim_consultation_retry(self.aid, **context)
+        self.assertEqual(self.action(), "reconcile")
+        counts = restarted.recovery_counts(self.aid, **auth)
+        self.assertEqual((counts.duplicate_attempts, counts.stale_results, counts.recovered_assignments),
+                         (1, 4, 1))
+
+    def test_returned_original_consultation_only_releases_a_fresh_worker_claim(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        worker = self.claim()
+        original = self.journal.begin_consultation(self.aid, worker, "request", **context)
+        fresh = self.journal.close_consultation(self.aid, original, resume_delivery=True, **context)
+        self.assertNotEqual(fresh, worker)
+        self.assertEqual(self.journal.read(self.aid, **auth).token, fresh)
+        with self.assertRaises(RecoveryConflict):
+            self.journal.claim_consultation_retry(self.aid, **context)
+        with self.assertRaises(RecoveryConflict):
+            self.complete(worker)
+        self.assertEqual(self.complete(fresh).state, "completed")
+
     def test_verification_retry_rotates_token_and_rejects_late_approval(self):
         auth = dict(owner="alice", authorized=True)
         context = dict(auth, root=self.root, approved_paths=self.paths)

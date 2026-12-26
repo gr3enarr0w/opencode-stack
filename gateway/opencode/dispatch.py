@@ -25,7 +25,7 @@ import plan_readiness as readiness
 from delivery_evidence import Candidate, ReviewEvidence
 from delivery_recovery import Journal, RecoveryConflict
 from delivery_revision import derive_delivery_binding
-from dispatch_planning import run_assignment
+from dispatch_planning import consultation_answer, run_assignment
 from dispatch_evidence import verify_assignment, verify_recovered_completion
 
 PLANNER = "plan-readonly"
@@ -487,9 +487,25 @@ def _execute(project, item, plan, approved, accepted, gateway_alias, *, feedback
         return _deliver(project, current, gateway_alias, approved)
 
     def consult(current, event, tier):
-        if feedback is not None:
-            feedback.require_unchanged_claim()
-        return _consult(project, current, event, tier, gateway_alias)
+        if feedback is None:
+            return _consult(project, current, event, tier, gateway_alias)
+        request = json.dumps([
+            {key: current[key] for key in ("id", "objective", "decisions")},
+            event, tier, gateway_alias,
+        ])
+        token = feedback.journal.begin_consultation(feedback.assignment, feedback.token, request,
+                                                    **feedback.context)
+        try:
+            reply = _consult(project, current, event, tier, gateway_alias)
+            consultation_answer(reply)
+        except Exception:
+            # An outage or returned but unresolved answer is not a process interruption.
+            feedback.journal.close_consultation(feedback.assignment, token, **feedback.context)
+            raise
+        feedback.token = feedback.journal.close_consultation(
+            feedback.assignment, token, resume_delivery=True, **feedback.context,
+        )
+        return reply
 
     raw = run_assignment(item, _project(plan), approved, accepted, deliver, consult)
     if feedback is not None:
@@ -708,6 +724,7 @@ def _preflight(gateway_alias):
 
 _RECOVERY_PAUSES = {
     "ready_for_claim": "assignment not yet claimed; ask the coordinator to claim this assignment once",
+    "ready_for_consultation": "after stopping the interrupted session, use --retry-consultation for advice only",
     "ready_for_verification": "completion recorded; request fresh verification without editing",
     "reconcile": "reconcile current files, scope and ownership before continuing",
     "cancelled": "assignment cancelled; leave it closed",
@@ -735,6 +752,32 @@ def _recover(journal_path, assignment, owner, project, approved, *, authorized):
         return 0
     print(f"recovery: paused; {_RECOVERY_PAUSES[action]}", file=sys.stderr)
     return 2
+
+
+def _retry_consultation(journal_path, assignment, owner, project, approved, *, authorized):
+    try:
+        if authorized is not True or project.is_symlink():
+            raise PermissionError("current authorization and a real project are required")
+        project = project.resolve(strict=True)
+        if _approved(project, approved) != set(approved) or len(set(approved)) != len(approved):
+            raise ValueError("expected exact canonical scope")
+        journal = Journal(_private_journal_path(journal_path, owner, project), existing_only=True)
+        context = dict(owner=owner, authorized=authorized, root=project, approved_paths=approved)
+        token, request = journal.claim_consultation_retry(assignment, **context)
+        try:
+            item, event, tier, alias = json.loads(request)
+            # The journal has already confirmed these are exactly the original paths.
+            item.update(reads=approved, writes=[])
+            answer = consultation_answer(_consult(project, item, event, tier, alias))
+        finally:
+            journal.close_consultation(assignment, token, **context)
+        # Explicit operator output, not a verdict or a return to the delivery scheduler.
+        print("recovery: advisory consultation only; reconcile before delivery")
+        print(json.dumps(answer))
+        return 0
+    except (KeyError, OSError, ValueError, RecoveryConflict, sqlite3.Error, EOFError, KeyboardInterrupt):
+        print("recovery: paused; inspect the journal and reconcile before continuing", file=sys.stderr)
+        return 2
 
 
 def _retry_verification(journal_path, assignment, owner, project, approved, criteria, alias, *, authorized):
@@ -796,8 +839,11 @@ def main(argv=None):
                               help="inspect one existing private journal assignment without dispatching")
     journal_mode.add_argument("--journal", type=Path, metavar="NEW_FILE",
                               help="record a fresh dispatch in a private directory outside the project")
-    parser.add_argument("--retry-verification", action="store_true",
-                        help="with --recover, retry an interrupted read-only verifier once")
+    retry_mode = parser.add_mutually_exclusive_group()
+    retry_mode.add_argument("--retry-verification", action="store_true",
+                            help="with --recover, retry an interrupted read-only verifier once")
+    retry_mode.add_argument("--retry-consultation", action="store_true",
+                            help="with --recover, retry an interrupted consultation for advice only")
     parser.add_argument("--criterion", action="append", default=[],
                         help="original verification outcome, repeat in original order for a retry")
     parser.add_argument("--assignment", metavar="UUID", help="journal assignment for --recover")
@@ -817,6 +863,12 @@ def main(argv=None):
                                    authorized=args.confirm_current_authorization)
     if args.criterion:
         parser.error("--criterion requires --retry-verification")
+    if args.retry_consultation:
+        if (args.recover is None or args.objective is not None or args.gateway_alias is not None
+                or not args.assignment or not args.owner):
+            parser.error("consultation retry requires --recover, --assignment and --owner; original routing is retained")
+        return _retry_consultation(args.recover, args.assignment, args.owner, args.project, args.approved,
+                                   authorized=args.confirm_current_authorization)
     if args.recover is not None:
         if (args.objective is not None or args.gateway_alias is not None
                 or not args.assignment or not args.owner):

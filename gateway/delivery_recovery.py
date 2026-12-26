@@ -1,4 +1,4 @@
-"""Durable SQLite recovery journal for delivery edits; stores no paths or permissions."""
+"""Private SQLite recovery journal for delivery edits and read-only recovery."""
 
 import os
 import sqlite3
@@ -16,7 +16,8 @@ else:  # Direct discovery from gateway/.
     from delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence, check_acceptance
     from delivery_revision import DeliveryBinding, RevisionBindingError, derive_delivery_binding
 
-Action = Literal["ready_for_claim", "ready_for_verification", "reuse", "reconcile", "cancelled"]
+Action = Literal["ready_for_claim", "ready_for_consultation", "ready_for_verification",
+                 "reuse", "reconcile", "cancelled"]
 _Counter = Literal["duplicate_attempts", "stale_results", "recovered_assignments"]
 
 
@@ -142,6 +143,11 @@ class Journal:
                     "token TEXT UNIQUE, resulting_revision TEXT, accepted_revision TEXT)"
                 )
             if not (read_only or existing_only):
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS consultation_retry ("
+                    "assignment TEXT PRIMARY KEY, request TEXT, token TEXT, "
+                    "phase TEXT NOT NULL CHECK (phase IN ('running','closed','retrying','retried')))"
+                )
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS verification_retry ("
                     "assignment TEXT PRIMARY KEY, request_digest TEXT NOT NULL, "
@@ -282,7 +288,7 @@ class Journal:
         with self._tx() as conn:
             row = self._load(conn, _assignment(assignment))
             _authorize(row, owner, authorized)
-            if row["state"] != "active" or row["token"] != token:
+            if row["state"] != "active" or not token or row["token"] != token:
                 raise RecoveryConflict("assignment claim is no longer active")
             if _matching_binding(row, root, approved_paths).revision_digest != row["base_revision"]:
                 raise RecoveryConflict("claimed files changed before fresh routing")
@@ -297,7 +303,7 @@ class Journal:
             row = self._load(conn, aid)
             _authorize(row, owner, authorized)
             if (row["state"] not in ("active", "completed", "accepted")
-                    or row["token"] != token):
+                    or not token or row["token"] != token):
                 raise _CountedRejection("stale_results", "completion requires a matching claim token")
             revision = _result_binding(row, root, approved_paths).revision_digest
             if revision != resulting_revision:
@@ -313,6 +319,77 @@ class Journal:
             )
             if changed.rowcount != 1: raise RecoveryConflict("completion lost compare-and-set")
             return _record(self._load(conn, aid))
+
+    @staticmethod
+    def _consultation_marker(conn, assignment):
+        # Journals created before consultation recovery have no such checkpoint.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consultation_retry'").fetchone():
+            return conn.execute("SELECT * FROM consultation_retry WHERE assignment=?", (assignment,)).fetchone()
+        return None
+
+    @staticmethod
+    def _consultation_binding(row, root, approved_paths):
+        if _matching_binding(row, root, approved_paths).revision_digest != row["base_revision"]:
+            raise _BindingChanged("consultation revision changed")
+
+    def begin_consultation(self, assignment, worker, request, *, owner, authorized, root, approved_paths):
+        """Checkpoint the read-only request and suspend the worker's write acknowledgement."""
+        aid = _assignment(assignment)
+        with self._tx() as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            if row["state"] != "active" or not worker or row["token"] != worker:
+                raise RecoveryConflict("consultation requires a current worker claim")
+            self._consultation_binding(row, root, approved_paths)
+            token = str(uuid.uuid4())
+            conn.execute("INSERT INTO consultation_retry VALUES (?, ?, ?, 'running') "
+                         "ON CONFLICT(assignment) DO UPDATE SET request=excluded.request, "
+                         "token=excluded.token, phase='running'", (aid, request, token))
+            conn.execute("UPDATE recovery SET token=NULL WHERE assignment=?", (aid,))
+            return token
+
+    def claim_consultation_retry(self, assignment, *, owner, authorized, root, approved_paths):
+        aid = _assignment(assignment)
+        with self._counted_tx(aid) as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            marker = self._consultation_marker(conn, aid)
+            if row["state"] != "active" or row["token"] is not None or marker is None:
+                raise RecoveryConflict("no interrupted consultation to retry")
+            if marker["phase"] in ("retrying", "retried"):
+                raise _CountedRejection("duplicate_attempts", "consultation retry already spent")
+            if marker["phase"] != "running":
+                raise RecoveryConflict("original consultation already returned")
+            self._consultation_binding(row, root, approved_paths)
+            token = str(uuid.uuid4())
+            conn.execute("UPDATE consultation_retry SET phase='retrying', token=?, request=NULL "
+                         "WHERE assignment=?", (token, aid))
+            self._increment(conn, aid, "recovered_assignments")
+            return token, marker["request"]
+
+    def close_consultation(self, assignment, token, *, owner, authorized, root, approved_paths,
+                           resume_delivery=False):
+        """Accept only the current producer's result, never releasing delivery on recovery."""
+        aid = _assignment(assignment)
+        with self._counted_tx(aid) as conn:
+            row = self._load(conn, aid)
+            _authorize(row, owner, authorized)
+            marker = self._consultation_marker(conn, aid)
+            if (row["state"] != "active" or row["token"] is not None or marker is None or not token
+                    or marker["token"] != token or marker["phase"] not in ("running", "retrying")):
+                raise _CountedRejection("stale_results", "consultation is no longer current")
+            original = marker["phase"] == "running"
+            conn.execute("UPDATE consultation_retry SET phase=?, token=NULL, request=NULL WHERE assignment=?",
+                         ("closed" if original else "retried", aid))
+            try:
+                self._consultation_binding(row, root, approved_paths)
+            except RecoveryConflict as exc:
+                raise _CountedRejection("stale_results", str(exc)) from exc
+            if original and resume_delivery:
+                worker = str(uuid.uuid4())
+                conn.execute("UPDATE recovery SET token=? WHERE assignment=?", (worker, aid))
+                return worker
+            return None
 
     def _verification_binding(self, row, token, owner, authorized, root, approved_paths):
         _authorize(row, owner, authorized)
@@ -427,6 +504,8 @@ class Journal:
                 (aid, owner),
             )
             if changed.rowcount != 1: raise RecoveryConflict("cancellation lost compare-and-set")
+            if self._consultation_marker(conn, aid) is not None:
+                conn.execute("DELETE FROM consultation_retry WHERE assignment=?", (aid,))
             return _record(self._load(conn, aid))
 
     def recovery_action(
@@ -441,6 +520,13 @@ class Journal:
             if state == "cancelled":
                 return "cancelled"
             if state == "active":
+                marker = self._consultation_marker(conn, aid)
+                if row["token"] is None and marker is not None and marker["phase"] == "running":
+                    try:
+                        self._consultation_binding(row, root, approved_paths)
+                    except RecoveryConflict:
+                        return "reconcile"
+                    return "ready_for_consultation"
                 return "reconcile"
             try:
                 revision = _matching_binding(row, root, approved_paths).revision_digest
