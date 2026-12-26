@@ -90,7 +90,7 @@ def publish(path, state):
 
 def refresh(snapshot_path, output_path, at):
     """Process one delivery; return a concise, JSON-serializable outcome."""
-    timestamp(at, "refresh time")
+    instant = timestamp(at, "refresh time")
     if snapshot_path.resolve() == output_path.resolve():
         raise ValueError("Snapshot and assignment paths must differ")
     try:
@@ -108,6 +108,8 @@ def refresh(snapshot_path, output_path, at):
                 raise ValueError("Stored tiers do not match stored evidence")
         except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
             raise ValueError("Invalid assignment artifact") from exc
+        if instant < timestamp(last_good["at"], "accepted time"):
+            raise ValueError("Refresh time predates last accepted delivery")
 
     current = None
     try:

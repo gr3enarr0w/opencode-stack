@@ -1,6 +1,6 @@
 """Offline regressions for snapshot delivery and assignment publication."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from io import StringIO
 import json
@@ -128,6 +128,74 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.artifact()["last_good"], last_good)
         self.data = snapshot()
         self.assert_targets(self.deliver(), "unlimited")
+
+    def test_refresh_time_cannot_roll_back_last_accepted_mapping(self):
+        self.data["aa"]["scores"]["model-b-2"] = 60
+        self.assert_targets(self.deliver(), "included")
+        closed = self.cli(RENEWAL)
+        self.assertEqual(closed["status"], "updated")
+        self.assert_targets(closed, "unlimited")
+        before = self.output.read_bytes()
+        last_good = self.artifact()["last_good"]
+        with self.assertRaisesRegex(ValueError, "predates last accepted"):
+            refresh_tiers.refresh(self.snapshot, self.output, CAPTURED)
+        self.assertEqual(self.output.read_bytes(), before)
+        argv = ["refresh_tiers.py", "--snapshot", str(self.snapshot), "--output", str(self.output), "--at", CAPTURED]
+        with patch("sys.argv", argv), redirect_stderr(StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                refresh_tiers.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("predates last accepted", stderr.getvalue())
+        self.assertEqual(self.output.read_bytes(), before)
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+    def test_guarded_rejection_preserves_eligible_nonpaid_and_checks_changed_target(self):
+        self.assert_targets(self.deliver(), "unlimited")
+        last_good = self.artifact()["last_good"]
+        del self.data["roster"][1]["units_per_task"]
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assertIn("Incomplete evidence for included", result["error"])
+        self.assert_targets(result, "unlimited")
+        self.assertEqual(result["reasons"]["SIMPLE"], "last_good_route_still_eligible")
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+        self.data = snapshot()
+        self.assert_targets(self.deliver(), "unlimited")
+        last_good = self.artifact()["last_good"]
+        self.data["roster"][0]["model"] = "model-a-2"
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assert_targets(result, None)
+        self.assertEqual(result["reasons"]["SIMPLE"], "deployment_removed_or_changed")
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+    def test_guarded_rejection_holds_paid_target_for_reserve_or_unverified_nonpaid(self):
+        for row in self.data["roster"][:2]:
+            row["status"] = "outage"
+        self.assert_targets(self.deliver(), "paid")
+        last_good = self.artifact()["last_good"]
+        self.data["roster"][1]["status"] = "available"
+        del self.data["roster"][1]["price"]
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assert_targets(result, None)
+        self.assertEqual(result["reasons"]["SIMPLE"], "nonpaid_access_unverified")
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+        self.data = snapshot()
+        for row in self.data["roster"][:2]:
+            row["status"] = "outage"
+        self.assert_targets(self.deliver(), "paid")
+        last_good = self.artifact()["last_good"]
+        self.data["roster"][0]["status"] = "available"
+        self.data["roster"][1]["status"] = "outage"
+        del self.data["roster"][1]["price"]
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assert_targets(result, None)
+        self.assertEqual(result["reasons"]["SIMPLE"], "paid_held_in_reserve")
+        self.assertEqual(self.artifact()["last_good"], last_good)
 
     def test_incomplete_first_delivery_does_not_publish(self):
         del self.data["roster"][0]["price"]
