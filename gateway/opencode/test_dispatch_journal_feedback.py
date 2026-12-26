@@ -70,6 +70,8 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
             self.assertEqual(self.target.read_text(), "after")
             if fail_at == "verify":
                 raise ValueError("verification runner lost")
+            if fail_at == "interrupt-verifier":
+                raise KeyboardInterrupt
             if fail_at == "stale-verifier":
                 self.target.write_text("changed during verification")
             return json.dumps({"checks": [{"index": 0,
@@ -80,6 +82,8 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
         def gate(_prompt):
             self.calls.append("operator")
             self.assertEqual(self.record().state, "completed")
+            if fail_at == "interrupt-approval":
+                raise KeyboardInterrupt
             if fail_at == "approval":
                 self.target.write_text("changed during approval")
             if fail_at == "cancel":
@@ -114,6 +118,116 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
                 patch.object(dispatch, "_run", side_effect=AssertionError("recovery must not dispatch")):
             status = dispatch.main(args)
         return status, out.getvalue() + err.getvalue()
+
+    def retry_verification(self, *, confirm=True, owner=None, paths=("one.txt",),
+                           criterion="the file contains after", alias=None, run=None, gate=None):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["--project", str(self.project), "--approved", *paths, "--recover", str(self.db),
+                "--assignment", self.assignment(), "--owner", self.owner if owner is None else owner,
+                "--retry-verification", "--criterion", criterion]
+        if confirm:
+            args.append("--confirm-current-authorization")
+        if alias is not None:
+            args += ["--gateway-alias", alias]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                patch.object(dispatch, "_choose", return_value=None) as choose, \
+                patch.object(dispatch, "_run", side_effect=run or AssertionError("unexpected worker")), \
+                patch.object(dispatch, "_gate", side_effect=gate or AssertionError("unexpected approval")):
+            status = dispatch.main(args)
+        return status, out.getvalue(), err.getvalue(), choose.call_args_list
+
+    def verifier(self, project, agent, prompt, config, timeout):
+        self.calls.append(agent)
+        self.assertEqual(agent, "stack-verifier")
+        self.assertEqual(json.loads(prompt), {"paths": ["one.txt"],
+                                              "criteria": {"0": "the file contains after"}})
+        permissions = config["agents"][agent]["permissions"]
+        self.assertEqual([rule["action"] for rule in permissions if rule["effect"] == "allow"], ["read"])
+        return '{"checks":[{"index":0,"status":"passed","observation":"fresh read"}]}'
+
+    def test_interrupted_verification_retries_once_with_fresh_operator_verdict(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-verifier"), 2)
+        original = self.record()
+        self.assertEqual(original.state, "completed")
+        self.assertIn("fresh verification", self.recover()[1])
+
+        def gate(item, result):
+            self.calls.append("fresh operator")
+            self.assertIn("fresh read", result)
+            self.assertNotIn("delivered", result)
+            return "accepted"
+
+        status, out, error, _ = self.retry_verification(run=self.verifier, gate=gate)
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("verification accepted", out)
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.recover(), (0, "recovery: reuse recorded acceptance\n"))
+        self.assertEqual(self.calls, [dispatch.PLANNER, dispatch.DELIVERY, "stack-verifier",
+                                      "stack-verifier", "fresh operator"])
+        self.assertEqual(self.target.read_text(), "after")
+        journal = Journal(self.db)
+        context = dict(owner=self.owner, authorized=True, root=self.project, approved_paths=["one.txt"])
+        with self.assertRaises(dispatch.RecoveryConflict):
+            journal.record_completion(self.assignment(), original.token, **context,
+                                      resulting_revision=original.resulting_revision)
+        counts = journal.recovery_counts(self.assignment(), owner=self.owner, authorized=True)
+        self.assertEqual((counts.duplicate_attempts, counts.stale_results, counts.recovered_assignments),
+                         (1, 1, 1))
+
+    def test_recovery_outage_spends_retry_without_fallback_or_approval(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-verifier"), 2)
+
+        def unavailable(*args):
+            self.verifier(*args)
+            raise ValueError("gateway unavailable: private fixture detail")
+
+        status, out, error, choices = self.retry_verification(run=unavailable)
+        self.assertEqual((status, out), (2, ""))
+        self.assertIn("paused", error)
+        self.assertNotIn("private fixture detail", error)
+        self.assertEqual(len(choices), 1)
+        self.assertFalse(choices[0].kwargs["fallback"])
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.record().state, "completed")
+        self.assertEqual(self.calls.count("stack-verifier"), 2)
+
+    def test_cancel_during_retry_blocks_late_verifier_before_approval(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-verifier"), 2)
+
+        def delayed(*args):
+            result = self.verifier(*args)
+            Journal(self.db).cancel(self.assignment(), owner=self.owner, authorized=True)
+            return result
+
+        self.assertEqual(self.retry_verification(run=delayed)[0], 2)
+        self.assertEqual(self.record().state, "cancelled")
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.calls.count("stack-verifier"), 2)
+
+    def test_interrupted_approval_is_not_replayed(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-approval"), 2)
+        original = self.record()
+        self.assertEqual(original.state, "completed")
+        self.assertEqual(self.calls[-1], "operator")
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.record(), original)
+
+    def test_retry_checks_current_context_before_contacting_provider(self):
+        self.assertEqual(self.invoke(fail_at="interrupt-verifier"), 2)
+        original = self.record()
+        for kwargs in ({"confirm": False}, {"owner": "different"}, {"paths": ("other.txt",)},
+                       {"criterion": "different outcome"}, {"alias": "different-route"}):
+            with self.subTest(kwargs=kwargs):
+                status, out, error, choices = self.retry_verification(**kwargs)
+                self.assertEqual((status, out, choices), (2, "", []))
+                self.assertIn("paused", error)
+                self.assertEqual(self.record(), original)
+        self.target.write_text("changed")
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.target.write_text("after")
+        Journal(self.db).cancel(self.assignment(), owner=self.owner, authorized=True)
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.record().state, "cancelled")
 
     def test_claim_completion_and_acceptance_are_visible_at_worker_boundaries(self):
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
@@ -164,6 +278,8 @@ class DispatchJournalFeedbackTest(unittest.TestCase):
         status, text = self.recover()
         self.assertEqual(status, 2)
         self.assertIn("fresh verification", text)
+        self.assertEqual(self.retry_verification()[0], 2)
+        self.assertEqual(self.calls.count("stack-verifier"), 1)
 
     def test_failed_criteria_do_not_repair_a_completed_write(self):
         self.assertEqual(self.invoke(fail_at="criteria"), 2)

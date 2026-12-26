@@ -6,6 +6,7 @@ import uuid
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     from gateway.delivery_evidence import Candidate, CriterionEvidence
@@ -58,6 +59,58 @@ class JournalTests(unittest.TestCase):
         return (journal or self.journal).recovery_action(
             self.aid, owner=owner, authorized=authorized,
             root=self.root, approved_paths=self.paths)
+
+    def test_verification_retry_rotates_token_and_rejects_late_approval(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        token = self.claim()
+        with self.assertRaises(RecoveryConflict):
+            self.journal.claim_verification_retry(self.aid, "request", **context)
+        completion = self.complete(token)
+        with self.assertRaises(RecoveryConflict):
+            self.journal.claim_verification_retry(self.aid, "request", **context)
+        self.journal.begin_verification(self.aid, token, "request", **context)
+        restarted = Journal(self.db, existing_only=True)
+        recovered = restarted.claim_verification_retry(self.aid, "request", **context)
+        self.assertNotEqual(recovered.token, token)
+        self.assertEqual(recovered.resulting_revision, completion.resulting_revision)
+        with self.assertRaises(RecoveryConflict):
+            self.journal.close_verification(self.aid, token, **auth)
+        with self.assertRaises(RecoveryConflict):
+            self.accept(token)
+        with self.assertRaises(RecoveryConflict):
+            self.journal.claim_verification_retry(self.aid, "request", **context)
+        self.assertEqual(restarted.read(self.aid, **auth), recovered)
+        counts = restarted.recovery_counts(self.aid, **auth)
+        self.assertEqual((counts.duplicate_attempts, counts.stale_results, counts.recovered_assignments),
+                         (1, 2, 1))
+
+    def test_failed_retry_claim_rolls_back_token_and_retry_budget(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        token = self.claim()
+        completion = self.complete(token)
+        self.journal.begin_verification(self.aid, token, "request", **context)
+        restarted = Journal(self.db, existing_only=True)
+        with patch.object(restarted, "_increment", side_effect=sqlite3.OperationalError("fixture rollback")):
+            with self.assertRaises(sqlite3.OperationalError):
+                restarted.claim_verification_retry(self.aid, "request", **context)
+        self.assertEqual(restarted.read(self.aid, **auth), completion)
+        self.assertEqual(restarted.recovery_counts(self.aid, **auth).recovered_assignments, 0)
+        restarted.claim_verification_retry(self.aid, "request", **context)
+        self.assertEqual(restarted.recovery_counts(self.aid, **auth).recovered_assignments, 1)
+
+    def test_returned_verification_is_not_eligible_for_retry(self):
+        auth = dict(owner="alice", authorized=True)
+        context = dict(auth, root=self.root, approved_paths=self.paths)
+        token = self.claim()
+        completion = self.complete(token)
+        self.journal.begin_verification(self.aid, token, "request", **context)
+        self.journal.close_verification(self.aid, token, **auth)
+        with self.assertRaises(RecoveryConflict):
+            Journal(self.db, existing_only=True).claim_verification_retry(self.aid, "request", **context)
+        self.assertEqual(self.journal.read(self.aid, **auth), completion)
+        self.assertEqual(self.journal.recovery_counts(self.aid, **auth).recovered_assignments, 0)
 
     def test_private_file_restart_and_repeated_claim(self):
         self.assertEqual(os.stat(self.db).st_mode & 0o777, 0o600)
