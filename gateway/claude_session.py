@@ -2,7 +2,9 @@
 
 Uses only the pinned native CLI at ~/.local/bin/claude.  It never reads or
 exports credentials and never stores identities, tokens, paths, or raw CLI
-messages.  State contains only status transitions and expiry estimates.
+messages.  State contains only status transitions and expiry estimates; quota
+readout uses a separate private file written only by opt-in claude_quota
+capture.
 """
 
 import argparse
@@ -16,6 +18,11 @@ import sys
 import tempfile
 
 import personal_calibration as pc
+
+try:
+    import claude_quota as cq
+except ImportError:
+    from . import claude_quota as cq
 
 WARN_DAYS = 10
 STATUS_TIMEOUT = 10
@@ -55,6 +62,25 @@ def state_path(home=None, env=None):
     if not base or not Path(base).is_absolute():
         base = (Path.home() if home is None else Path(home)) / ".local/state"
     return Path(base) / "opencode" / "claude-session" / "state.json"
+
+
+def quota_state_path(home=None, env=None, state=None, quota_state=None):
+    if quota_state is not None:
+        return Path(quota_state)
+    if state is not None:
+        return Path(state).parent / "quota.json"
+    return cq.state_path(home=home, env=env)
+
+
+def _quota_readout(home=None, env=None, state=None, quota_state=None, now=None):
+    try:
+        path = quota_state_path(home=home, env=env, state=state, quota_state=quota_state)
+        return cq.readout(state=path, home=home, env=env, now=now)
+    except Exception:
+        try:
+            return cq.unknown_readout()
+        except Exception:
+            return None
 
 
 def clean_environment(env=None):
@@ -376,7 +402,7 @@ def _next_state(prior, result, moment):
     return state
 
 
-def observe(binary=None, home=None, env=None, now=None, run=None, state=None):
+def observe(binary=None, home=None, env=None, now=None, run=None, state=None, quota_state=None):
     """Check status, update private state, and return the safe result."""
     try:
         moment = _utcnow(now)
@@ -391,6 +417,9 @@ def observe(binary=None, home=None, env=None, now=None, run=None, state=None):
         result["state_recorded"] = True
     except (OSError, ValueError, TypeError):
         result["state_recorded"] = False
+    result["quota"] = _quota_readout(
+        home=home, env=env, state=state, quota_state=quota_state, now=moment,
+    )
     return result
 
 
@@ -407,7 +436,21 @@ def _diagnosis_text(result):
     return ""
 
 
-def format_result(result, quiet=False):
+def format_result(result, quiet=False, show_quota=False):
+    def quote(line):
+        if not show_quota:
+            return line
+        try:
+            quota = result.get("quota")
+            if not isinstance(quota, dict):
+                quota = cq.unknown_readout()
+            summary = cq.format_readout(
+                quota, quiet=quiet, prefix="quota." if quiet else "",
+            )
+        except Exception:
+            summary = "quota=unknown" if quiet else "Claude quota: unknown."
+        return line + " " + summary
+
     status = result.get("status", "unresolved")
     if quiet:
         parts = [f"status={status}"]
@@ -423,7 +466,7 @@ def format_result(result, quiet=False):
             parts.append(f"reason={result['reason']}")
         if not result.get("state_recorded"):
             parts.append("state=unsaved")
-        return " ".join(parts)
+        return quote(" ".join(parts))
     if status == "signed_in":
         earlier = result.get("expires_earlier")
         latest = result.get("expires_latest")
@@ -437,18 +480,18 @@ def format_result(result, quiet=False):
             line = f"Claude session: renewal due within {WARN_DAYS} days; {renew}. Use does not extend the login."
         else:
             line = f"Claude session: signed in; {renew}."
-        return line if result.get("state_recorded") else line + " (state not recorded)"
+        return quote(line if result.get("state_recorded") else line + " (state not recorded)")
     if status == "signed_out":
         detail = _diagnosis_text(result)
         line = "Claude session: signed out" + (f" ({detail})." if detail else ".")
-        return line if result.get("state_recorded") else line + " (state not recorded)"
+        return quote(line if result.get("state_recorded") else line + " (state not recorded)")
     if status == "expired":
         line = (f"Claude session: expired (latest estimate {result.get('expires_latest')}); "
                 "renew before the earlier date and sign in again.")
-        return line if result.get("state_recorded") else line + " (state not recorded)"
+        return quote(line if result.get("state_recorded") else line + " (state not recorded)")
     reason = REASONS.get(result.get("reason"), "status unresolved")
     extra = "" if result.get("state_recorded") else "; state not recorded"
-    return f"Claude session: unresolved ({reason}{extra})."
+    return quote(f"Claude session: unresolved ({reason}{extra}).")
 
 
 def exit_code(result):
@@ -459,11 +502,15 @@ def exit_code(result):
     return 0
 
 
-def preflight(binary=None, home=None, env=None, now=None, run=None, state=None, stderr=None, quiet=False):
+def preflight(binary=None, home=None, env=None, now=None, run=None, state=None,
+              stderr=None, quiet=False, quota_state=None):
     """Record status and warn on stderr; never raise into Auto preflight."""
     stream = sys.stderr if stderr is None else stderr
     try:
-        result = observe(binary=binary, home=home, env=env, now=now, run=run, state=state)
+        result = observe(
+            binary=binary, home=home, env=env, now=now, run=run,
+            state=state, quota_state=quota_state,
+        )
     except Exception:
         try:
             moment = _utcnow(now)
@@ -487,15 +534,19 @@ def _run_login(runner, binary, env):
         return None
 
 
-def main(argv=None, *, run=None, binary=None, home=None, env=None, now=None, state=None, stdout=None, stderr=None):
+def main(argv=None, *, run=None, binary=None, home=None, env=None, now=None,
+         state=None, quota_state=None, stdout=None, stderr=None):
     parser = argparse.ArgumentParser(description="Check or renew the native Claude subscription session.")
     parser.add_argument("--quiet", action="store_true", help="emit one stable status line")
+    parser.add_argument("--quota", action="store_true", help="include Claude subscription quota readout")
     subparsers = parser.add_subparsers(dest="command")
     for name in ("status", "login"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS, help="emit one stable status line")
+        sub.add_argument("--quota", action="store_true", default=argparse.SUPPRESS, help="include Claude subscription quota readout")
     args = parser.parse_args(argv)
     quiet = bool(getattr(args, "quiet", False))
+    show_quota = bool(getattr(args, "quota", False))
     out = sys.stdout if stdout is None else stdout
     if args.command == "login":
         if binary is None:
@@ -507,18 +558,27 @@ def main(argv=None, *, run=None, binary=None, home=None, env=None, now=None, sta
         else:
             path, usable = Path(binary), True
         if not usable:
-            result = observe(binary=binary, home=home, env=env, now=now, run=run, state=state)
-            print(format_result(result, quiet=quiet), file=out)
+            result = observe(
+                binary=binary, home=home, env=env, now=now, run=run,
+                state=state, quota_state=quota_state,
+            )
+            print(format_result(result, quiet=quiet, show_quota=show_quota), file=out)
             return exit_code(result)
         login_runner = subprocess.run if run is None else run
         proc = _run_login(login_runner, path, clean_environment(env))
-        result = observe(binary=path, home=home, env=env, now=now, run=run, state=state)
-        print(format_result(result, quiet=quiet), file=out)
+        result = observe(
+            binary=path, home=home, env=env, now=now, run=run,
+            state=state, quota_state=quota_state,
+        )
+        print(format_result(result, quiet=quiet, show_quota=show_quota), file=out)
         if proc is None or getattr(proc, "returncode", 1) != 0:
             return 1
         return exit_code(result)
-    result = observe(binary=binary, home=home, env=env, now=now, run=run, state=state)
-    print(format_result(result, quiet=quiet), file=out)
+    result = observe(
+        binary=binary, home=home, env=env, now=now, run=run,
+        state=state, quota_state=quota_state,
+    )
+    print(format_result(result, quiet=quiet, show_quota=show_quota), file=out)
     return exit_code(result)
 
 
