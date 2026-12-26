@@ -202,6 +202,116 @@ class RefreshTests(unittest.TestCase):
         self.assert_targets(self.deliver(rejected=True), None)
         self.assertFalse(self.output.exists())
 
+    def test_tied_scores_use_lexical_id_and_single_route_fills_every_tier(self):
+        self.data["roster"] = [self.data["roster"][0]]
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "unlimited")
+        self.assertEqual(set(result["reasons"].values()), {"only_eligible_route_in_pool"})
+
+        self.data["roster"].append(route("alpha", "model-a-1", "unlimited", 0))
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "alpha")
+        self.assertEqual(set(result["reasons"].values()), {"tied_score_lexical_route_id"})
+
+    def test_missing_score_for_new_release_rejects_without_changing_mapped_release(self):
+        self.assert_targets(self.deliver(), "unlimited")
+        last_good = self.artifact()["last_good"]
+        self.data["roster"].append(route("new-unlimited", "model-a-2", "unlimited", 0))
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assertIn("Incomplete evidence for new-unlimited", result["error"])
+        self.assert_targets(result, "unlimited")
+        self.assertEqual(result["reasons"]["SIMPLE"], "last_good_route_still_eligible")
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+        self.data["aa"]["scores"]["model-a-2"] = 70
+        result = self.deliver()
+        self.assertEqual(result["status"], "updated")
+        self.assert_targets(result, "new-unlimited")
+        self.assertEqual(result["reasons"]["SIMPLE"], "highest_relative_score")
+        scores = json.loads(self.artifact()["last_good"]["snapshot_json"])["aa"]["scores"]
+        self.assertEqual(scores["model-a-1"], 50)
+        self.assertEqual(scores["model-a-2"], 70)
+
+    def test_rejected_account_or_predated_capture_clears_effective_tiers(self):
+        self.assert_targets(self.deliver(), "unlimited")
+        last_good = self.artifact()["last_good"]
+        self.data["account"] = "other-account"
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assert_targets(result, None)
+        self.assertEqual(set(result["reasons"].values()), {"current_access_unverified"})
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+        self.data = snapshot()
+        self.data["captured_at"] = "2026-12-21T11:00:00Z"
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assert_targets(result, None)
+        self.assertEqual(set(result["reasons"].values()), {"current_access_unverified"})
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+    def test_guarded_rejection_keeps_eligible_tiers_and_drops_others(self):
+        self.data["aa"]["scores"]["model-b-2"] = 60
+        self.data["roster"][0]["price"]["usd_per_task"] = 0.01
+        self.data["roster"][1]["price"]["usd_per_task"] = 0.10
+        result = self.deliver()
+        self.assertEqual(result["tiers"]["SIMPLE"], ["unlimited"])
+        self.assertEqual(result["tiers"]["REASONING"], ["included"])
+        last_good = self.artifact()["last_good"]
+
+        del self.data["aa"]["scores"]["model-c-3"]
+        self.data["allowances"]["shared"]["remaining_units"] = 0
+        result = self.deliver(rejected=True)
+        self.assertEqual(result["status"], "rejected")
+        self.assertIn("Incomplete evidence for paid", result["error"])
+        self.assertEqual(result["tiers"]["SIMPLE"], ["unlimited"])
+        self.assertEqual(result["reasons"]["SIMPLE"], "last_good_route_still_eligible")
+        for tier in ("MEDIUM", "COMPLEX", "REASONING"):
+            self.assertEqual(result["tiers"][tier], [])
+            self.assertEqual(result["reasons"][tier], "allowance_exhausted_for_task")
+        self.assertEqual(self.artifact()["last_good"], last_good)
+
+    def test_watch_recomputes_on_evidence_price_and_balance_changes(self):
+        def write_snapshot():
+            self.snapshot.write_text(json.dumps(self.data), encoding="utf-8")
+
+        def next_poll(_):
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self.data["aa"]["scores"]["model-b-2"] = 60
+                write_snapshot()
+            elif polls == 2:
+                self.data["roster"][0]["price"]["usd_per_task"] = 0.01
+                self.data["roster"][1]["price"]["usd_per_task"] = 0.10
+                write_snapshot()
+            elif polls == 3:
+                self.data["allowances"]["shared"]["remaining_units"] = 0
+                write_snapshot()
+            elif polls == 4:
+                raise KeyboardInterrupt
+
+        polls = 0
+        write_snapshot()
+        argv = ["refresh_tiers.py", "--snapshot", str(self.snapshot), "--output", str(self.output), "--watch", "1"]
+        with patch("sys.argv", argv), patch.object(refresh_tiers, "sleep", side_effect=next_poll), \
+                patch.object(refresh_tiers, "datetime") as clock, redirect_stdout(StringIO()) as stdout:
+            clock.now.return_value = datetime.fromisoformat(CAPTURED.replace("Z", "+00:00"))
+            refresh_tiers.main()
+        initial, evidence, prices, balance = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assert_targets(initial, "unlimited")
+        self.assertEqual(initial["reasons"]["SIMPLE"], "highest_relative_score")
+        self.assert_targets(evidence, "included")
+        self.assertEqual(evidence["reasons"]["REASONING"], "highest_relative_score")
+        self.assertEqual(prices["tiers"]["SIMPLE"], ["unlimited"])
+        self.assertEqual(prices["tiers"]["REASONING"], ["included"])
+        self.assert_targets(balance, "unlimited")
+        self.assertEqual(balance["excluded"], {"included": ["allowance_exhausted_for_task"]})
+        self.assertEqual(balance["reasons"]["SIMPLE"], "only_eligible_route_in_pool")
+
     def test_watch_refreshes_local_deliveries_and_skips_unchanged_logs(self):
         def write_snapshot():
             self.snapshot.write_text(json.dumps(self.data), encoding="utf-8")
