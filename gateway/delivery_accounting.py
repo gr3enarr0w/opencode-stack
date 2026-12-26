@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 import re
 
+from go_allowance import load as load_go_allowance, reconcile as reconcile_go_allowance
+
 ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 ROLES = ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
 TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
@@ -33,7 +35,7 @@ def tokens(value):
     return type(value) is int and value >= 0
 
 
-def reconcile(receipts, usage):
+def reconcile(receipts, usage, go_allowance=None):
     expected, attempts = {}, {}
     problems = Counter()
     duplicates = 0
@@ -183,7 +185,7 @@ def reconcile(receipts, usage):
             "by_tier": dict(counts), "tiered_output": denominator, "lower_output": subtotal,
             "lower_share": subtotal / denominator if complete and denominator else None,
         }
-    return {
+    result = {
         "complete": complete, "dispatches": len(expected), "attempts": len(attempts),
         "duplicates": duplicates, "missing_dispatches": missing, "problems": dict(problems),
         "failed_dispatches": failed_only, "by_assignment": dict(assignments),
@@ -201,6 +203,12 @@ def reconcile(receipts, usage):
         "role_tiers": breakdown,
         "by_task": {task: tasks[task] for task in sorted(tasks)},
     }
+    if go_allowance is not None:
+        document = go_allowance
+        if isinstance(document, (str, Path)):
+            document = load_go_allowance(document)
+        result["go_allowance"] = reconcile_go_allowance(document)
+    return result
 
 
 def rows(path):
@@ -216,9 +224,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipts", type=Path)
     parser.add_argument("usage", type=Path)
+    parser.add_argument("--go-allowance", type=Path,
+                        help="Optional explicit OpenCode Go plans and requests JSON")
     args = parser.parse_args()
     try:
-        report = reconcile(rows(args.receipts), rows(args.usage))
+        go_document = None
+        if args.go_allowance is not None:
+            go_document = load_go_allowance(args.go_allowance)
+        report = reconcile(rows(args.receipts), rows(args.usage), go_allowance=go_document)
     except (OSError, ValueError, TypeError, OverflowError):
         parser.error("Cannot read delivery evidence as JSONL objects")
     print(json.dumps(report, indent=2, sort_keys=True))

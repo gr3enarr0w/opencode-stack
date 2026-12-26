@@ -14,7 +14,8 @@ class ToolingChangeTests(unittest.TestCase):
 
     def test_allowance_changes_select_cli_regressions(self):
         for path in ("gateway/account_allowance.py", "gateway/allowance_admission.py", "gateway/allowance_profile.py",
-                     "gateway/paid_fallback.py", "gateway/opencode/test_paid_fallback_integration.py"):
+                     "gateway/paid_fallback.py", "gateway/opencode/test_paid_fallback_integration.py",
+                     "gateway/go_allowance.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
