@@ -11,18 +11,31 @@ three arms share one session id per arm and differ by one deployment factor:
   same request to the fallback alias.
 
 The injected client rejection is local and explicitly distinct from a real
-server failover. Provider-reported usage from the rejected response is
-excluded. Reports contain only static labels, counters, status flags and
-SHA-256 digests of exact model output; prompts, keys, paths and raw session
-identifiers are never emitted.
+server failover. Provider-reported usage from the rejected response is kept out
+of accepted results and followup fractions, and is reported separately as
+rejected and total billed counters. Every repetition has its own warmup turn,
+and every warmup turn is excluded from the followup cached fraction. Reports
+contain only static labels, counters, status flags and SHA-256 digests of
+exact model output; prompts, keys, paths and raw session identifiers are never
+emitted.
 
 Each accepted request is reported with its provider counters, and each arm
-reports a descriptive followup cached fraction excluding the first warmup
-turn. Total input tokens differ by model and provider prefixes can already be
-warm across arms, so this fraction is not attributed to routing or described
-as an avoidable switch miss. Routing classification remains inconclusive and
-the routing experiment is skipped unless matched executable evidence can later
+reports a descriptive followup cached fraction excluding warmup turns. Total
+input tokens differ by model and provider prefixes can already be warm across
+arms, so this fraction is not attributed to routing or described as an
+avoidable switch miss. Routing classification remains inconclusive and the
+routing experiment is skipped unless matched executable evidence can later
 isolate a switch effect.
+
+A separate explicit ``--gateway-fallback`` mode sends one ordinary request to
+an explicitly named isolated test alias matching ``test-cache-[a-z0-9-]{1,64}``
+that an operator preconfigured with a
+controlled failing primary upstream and a successful fallback. That request
+does not send ``disable_fallbacks`` or other artificial parameters, never
+changes configuration, and never creates or targets a real failing provider.
+Because the gateway response alone is not trusted attempt evidence, this mode
+always reports server failover as unverified; independent upstream logs are
+required to establish that the gateway actually failed over.
 """
 
 from __future__ import annotations
@@ -222,11 +235,31 @@ def _validate_model(name, label):
         raise ValueError(f"{label} must be a safe model alias")
 
 
+def _turn_record(turn, repetition, phase, deployment, counters):
+    return {
+        "turn": turn,
+        "repetition": repetition,
+        "phase": phase,
+        "deployment": deployment,
+        "input_tokens": counters.get("input_tokens"),
+        "cached_input_tokens": counters.get("cached_input_tokens"),
+        "output_tokens": counters.get("output_tokens"),
+        "fresh_input_tokens": _fresh_input(counters),
+        "cached_fraction": _cached_fraction(
+            counters.get("cached_input_tokens"),
+            counters.get("input_tokens"),
+        ),
+    }
+
+
 def _run_arm(arm, request_fn, key, primary_model, fallback_model, task,
              session_key, repetitions, timeout):
     outputs = []
     counter_entries = []
+    followup_counter_entries = []
+    rejected_counter_entries = []
     accepted_turns = []
+    rejected_turns = []
     errors = []
     requests = 0
     synthetic_rejected = 0
@@ -237,53 +270,62 @@ def _run_arm(arm, request_fn, key, primary_model, fallback_model, task,
         requests += 1
         return _send(request_fn, key, _payload(model, task), session_key, timeout)
 
-    def accept(model, deployment):
+    def reject(result, repetition, phase):
+        counters = result["counters"]
+        rejected_counter_entries.append(counters)
+        record = _turn_record(
+            len(rejected_turns) + 1, repetition, phase, "primary", counters
+        )
+        record["output_sha256"] = _sha256(result["output"])
+        rejected_turns.append(record)
+
+    def accept(model, deployment, phase, repetition):
         nonlocal truncated
         result = send(model)
         if not result["ok"]:
             errors.append(result["error"])
             return False
         outputs.append(result["output"])
-        counter_entries.append(result["counters"])
         counters = result["counters"]
-        accepted_turns.append({
-            "turn": len(accepted_turns) + 1,
-            "phase": "warmup" if not accepted_turns else "followup",
-            "deployment": deployment,
-            "input_tokens": counters.get("input_tokens"),
-            "cached_input_tokens": counters.get("cached_input_tokens"),
-            "output_tokens": counters.get("output_tokens"),
-            "fresh_input_tokens": _fresh_input(counters),
-            "cached_fraction": _cached_fraction(
-                counters.get("cached_input_tokens"),
-                counters.get("input_tokens"),
-            ),
-        })
+        counter_entries.append(counters)
+        if phase == "followup":
+            followup_counter_entries.append(counters)
+        accepted_turns.append(
+            _turn_record(len(accepted_turns) + 1, repetition, phase,
+                         deployment, counters)
+        )
         truncated = truncated or result["truncated"]
         return True
 
-    for _ in range(repetitions):
-        if not accept(primary_model, "primary"):
+    for repetition in range(1, repetitions + 1):
+        if not accept(primary_model, "primary", "warmup", repetition):
             break
         if arm.name == "warm_stable":
-            if not accept(primary_model, "primary"):
+            if not accept(primary_model, "primary", "followup", repetition):
                 break
         elif arm.name == "deliberate_switch":
-            if not accept(fallback_model, "fallback"):
+            if not accept(fallback_model, "fallback", "followup", repetition):
                 break
         else:
             rejected = send(primary_model)
             if not rejected["ok"] or rejected["truncated"]:
+                if rejected["ok"]:
+                    reject(rejected, repetition, "primary_not_complete")
                 # A real error or truncated primary response must not be
                 # relabelled as the synthetic client rejection.
                 errors.append(rejected.get("error") or "primary_not_complete")
                 break
             synthetic_rejected += 1
-            if not accept(fallback_model, "fallback"):
+            reject(rejected, repetition, "synthetic_rejection")
+            if not accept(fallback_model, "fallback", "followup", repetition):
                 break
 
     totals, counter_complete = _sum_counters(counter_entries)
-    followup_totals, followup_complete = _sum_counters(counter_entries[1:])
+    followup_totals, followup_complete = _sum_counters(followup_counter_entries)
+    rejected_totals, rejected_complete = _sum_counters(rejected_counter_entries)
+    billed_totals, billed_complete = _sum_counters(
+        counter_entries + rejected_counter_entries
+    )
     followup_fraction = (
         _cached_fraction(
             followup_totals["cached_input_tokens"],
@@ -303,7 +345,12 @@ def _run_arm(arm, request_fn, key, primary_model, fallback_model, task,
         "outputs": outputs,
         "provider_counters": totals,
         "counter_complete": counter_complete,
+        "rejected_provider_counters": rejected_totals,
+        "rejected_counters_complete": rejected_complete,
+        "billed_provider_counters": billed_totals,
+        "billed_counters_complete": billed_complete,
         "accepted_turns": accepted_turns,
+        "rejected_turns": rejected_turns,
         "followup_cached_fraction": followup_fraction,
         "followup_counters_complete": followup_complete,
         "followup_excludes_warmup": True,
@@ -395,6 +442,94 @@ def run_live_trial(task, *, request_fn=None, key=None, primary_model=None,
     }
 
 
+def _validate_isolated_test_alias(name):
+    if (
+        not isinstance(name, str)
+        or re.fullmatch("test-cache-[a-z0-9-]{1,64}", name) is None
+    ):
+        raise ValueError(
+            "gateway_fallback_alias must match the isolated test alias pattern "
+            "test-cache-[a-z0-9-]{1,64}"
+        )
+
+
+def _gateway_fallback_payload(model, task):
+    # One ordinary chat request: no disable_fallbacks flag and no artificial
+    # test parameters. The isolated alias configuration supplies the failover.
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": task}],
+        "max_tokens": OUTPUT_TOKENS,
+    }
+
+
+def run_gateway_fallback_control(task, *, request_fn=None, key=None, alias=None,
+                                 opt_in=False, timeout=REQUEST_TIMEOUT):
+    """Send one request to an isolated alias and report failover as unverified."""
+    if opt_in is not True:
+        raise ValueError("Live trial is disabled unless opt_in=True")
+    if not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARS:
+        raise ValueError("Task must be a short non-empty string")
+    _validate_isolated_test_alias(alias)
+    if not isinstance(key, str) or not key:
+        raise ValueError("A scoped gateway key is required")
+    if request_fn is None:
+        request_fn = personal_calibration.local_request
+
+    result = _send(
+        request_fn,
+        key,
+        _gateway_fallback_payload(alias, task),
+        str(uuid4()),
+        timeout,
+    )
+    accepted = bool(result["ok"])
+    counters = (
+        result["counters"]
+        if accepted
+        else {name: None for name in COUNTER_NAMES}
+    )
+    accepted_turns = []
+    if accepted:
+        accepted_turns.append(
+            _turn_record(1, 1, "single_request", "gateway_alias", counters)
+        )
+    truncated = bool(result.get("truncated")) if accepted else False
+    executable_success = accepted and not truncated
+    errors = [] if accepted else [result["error"]]
+    return {
+        "mode": "manual_opt_in_gateway_fallback_control",
+        "manual_opt_in": True,
+        "control": "gateway_fallback",
+        "alias_source": "explicit_isolated_test_alias",
+        "requests": 1,
+        "request_budget": 1,
+        "accepted_requests": 1 if accepted else 0,
+        "disable_fallbacks_sent": False,
+        "num_retries_sent": False,
+        "client_rejection": False,
+        "fallback_injection": "none_gateway_preconfigured_alias",
+        "server_failover": "unverified",
+        "server_failover_verified": False,
+        "trusted_attempt_evidence": None,
+        "failover_evidence": "unavailable_response_not_sufficient",
+        "config_changed": False,
+        "outage_induced": False,
+        "provider_counters": counters,
+        "counter_complete": _counter_complete(counters) if accepted else False,
+        "accepted_turns": accepted_turns,
+        "truncated": truncated,
+        "errors": errors,
+        "executable_success": executable_success,
+        "classification": "inconclusive" if executable_success else "executable_failure",
+        "routing_experiment": "skip_inconclusive",
+        "cache_attribution": "none",
+        "output_sha256": [_sha256(result["output"])] if accepted else [],
+        "output_comparison": "exact_sha256",
+        "output_allowance_tokens": OUTPUT_TOKENS,
+    }
+
+
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -404,6 +539,19 @@ def _parser():
     )
     parser.add_argument("--primary-model", help="Scoped model alias for the stable arm.")
     parser.add_argument("--fallback-model", help="Scoped model alias for switch/fallback.")
+    parser.add_argument(
+        "--gateway-fallback",
+        action="store_true",
+        help="Run only the separate single-request gateway-internal fallback control.",
+    )
+    parser.add_argument(
+        "--gateway-fallback-alias",
+        "--gateway-fallback-model",
+        dest="gateway_fallback_alias",
+        help="Explicit isolated test alias (test-cache-[a-z0-9-]{1,64}) "
+             "preconfigured with a controlled failing primary and successful "
+             "fallback.",
+    )
     parser.add_argument("--task", default=DEFAULT_TASK, help="Small replay task text.")
     parser.add_argument("--repetitions", type=int, default=1,
                         help="Repetitions, bounded to 1..%d." % MAX_REPETITIONS)
@@ -416,6 +564,38 @@ def main(argv=None, *, request_fn=None, key=None):
         print("Refusing live probe: pass --opt-in-live explicitly. "
               "Automated suites never run this command.", file=sys.stderr)
         return 2
+    if args.gateway_fallback:
+        if args.repetitions != 1:
+            print("--gateway-fallback sends exactly one request; --repetitions must be 1.",
+                  file=sys.stderr)
+            return 2
+        alias = args.gateway_fallback_alias or args.primary_model
+        if not alias:
+            print("--gateway-fallback requires --gateway-fallback-alias "
+                  "(or an explicit --primary-model alias).", file=sys.stderr)
+            return 2
+        if (args.gateway_fallback_alias and args.primary_model
+                and args.gateway_fallback_alias != args.primary_model):
+            print("--gateway-fallback-alias and --primary-model must match.",
+                  file=sys.stderr)
+            return 2
+        try:
+            if key is None:
+                key = personal_calibration.private_file(
+                    personal_calibration.ROOT / "gateway-private/opencode-key"
+                )
+            report = run_gateway_fallback_control(
+                args.task,
+                request_fn=request_fn,
+                key=key,
+                alias=alias,
+                opt_in=True,
+            )
+        except (OSError, ValueError) as exc:
+            print("Live probe refused: " + str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["executable_success"] else 1
     if not args.primary_model or not args.fallback_model:
         print("--opt-in-live requires --primary-model and --fallback-model.", file=sys.stderr)
         return 2

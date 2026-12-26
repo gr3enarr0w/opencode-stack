@@ -2,7 +2,9 @@
 
 These tests never contact a gateway or provider. They cover the command gate,
 bounded arm plan, shared session key per arm, synthetic fallback labelling,
-provider-reported counters, exact-output comparison and redaction.
+provider-reported counters, warmup exclusion across repetitions, separate
+rejected and billed counters, exact-output comparison and redaction, plus the
+separate explicit gateway-fallback control and its opt-in/alias guards.
 """
 
 from __future__ import annotations
@@ -28,6 +30,14 @@ DEFAULT_USAGE = {
     "completion_tokens": 10,
     "prompt_tokens_details": {"cached_tokens": 60},
 }
+
+
+def usage(prompt, cached, completion=1):
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    }
 
 
 class RecordingGateway:
@@ -245,12 +255,23 @@ class CacheRecoveryLiveFeedbackTests(unittest.TestCase):
         self.assertEqual(fallback["errors"], [])
         self.assertEqual(fallback["provider_counters"],
                          {"input_tokens": 122, "cached_input_tokens": 33, "output_tokens": 13})
+        self.assertEqual(fallback["rejected_provider_counters"],
+                         {"input_tokens": 999, "cached_input_tokens": 999, "output_tokens": 99})
+        self.assertEqual(fallback["billed_provider_counters"],
+                         {"input_tokens": 1121, "cached_input_tokens": 1032, "output_tokens": 112})
+        self.assertTrue(fallback["rejected_counters_complete"])
+        self.assertTrue(fallback["billed_counters_complete"])
         # The rejected response's usage is kept out of accepted turns and totals.
         self.assertEqual(
             [(turn["deployment"], turn["input_tokens"], turn["cached_input_tokens"],
               turn["output_tokens"])
              for turn in fallback["accepted_turns"]],
             [("primary", 51, 12, 6), ("fallback", 71, 21, 7)],
+        )
+        self.assertEqual(
+            [(turn["input_tokens"], turn["cached_input_tokens"], turn["output_tokens"])
+             for turn in fallback["rejected_turns"]],
+            [(999, 999, 99)],
         )
         self.assertAlmostEqual(fallback["followup_cached_fraction"], 21 / 71)
         self.assertNotIn(
@@ -383,6 +404,202 @@ class CacheRecoveryLiveFeedbackTests(unittest.TestCase):
         dumped = out.getvalue()
         for forbidden in ("fixture-scoped-key", "fixture-primary", "fixture-fallback"):
             self.assertNotIn(forbidden, dumped)
+
+    def test_followup_fraction_excludes_every_repetition_warmup(self):
+        usages = [
+            usage(10, 1), usage(20, 4), usage(30, 15), usage(40, 20),
+            usage(50, 2), usage(60, 3), usage(70, 4), usage(80, 5),
+            usage(100, 1), usage(900, 900, 90), usage(110, 10),
+            usage(120, 2), usage(800, 800, 80), usage(130, 20),
+        ]
+        gateway = RecordingGateway(usages=usages)
+        report = run_probe(gateway, repetitions=2)
+
+        self.assertEqual(len(gateway.calls), 14)
+        self.assertEqual(report["request_budget"], 14)
+        self.assertTrue(report["executable_success"])
+
+        stable = report["arms"]["warm_stable"]
+        self.assertEqual(
+            [(turn["repetition"], turn["phase"]) for turn in stable["accepted_turns"]],
+            [(1, "warmup"), (1, "followup"), (2, "warmup"), (2, "followup")],
+        )
+        # Both warmup turns (10 and 30) are excluded, not only the first turn.
+        self.assertAlmostEqual(stable["followup_cached_fraction"], (4 + 20) / (20 + 40))
+        self.assertTrue(stable["followup_counters_complete"])
+
+        switched = report["arms"]["deliberate_switch"]
+        self.assertAlmostEqual(switched["followup_cached_fraction"], (3 + 5) / (60 + 80))
+
+        fallback = report["arms"]["client_fallback_after_rejection"]
+        self.assertEqual(fallback["requests"], 6)
+        self.assertEqual(fallback["synthetic_rejected_requests"], 2)
+        self.assertEqual(fallback["accepted_requests"], 4)
+        self.assertEqual(
+            [(turn["repetition"], turn["phase"]) for turn in fallback["accepted_turns"]],
+            [(1, "warmup"), (1, "followup"), (2, "warmup"), (2, "followup")],
+        )
+        self.assertEqual(
+            [(turn["repetition"], turn["phase"], turn["deployment"])
+             for turn in fallback["rejected_turns"]],
+            [(1, "synthetic_rejection", "primary"),
+             (2, "synthetic_rejection", "primary")],
+        )
+        self.assertEqual(fallback["provider_counters"],
+                         {"input_tokens": 460, "cached_input_tokens": 33, "output_tokens": 4})
+        self.assertEqual(fallback["rejected_provider_counters"],
+                         {"input_tokens": 1700, "cached_input_tokens": 1700, "output_tokens": 170})
+        self.assertEqual(fallback["billed_provider_counters"],
+                         {"input_tokens": 2160, "cached_input_tokens": 1733, "output_tokens": 174})
+        self.assertTrue(fallback["billed_counters_complete"])
+        self.assertAlmostEqual(fallback["followup_cached_fraction"], (10 + 20) / (110 + 130))
+        self.assertNotIn(
+            900,
+            [turn["input_tokens"] for turn in fallback["accepted_turns"]],
+        )
+
+    def test_gateway_fallback_requires_opt_in_explicit_isolated_alias_and_one_request(self):
+        gateway = RecordingGateway()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = live.main([
+                "--gateway-fallback", "--gateway-fallback-alias", "test-cache-123-primary",
+            ], request_fn=gateway)
+        self.assertEqual(status, 2)
+        self.assertEqual(gateway.calls, [])
+        self.assertIn("--opt-in-live", out.getvalue() + err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = live.main([
+                "--opt-in-live", "--gateway-fallback",
+            ], request_fn=gateway, key="fixture-scoped-key")
+        self.assertEqual(status, 2)
+        self.assertEqual(gateway.calls, [])
+        self.assertIn("--gateway-fallback-alias", err.getvalue())
+
+        denied_aliases = (
+            "auto",
+            "work",
+            "opencode-go-minimax-m4",
+            "actual-production-x",
+            "fixture-gw-fallback",
+        )
+        for alias in denied_aliases:
+            with self.subTest(alias=alias):
+                with self.assertRaises(ValueError):
+                    live.run_gateway_fallback_control(
+                        "Return exactly OK.",
+                        request_fn=gateway,
+                        key="fixture-scoped-key",
+                        alias=alias,
+                        opt_in=True,
+                    )
+                self.assertEqual(gateway.calls, [])
+        for alias in ("opencode-go-minimax-m4", "actual-production-x"):
+            with self.subTest(cli_alias=alias):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    status = live.main([
+                        "--opt-in-live", "--gateway-fallback",
+                        "--gateway-fallback-alias", alias,
+                    ], request_fn=gateway, key="fixture-scoped-key")
+                self.assertEqual(status, 2)
+                self.assertEqual(gateway.calls, [])
+        with self.assertRaises(ValueError):
+            live.run_gateway_fallback_control(
+                "Return exactly OK.",
+                request_fn=gateway,
+                key="fixture-scoped-key",
+                alias="test-cache-123-primary",
+                opt_in=False,
+            )
+        self.assertEqual(gateway.calls, [])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = live.main([
+                "--opt-in-live", "--gateway-fallback",
+                "--gateway-fallback-alias", "test-cache-123-primary",
+                "--repetitions", "2",
+            ], request_fn=gateway, key="fixture-scoped-key")
+        self.assertEqual(status, 2)
+        self.assertEqual(gateway.calls, [])
+
+    def test_gateway_fallback_control_sends_one_plain_request_and_reports_unverified(self):
+        gateway = RecordingGateway(outputs=["fallback output"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = live.main([
+                "--opt-in-live",
+                "--gateway-fallback",
+                "--gateway-fallback-alias", "test-cache-123-primary",
+                "--task", "Return exactly OK.",
+            ], request_fn=gateway, key="fixture-scoped-key")
+
+        self.assertEqual(status, 0, err.getvalue())
+        self.assertEqual(len(gateway.calls), 1)
+        call = gateway.calls[0]
+        self.assertEqual(call["path"], "/v1/chat/completions")
+        self.assertFalse(call["session"])
+        self.assertEqual(call["payload"]["model"], "test-cache-123-primary")
+        self.assertEqual(set(call["payload"]), {"model", "messages", "max_tokens"})
+        self.assertNotIn("disable_fallbacks", call["payload"])
+        self.assertNotIn("num_retries", call["payload"])
+        self.assertEqual(call["payload"]["max_tokens"], live.OUTPUT_TOKENS)
+
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["mode"], "manual_opt_in_gateway_fallback_control")
+        self.assertEqual(report["control"], "gateway_fallback")
+        self.assertEqual(report["requests"], 1)
+        self.assertEqual(report["request_budget"], 1)
+        self.assertEqual(report["accepted_requests"], 1)
+        self.assertFalse(report["disable_fallbacks_sent"])
+        self.assertFalse(report["num_retries_sent"])
+        self.assertFalse(report["config_changed"])
+        self.assertFalse(report["outage_induced"])
+        self.assertFalse(report["client_rejection"])
+        self.assertTrue(report["executable_success"])
+        self.assertEqual(report["classification"], "inconclusive")
+        self.assertEqual(report["provider_counters"],
+                         {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 10})
+        self.assertTrue(report["counter_complete"])
+        # A successful response alone never proves a real server failover.
+        self.assertEqual(report["server_failover"], "unverified")
+        self.assertFalse(report["server_failover_verified"])
+        self.assertIsNone(report["trusted_attempt_evidence"])
+        self.assertEqual(
+            report["output_sha256"],
+            [sha256(b"fallback output").hexdigest()],
+        )
+        dumped = out.getvalue()
+        for forbidden in (
+            "fixture-scoped-key",
+            "test-cache-123-primary",
+            "Return exactly OK.",
+            "fallback output",
+        ):
+            self.assertNotIn(forbidden, dumped)
+
+    def test_gateway_fallback_control_failure_keeps_unverified_and_single_attempt(self):
+        error = HTTPError(pc.URL + "/v1/chat/completions", 503, "fixture", {}, None)
+        gateway = RecordingGateway(errors={0: error})
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = live.main([
+                "--opt-in-live",
+                "--gateway-fallback",
+                "--primary-model", "test-cache-123-primary",
+            ], request_fn=gateway, key="fixture-scoped-key")
+
+        self.assertEqual(status, 1)
+        self.assertEqual(len(gateway.calls), 1)
+        report = json.loads(out.getvalue())
+        self.assertFalse(report["executable_success"])
+        self.assertEqual(report["classification"], "executable_failure")
+        self.assertEqual(report["accepted_requests"], 0)
+        self.assertEqual(report["errors"], ["service_outage"])
+        self.assertEqual(report["server_failover"], "unverified")
+        self.assertFalse(report["server_failover_verified"])
 
 
 if __name__ == "__main__":
