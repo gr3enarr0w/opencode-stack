@@ -39,7 +39,8 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         router.registry().deployments.side_effect = lambda model_name: self.routes.get(model_name)
         self.router = self.enterContext(patch("litellm.proxy.proxy_server.llm_router", router))
         self.client = self.enterContext(patch("assignment_classifier.RouterJevClassifierClient"))
-        self.answer = SimpleNamespace(choice="MEDIUM")
+        self.answer = SimpleNamespace(
+            choice="MEDIUM", probabilities={"MEDIUM": 1.0}, confidence=1.0)
         self.evaluate = AsyncMock(return_value=SimpleNamespace(answers={"tier": self.answer}))
         self.client.return_value.evaluate = self.evaluate
         self.context = SimpleNamespace(raw_messages=[], metadata={"trace_id": "trace", "auto_call_id": "call"})
@@ -81,7 +82,7 @@ class AssignmentTests(IsolatedAsyncioTestCase):
     async def test_bounded_state_and_unknown_choice(self):
         self.context.raw_messages = [{"role": "user", "content": "start" + "x" * 9000 + "end"}]
         self.answer.choice = "unexpected"
-        self.assertIsNone(await classifier.classify(self.context))
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
         state = self.evaluate.await_args.args[0].state
         self.assertLessEqual(len(state), 2400)
         self.assertTrue(state.startswith("start") and state.endswith("end"))
@@ -391,7 +392,7 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         wrapper = {"role": "user", "content": [{"type": "text", "text": background_result(session)}]}
         self.answer.choice = "unexpected"
         self.context.raw_messages = [ask]
-        self.assertIsNone(await classifier.classify(self.context))
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
         self.assertEqual(self.evaluate.await_count, 1)
         self.evaluate.reset_mock()
         self.answer.choice = "MEDIUM"
@@ -536,3 +537,48 @@ class AssignmentTests(IsolatedAsyncioTestCase):
         ]
         self.assertEqual(await classifier.classify(self.context), "SIMPLE")
         self.evaluate.assert_not_awaited()
+
+    async def test_ordinary_edit_with_long_history_and_uncertain_choice_defaults_to_medium(self):
+        from assignment_cases import MATCHED
+        routine = MATCHED[0]
+        owner, session = "owner-uncertain-edit", "ses_uncertain_edit"
+        self.context.metadata = {
+            "trace_id": "trace-uncertain-edit",
+            "auto_call_id": "call-uncertain-edit",
+            "user_api_key_hash": owner,
+            "headers": {"x-opencode-session-id": session},
+        }
+        history = [{"role": "user", "content": routine.prompt}]
+        for index in range(64):
+            call_id = f"call_exec_{index}"
+            history.extend([
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": call_id, "type": "function",
+                    "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id,
+                 "content": "traceback\n" + "frame\n" * 120},
+            ])
+        self.context.raw_messages = history
+        # Installed JevChoiceAnswer carries choice/probabilities/optional
+        # confidence; a choice outside the offered tiers is uncertain.
+        self.answer.choice = "UNKNOWN"
+        self.answer.probabilities = {}
+        self.answer.confidence = None
+        self.assertEqual(await classifier.classify(self.context), "MEDIUM")
+        self.evaluate.assert_awaited_once()
+        request = self.evaluate.await_args.args[0].model_dump(mode="json")
+        self.assertEqual(request["state"], routine.prompt)
+        self.assertEqual(request["questions"]["tier"], question(True))
+
+        for tier in ("COMPLEX", "REASONING"):
+            with self.subTest(tier=tier):
+                self.evaluate.reset_mock()
+                self.answer.choice = tier
+                self.answer.probabilities = {tier: 1.0}
+                self.answer.confidence = 1.0
+                self.assertEqual(await classifier.classify(self.context), tier)
+                self.evaluate.assert_awaited_once()
+                self.assertEqual(
+                    self.evaluate.await_args.args[0].model_dump(mode="json")["state"],
+                    routine.prompt,
+                )
