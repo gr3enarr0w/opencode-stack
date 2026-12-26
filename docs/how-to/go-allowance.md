@@ -39,13 +39,23 @@ Each plan version declares:
 | `reset_bounds` | Optional explicit provider reset bounds; see below. |
 
 Each request declares `account`, `plan`, `model` and `at` (timestamp with a UTC
-offset), plus optional `id`, `list_cost_usd`, `opencode.allowance` (or
+offset), plus optional `id`, `task`, `list_cost_usd`, `opencode.allowance` (or
 `opencode_allowance`), `allowance_denominator` (or
 `opencode.allowance_denominator`), `cash_usd`, `overage_usd`, `billing` and
 explicit `reset_bounds`. `billing` is `allowance` by default, or explicit
 `overage`/`cash`. A request is matched to the plan version for its explicit
 account and plan whose effective window contains the request's UTC date. No
 active match reports `no_active_plan`; it is not assigned to another plan.
+
+`task` is an optional explicit task identifier. When supplied it is echoed on
+the request and groups that request in each meter's `by_task` array; a missing
+or null task stays `null` rather than being guessed from another log. Task rows
+keep the known fraction, unknown count, separate local list-cost estimate, and
+separate `list_cost_usd`, `cash_usd` and `overage_usd` streams. A task with any
+unknown allowance fraction reports `used_fraction`/`used_percent` as `null`
+while retaining its `known_used_fraction` and other known streams. Provider
+windows with unknown reset bounds likewise leave per-task `used_fraction`
+unknown while preserving the known part.
 
 ### Request fraction and matching denominators
 
@@ -140,9 +150,11 @@ Each meter row reports its `account`, `plan`, `plan_effective_from`, exact
 `window_start`/`window_end`, `cap_fraction`/`cap_percent`, `used_fraction` and
 `used_percent` of the shared monthly allowance, remaining fraction/percent,
 `exceeded`, and totals for `list_cost_usd`, `cash_usd` and `overage_usd`. Its
-`by_model` array shows the same plan summed across models. Different accounts,
-different plan names and different plan effective versions always have
-separate meters.
+`by_model` array shows the same plan summed across models, and `by_task` shows
+the same window attributed to explicit request tasks (with `null` for missing
+task IDs). Both breakdowns preserve the exact shared-allowance fraction apart
+from separate list, cash and overage streams. Different accounts, different
+plan names and different plan effective versions always have separate meters.
 
 Fractions are calculated and summed exactly across requests and models before
 display. Decimal output is rounded once, half-even, to 18 places.
