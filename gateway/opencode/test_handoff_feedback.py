@@ -922,6 +922,334 @@ class AssignmentHandoffFeedbackTests(IsolatedAsyncioTestCase):
         self.assertIs(gate.call_args.args[0], resolved)
         self.assertTrue(gate.call_args.args[1].startswith(raw + "\n"))
 
+    async def test_interleaved_children_keep_tier_boundaries_and_scoped_returns(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        project = Path(tmp.name).resolve()
+        (project / "source.txt").write_text("source body\n", encoding="utf-8")
+        (project / "one.txt").write_text("seed body\n", encoding="utf-8")
+        (project / "sibling.txt").write_text("sibling body\n", encoding="utf-8")
+        approved = {"source.txt", "one.txt", "sibling.txt"}
+        plan = [
+            {"id": "a1", "reads": ["source.txt"], "writes": ["one.txt"], "depends_on": []},
+            {"id": "a2", "reads": [], "writes": ["sibling.txt"], "depends_on": []},
+        ]
+        item_a1 = {
+            "id": "a1",
+            "objective": "deliver one.txt",
+            "reads": ["source.txt"],
+            "writes": ["one.txt"],
+            "depends_on": [],
+            "decisions": ["seed decision"],
+            "evidence": ["seed evidence"],
+            "criteria": ["one.txt exists", "one.txt contains delivered"],
+            "prerequisites": ["source.txt is readable"],
+            "expected_result": "one.txt contains delivered value",
+        }
+        item_a2 = {
+            "id": "a2",
+            "objective": "deliver sibling.txt",
+            "reads": [],
+            "writes": ["sibling.txt"],
+            "depends_on": [],
+            "decisions": ["sibling decision"],
+            "evidence": ["sibling evidence"],
+            "criteria": ["sibling.txt exists", "sibling.txt contains delivered"],
+            "prerequisites": [],
+            "expected_result": "sibling.txt contains delivered value",
+        }
+        event_one = {
+            "kind": "new_interaction",
+            "question": "which interaction?",
+            "evidence": "interaction failed",
+        }
+        event_two = {
+            "kind": "new_competing",
+            "question": "which format?",
+            "evidence": "two formats",
+        }
+        ruling_one = {"decision": "use first", "evidence": "approved dependency"}
+        ruling_two = {"decision": "use second", "evidence": "tradeoff resolved"}
+        responses = iter([
+            json.dumps({"planning_event": event_one}),
+            json.dumps(ruling_one),
+            json.dumps({"planning_event": event_two}),
+            json.dumps(ruling_two),
+            "delivered one.txt",
+        ])
+        calls_a1 = []
+
+        def run_a1(project_arg, agent, prompt, config, timeout):
+            self.assertIs(project_arg, project)
+            calls_a1.append((agent, prompt, config, timeout))
+            return next(responses)
+
+        with patch.object(dispatch, "_run", side_effect=run_a1), \
+                patch.object(dispatch, "_choose", return_value=None) as choose_a1:
+            resolved_a1, raw_a1 = dispatch._execute(
+                project, item_a1, plan, approved, set(), "auto",
+            )
+        self.assertEqual(
+            [call[0] for call in calls_a1],
+            [
+                dispatch.DELIVERY,
+                dispatch.PLANNER,
+                dispatch.DELIVERY,
+                dispatch.PLANNER,
+                dispatch.DELIVERY,
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs["tier"] for call in choose_a1.call_args_list],
+            [TierHint.COMPLEX, TierHint.REASONING],
+        )
+        self.assertEqual(raw_a1, "delivered one.txt")
+        self.assertEqual(resolved_a1["id"], "a1")
+
+        calls_a2 = []
+
+        def run_a2(project_arg, agent, prompt, config, timeout):
+            self.assertIs(project_arg, project)
+            calls_a2.append((agent, prompt, config, timeout))
+            return "delivered sibling.txt"
+
+        with patch.object(dispatch, "_run", side_effect=run_a2), \
+                patch.object(dispatch, "_choose", return_value=None):
+            resolved_a2, raw_a2 = dispatch._execute(
+                project, item_a2, plan, approved, set(), "auto",
+            )
+        self.assertEqual([call[0] for call in calls_a2], [dispatch.DELIVERY])
+        self.assertEqual(raw_a2, "delivered sibling.txt")
+        self.assertEqual(resolved_a2["id"], "a2")
+        self.assertEqual(json.loads(calls_a2[0][1])["id"], "a2")
+        worker_a2 = calls_a2[0][2]["agents"][dispatch.DELIVERY]
+        self.assertEqual(worker_a2["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "sibling.txt", "effect": "allow"},
+            {"action": "edit", "resource": "sibling.txt", "effect": "allow"},
+        ])
+        self.assertEqual(
+            json.loads(calls_a1[2][1])["decisions"], ["seed decision", "use first"],
+        )
+        self.assertEqual(
+            json.loads(calls_a1[4][1])["decisions"],
+            ["seed decision", "use first", "use second"],
+        )
+
+        planning = {
+            "role": "user",
+            "content": "Decide the export retention strategy under competing requirements.",
+        }
+        worker_a1 = {"role": "user", "content": calls_a1[0][1]}
+        worker_a2 = {"role": "user", "content": calls_a2[0][1]}
+
+        def read_round(call_id):
+            return [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{}"},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": call_id, "content": "fixture"},
+            ]
+
+        session_a1 = "ses_handoff_a1"
+        session_a2 = "ses_handoff_a2"
+        a1_worker = [worker_a1]
+        a1_continuation = [*a1_worker, *read_round("call_a1_read")]
+        planner_a1_one = {"role": "user", "content": calls_a1[1][1]}
+        a1_escalation_one = [
+            *a1_continuation,
+            {"role": "assistant", "content": json.dumps({"planning_event": event_one})},
+            planner_a1_one,
+        ]
+        a1_return_one_message = {"role": "user", "content": calls_a1[2][1]}
+        a1_return_one = [
+            *a1_escalation_one,
+            {"role": "assistant", "content": json.dumps(ruling_one)},
+            a1_return_one_message,
+        ]
+        a1_return_one_continuation = [
+            *a1_return_one, *read_round("call_a1_return_one_read"),
+        ]
+        planner_a1_two = {"role": "user", "content": calls_a1[3][1]}
+        a1_escalation_two = [
+            *a1_return_one_continuation,
+            {"role": "assistant", "content": json.dumps({"planning_event": event_two})},
+            planner_a1_two,
+        ]
+        a1_return_two_message = {"role": "user", "content": calls_a1[4][1]}
+        a1_return_two = [
+            *a1_escalation_two,
+            {"role": "assistant", "content": json.dumps(ruling_two)},
+            a1_return_two_message,
+        ]
+        a1_return_two_continuation = [
+            *a1_return_two, *read_round("call_a1_return_two_read"),
+        ]
+        a2_worker = [worker_a2]
+        a2_continuation = [*a2_worker, *read_round("call_a2_read")]
+        a2_changed_scope = [
+            *a2_continuation,
+            {"role": "assistant", "content": "Applying the approved edit."},
+            {"role": "user", "content": "Also update the unrelated helper."},
+        ]
+        a2_changed_continuation = [
+            *a2_changed_scope, *read_round("call_a2_changed_read"),
+        ]
+
+        def response(choice):
+            return SimpleNamespace(answers={"tier": SimpleNamespace(choice=choice)})
+
+        def select(session):
+            self.context.metadata["headers"]["x-opencode-session-id"] = session
+
+        async def classify_fresh(session, messages, choice, expected_state):
+            select(session)
+            self.evaluate.reset_mock()
+            self.evaluate.side_effect = [response(choice)]
+            self.context.raw_messages = messages
+            tier = await self.classifier.classify(self.context)
+            self.assertEqual(tier, choice)
+            self.assertEqual(self.evaluate.await_count, 1)
+            payload = self.evaluate.await_args.args[0].model_dump(mode="json")
+            self.assertEqual(payload["state"], expected_state)
+            return tier
+
+        async def classify_continuation(session, messages, expected_tier):
+            select(session)
+            self.evaluate.reset_mock()
+            self.evaluate.side_effect = AssertionError(
+                "an ordinary tool result must not repeat classification"
+            )
+            self.context.raw_messages = messages
+            tier = await self.classifier.classify(self.context)
+            self.assertEqual(tier, expected_tier)
+            self.evaluate.assert_not_awaited()
+            return tier
+
+        self.assertEqual(
+            await classify_fresh(self.session, [planning], "REASONING", planning["content"]),
+            "REASONING",
+        )
+        self.assertEqual(
+            await classify_fresh(session_a1, a1_worker, "SIMPLE", worker_a1["content"]),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_fresh(session_a2, a2_worker, "MEDIUM", worker_a2["content"]),
+            "MEDIUM",
+        )
+        self.assertEqual(
+            await classify_continuation(session_a1, a1_continuation, "SIMPLE"),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_continuation(session_a2, a2_continuation, "MEDIUM"),
+            "MEDIUM",
+        )
+        self.assertEqual(
+            await classify_fresh(
+                session_a1, a1_escalation_one, "REASONING", planner_a1_one["content"],
+            ),
+            "REASONING",
+        )
+        self.assertEqual(
+            await classify_continuation(session_a2, a2_continuation, "MEDIUM"),
+            "MEDIUM",
+        )
+        self.assertEqual(
+            await classify_fresh(
+                session_a1, a1_return_one, "SIMPLE", a1_return_one_message["content"],
+            ),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_continuation(
+                session_a1, a1_return_one_continuation, "SIMPLE",
+            ),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_fresh(
+                session_a1, a1_escalation_two, "REASONING", planner_a1_two["content"],
+            ),
+            "REASONING",
+        )
+        self.assertEqual(
+            await classify_fresh(
+                session_a2, a2_changed_scope, "COMPLEX",
+                "Also update the unrelated helper.",
+            ),
+            "COMPLEX",
+        )
+        self.assertEqual(
+            await classify_fresh(
+                session_a1, a1_return_two, "SIMPLE", a1_return_two_message["content"],
+            ),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_continuation(
+                session_a1, a1_return_two_continuation, "SIMPLE",
+            ),
+            "SIMPLE",
+        )
+        self.assertEqual(
+            await classify_continuation(
+                session_a2, a2_changed_continuation, "COMPLEX",
+            ),
+            "COMPLEX",
+        )
+
+        async def pin(session, messages):
+            data = {
+                "model": "auto",
+                "proxy_server_request": {"headers": {"x-opencode-session-id": session}},
+                "messages": deepcopy(messages),
+            }
+            await assignment_classifier.stamp.async_pre_call_hook(
+                None, None, data, "completion",
+            )
+            return data["proxy_server_request"]["headers"].get("x-stack-assignment")
+
+        parent_pin = await pin(self.session, [planning])
+        a1_pin = await pin(session_a1, a1_worker)
+        a1_continuation_pin = await pin(session_a1, a1_continuation)
+        a1_escalation_one_pin = await pin(session_a1, a1_escalation_one)
+        a1_return_one_pin = await pin(session_a1, a1_return_one)
+        a1_return_one_continuation_pin = await pin(session_a1, a1_return_one_continuation)
+        a1_escalation_two_pin = await pin(session_a1, a1_escalation_two)
+        a1_return_two_pin = await pin(session_a1, a1_return_two)
+        a1_return_two_continuation_pin = await pin(session_a1, a1_return_two_continuation)
+        a2_pin = await pin(session_a2, a2_worker)
+        a2_continuation_pin = await pin(session_a2, a2_continuation)
+        a2_changed_pin = await pin(session_a2, a2_changed_scope)
+        a2_changed_continuation_pin = await pin(session_a2, a2_changed_continuation)
+
+        self.assertIsNotNone(parent_pin)
+        self.assertNotEqual(parent_pin, a1_pin)
+        self.assertNotEqual(parent_pin, a2_pin)
+        self.assertNotEqual(a1_pin, a2_pin)
+        self.assertEqual(a1_continuation_pin, a1_pin)
+        self.assertEqual(a2_continuation_pin, a2_pin)
+        self.assertNotEqual(a1_escalation_one_pin, a1_pin)
+        self.assertNotEqual(a1_return_one_pin, a1_escalation_one_pin)
+        self.assertNotEqual(a1_return_one_pin, a1_pin)
+        self.assertEqual(a1_return_one_continuation_pin, a1_return_one_pin)
+        self.assertNotEqual(a1_escalation_two_pin, a1_return_one_pin)
+        self.assertNotEqual(a1_return_two_pin, a1_escalation_two_pin)
+        self.assertNotEqual(a1_return_two_pin, a1_return_one_pin)
+        self.assertEqual(a1_return_two_continuation_pin, a1_return_two_pin)
+        self.assertNotEqual(a2_changed_pin, a2_pin)
+        self.assertNotEqual(a2_changed_pin, a1_return_two_pin)
+        self.assertEqual(a2_changed_continuation_pin, a2_changed_pin)
+        self.assertNotEqual(a1_return_two_pin, a2_changed_pin)
+
 
 if __name__ == "__main__":
     unittest.main()
