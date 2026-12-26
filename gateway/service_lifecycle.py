@@ -13,11 +13,11 @@ import subprocess
 import sys
 import time
 
-from managed_jobs import (BACKUP, RECORD_LIMIT, absolute_directory, directory, file_at,
-                          identity, inspect_job, mark, private_file, read_backup,
-                          read_json, require, write_new)
+from managed_jobs import (BACKUP, RECORD_LIMIT, SERVICE_JOURNAL_NAME, absolute_directory,
+                          directory, file_at, identity, inspect_job, mark, private_file,
+                          read_backup, read_json, require, write_new)
 
-STATE = '.opencode-stack-service-lifecycle.json'
+STATE = SERVICE_JOURNAL_NAME
 
 
 class LaunchctlTimeout(ValueError):

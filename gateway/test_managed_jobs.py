@@ -135,6 +135,36 @@ class ManagedJobsTests(unittest.TestCase):
         self.assertTrue(first.exists())
         self.assertFalse((self.backup / 'rollback').exists())
 
+    def test_refuses_file_changes_when_lifecycle_journal_exists(self):
+        from install_inventory import SERVICE_JOURNAL
+
+        self.cli('--apply', '--stage', self.stage)
+        journal = self.home / SERVICE_JOURNAL
+        journal.write_text('{"managed":"elsewhere"}')
+        journal.chmod(0o600)
+        before = self.snapshot()
+        for args in (('--rollback',), ('--apply', '--stage', self.stage)):
+            result = subprocess.run([sys.executable, SCRIPT, '--home', self.home, *args],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('service_lifecycle', result.stderr)
+            self.assertEqual(self.snapshot(), before)
+        self.assertEqual(journal.read_text(), '{"managed":"elsewhere"}')
+        self.assertIn('already provisioned', self.cli())
+        self.assertEqual(self.snapshot(), before)
+        sentinel = self.root / 'sentinel'
+        sentinel.write_text('keep sentinel')
+        journal.unlink()
+        journal.symlink_to(sentinel)
+        before = self.snapshot()
+        result = subprocess.run([sys.executable, SCRIPT, '--home', self.home, '--rollback'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('service_lifecycle', result.stderr)
+        self.assertTrue(journal.is_symlink())
+        self.assertEqual(sentinel.read_text(), 'keep sentinel')
+        self.assertEqual(self.snapshot(), before)
+
     def test_refuses_untrusted_backup_and_additional_hard_link(self):
         self.cli('--apply', '--stage', self.stage)
         record = self.backup / 'backup.json'
