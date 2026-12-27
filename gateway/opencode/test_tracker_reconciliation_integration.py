@@ -130,7 +130,8 @@ def run(binary, tracker):
 
                 turn("Without opt-in", "No tracker preview.", opted_in=False)
                 assert not tracker.output.exists()
-                turn("Before work", f"New merge previews: PR #11 at {first}", "criterion evidence is not verified")
+                turn("Before work", f"New merge previews: PR #11 at {first}", "criterion evidence is not verified",
+                     "Tracker overlap leads: #91.")
                 saved = tracker.output / "pr-11.json"
                 identity = saved.stat().st_ino, saved.read_bytes()
                 turn("Preview overlapping title", "Proposed-title overlap leads: #19, #91")
@@ -155,7 +156,8 @@ def run(binary, tracker):
                 assert tracker.read("pr-13.json")["roadmap"]["ready_for_authorized_close"] == []
 
                 tracker.prepare_reconciliation(14)
-                turn("Read-only with a plan", "criterion evidence is not verified")
+                turn("Read-only with a plan", "criterion evidence is not verified",
+                     "Tracker overlap leads: #19, #91.")
                 assert "patches" not in json.loads(tracker.fixture.read_text())
                 env["OPENCODE_TRACKER_RECONCILE"] = "1"
                 tracker.data["deny_issue"] = 19
@@ -177,6 +179,76 @@ def run(binary, tracker):
                 turn("Replay verified updates", "Verified reconciliation already recorded for PR #14")
                 turn("Request tracker write", "Tracker writes denied")
                 assert tracker.data == json.loads(tracker.fixture.read_text())
+
+                (tracker.remote / "second_impl.py").write_text("# second implementation\n")
+                (tracker.remote / "second_test.py").write_text("# second tests\n")
+                tracker.git("add", "second_impl.py", "second_test.py")
+                follow_up = tracker.merge(16)
+                impl = tracker.git("rev-parse", "HEAD:implementation.py")
+                tests = tracker.git("rev-parse", "HEAD:test_implementation.py")
+                second_impl = tracker.git("rev-parse", "HEAD:second_impl.py")
+                second_tests = tracker.git("rev-parse", "HEAD:second_test.py")
+                tracker.write_current_reconciliation_plan(
+                    16, follow_up,
+                    [dict(id="delivered", description="Delivered", status="met",
+                          note="Fixture delivery reverified on the new tip",
+                          implementation={"implementation.py": impl},
+                          tests={"test_implementation.py": tests}, checks=[124]),
+                     dict(id="pending", description="Still pending", status="met",
+                          note="Fixture follow-up implementation and test",
+                          implementation={"second_impl.py": second_impl},
+                          tests={"second_test.py": second_tests}, checks=[124])],
+                    {"91": {"pending": 3}}, issue=91, related_prs=[14, 16],
+                    duplicate_candidates=[19], check_id=124)
+                tracker.data["deny_issue"] = 19
+                tracker.sync()
+                turn("Apply follow-up merge with denied roadmap", "Automatic reconciliation did not finish")
+                tracker.data = json.loads(tracker.fixture.read_text())
+                assert [row[0] for row in tracker.data["patches"]] == [91, 19, 91]
+                assert tracker.read("reconciled-" + follow_up + ".json")["complete"] is False
+                turn("Preview after a partial update", "Verified reconciliation preview for PR #16",
+                     "No writes in this preview", "#91: 2 verified, 0 unfinished")
+                assert [row[0] for row in json.loads(tracker.fixture.read_text())["patches"]] == [91, 19, 91]
+                del tracker.data["deny_issue"]
+                tracker.sync()
+                turn("Recover follow-up updates", "Verified reconciliation applied for PR #16",
+                     "#91: 2 verified, 0 unfinished")
+                tracker.data = json.loads(tracker.fixture.read_text())
+                assert [row[0] for row in tracker.data["patches"]] == [91, 19, 91, 19]
+                assert tracker.data["issues"][0][0]["body"] == (
+                    "## Acceptance criteria\r\n- [x] Delivered\r\n- [x] Still pending\r\n\r\nDepends on #42\r\n")
+                roadmap = tracker.data["issues"][1][0]["body"]
+                assert "PR #16 at " in roadmap
+                assert "- #91: 2 verified; 0 unfinished; overlap leads: #19." in roadmap
+                turn("Replay follow-up updates", "Verified reconciliation already recorded for PR #16")
+                assert tracker.data == json.loads(tracker.fixture.read_text())
+
+                (tracker.remote / "third_impl.py").write_text("# third implementation\n")
+                (tracker.remote / "third_test.py").write_text("# third tests\n")
+                tracker.git("add", "third_impl.py", "third_test.py")
+                stale = tracker.merge(17)
+                third_impl = tracker.git("rev-parse", "HEAD:third_impl.py")
+                third_tests = tracker.git("rev-parse", "HEAD:third_test.py")
+                tracker.write_current_reconciliation_plan(
+                    17, stale,
+                    [dict(id="delivered", description="Delivered", status="met",
+                          note="Fixture delivery reverified",
+                          implementation={"implementation.py": impl},
+                          tests={"test_implementation.py": tests}, checks=[125]),
+                     dict(id="pending", description="Still pending", status="met",
+                          note="Fixture follow-up after reopen",
+                          implementation={"third_impl.py": third_impl},
+                          tests={"third_test.py": third_tests}, checks=[125])],
+                    {"91": {"pending": 3}}, issue=91, related_prs=[17],
+                    duplicate_candidates=[19], check_id=125)
+                tracker.data["issues"][0][0]["state"] = "closed"
+                tracker.sync()
+                tracker.data["issues"][0][0]["state"] = "open"
+                tracker.data["issues"][0][0]["updated_at"] = "2026-12-26T00:00:00Z"
+                tracker.sync()
+                reopened = json.loads(tracker.fixture.read_text())
+                turn("Stale reopened merge", "Automatic reconciliation did not finish")
+                assert json.loads(tracker.fixture.read_text()) == reopened
         finally:
             provider.shutdown()
 

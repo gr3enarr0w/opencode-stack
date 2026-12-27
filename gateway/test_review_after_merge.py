@@ -207,6 +207,32 @@ class ReviewAfterMergeTest(unittest.TestCase):
     def read(self, name):
         return json.loads((self.output / name).read_bytes())
 
+    def current_issue_row(self, number):
+        return next(row for page in self.data["issues"] for row in page if row["number"] == number)
+
+    def write_reconciliation_plan(self, pr, commit, issues, checklists, roadmap_snapshot):
+        plan = dict(pr=pr, branch=self.data.get("branch", "main"),
+                    review=dict(repo=REPO, main_sha=commit, reviewer="fixture reviewer", issues=issues),
+                    checklists=checklists, roadmap_snapshot=roadmap_snapshot)
+        self.output.mkdir(mode=0o700, exist_ok=True)
+        path = self.output / f"reconcile-{commit}.json"
+        path.write_text(json.dumps(plan))
+        path.chmod(0o600)
+        return plan, path
+
+    def write_current_reconciliation_plan(self, pr, commit, criteria, checklists, *,
+                                          issue=91, related_prs=(), duplicate_candidates=(19,), check_id=None):
+        if check_id is not None:
+            self.data.setdefault("checks", {})[commit] = [check_id]
+        entry = dict(number=issue, snapshot=issue_snapshot(self.current_issue_row(issue))["snapshot"],
+                     complete=True, related_prs=list(related_prs),
+                     duplicate_candidates=list(duplicate_candidates), criteria=criteria)
+        plan, path = self.write_reconciliation_plan(
+            pr, commit, [entry], checklists,
+            issue_snapshot(self.current_issue_row(19))["snapshot"])
+        self.sync()
+        return plan, path
+
     def wait_for(self, predicate):
         deadline = time.monotonic() + 20
         while not predicate():
@@ -406,19 +432,15 @@ class ReviewAfterMergeTest(unittest.TestCase):
             self.git("add", name)
         commit = self.merge(pr)
         self.data["checks"] = {commit: [123]}
-        review = dict(repo=REPO, main_sha=commit, reviewer="fixture reviewer", issues=[dict(
+        entry = dict(
             number=91, snapshot=issue_snapshot(issue)["snapshot"], complete=True,
             related_prs=[pr], duplicate_candidates=[19], criteria=[dict(
                 id="delivered", description="Delivered", status="met", note="Simulated fixture assertion",
                 implementation={"implementation.py": self.git("rev-parse", "HEAD:implementation.py")},
                 tests={"test_implementation.py": self.git("rev-parse", "HEAD:test_implementation.py")}, checks=[123]),
-                dict(id="pending", description="Still pending", status="unfinished", note="Not implemented")])])
-        plan = dict(pr=pr, branch=self.data.get("branch", "main"), review=review,
-                    checklists={"91": {"delivered": 2}}, roadmap_snapshot=issue_snapshot(roadmap)["snapshot"])
-        self.output.mkdir(mode=0o700, exist_ok=True)
-        path = self.output / f"reconcile-{commit}.json"
-        path.write_text(json.dumps(plan))
-        path.chmod(0o600)
+                dict(id="pending", description="Still pending", status="unfinished", note="Not implemented")])
+        plan, path = self.write_reconciliation_plan(
+            pr, commit, [entry], {"91": {"delivered": 2}}, issue_snapshot(roadmap)["snapshot"])
         self.sync()
         return plan, path
 
@@ -445,6 +467,9 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.assertEqual([91], [row[0] for row in self.data["patches"]])
         original = self.data["issues"][0][0]["body"]
         self.assertEqual("## Acceptance criteria\r\n- [x] Delivered\r\n- [ ] Still pending\r\n\r\nDepends on #42\r\n", original)
+        preview = self.opt_in("--preview-reconciliation")
+        self.assertEqual("planned", preview["reconciliation"]["result"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
         del self.data["deny_issue"]
         self.sync()
         recovered = self.opt_in()
@@ -464,6 +489,114 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.merge(12)
         self.sync()
         self.assertEqual("missing", self.opt_in()["reconciliation"]["result"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+
+    def test_consecutive_external_merges_preview_apply_overlap_and_replay(self):
+        self.merge(10)
+        issue = self.current_issue_row(91)
+        issue["body"] = ("## Acceptance criteria\r\n- [ ] First delivered\r\n"
+                         "- [ ] Second delivered\r\n\r\nDepends on #42\r\n")
+        roadmap = dict(self.issue(19, "open"), body=(
+            "Plans maintained by hand.\n\n<!-- tracker-reconciliation:start -->\n"
+            "Old summary\n<!-- tracker-reconciliation:end -->\n\nKeep this note.\n"))
+        self.data["issues"][1][0] = roadmap
+        unrelated = dict(self.issue(92, "open"), title="Unrelated work")
+        self.data["issues"][0].append(unrelated)
+        self.data["prs"][0].append({"number": 13, "merged_at": None, "draft": True})
+        for name in ("implementation.py", "test_implementation.py"):
+            (self.remote / name).write_text(f"# {name}\n")
+            self.git("add", name)
+        first = self.merge(11)
+        self.data["checks"] = {first: [123]}
+        implemented = self.git("rev-parse", "HEAD:implementation.py")
+        tested = self.git("rev-parse", "HEAD:test_implementation.py")
+        first_criteria = [
+            dict(id="first", description="First delivered", status="met", note="Fixture first delivery",
+                 implementation={"implementation.py": implemented},
+                 tests={"test_implementation.py": tested}, checks=[123]),
+            dict(id="second", description="Second delivered", status="unfinished", note="Not yet delivered"),
+        ]
+        self.write_reconciliation_plan(11, first, [dict(
+            number=91, snapshot=issue_snapshot(issue)["snapshot"], complete=True,
+            related_prs=[11], duplicate_candidates=[19], criteria=first_criteria)],
+            {"91": {"first": 2}}, issue_snapshot(roadmap)["snapshot"])
+        self.sync()
+
+        preview = self.opt_in("--preview-reconciliation")
+        self.assertEqual("planned", preview["reconciliation"]["result"])
+        self.assertFalse(preview["tracker_writes"])
+        proof, = preview["reconciliation"]["evidence"]
+        self.assertEqual([19], proof["overlap_candidates"])
+        self.assertEqual({"91": {"first": 2}}, preview["reconciliation"]["checklist_lines"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+
+        applied = self.opt_in()
+        self.assertEqual("applied", applied["reconciliation"]["result"])
+        self.assertTrue(applied["tracker_writes"])
+        self.data = json.loads(self.fixture.read_text())
+        self.assertEqual([91, 19], [row[0] for row in self.data["patches"]])
+        self.assertEqual(
+            "## Acceptance criteria\r\n- [x] First delivered\r\n- [ ] Second delivered\r\n\r\nDepends on #42\r\n",
+            self.current_issue_row(91)["body"])
+        first_roadmap = self.current_issue_row(19)["body"]
+        self.assertTrue(first_roadmap.startswith("Plans maintained by hand.\n\n"))
+        self.assertTrue(first_roadmap.endswith("\n\nKeep this note.\n"))
+        self.assertIn(f"PR #11 at `{first}`", first_roadmap)
+        self.assertIn("- #91: 1 verified; 1 unfinished; overlap leads: #19.", first_roadmap)
+        self.assertEqual("open", self.current_issue_row(91)["state"])
+        self.assertEqual(unrelated, self.current_issue_row(92))
+        self.assertFalse((self.output / "pr-13.json").exists())
+        replay = self.opt_in()
+        self.assertEqual("replayed", replay["reconciliation"]["result"])
+        self.assertFalse(replay["tracker_writes"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+
+        for name in ("second.py", "second_test.py"):
+            (self.remote / name).write_text(f"# {name}\n")
+            self.git("add", name)
+        second = self.merge(12)
+        self.data.setdefault("checks", {})[second] = [124]
+        second_impl = self.git("rev-parse", "HEAD:second.py")
+        second_tests = self.git("rev-parse", "HEAD:second_test.py")
+        second_criteria = [
+            dict(id="first", description="First delivered", status="met",
+                 note="Fixture first delivery reverified",
+                 implementation={"implementation.py": implemented},
+                 tests={"test_implementation.py": tested}, checks=[124]),
+            dict(id="second", description="Second delivered", status="met",
+                 note="Fixture second delivery",
+                 implementation={"second.py": second_impl},
+                 tests={"second_test.py": second_tests}, checks=[124]),
+        ]
+        self.write_reconciliation_plan(12, second, [dict(
+            number=91, snapshot=issue_snapshot(self.current_issue_row(91))["snapshot"],
+            complete=True, related_prs=[11, 12], duplicate_candidates=[19],
+            criteria=second_criteria)], {"91": {"second": 3}},
+            issue_snapshot(self.current_issue_row(19))["snapshot"])
+        self.sync()
+        preview = self.opt_in("--preview-reconciliation")
+        self.assertEqual("planned", preview["reconciliation"]["result"])
+        self.assertEqual({"91": {"second": 3}}, preview["reconciliation"]["checklist_lines"])
+        self.assertEqual([19], preview["reconciliation"]["evidence"][0]["overlap_candidates"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+        applied = self.opt_in()
+        self.assertEqual("applied", applied["reconciliation"]["result"])
+        self.assertTrue(applied["tracker_writes"])
+        self.data = json.loads(self.fixture.read_text())
+        self.assertEqual([91, 19, 91, 19], [row[0] for row in self.data["patches"]])
+        self.assertTrue(all(set(edit) == {"body"} for _, edit in self.data["patches"]))
+        self.assertEqual(
+            "## Acceptance criteria\r\n- [x] First delivered\r\n- [x] Second delivered\r\n\r\nDepends on #42\r\n",
+            self.current_issue_row(91)["body"])
+        second_roadmap = self.current_issue_row(19)["body"]
+        self.assertIn(f"PR #12 at `{second}`", second_roadmap)
+        self.assertIn("- #91: 2 verified; 0 unfinished; overlap leads: #19.", second_roadmap)
+        self.assertEqual(unrelated, self.current_issue_row(92))
+        self.assertEqual("open", self.current_issue_row(91)["state"])
+        self.assertFalse((self.output / "pr-13.json").exists())
+        replay = self.opt_in()
+        self.assertEqual("replayed", replay["reconciliation"]["result"])
+        self.assertFalse(replay["tracker_writes"])
         self.assertEqual(self.data, json.loads(self.fixture.read_text()))
 
     def test_automatic_updates_recover_lost_response_but_refuse_later_edits(self):
@@ -555,9 +688,14 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.sync()
         self.assertIn("not verified", self.opt_in(code=1)["error"])
         self.data["checks"] = {self.data["main"]: [123]}
-        self.data["issues"][0][0]["updated_at"] = "2026-12-23T00:00:00Z"  # Reopened since review.
+        issue = self.current_issue_row(91)
+        issue["state"] = "closed"
         self.sync()
-        self.assertIn("changed", self.opt_in(code=1)["error"])
+        self.assertIn("changed or is not open", self.opt_in(code=1)["error"])
+        issue["state"] = "open"
+        issue["updated_at"] = "2026-12-26T00:00:00Z"  # Reopened since review.
+        self.sync()
+        self.assertIn("changed since review", self.opt_in(code=1)["error"])
         self.assertNotIn("patches", json.loads(self.fixture.read_text()))
 
     def test_automatic_tracker_refuses_patch_before_invoking_transport(self):
