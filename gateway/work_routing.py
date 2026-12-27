@@ -525,7 +525,7 @@ def delivery_fields(kwargs, metadata, standard, row, decision):
     if not dispatch:
         return {}
     role = headers.get("x-local-responsibility")
-    if role not in ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction"):
+    if role not in ("lead", "adviser", "planning", "worker", "review", "direct", "helper", "title", "generate", "compaction"):
         role = None
     classifier = row["kind"] == "classifier"
     reason = None

@@ -7,7 +7,8 @@ standard output are attached terminals and no subcommand is requested does it:
 
 * print the read-only ordinary Auto permission scope and ask for an explicit
   terminal choice when ``auto_scope.py`` verifies ordinary ``build`` or
-  ``orchestrator`` + ``local-gateway/auto`` settings with complete configured rules;
+  ``orchestrator`` + ``local-gateway/auto`` settings with complete configured
+  rules, an Auto lead, and Auto general/explore workers;
 * export a non-secret runtime marker used by the local-routing plugin to honor
   an explicit ``keep-native`` choice in the standalone serve process; and
 * add ``--standalone`` unless the caller already supplied it, keeping the
@@ -160,6 +161,22 @@ def _valid_scope_report(report):
         return False
     if ordinary.get("status") != "verified":
         return False
+    if "model" in report and report.get("model") != "local-gateway/auto":
+        return False
+    if report.get("lead_model") not in (None, "local-gateway/auto"):
+        return False
+    if report.get("adviser_model") == "unknown":
+        return False
+    workers = report.get("workers")
+    if workers is not None:
+        if not isinstance(workers, dict):
+            return False
+        for name in ("general", "explore"):
+            worker = workers.get(name)
+            if (not isinstance(worker, dict)
+                    or worker.get("model") != "local-gateway/auto"
+                    or worker.get("status") != "matches"):
+                return False
     rules = report.get("configured_permissions")
     unknown = report.get("unknown")
     if not isinstance(rules, list) or not isinstance(unknown, list):

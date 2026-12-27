@@ -10,7 +10,7 @@ import re
 from go_allowance import load as load_go_allowance, reconcile as reconcile_go_allowance
 
 ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
-ROLES = ("planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
+ROLES = ("lead", "adviser", "planning", "worker", "review", "direct", "helper", "title", "generate", "compaction")
 TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
 MONEY = ("recorded_cost_usd", "allowance_usd", "billed_usd", "list_cost_usd")
 TOKEN_FIELDS = ("prompt_tokens", "output_tokens", "cache_read_input_tokens",
@@ -80,12 +80,19 @@ def reconcile(receipts, usage, go_allowance=None):
         receipt = expected.get(key) if valid_id(key) else None
         role = row.get("responsibility")
         classifier = row.get("kind") == "classifier"
+        requested = row.get("model")
+        fixed_primary = (role in ("lead", "adviser") and row.get("kind") == "primary"
+                         and isinstance(requested, str) and bool(requested.strip())
+                         and requested.rsplit("/", 1)[-1] not in ("auto", "work"))
         matches = receipt and all(receipt.get(k) == row.get(k) for k in ("parent", "assignment", "task"))
+        reason = row.get("decision_reason")
         if not matches or role != ("classifier" if classifier else receipt["responsibility"]):
             problems["unmatched_attempt"] += 1
             continue
         if (role not in ROLES + ("classifier",) or not isinstance(row.get("backend"), str)
-                or not row.get("backend") or row.get("decision_reason") not in ("complexity", "continuation", "tier_selection", "helper")):
+                or not row.get("backend")
+                or (reason not in ("complexity", "continuation", "tier_selection", "helper")
+                    and not (fixed_primary and reason is None))):
             problems["missing_attribution"] += 1
         entry = tasks[receipt["task"]]
         entry["attempts"] += 1
@@ -129,7 +136,7 @@ def reconcile(receipts, usage, go_allowance=None):
                 observed["missing_count"] += 1
         output = row.get("output_tokens")
         tier = row.get("classified_tier")
-        if tier not in TIERS and not classifier:
+        if tier not in TIERS and not classifier and not (fixed_primary and tier is None):
             problems["unknown_tier"] += 1
         if tokens(output):
             if role in ROLES + ("classifier",):

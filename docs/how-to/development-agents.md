@@ -3,7 +3,9 @@
 ## Default orchestrator
 
 Fresh sessions open in Orchestrator unless you or the project selected another default.
-It uses your configured model. Build and Plan remain available.
+The same lead handles intake, review and the final answer. General and Explore
+use `local-gateway/auto` for delegated work unless you override their models.
+Their native permissions still apply. Build and Plan remain available.
 
 Ask a question for a brief answer, or request a plan to stop before implementation.
 For changes, Orchestrator delegates coding and testing by default. It can run independent
@@ -27,6 +29,114 @@ questions pause the requesting turn and independent workers can continue. In ver
 TUI v2.6.7, use the down arrow then Enter for a listed option, or navigate to Type your own
 answer, Enter, type, Enter. Generated profiles include this guidance, and upgrades preserve
 explicit Orchestrator or project overrides.
+
+### Configure and recover the lead
+
+Check the running gateway's model roster with the scoped OpenCode inference
+keys. In your private [provider profile](provider-profiles.md), list the
+verified aliases in the top-level policy. `scoped_models` is the union for the
+profile. For example, if the two existing deployments use their model names as
+aliases, add this field.
+
+```json
+{
+  "lead_policy": {
+    "scoped_models": ["auto", "work", "gpt-6.2-sol", "gpt-6.3-astra"],
+    "lead": "gpt-6.2-sol",
+    "adviser": "gpt-6.3-astra",
+    "separate_provider": true
+  }
+}
+```
+
+The roster is an offline declaration. It grants no access. Check the actual
+account, allowance, tools, limits and fallback chain for each route. Use
+GPT-6.2 Sol with medium effort for the lead and GPT-6.3 Astra for advice.
+For a subscription profile, use existing `chatgpt/gpt-6.2-sol` and
+`chatgpt/gpt-6.3-astra` deployments. Set `"effort": "medium"` on the
+direct Sol route, declare its tools capability and supply verified limits
+for each deployment. Leave the Auto tier aliases and global model unchanged.
+When `lead` and `adviser` are omitted, the generator looks for unique
+eligible destinations in the scoped roster. Without a lead policy, the
+lead keeps the configured model.
+
+With `"separate_provider": true`, one existing LiteLLM gateway still serves
+both client providers at `http://127.0.0.1:4412/v1`, but the client splits
+aliases and credentials:
+
+- `local-gateway` keeps `auto` and `work` with `OPENCODE_GATEWAY_KEY` for Auto
+  execution and delegated workers.
+- `local-orchestrator` exposes only the selected lead and adviser aliases
+  (Sol and Astra, or Sol alone without an eligible adviser) with
+  `OPENCODE_ORCHESTRATOR_KEY`. Its gateway roster must expose exactly those
+  aliases.
+
+Create two independent scoped LiteLLM keys on that gateway. Scope
+`OPENCODE_GATEWAY_KEY` to Auto execution (`auto` and `work`, plus any selected
+gateway alias), and `OPENCODE_ORCHESTRATOR_KEY` to exactly the selected
+lead/adviser aliases. Keep them in the environment or a private file, never in
+JSON, profiles or logs. The generated client uses only
+`{env:OPENCODE_GATEWAY_KEY}` and `{env:OPENCODE_ORCHESTRATOR_KEY}` references;
+never substitute a master key or raw secret.
+
+The generated client adds
+`{"action": "provider.use", "resource": "local-orchestrator", "effect": "allow"}`
+beside the existing `local-gateway` allow and wildcard deny. For an existing
+policy list, migration appends that allow unless `local-orchestrator` is
+explicitly denied or excluded by provider lists; those conflicts stop
+preview/apply instead of widening access. Existing explicit model, agent,
+plugin and native permission overrides remain intact. Review the preview and
+resulting policies rather than removing a deny.
+
+Install the entire `gateway/opencode/plugins/local-routing` directory,
+including `adviser.ts`, under `plugins/` beside the generated client.
+Upgrade the directory as a unit. If the client uses an absolute plugin
+path, update that copy instead. The plugin sends advice only through
+`http://127.0.0.1:4412/v1` using the captured lead credential (the scoped
+gateway key in single-provider mode, `OPENCODE_ORCHESTRATOR_KEY` for
+`local-orchestrator`). The gateway needs the module containing
+`work_routing.task_meter` on its Python path.
+
+Review the migration before applying it, keeping the prior working files:
+
+```sh
+python3 gateway/migrate_profile.py preview --profile "$generated/opencode.json"
+python3 gateway/migrate_profile.py apply --profile "$generated/opencode.json"
+```
+
+With both scoped keys set, check the generated client against the running
+service before activation:
+
+```sh
+python3 gateway/check_install.py --client "$generated/opencode.json"
+```
+
+This reads both scoped rosters without inference. It verifies the loopback
+endpoint and key references, `provider.use`, worker `local-gateway/auto`
+models, plugin lead/adviser options, gateway aliases, and the exact
+`local-orchestrator` aliases. A missing alias, including a reachable
+fallback, needs review before use. Check the plugin options after migration.
+An existing plugin list or project override may retain different settings.
+
+A parser failure with a known expected value goes back to the worker.
+For conflicting evidence about double charging, the lead can send one
+focused decision, constraints and verified facts to the adviser. Leave out
+credentials, transcripts and unrelated project details. The adviser receives
+no tools. The lead checks the cited facts and decides what to do under
+existing permissions. Reuse the answer on resume unless the evidence changes.
+If advice fails or lacks evidence, report the open decision. Stop on denial.
+
+If a route is unavailable, keep the last working profile. Check key scope
+and service availability before trying a new session. Never substitute a
+master key or enable paid fallback. After a profile migration, use
+`python3 gateway/migrate_profile.py rollback` to restore the saved client,
+including its prior effective model choices, providers and policies. If the
+file has since changed, review the differences before restoring it. Keep the
+saved backup private. Restore the matching gateway configuration separately
+if that changed. In a disposable project, confirm the effective lead and
+worker models and
+[check the actual deployments](../reference/verification.md#check-which-deployment-answered)
+before resuming work. Hosted inference requires separate authorization.
 
 ## Native Build workflow
 

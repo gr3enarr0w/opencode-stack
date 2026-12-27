@@ -5,7 +5,9 @@ This command is a companion to the scoped Auto launcher surface. It reads
 explicit OpenCode configuration rules and ``local-routing`` plugin options for
 the ordinary Auto target (built-in ``build`` agent, ``local-gateway/auto``)
 without writing configuration, prompting, opening a form, or changing
-permissions. It never resolves native wildcard matching or configuration merge
+permissions. It resolves the applicable lead and worker models from explicit
+agent or global values and reports fixed leads or non-Auto workers as not
+ordinary Auto. It never resolves native wildcard matching or configuration merge
 precedence and reports unsupported or unavailable facts as unknown.
 
 Ordinary interactive TUI sessions launched through the stack CLI entrypoint
@@ -263,6 +265,16 @@ def _package_name(entry):
     return None
 
 
+def _collect_plugin_model(source, options, name, unknown, seen):
+    if name not in options or options[name] is None:
+        return None, True
+    value = options[name]
+    if _valid_model(value):
+        return value, True
+    _add_unknown(unknown, seen, f"{source}: local-routing {name} value is not verifiable")
+    return "unknown", False
+
+
 def _collect_plugins(source, data, states, unknown, seen):
     """Collect local-routing options, returning False if they are unverifiable."""
     entries = _plugin_entries(data)
@@ -281,7 +293,7 @@ def _collect_plugins(source, data, states, unknown, seen):
         options = entry.get("options", {}) if isinstance(entry, dict) else {}
         if not isinstance(options, dict):
             _add_unknown(unknown, seen, f"{source}: local-routing options are not an object")
-            states.append((source, "unknown", "unknown"))
+            states.append((source, "unknown", "unknown", "unknown", "unknown"))
             verified = False
             continue
         routing = options.get("routingSignals", False)
@@ -294,7 +306,13 @@ def _collect_plugins(source, data, states, unknown, seen):
             _add_unknown(unknown, seen, f"{source}: local-routing adaptiveDelivery value is not verifiable")
             adaptive = "unknown"
             verified = False
-        states.append((source, routing, adaptive))
+        lead, lead_ok = _collect_plugin_model(source, options, "leadModel", unknown, seen)
+        adviser, adviser_ok = _collect_plugin_model(
+            source, options, "adviserModel", unknown, seen,
+        )
+        if not lead_ok or not adviser_ok:
+            verified = False
+        states.append((source, routing, adaptive, lead, adviser))
     return verified
 
 
@@ -311,6 +329,28 @@ def _resolve_plugin_flag(states, index, name, unknown, seen, forced_unknown=Fals
         if value == "unknown":
             return "unknown"
         return "enabled" if value else "disabled"
+    if "unknown" in values:
+        _add_unknown(unknown, seen, f"local-routing {name} value is not verifiable")
+    else:
+        _add_unknown(
+            unknown, seen,
+            f"multiple local-routing plugin entries disagree on {name}; native options precedence is not evaluated",
+        )
+    return "unknown"
+
+
+def _resolve_plugin_model(states, index, name, unknown, seen, forced_unknown=False):
+    if forced_unknown:
+        _add_unknown(unknown, seen, f"local-routing {name} value cannot be verified from inspected configuration")
+        return "unknown"
+    if not states:
+        return None
+    values = {state[index] for state in states}
+    if len(values) == 1:
+        value = next(iter(values))
+        if value == "unknown":
+            return "unknown"
+        return value
     if "unknown" in values:
         _add_unknown(unknown, seen, f"local-routing {name} value is not verifiable")
     else:
@@ -424,8 +464,10 @@ def inspect(project, environ=None):
 
     rules = []
     rules_complete = not aggregate_unknown
-    model_values = []
-    model_unverifiable = False
+    global_model_values = []
+    global_model_unverifiable = False
+    agent_model_values = {}
+    agent_model_unverifiable = {}
     default_agents = []
     default_unverifiable = False
     agent_tables = []
@@ -446,8 +488,8 @@ def inspect(project, environ=None):
                 default_unverifiable = True
                 _add_unknown(unknown, seen, f"{source}: configured default agent is not verifiable")
         if "model" in data:
-            if not _collect_model(source, data["model"], model_values, unknown, seen):
-                model_unverifiable = True
+            if not _collect_model(source, data["model"], global_model_values, unknown, seen):
+                global_model_unverifiable = True
         if not _collect_plugins(source, data, plugin_states, unknown, seen):
             plugins_unverifiable = True
         if "agents" in data:
@@ -484,39 +526,73 @@ def inspect(project, environ=None):
             )
 
     target_agent = "orchestrator" if configured_default_agent == "orchestrator" else _TARGET_AGENT
+    managed_agents = []
+    for name in (target_agent, "general", "explore"):
+        if name not in managed_agents:
+            managed_agents.append(name)
     for source, agents in agent_tables:
-        entry = agents.get(target_agent)
-        if entry is None:
-            continue
-        if not isinstance(entry, dict):
-            rules_complete = False
-            _add_unknown(unknown, seen, f"{source}: agent {target_agent} configuration is not an object")
-            continue
-        if "permissions" in entry:
-            if not _collect_rules(
-                source, f"agent:{target_agent}", entry["permissions"], rules, unknown, seen,
-            ):
-                rules_complete = False
-        if "model" in entry:
-            if not _collect_model(source, entry["model"], model_values, unknown, seen):
-                model_unverifiable = True
+        for name in managed_agents:
+            entry = agents.get(name)
+            if entry is None:
+                continue
+            if name == target_agent:
+                if not isinstance(entry, dict):
+                    rules_complete = False
+                    _add_unknown(unknown, seen, f"{source}: agent {name} configuration is not an object")
+                    continue
+                if "permissions" in entry:
+                    if not _collect_rules(
+                        source, f"agent:{name}", entry["permissions"], rules, unknown, seen,
+                    ):
+                        rules_complete = False
+            elif not isinstance(entry, dict):
+                _add_unknown(unknown, seen, f"{source}: agent {name} configuration is not an object")
+                agent_model_unverifiable[name] = True
+                continue
+            if isinstance(entry, dict) and "model" in entry:
+                bucket = agent_model_values.setdefault(name, [])
+                label = source if name == target_agent else f"{source}: agent {name}"
+                if not _collect_model(label, entry["model"], bucket, unknown, seen):
+                    agent_model_unverifiable[name] = True
 
-    model = "unknown"
-    if aggregate_unknown:
-        model = "unknown"
-    elif model_unverifiable:
-        _add_unknown(unknown, seen, "configured model is unknown because a model value is not verifiable")
-    else:
-        models = sorted({value for value, _ in model_values})
+    def resolve_model(name, lead=False):
+        if aggregate_unknown:
+            return "unknown"
+        if global_model_unverifiable or agent_model_unverifiable.get(name, False):
+            if lead:
+                _add_unknown(unknown, seen, "configured model is unknown because a model value is not verifiable")
+            else:
+                _add_unknown(unknown, seen, f"configured model for {name} is unknown because a model value is not verifiable")
+            return "unknown"
+        entries = agent_model_values.get(name, [])
+        selected = entries if entries else global_model_values
+        models = sorted({value for value, _ in selected})
         if len(models) == 1:
-            model = models[0]
-        elif not models:
-            _add_unknown(unknown, seen, "configured model is not present in inspected configuration")
-        else:
-            _add_unknown(
-                unknown, seen,
-                "multiple configured models; native selection precedence is not evaluated",
-            )
+            return models[0]
+        if not models:
+            if lead:
+                _add_unknown(unknown, seen, "configured model is not present in inspected configuration")
+            else:
+                _add_unknown(unknown, seen, f"configured model for {name} is not present in inspected configuration")
+            return "unknown"
+        _add_unknown(
+            unknown, seen,
+            "multiple configured models; native selection precedence is not evaluated",
+        )
+        return "unknown"
+
+    model = resolve_model(target_agent, lead=True)
+    worker_models = {name: resolve_model(name) for name in ("general", "explore")}
+    workers_report = {}
+    for name in ("general", "explore"):
+        worker_model = worker_models[name]
+        workers_report[name] = {
+            "model": worker_model,
+            "status": (
+                "unknown" if worker_model == "unknown" else
+                "matches" if worker_model == _TARGET_MODEL else "different"
+            ),
+        }
 
     routing_signals = (
         "unknown" if aggregate_unknown else
@@ -530,14 +606,39 @@ def inspect(project, environ=None):
             plugin_states, 2, "adaptiveDelivery", unknown, seen, plugins_unverifiable,
         )
     )
+    lead_model = (
+        "unknown" if aggregate_unknown else
+        _resolve_plugin_model(
+            plugin_states, 3, "leadModel", unknown, seen, plugins_unverifiable,
+        )
+    )
+    adviser_model = (
+        "unknown" if aggregate_unknown else
+        _resolve_plugin_model(
+            plugin_states, 4, "adviserModel", unknown, seen, plugins_unverifiable,
+        )
+    )
 
+    worker_statuses = [workers_report[name]["status"] for name in ("general", "explore")]
+    if "different" in worker_statuses:
+        workers_condition = "different"
+    elif "unknown" in worker_statuses:
+        workers_condition = "unknown"
+    else:
+        workers_condition = "matches"
     model_condition = (
         "unknown" if model == "unknown" else
         "matches" if model == _TARGET_MODEL else "different"
     )
+    lead_model_condition = (
+        "unknown" if lead_model == "unknown" else
+        "matches" if lead_model in (None, _TARGET_MODEL) else "different"
+    )
     conditions = {
         "default_agent": default_condition,
         "model": model_condition,
+        "lead_model": lead_model_condition,
+        "workers": workers_condition,
         "routing_signals": routing_signals,
         "adaptive_delivery": adaptive_delivery,
     }
@@ -549,6 +650,9 @@ def inspect(project, environ=None):
         "target_model": _TARGET_MODEL,
         "configured_default_agent": configured_default_agent,
         "model": model,
+        "lead_model": lead_model,
+        "adviser_model": adviser_model,
+        "workers": workers_report,
         "routing_signals": routing_signals,
         "adaptive_delivery": adaptive_delivery,
         "ordinary_auto": {

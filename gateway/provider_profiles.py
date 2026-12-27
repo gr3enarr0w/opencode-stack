@@ -30,6 +30,13 @@ ORCHESTRATOR_DECISION_GUIDANCE = (
     'under native authorization; if the client cannot render forms, ask briefly in plain text, and leave '
     'dependent actions pending after dismissal or denial. Do not convert arbitrary text into choice cards.'
 )
+LEAD_POLICY_FIELDS = frozenset({'scoped_models', 'lead', 'adviser', 'separate_provider'})
+LEAD_MODEL = 'gpt-6.2-sol'
+ADVISER_MODEL = 'gpt-6.3-astra'
+ORCHESTRATOR_PROVIDER = 'local-orchestrator'
+ORCHESTRATOR_KEY_ENV = 'OPENCODE_ORCHESTRATOR_KEY'
+PROVIDER_PACKAGE = '@opencode/ai/providers/openai-compatible'
+MANAGED_AUTO_AGENTS = ('general', 'explore')
 ORCHESTRATOR_AGENT = {
     'mode': 'primary',
     'description': (
@@ -249,7 +256,7 @@ def configure_auto(config, tiers, classifier, default, *, assignment_routing=Fal
     config.setdefault('router_settings', {}).setdefault('model_group_alias', {})['work'] = 'auto'
 
 
-def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False, subscription_only=False, effort_routing=False):
+def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, routing=None, connectors=None, recovery=False, subscription_only=False, effort_routing=False, lead_policy=None):
     """Generate configs only after validating every enabled route and helper."""
     if type(subscription_only) is not bool:
         raise ValueError('subscription_only must be a boolean')
@@ -390,7 +397,10 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         visited.add(alias)
     for alias in active:
         visit(alias)
+
     agents = {DEFAULT_AGENT: dict(ORCHESTRATOR_AGENT)}
+    for name in MANAGED_AUTO_AGENTS:
+        agents[name] = {'model': 'local-gateway/auto'}
     if set(helpers) - {'text', 'image'}:
         raise ValueError('unknown helper type')
     for kind, targets in helpers.items():
@@ -476,6 +486,160 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         filtered_fallbacks, _ = filter_fallback_entries(fallbacks, subscription_names)
         fallbacks[:] = filtered_fallbacks
     destinations = configure_variants(client_models, options, fallbacks, variant_targets, variant_clones)
+
+    def model_basename(model):
+        return model.rsplit('/', 1)[-1] if isinstance(model, str) else ''
+
+    def validate_limit(alias, role, route):
+        limit = route.get('capabilities', {}).get('limit')
+        valid = isinstance(limit, dict)
+        if valid:
+            for key in ('context', 'output'):
+                if type(limit.get(key)) is not int or limit[key] <= 0:
+                    valid = False
+            if 'input' in limit and (type(limit['input']) is not int or limit['input'] <= 0):
+                valid = False
+        if not valid:
+            raise ValueError(f'lead_policy {role} route {alias} requires a valid limit capability')
+
+    classifier_alias = routing.get('classifier') if isinstance(routing, dict) else None
+    forbidden_policy_aliases = {'auto', 'work'}
+    if classifier_alias:
+        forbidden_policy_aliases.add(classifier_alias)
+
+    def validate_policy_route(alias, role, scoped):
+        if alias in forbidden_policy_aliases:
+            raise ValueError(f'lead_policy {role} route {alias} is not a concrete chat alias')
+        if alias not in scoped:
+            raise ValueError(f'lead_policy {role} route {alias} is not scoped')
+        _, entry = active[alias]
+        if subscription_only and is_subscription_model(entry['litellm_params']['model']):
+            raise ValueError(f'lead_policy {role} route {alias} cannot use a subscription-only model')
+        lead_effort = entry['litellm_params'].get('reasoning_effort')
+        for name in destinations[alias]:
+            current_route, current_entry = active[name]
+            if subscription_only and is_subscription_model(current_entry['litellm_params']['model']):
+                continue
+            if name != alias and name not in scoped:
+                raise ValueError(f'lead_policy {role} fallback {name} is not scoped')
+            profile = connected.get(current_route['profile'])
+            host = (urlparse(profile['endpoint']).hostname or '').rstrip('.')
+            if profile.get('paid') is True or (
+                    host not in ('localhost', '127.0.0.1', '::1')
+                    and profile.get('paid') is not False):
+                raise ValueError(
+                    f'lead_policy {role} route {name} requires an explicitly unpaid or local profile')
+            if role == 'lead' and current_route.get('capabilities', {}).get('tools') is not True:
+                raise ValueError(f'lead_policy {role} route {name} requires tools capability')
+            validate_limit(name, role if name == alias else f'{role} fallback', current_route)
+            effective_effort = current_entry['litellm_params'].get('reasoning_effort')
+            if (model_basename(current_entry['litellm_params']['model']) == LEAD_MODEL
+                    and effective_effort != 'medium'):
+                raise ValueError(
+                    f'lead_policy requires effective medium reasoning effort for {LEAD_MODEL} on {name}')
+            if role == 'lead' and name != alias and effective_effort != lead_effort:
+                raise ValueError(f'lead_policy lead fallback {name} must honor the lead reasoning effort')
+
+    lead_alias = adviser_alias = None
+    separate_provider = False
+    if lead_policy is not None:
+        if not isinstance(lead_policy, dict):
+            raise ValueError('lead_policy must be an object')
+        if set(lead_policy) - LEAD_POLICY_FIELDS:
+            raise ValueError('lead_policy contains an unknown field')
+        if 'separate_provider' in lead_policy:
+            separate_provider = lead_policy['separate_provider']
+            if type(separate_provider) is not bool:
+                raise ValueError('lead_policy separate_provider must be a boolean')
+        scoped_models = lead_policy.get('scoped_models')
+        if not isinstance(scoped_models, list) or not scoped_models:
+            raise ValueError('lead_policy requires a nonempty scoped_models list')
+        scoped = set()
+        for alias in scoped_models:
+            if not isinstance(alias, str) or not alias.strip():
+                raise ValueError('lead_policy scoped_models must contain alias strings')
+            if any(token in alias for token in ('*', '?', '[', ']')):
+                raise ValueError('lead_policy scoped_models must not contain wildcards')
+            if not IDENTIFIER.fullmatch(alias):
+                raise ValueError(f'lead_policy scoped_models has an invalid alias: {alias}')
+            if alias in scoped:
+                raise ValueError('lead_policy scoped_models must be distinct aliases')
+            scoped.add(alias)
+        if classifier_alias in scoped:
+            raise ValueError('lead_policy scoped_models cannot include the classifier alias')
+        for field in ('lead', 'adviser'):
+            if field in lead_policy:
+                value = lead_policy[field]
+                if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+                    raise ValueError(f'lead_policy {field} must name a configured alias')
+        if 'lead' in lead_policy:
+            lead_alias = lead_policy['lead']
+            if lead_alias not in active:
+                raise ValueError(f'lead_policy lead route {lead_alias} is not configured')
+            if lead_alias not in scoped:
+                raise ValueError(f'lead_policy lead route {lead_alias} is not scoped')
+        else:
+            configured = [alias for alias, (route, _) in active.items()
+                          if model_basename(route['model']) == LEAD_MODEL and alias in scoped]
+            at_medium = [alias for alias in configured
+                         if active[alias][1]['litellm_params'].get('reasoning_effort') == 'medium']
+            if configured and not at_medium:
+                raise ValueError(f'lead_policy requires effective medium effort for {LEAD_MODEL}')
+            if len(at_medium) > 1:
+                raise ValueError(f'lead_policy requires a unique configured {LEAD_MODEL} route at medium')
+            if at_medium:
+                lead_alias = at_medium[0]
+        if lead_alias is not None:
+            validate_policy_route(lead_alias, 'lead', scoped)
+        if 'adviser' in lead_policy:
+            if lead_alias is None:
+                raise ValueError('lead_policy adviser requires an authorized lead')
+            adviser_alias = lead_policy['adviser']
+            if adviser_alias not in active:
+                raise ValueError(f'lead_policy adviser route {adviser_alias} is not configured')
+            if adviser_alias not in scoped:
+                raise ValueError(f'lead_policy adviser route {adviser_alias} is not scoped')
+            if adviser_alias == lead_alias:
+                raise ValueError('lead_policy adviser must differ from lead')
+            validate_policy_route(adviser_alias, 'adviser', scoped)
+        elif lead_alias is not None:
+            candidates = [alias for alias, (route, _) in active.items()
+                          if model_basename(route['model']) == ADVISER_MODEL
+                          and alias in scoped and alias != lead_alias]
+            eligible = []
+            for candidate in candidates:
+                try:
+                    validate_policy_route(candidate, 'adviser', scoped)
+                except ValueError:
+                    continue
+                eligible.append(candidate)
+            if len(eligible) == 1:
+                adviser_alias = eligible[0]
+        if separate_provider and lead_alias is None:
+            raise ValueError('lead_policy separate_provider requires an authorized lead')
+        if lead_alias is not None:
+            if adviser_alias is not None:
+                lead_models = {
+                    model_basename(active[name][1]['litellm_params']['model'])
+                    for name in destinations[lead_alias]
+                }
+                adviser_models = {
+                    model_basename(active[name][1]['litellm_params']['model'])
+                    for name in destinations[adviser_alias]
+                }
+                if lead_models & adviser_models:
+                    raise ValueError(
+                        'lead_policy lead and adviser require distinct actual model identities')
+            if separate_provider:
+                for role, alias in (('lead', lead_alias), ('adviser', adviser_alias)):
+                    if alias is not None and set(destinations[alias]) != {alias}:
+                        raise ValueError(
+                            f'lead_policy separate_provider {role} route {alias} '
+                            'cannot use fallback aliases')
+            auto_client = client_models.get('auto', {})
+            if ('auto' not in scoped
+                    or auto_client.get('capabilities', {}).get('tools') is not True):
+                raise ValueError('lead_policy requires scoped tool-capable Auto for workers')
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'local-gateway/auto',
@@ -483,7 +647,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         'providers': {'local-gateway': {
             'name': 'Local Gateway',
             'env': ['OPENCODE_GATEWAY_KEY'],
-            'package': '@opencode/ai/providers/openai-compatible',
+            'package': PROVIDER_PACKAGE,
             'settings': {'baseURL': 'http://127.0.0.1:4412/v1', 'apiKey': '{env:OPENCODE_GATEWAY_KEY}'},
             'models': client_models,
         }},
@@ -505,7 +669,33 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             alias: [declared.get(name) for name in names]
             for alias, names in destinations.items()
         })
+    if separate_provider:
+        gateway_models = opencode['providers']['local-gateway']['models']
+        orchestrator_models = {}
+        for alias in (lead_alias,) + ((adviser_alias,) if adviser_alias is not None else ()):
+            orchestrator_models[alias] = gateway_models.pop(alias)
+        opencode['providers'][ORCHESTRATOR_PROVIDER] = {
+            'name': 'Local Orchestrator',
+            'env': [ORCHESTRATOR_KEY_ENV],
+            'package': PROVIDER_PACKAGE,
+            'settings': {
+                'baseURL': 'http://127.0.0.1:4412/v1',
+                'apiKey': '{env:' + ORCHESTRATOR_KEY_ENV + '}',
+            },
+            'models': orchestrator_models,
+        }
+        opencode['policies'].append({
+            'action': 'provider.use', 'resource': ORCHESTRATOR_PROVIDER, 'effect': 'allow',
+        })
     opencode['agents'] = agents
+    if lead_alias is not None:
+        provider = ORCHESTRATOR_PROVIDER if separate_provider else 'local-gateway'
+        agents[DEFAULT_AGENT]['model'] = provider + '/' + lead_alias
+        options = {'routingSignals': True, 'leadModel': provider + '/' + lead_alias}
+        if adviser_alias is not None:
+            options['adviserModel'] = provider + '/' + adviser_alias
+        opencode['plugins'] = [{'package': './plugins/local-routing', 'options': options}]
+        register_callbacks(gateway, ['work_routing.task_meter'])
     gateway['general_settings'] = {
         'master_key': 'os.environ/LITELLM_MASTER_KEY',
         'database_url': 'os.environ/DATABASE_URL',
@@ -550,7 +740,8 @@ def main():
         effort_routing = effort_routing or data['effort_routing']
     litellm, opencode = generate(data['profiles'], data['routes'], data.get('helpers'),
                                  allow_paid=not args.no_paid, recovery=args.recovery, routing=data.get('routing'), connectors=data.get('connectors'),
-                                 subscription_only=subscription_only, effort_routing=effort_routing)
+                                 subscription_only=subscription_only, effort_routing=effort_routing,
+                                 lead_policy=data.get('lead_policy'))
     if data.get('routing') is None:
         print('Fixed profile: auto and work share a static deployment. Set routing for complexity selection.', file=sys.stderr)
     outputs = [('litellm.json', litellm), ('opencode.json', opencode)]

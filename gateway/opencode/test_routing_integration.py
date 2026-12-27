@@ -83,6 +83,7 @@ def run_scenario(provider, trusted):
         (root/"plugin/free-budget-fallback.ts").write_text((source/"plugins/local-routing/free-budget-fallback.ts").read_text())
         (root/"plugin/compaction-receipt.ts").write_text((source/"plugins/local-routing/compaction-receipt.ts").read_text())
         (root/"plugin/orchestrator-turn.ts").write_text((source/"plugins/local-routing/orchestrator-turn.ts").read_text())
+        (root/"plugin/adviser.ts").write_text((source/"plugins/local-routing/adviser.ts").read_text())
         (root/"plugin/index.ts").write_text((source/"plugins/local-routing/index.ts").read_text())
         (root/"plugin/task-signals.ts").write_text((source/"plugins/local-routing/task-signals.ts").read_text().replace("http://127.0.0.1:4412",f"http://127.0.0.1:{provider.server_port}"))
         (root/"plugin/scope-offer.ts").write_text((source/"plugins/local-routing/scope-offer.ts").read_text())

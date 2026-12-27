@@ -15,10 +15,11 @@ GATEWAY_FILES = {
     "local.opencodestack.cli-update.plist", "local.opencodestack.litellm.plist",
     "assignment_classifier.py", "assignment_rubric.py", "effort_decision.py", "select_classifier.py", "compare_local_classifiers.py",
     "plan_readiness.py", "planning_decisions.py", "planning_dispatch.py", "planning_comparison.py", "child_brief.py",
-    "service_lifecycle.py", "setup_mac.py", "managed_jobs.py", "refresh_tiers.py",
+    "service_lifecycle.py", "setup_mac.py", "setup_service.py", "managed_jobs.py", "refresh_tiers.py",
     "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py", "reconcile_tracker.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
+    "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
     "go_allowance.py",

@@ -65,6 +65,32 @@ class ProfileMigrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr)
         return result
 
+    def write_generated_profile(self):
+        defaults = json.loads(self.profile.read_text())
+        models = defaults["providers"]["local-gateway"]["models"]
+        models["sol"] = {"name": "Sol"}
+        models["adviser"] = {"name": "Adviser"}
+        defaults["default_agent"] = "orchestrator"
+        defaults["plugins"] = [{
+            "package": "./plugins/local-routing",
+            "options": {
+                "routingSignals": True,
+                "leadModel": "local-gateway/sol",
+                "adviserModel": "local-gateway/adviser",
+            },
+        }]
+        defaults["agents"] = {
+            "orchestrator": {
+                "mode": "primary",
+                "model": "local-gateway/sol",
+                "system": "Lead coordinates.",
+            },
+            "general": {"mode": "subagent", "model": "local-gateway/auto"},
+            "explore": {"mode": "subagent", "model": "local-gateway/auto"},
+        }
+        self.profile.write_text(json.dumps(defaults))
+        return defaults
+
     def test_inaccessible_gateway_never_changes_profile(self):
         self.target.parent.mkdir(parents=True)
         for existing in (
@@ -517,8 +543,13 @@ class ProfileMigrationTest(unittest.TestCase):
                     self.assertEqual(migrated["agents"]["orchestrator"]["system"], "custom system")
                 else:
                     self.assertEqual(migrated["default_agent"], "orchestrator")
-                    self.assertEqual(migrated["agents"]["orchestrator"],
-                                     client["agents"]["orchestrator"])
+                    expected_orchestrator = dict(client["agents"]["orchestrator"])
+                    expected_orchestrator.pop("model", None)
+                    self.assertEqual(migrated["agents"]["orchestrator"], expected_orchestrator)
+                    self.assertEqual(
+                        migrated["agents"]["orchestrator"].get("model", migrated["model"]),
+                        "local-gateway/other",
+                    )
                 self.run_tool("rollback")
                 self.assertEqual(self.target.read_bytes(), original)
         current = client["agents"]["orchestrator"]["system"]
@@ -554,6 +585,357 @@ class ProfileMigrationTest(unittest.TestCase):
                 )
                 self.run_tool("rollback")
                 self.assertEqual(self.target.read_bytes(), original)
+
+    def test_new_generated_defaults_migrate_and_rollback(self):
+        defaults = self.write_generated_profile()
+        preview = self.run_tool("preview").stdout
+        self.assertIn("Add agents", preview)
+        self.assertIn("Add plugins", preview)
+        self.run_tool("apply")
+        applied = json.loads(self.target.read_text())
+        self.assertEqual(applied["agents"]["orchestrator"], defaults["agents"]["orchestrator"])
+        self.assertEqual(applied["agents"]["general"], defaults["agents"]["general"])
+        self.assertEqual(applied["agents"]["explore"], defaults["agents"]["explore"])
+        self.assertEqual(applied["plugins"], defaults["plugins"])
+        self.run_tool("rollback")
+        self.assertFalse(self.target.exists())
+
+    def test_new_default_migration_preserves_explicit_overrides_and_exact_rollback(self):
+        self.write_generated_profile()
+        existing = {
+            "model": "local-gateway/custom",
+            "default_agent": "build",
+            "enabled_providers": ["local-gateway"],
+            "plugins": [{
+                "package": "./plugins/local-routing",
+                "options": {"routingSignals": False, "leadModel": "local-gateway/custom"},
+            }],
+            "agents": {
+                "orchestrator": {"model": "local-gateway/custom", "system": "custom"},
+                "general": {
+                    "model": "local-gateway/work",
+                    "permissions": [
+                        {"action": "edit", "resource": "*", "effect": "deny"},
+                    ],
+                },
+                "explore": {"model": "local-gateway/work", "mode": "subagent"},
+            },
+        }
+        original = (json.dumps(existing, indent=4) + "\n\n").encode()
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["model"], "local-gateway/custom")
+        self.assertEqual(migrated["default_agent"], "build")
+        self.assertEqual(migrated["enabled_providers"], ["local-gateway"])
+        self.assertEqual(migrated["plugins"], existing["plugins"])
+        for name in ("orchestrator", "general", "explore"):
+            self.assertEqual(migrated["agents"][name]["model"],
+                             existing["agents"][name]["model"])
+        self.assertEqual(migrated["agents"]["general"]["permissions"],
+                         existing["agents"]["general"]["permissions"])
+        self.assertEqual(migrated["agents"]["orchestrator"]["system"], "custom")
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_migration_preserves_effective_choices_for_explicit_global_model(self):
+        self.write_generated_profile()
+        existing = {
+            "model": "local-gateway/custom",
+            "custom": {"keep": True},
+        }
+        original = json.dumps(existing).encode()
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["model"], "local-gateway/custom")
+        for name in ("orchestrator", "general", "explore"):
+            self.assertNotIn("model", migrated["agents"][name])
+            self.assertEqual(
+                migrated["agents"][name].get("model", migrated["model"]),
+                "local-gateway/custom",
+            )
+        options = migrated["plugins"][0]["options"]
+        self.assertNotIn("leadModel", options)
+        self.assertNotIn("adviserModel", options)
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_migration_applies_generated_lead_and_auto_workers_with_default_global(self):
+        defaults = self.write_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        original = json.dumps({"model": "local-gateway/auto"}).encode()
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["model"], "local-gateway/auto")
+        self.assertEqual(migrated["agents"]["orchestrator"]["model"], "local-gateway/sol")
+        self.assertEqual(migrated["agents"]["general"]["model"], "local-gateway/auto")
+        self.assertEqual(migrated["agents"]["explore"]["model"], "local-gateway/auto")
+        self.assertEqual(migrated["plugins"], defaults["plugins"])
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+        override = {
+            "model": "local-gateway/auto",
+            "agents": {"orchestrator": {"model": "local-gateway/custom"}},
+        }
+        self.target.write_bytes(json.dumps(override).encode())
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["agents"]["orchestrator"]["model"], "local-gateway/custom")
+        self.assertNotIn("leadModel", migrated["plugins"][0]["options"])
+        self.assertNotIn("adviserModel", migrated["plugins"][0]["options"])
+        self.assertEqual(migrated["agents"]["general"]["model"], "local-gateway/auto")
+        self.assertEqual(migrated["agents"]["explore"]["model"], "local-gateway/auto")
+
+    def write_separate_generated_profile(self):
+        from provider_profiles import generate
+
+        limit = {"context": 256000, "input": 256000, "output": 32000}
+        profiles = [
+            {"id": "alpha", "connected": True, "operator": "operator",
+             "account": "account", "endpoint": "https://api.alpha.com/v1",
+             "api_key_env": "ALPHA", "paid": False},
+            {"id": "beta", "connected": True, "operator": "operator",
+             "account": "account", "endpoint": "https://api.beta.com/v1",
+             "api_key_env": "BETA", "paid": False},
+        ]
+        routes = [
+            {"alias": "sol", "profile": "alpha", "model": "openai/gpt-6.2-sol",
+             "effort": "medium",
+             "capabilities": {"image": False, "tools": True, "reasoning": "effort",
+                              "efforts": ["low", "medium", "high"],
+                              "limit": dict(limit)}},
+            {"alias": "astra", "profile": "beta", "model": "openai/gpt-6.3-astra",
+             "effort": "high",
+             "capabilities": {"image": False, "tools": True, "reasoning": "effort",
+                              "efforts": ["low", "high"], "limit": dict(limit)}},
+        ]
+        _, client = generate(
+            profiles,
+            routes,
+            environ={"ALPHA": "secret-a", "BETA": "secret-b"},
+            allow_paid=False,
+            lead_policy={"scoped_models": ["auto", "work", "sol", "astra"],
+                         "lead": "sol", "separate_provider": True},
+        )
+        self.profile.write_text(json.dumps(client))
+        return client
+
+    def test_separate_provider_fresh_migration_and_rollback(self):
+        defaults = self.write_separate_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        preview = self.run_tool("preview").stdout
+        self.assertIn("Add providers", preview)
+        self.run_tool("apply")
+        applied = json.loads(self.target.read_text())
+        self.assertEqual(set(applied["providers"]),
+                         {"local-gateway", "local-orchestrator"})
+        self.assertEqual(set(applied["providers"]["local-gateway"]["models"]),
+                         {"auto", "work"})
+        self.assertEqual(
+            set(applied["providers"]["local-orchestrator"]["models"]),
+            {"sol", "astra"},
+        )
+        orchestrator = applied["providers"]["local-orchestrator"]
+        self.assertEqual(orchestrator["settings"], {
+            "baseURL": "http://127.0.0.1:4412/v1",
+            "apiKey": "{env:OPENCODE_ORCHESTRATOR_KEY}",
+        })
+        self.assertEqual(orchestrator["env"], ["OPENCODE_ORCHESTRATOR_KEY"])
+        self.assertEqual(applied["model"], "local-gateway/auto")
+        self.assertEqual(applied["agents"]["orchestrator"]["model"],
+                         "local-orchestrator/sol")
+        self.assertEqual(applied["agents"]["general"]["model"], "local-gateway/auto")
+        self.assertEqual(applied["agents"]["explore"]["model"], "local-gateway/auto")
+        self.assertEqual(applied["plugins"], defaults["plugins"])
+        self.assertIn(
+            {"action": "provider.use", "resource": "local-orchestrator",
+             "effect": "allow"},
+            applied["policies"],
+        )
+        self.run_tool("rollback")
+        self.assertFalse(self.target.exists())
+
+    def test_separate_provider_validation_requires_worker_bindings(self):
+        defaults = self.write_separate_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        for name in ("general", "explore"):
+            for remove_agent in (False, True):
+                profile = json.loads(json.dumps(defaults))
+                if remove_agent:
+                    del profile["agents"][name]
+                else:
+                    profile["agents"][name].pop("model")
+                self.profile.write_text(json.dumps(profile))
+                for action in ("preview", "apply"):
+                    with self.subTest(action=action, name=name, remove_agent=remove_agent):
+                        result = self.run_tool(action, 1)
+                        self.assertIn(f"{name} worker model", result.stderr)
+                        self.assertFalse(self.target.exists())
+                        self.assertFalse(self.state.exists())
+
+    def test_dynamic_loopback_endpoint_must_match_gateway(self):
+        from migrate_profile import validate_access
+
+        defaults = self.write_separate_generated_profile()
+        endpoint = "http://127.0.0.1:54321/v1"
+        defaults["providers"]["local-gateway"]["settings"]["baseURL"] = endpoint
+        defaults["providers"]["local-orchestrator"]["settings"]["baseURL"] = endpoint
+        validate_access(defaults)
+        for bad in (
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:54321/v1/",
+            "http://127.0.0.2:54321/v1",
+            "https://127.0.0.1:54321/v1",
+        ):
+            invalid = json.loads(json.dumps(defaults))
+            invalid["providers"]["local-gateway"]["settings"]["baseURL"] = bad
+            invalid["providers"]["local-orchestrator"]["settings"]["baseURL"] = bad
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_access(invalid)
+        mismatch = json.loads(json.dumps(defaults))
+        mismatch["providers"]["local-orchestrator"]["settings"]["baseURL"] = (
+            "http://127.0.0.1:54322/v1"
+        )
+        with self.assertRaises(ValueError):
+            validate_access(mismatch)
+
+    def test_separate_provider_migration_preserves_explicit_global_model_bindings(self):
+        self.write_separate_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        existing = {"model": "local-gateway/custom"}
+        original = json.dumps(existing).encode()
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["model"], "local-gateway/custom")
+        for name in ("general", "explore"):
+            self.assertEqual(migrated["agents"][name]["model"], "local-gateway/custom")
+        self.assertNotIn("model", migrated["agents"]["orchestrator"])
+        self.assertNotIn("leadModel", migrated["plugins"][0]["options"])
+        self.assertNotIn("adviserModel", migrated["plugins"][0]["options"])
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_separate_provider_migration_rejects_blocked_provider_use(self):
+        self.write_separate_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        cases = (
+            {"enabled_providers": ["local-gateway"]},
+            {"disabled_providers": ["local-orchestrator"]},
+            {"policies": [{"action": "provider.use",
+                           "resource": "local-orchestrator", "effect": "deny"}]},
+            {"policies": [{"action": "provider.use", "resource": "*",
+                           "effect": "deny"}]},
+        )
+        for existing in cases:
+            original = json.dumps(existing).encode()
+            self.target.write_bytes(original)
+            for action in ("preview", "apply"):
+                with self.subTest(action=action, existing=existing):
+                    result = self.run_tool(action, 1)
+                    self.assertIn("excluded", result.stderr)
+                    self.assertEqual(self.target.read_bytes(), original)
+                    self.assertFalse(self.state.exists())
+
+    def test_separate_provider_migration_moves_aliases_and_preserves_overrides(self):
+        defaults = self.write_separate_generated_profile()
+        self.target.parent.mkdir(parents=True)
+        existing = {
+            "model": "local-gateway/auto",
+            "providers": {"local-gateway": {
+                "models": {
+                    "auto": {"name": "Auto"},
+                    "work": {"name": "Work"},
+                    "sol": {"name": "Personal Sol"},
+                    "astra": {"name": "Personal Adviser"},
+                },
+                "settings": dict(defaults["providers"]["local-gateway"]["settings"]),
+            }},
+            "policies": [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+            ],
+            "plugins": [{
+                "package": "./plugins/local-routing",
+                "options": {"routingSignals": True,
+                            "leadModel": "local-gateway/sol",
+                            "adviserModel": "local-gateway/astra"},
+            }],
+            "agents": {
+                "orchestrator": {"model": "local-gateway/sol", "system": "custom"},
+                "general": {"model": "local-gateway/auto"},
+                "explore": {"model": "local-gateway/auto"},
+            },
+        }
+        original = (json.dumps(existing, indent=2) + "\n").encode()
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(set(migrated["providers"]["local-gateway"]["models"]),
+                         {"auto", "work"})
+        orchestrator = migrated["providers"]["local-orchestrator"]
+        self.assertEqual(set(orchestrator["models"]), {"sol", "astra"})
+        self.assertEqual(orchestrator["models"]["sol"]["name"], "Personal Sol")
+        self.assertEqual(orchestrator["models"]["astra"]["name"], "Personal Adviser")
+        self.assertEqual(migrated["plugins"][0]["options"]["leadModel"],
+                         "local-orchestrator/sol")
+        self.assertEqual(migrated["plugins"][0]["options"]["adviserModel"],
+                         "local-orchestrator/astra")
+        self.assertEqual(migrated["agents"]["orchestrator"]["model"],
+                         "local-orchestrator/sol")
+        self.assertEqual(migrated["agents"]["orchestrator"]["system"], "custom")
+        self.assertEqual(migrated["agents"]["general"]["model"], "local-gateway/auto")
+        self.assertEqual(migrated["agents"]["explore"]["model"], "local-gateway/auto")
+        self.assertEqual(migrated["model"], "local-gateway/auto")
+        self.assertIn(
+            {"action": "provider.use", "resource": "local-orchestrator",
+             "effect": "allow"},
+            migrated["policies"],
+        )
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
+        custom_existing = {
+            "model": "local-gateway/custom",
+            "default_agent": "build",
+            "plugins": [{
+                "package": "./plugins/local-routing",
+                "options": {"routingSignals": False,
+                            "leadModel": "local-gateway/custom"},
+            }],
+            "agents": {
+                "orchestrator": {"model": "local-gateway/custom", "system": "custom"},
+                "general": {"model": "local-gateway/work"},
+                "explore": {"model": "local-gateway/work"},
+            },
+        }
+        original = json.dumps(custom_existing).encode()
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["model"], "local-gateway/custom")
+        self.assertEqual(migrated["default_agent"], "build")
+        self.assertEqual(migrated["plugins"], custom_existing["plugins"])
+        self.assertEqual(migrated["agents"]["orchestrator"]["model"],
+                         "local-gateway/custom")
+        self.assertEqual(migrated["agents"]["orchestrator"]["system"], "custom")
+        self.assertEqual(migrated["agents"]["general"]["model"], "local-gateway/work")
+        self.assertEqual(migrated["agents"]["explore"]["model"], "local-gateway/work")
+        self.assertEqual(set(migrated["providers"]["local-gateway"]["models"]),
+                         {"auto", "work"})
+        self.assertEqual(
+            set(migrated["providers"]["local-orchestrator"]["models"]),
+            {"sol", "astra"},
+        )
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
 
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)

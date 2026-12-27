@@ -65,6 +65,25 @@ class AutoScopeFeedbackTests(unittest.TestCase):
             },
         }
 
+    def generated_lead_config(self):
+        config = self.ordinary_config()
+        config["default_agent"] = "orchestrator"
+        config["plugins"][0]["options"].update({
+            "leadModel": "local-gateway/sol",
+            "adviserModel": "local-gateway/adviser",
+        })
+        config["agents"] = {
+            "orchestrator": {
+                "model": "local-gateway/sol",
+                "permissions": [
+                    {"action": "edit", "resource": "lead-secret.txt", "effect": "allow"},
+                ],
+            },
+            "general": {"mode": "subagent", "model": "local-gateway/auto"},
+            "explore": {"mode": "subagent", "model": "local-gateway/auto"},
+        }
+        return config
+
     def inspect(self, **overrides):
         env = {**self.env, **overrides}
         return auto_scope.inspect(self.project, env)
@@ -80,6 +99,12 @@ class AutoScopeFeedbackTests(unittest.TestCase):
         self.assertEqual(report["agent"], "build")
         self.assertIsNone(report["configured_default_agent"])
         self.assertEqual(report["model"], "local-gateway/auto")
+        self.assertIsNone(report["lead_model"])
+        self.assertIsNone(report["adviser_model"])
+        self.assertEqual(report["workers"], {
+            "general": {"model": "local-gateway/auto", "status": "matches"},
+            "explore": {"model": "local-gateway/auto", "status": "matches"},
+        })
         self.assertEqual(report["routing_signals"], "enabled")
         self.assertEqual(report["adaptive_delivery"], "enabled")
         self.assertEqual(report["project_configuration"], "enabled")
@@ -90,6 +115,8 @@ class AutoScopeFeedbackTests(unittest.TestCase):
             "conditions": {
                 "default_agent": "matches",
                 "model": "matches",
+                "lead_model": "matches",
+                "workers": "matches",
                 "routing_signals": "enabled",
                 "adaptive_delivery": "enabled",
             },
@@ -284,6 +311,87 @@ class AutoScopeFeedbackTests(unittest.TestCase):
             "build-denied-secret.txt",
         ):
             self.assertNotIn(private_value, serialized)
+
+    def test_fixed_lead_reports_applicable_model_and_is_not_ordinary_auto(self):
+        self.write_global(self.generated_lead_config())
+        report = self.inspect()
+        self.assertEqual(report["agent"], "orchestrator")
+        self.assertEqual(report["model"], "local-gateway/sol")
+        self.assertEqual(report["lead_model"], "local-gateway/sol")
+        self.assertEqual(report["adviser_model"], "local-gateway/adviser")
+        self.assertEqual(report["workers"], {
+            "general": {"model": "local-gateway/auto", "status": "matches"},
+            "explore": {"model": "local-gateway/auto", "status": "matches"},
+        })
+        self.assertEqual(report["ordinary_auto"]["agent"], "orchestrator")
+        self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["model"], "different")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["lead_model"], "different")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["workers"], "matches")
+        self.assertNotIn("multiple configured models", "\n".join(report["unknown"]))
+
+    def test_plugin_lead_model_fixed_suppresses_ordinary_auto_without_agent_model(self):
+        config = self.ordinary_config()
+        config["default_agent"] = "orchestrator"
+        config["plugins"][0]["options"]["leadModel"] = "local-gateway/sol"
+        config["agents"] = {
+            "orchestrator": {"permissions": [
+                {"action": "read", "resource": "lead-secret.txt", "effect": "allow"},
+            ]},
+            "general": {"model": "local-gateway/auto"},
+            "explore": {"model": "local-gateway/auto"},
+        }
+        self.write_global(config)
+        report = self.inspect()
+        self.assertEqual(report["model"], "local-gateway/auto")
+        self.assertEqual(report["lead_model"], "local-gateway/sol")
+        self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["model"], "matches")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["lead_model"], "different")
+
+    def test_non_auto_workers_report_applicable_model_and_suppress_ordinary_auto(self):
+        for worker, model in (("general", "local-gateway/work"),
+                              ("explore", "local-gateway/sol")):
+            with self.subTest(worker=worker, model=model):
+                config = self.ordinary_config()
+                config["agents"]["general"] = {
+                    "mode": "subagent", "model": "local-gateway/auto",
+                }
+                config["agents"]["explore"] = {
+                    "mode": "subagent", "model": "local-gateway/auto",
+                }
+                config["agents"][worker] = {"mode": "subagent", "model": model}
+                self.write_global(config)
+                report = self.inspect()
+                self.assertEqual(report["model"], "local-gateway/auto")
+                self.assertEqual(report["workers"][worker], {
+                    "model": model, "status": "different",
+                })
+                other = "explore" if worker == "general" else "general"
+                self.assertEqual(report["workers"][other], {
+                    "model": "local-gateway/auto", "status": "matches",
+                })
+                self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
+                self.assertEqual(report["ordinary_auto"]["conditions"]["model"], "matches")
+                self.assertEqual(report["ordinary_auto"]["conditions"]["workers"], "different")
+
+    def test_unverifiable_worker_or_plugin_models_are_unknown_without_leaking_values(self):
+        config = self.ordinary_config()
+        config["agents"]["general"] = {"model": "../private-worker"}
+        self.write_global(config)
+        report = self.inspect()
+        self.assertEqual(report["workers"]["general"]["model"], "unknown")
+        self.assertEqual(report["workers"]["general"]["status"], "unknown")
+        self.assertEqual(report["ordinary_auto"]["status"], "unknown")
+        self.assertNotIn("private-worker", json.dumps(report))
+
+        config = self.ordinary_config()
+        config["plugins"][0]["options"]["leadModel"] = "../private-lead"
+        self.write_global(config)
+        report = self.inspect()
+        self.assertEqual(report["lead_model"], "unknown")
+        self.assertEqual(report["ordinary_auto"]["status"], "unknown")
+        self.assertNotIn("private-lead", json.dumps(report))
 
     def test_unsupported_plugin_and_model_values_become_unknown(self):
         config = self.ordinary_config()

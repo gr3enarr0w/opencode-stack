@@ -1201,7 +1201,8 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         plugin_source = Path(__file__).resolve().parent / "plugins/local-routing"
         plugin_dir = root / "plugin"
         plugin_dir.mkdir()
-        for name in ("compaction-receipt.ts", "free-budget-fallback.ts", "index.ts", "orchestrator-turn.ts", "scope-offer.ts", "task-signals.ts"):
+        for name in ("adviser.ts", "compaction-receipt.ts", "free-budget-fallback.ts",
+            "index.ts", "orchestrator-turn.ts", "scope-offer.ts", "task-signals.ts"):
             (plugin_dir / name).write_text((plugin_source / name).read_text())
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(gateway["OPENCODE_FIXTURE_GATEWAY"]))
         signals = plugin_dir / "task-signals.ts"
@@ -1210,12 +1211,12 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
         # plugin-side assignment identity and native parent links before forwarding.
         plugin_index = (plugin_dir / "index.ts").read_text()
         request_anchor = '''        const metadata = signals.request({
-          sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
+          sessionID: event.sessionID, kind: event.kind, model: leadRequest ? "auto" : event.model.id, url: event.request.url,
         })
         if (metadata) {
 '''
         new_request = '''        const metadata = signals.request({
-          sessionID: event.sessionID, kind: event.kind, model: event.model.id, url: event.request.url,
+          sessionID: event.sessionID, kind: event.kind, model: leadRequest ? "auto" : event.model.id, url: event.request.url,
         })
         appendFileSync(join(process.env.XDG_STATE_HOME, "routing-native.jsonl"),
           JSON.stringify({

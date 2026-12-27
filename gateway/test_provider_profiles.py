@@ -774,6 +774,346 @@ class ProviderProfilesTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid display name'):
                 generate(self.profiles, [dict(routes[0], name=name)], environ=self.env)
 
+    def lead_profiles(self):
+        return [dict(profile, paid=False) for profile in self.profiles]
+
+    def lead_routes(self):
+        limit = {'context': 256000, 'input': 256000, 'output': 32000}
+        return [
+            {'alias': 'sol', 'profile': 'alpha', 'model': 'openai/gpt-6.2-sol',
+             'effort': 'medium',
+             'capabilities': {'image': False, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'medium', 'high'], 'limit': dict(limit)}},
+            {'alias': 'astra', 'profile': 'beta', 'model': 'openai/gpt-6.3-astra',
+             'effort': 'high',
+             'capabilities': {'image': False, 'tools': True, 'reasoning': 'effort',
+                              'efforts': ['low', 'high'], 'limit': dict(limit)}},
+        ]
+
+    def test_lead_policy_activates_only_scoped_real_routes(self):
+        profiles = self.lead_profiles()
+        routes = self.lead_routes()
+        policy = {'scoped_models': ['auto', 'work', 'sol', 'astra'],
+                  'lead': 'sol', 'adviser': 'astra'}
+        gateway, client = generate(profiles, routes, environ=self.env,
+                                   lead_policy=policy)
+        self.assertEqual(client['plugins'], [{
+            'package': './plugins/local-routing',
+            'options': {'routingSignals': True, 'leadModel': 'local-gateway/sol',
+                        'adviserModel': 'local-gateway/astra'},
+        }])
+        self.assertEqual([row['model_name'] for row in gateway['model_list']],
+                         ['sol', 'astra', 'work', 'auto'])
+        self.assertEqual(client['agents']['general'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['explore'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['orchestrator'],
+                         dict(ORCHESTRATOR_AGENT, model='local-gateway/sol'))
+        self.assertEqual(gateway['litellm_settings']['callbacks'],
+                         ['work_routing.task_meter'])
+        plain, plain_client = generate(profiles, routes, environ=self.env)
+        self.assertNotIn('plugins', plain_client)
+        self.assertEqual([row['model_name'] for row in plain['model_list']],
+                         ['sol', 'astra', 'work', 'auto'])
+        self.assertEqual(plain_client['agents']['general'], {'model': 'local-gateway/auto'})
+        self.assertEqual(plain_client['agents']['explore'], {'model': 'local-gateway/auto'})
+        self.assertEqual(plain_client['agents']['orchestrator'], ORCHESTRATOR_AGENT)
+
+        # Auto-resolution can use custom aliases and omits an absent/ineligible adviser.
+        renamed = copy.deepcopy(routes)
+        renamed[0]['alias'] = 'lead-sol'
+        renamed[1]['alias'] = 'adviser-astra'
+        renamed[1]['model'] = 'openai/gpt-6.2-astra'
+        gateway, client = generate(profiles, renamed, environ=self.env,
+                                   lead_policy={'scoped_models': [
+                                       'auto', 'work', 'lead-sol', 'adviser-astra']})
+        self.assertEqual(client['plugins'], [{
+            'package': './plugins/local-routing',
+            'options': {'routingSignals': True, 'leadModel': 'local-gateway/lead-sol'},
+        }])
+        self.assertEqual([row['model_name'] for row in gateway['model_list']],
+                         ['lead-sol', 'adviser-astra', 'work', 'auto'])
+        self.assertEqual(client['agents']['orchestrator']['model'],
+                         'local-gateway/lead-sol')
+
+        # Explicit alias choices work while unauthorized/absent lead candidates keep old behavior.
+        explicit_routes = copy.deepcopy(routes)
+        explicit_routes[0]['alias'] = 'primary-sol'
+        explicit_routes[1]['alias'] = 'secondary-astra'
+        _, client = generate(profiles, explicit_routes, environ=self.env,
+                             lead_policy={'scoped_models': ['auto', 'work', 'primary-sol',
+                                                            'secondary-astra'],
+                                          'lead': 'primary-sol',
+                                          'adviser': 'secondary-astra'})
+        self.assertEqual(client['plugins'][0]['options']['leadModel'],
+                         'local-gateway/primary-sol')
+        self.assertEqual(client['plugins'][0]['options']['adviserModel'],
+                         'local-gateway/secondary-astra')
+        self.assertEqual(client['agents']['orchestrator']['model'],
+                         'local-gateway/primary-sol')
+        _, client = generate(profiles, routes, environ=self.env,
+                             lead_policy={'scoped_models': ['auto', 'work']})
+        self.assertNotIn('plugins', client)
+
+    def test_lead_policy_separate_provider_isolates_lead_and_adviser(self):
+        profiles = self.lead_profiles()
+        routes = self.lead_routes()
+        policy = {'scoped_models': ['auto', 'work', 'sol', 'astra'],
+                  'lead': 'sol', 'adviser': 'astra', 'separate_provider': True}
+        gateway, client = generate(profiles, routes, environ=self.env,
+                                   lead_policy=policy)
+        providers = client['providers']
+        self.assertEqual(set(providers), {'local-gateway', 'local-orchestrator'})
+        self.assertEqual(set(providers['local-gateway']['models']), {'work', 'auto'})
+        self.assertEqual(set(providers['local-orchestrator']['models']), {'sol', 'astra'})
+        orchestrator = providers['local-orchestrator']
+        self.assertEqual(orchestrator['settings'], {
+            'baseURL': 'http://127.0.0.1:4412/v1',
+            'apiKey': '{env:OPENCODE_ORCHESTRATOR_KEY}',
+        })
+        self.assertEqual(orchestrator['env'], ['OPENCODE_ORCHESTRATOR_KEY'])
+        self.assertEqual(orchestrator['package'], providers['local-gateway']['package'])
+        self.assertEqual(client['model'], 'local-gateway/auto')
+        self.assertEqual(client['default_agent'], 'orchestrator')
+        self.assertEqual(client['agents']['general'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['explore'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['orchestrator']['model'],
+                         'local-orchestrator/sol')
+        self.assertEqual(client['plugins'], [{
+            'package': './plugins/local-routing',
+            'options': {'routingSignals': True,
+                        'leadModel': 'local-orchestrator/sol',
+                        'adviserModel': 'local-orchestrator/astra'},
+        }])
+        self.assertEqual(client['policies'], [
+            {'action': 'provider.use', 'resource': '*', 'effect': 'deny'},
+            {'action': 'provider.use', 'resource': 'local-gateway', 'effect': 'allow'},
+            {'action': 'provider.use', 'resource': 'local-orchestrator', 'effect': 'allow'},
+        ])
+        for alias in ('sol', 'astra'):
+            self.assertIn('limit', orchestrator['models'][alias])
+        self.assertEqual([row['model_name'] for row in gateway['model_list']],
+                         ['sol', 'astra', 'work', 'auto'])
+
+        # Without an eligible adviser only the lead is exposed by the new provider.
+        _, only_lead = generate(
+            profiles, routes[:1], environ=self.env,
+            lead_policy={'scoped_models': ['auto', 'work', 'sol'],
+                         'lead': 'sol', 'separate_provider': True})
+        self.assertEqual(set(only_lead['providers']['local-orchestrator']['models']),
+                         {'sol'})
+        self.assertEqual(only_lead['plugins'][0]['options']['leadModel'],
+                         'local-orchestrator/sol')
+        self.assertNotIn('adviserModel', only_lead['plugins'][0]['options'])
+
+        # Absent or false keeps the previous single-provider behavior.
+        for absent in (None, False):
+            extra = {} if absent is None else {'separate_provider': absent}
+            _, plain = generate(profiles, routes, environ=self.env,
+                                lead_policy={'scoped_models': ['auto', 'work', 'sol',
+                                                               'astra'],
+                                             'lead': 'sol', 'adviser': 'astra',
+                                             **extra})
+            self.assertEqual(set(plain['providers']), {'local-gateway'})
+            self.assertEqual(set(plain['providers']['local-gateway']['models']),
+                             {'auto', 'work', 'sol', 'astra'})
+            self.assertEqual(plain['agents']['orchestrator']['model'],
+                             'local-gateway/sol')
+            self.assertEqual(plain['plugins'][0]['options']['leadModel'],
+                             'local-gateway/sol')
+
+    def test_lead_policy_compares_reachable_destinations_and_separate_fallbacks(self):
+        profiles = self.lead_profiles()
+        limit = {'context': 128000, 'output': 16000}
+
+        def destination(alias, model, *, effort=None, fallbacks=()):
+            route = {'alias': alias, 'profile': 'beta', 'model': model,
+                     'fallbacks': list(fallbacks),
+                     'capabilities': {'tools': True, 'limit': dict(limit)}}
+            if effort is not None:
+                route['effort'] = effort
+            return route
+
+        # A lead fallback chain whose actual model overlaps the adviser is rejected.
+        routes = self.lead_routes()
+        routes[0]['fallbacks'] = ['mid']
+        routes.extend([
+            destination('mid', 'openai/mid-model', effort='medium', fallbacks=['tail']),
+            destination('tail', 'openai/gpt-6.3-astra', effort='medium'),
+        ])
+        scoped = ['auto', 'work', 'sol', 'astra', 'mid', 'tail']
+        with self.assertRaisesRegex(ValueError, 'distinct actual model identities'):
+            generate(profiles, routes, environ=self.env,
+                     lead_policy={'scoped_models': scoped, 'lead': 'sol', 'adviser': 'astra'})
+        # Distinct fallback chains keep working outside separate_provider.
+        routes[-1]['model'] = 'openai/tail-model'
+        gateway, client = generate(profiles, routes, environ=self.env,
+                                   lead_policy={'scoped_models': scoped, 'lead': 'sol',
+                                                'adviser': 'astra'})
+        self.assertEqual(client['agents']['orchestrator']['model'], 'local-gateway/sol')
+        self.assertEqual(client['plugins'][0]['options']['adviserModel'], 'local-gateway/astra')
+        self.assertIn({'sol': ['mid']}, gateway['router_settings']['fallbacks'])
+        self.assertIn({'mid': ['tail']}, gateway['router_settings']['fallbacks'])
+
+        # An adviser fallback whose actual model overlaps the lead is rejected.
+        routes = self.lead_routes()
+        routes[1]['fallbacks'] = ['tail']
+        routes.append(destination('tail', 'openai/gpt-6.2-sol', effort='medium'))
+        with self.assertRaisesRegex(ValueError, 'distinct actual model identities'):
+            generate(profiles, routes, environ=self.env,
+                     lead_policy={'scoped_models': ['auto', 'work', 'sol', 'astra', 'tail'],
+                                  'lead': 'sol', 'adviser': 'astra'})
+
+        # Direct basename overlap remains rejected, including different providers.
+        direct = self.lead_routes()
+        direct[0]['model'] = 'alpha/shared'
+        direct[1]['model'] = 'beta/shared'
+        with self.assertRaisesRegex(ValueError, 'distinct actual model identities'):
+            generate(profiles, direct, environ=self.env,
+                     lead_policy={'scoped_models': ['auto', 'work', 'sol', 'astra'],
+                                  'lead': 'sol', 'adviser': 'astra'})
+
+        # separate_provider authorizes only the exact lead/adviser aliases, never fallbacks.
+        for index in (0, 1):
+            with self.subTest(role=('lead', 'adviser')[index]):
+                routes = self.lead_routes()
+                routes[index]['fallbacks'] = ['tail']
+                routes.append(destination('tail', 'openai/tail-model',
+                                          effort='medium' if index == 0 else None))
+                policy = {'scoped_models': ['auto', 'work', 'sol', 'astra', 'tail'],
+                          'lead': 'sol', 'adviser': 'astra'}
+                with self.assertRaisesRegex(ValueError, 'cannot use fallback aliases'):
+                    generate(profiles, routes, environ=self.env,
+                             lead_policy=dict(policy, separate_provider=True))
+                _, client = generate(profiles, routes, environ=self.env,
+                                     lead_policy=dict(policy, separate_provider=False))
+                self.assertEqual(set(client['providers']['local-gateway']['models']),
+                                 {'auto', 'work', 'sol', 'astra', 'tail'})
+
+    def test_lead_policy_validation_fails_closed(self):
+        profiles = self.lead_profiles()
+        base_routes = self.lead_routes()
+        good = {'scoped_models': ['auto', 'work', 'sol', 'astra']}
+        invalid_cases = []
+
+        def add(policy, routes=None, **kwargs):
+            if isinstance(policy, dict) and kwargs:
+                policy = {**policy, **kwargs}
+                kwargs = {}
+            invalid_cases.append((policy, base_routes if routes is None else routes, kwargs))
+
+        add([])
+        add({})
+        add({'scoped_models': 'auto'})
+        add({'scoped_models': []})
+        add({'scoped_models': ['*']})
+        add({'scoped_models': ['auto', 's*']})
+        add({'scoped_models': ['auto', 'auto']})
+        add({'scoped_models': ['auto', 'work'], 'lead': 'missing'})
+        add({'scoped_models': ['auto', 'work', 'sol', 'astra'], 'lead': 'missing'})
+        add({'scoped_models': ['auto', 'work', 'astra'], 'lead': 'sol'})
+        add({'scoped_models': ['auto', 'work', 'sol'], 'adviser': 'astra'})
+        add(dict(good, adviser='missing'))
+        add({'scoped_models': ['auto', 'work'], 'separate_provider': True})
+        add(dict(good, separate_provider='true'))
+        add({'scoped_models': ['work', 'sol', 'astra'], 'lead': 'sol',
+             'separate_provider': True})
+
+        routes = copy.deepcopy(base_routes)
+        routes[0]['effort'] = 'high'
+        add(good, routes)
+        routes = copy.deepcopy(base_routes)
+        del routes[0]['effort']
+        add(good, routes)
+        routes = copy.deepcopy(base_routes)
+        routes[0]['capabilities']['tools'] = False
+        add(good, routes)
+        routes = copy.deepcopy(base_routes)
+        del routes[0]['capabilities']['limit']
+        add(good, routes)
+        add(dict(good, lead='sol', adviser='sol'))
+        add({'scoped_models': ['sol', 'astra'], 'lead': 'sol'})
+        chat_routes = copy.deepcopy(base_routes)
+        chat_routes[0]['model'] = 'chatgpt/gpt-6.2-sol'
+        chat_routes[1]['model'] = 'chatgpt/gpt-6.3-astra'
+        gateway, client = generate(profiles, chat_routes, environ=self.env,
+                                   lead_policy={'scoped_models': ['auto', 'sol', 'astra'], 'lead': 'sol'},
+                                   allow_paid=False, recovery=True)
+        self.assertTrue(gateway['model_list'][0]['model_info']['id'].endswith('.sol'))
+        self.assertEqual(gateway['model_list'][0]['litellm_params']['model'], 'chatgpt/gpt-6.2-sol')
+        self.assertEqual(gateway['model_list'][0]['litellm_params']['reasoning_effort'], 'medium')
+        self.assertEqual(client['agents']['orchestrator']['model'],
+                         'local-gateway/sol')
+        self.assertEqual(client['plugins'][0]['options']['adviserModel'],
+                         'local-gateway/astra')
+
+        routes = copy.deepcopy(base_routes)
+        routes[0]['alias'] = 'work'
+        add({'scoped_models': ['auto', 'work', 'astra'], 'lead': 'work'}, routes)
+
+        routes = copy.deepcopy(base_routes)
+        routes[0]['fallbacks'] = ['backup']
+        backup = {'alias': 'backup', 'profile': 'beta', 'model': 'openai/backup',
+                  'capabilities': {'tools': True, 'limit': {'context': 128000,
+                                                            'output': 16000}}}
+        add(good, [*routes, backup], lead='sol')
+        add(dict(good, scoped_models=[*good['scoped_models'], 'backup']),
+            [*routes, {**backup, 'capabilities': {'tools': True}}], lead='sol')
+
+        routes = copy.deepcopy(base_routes)
+        routes[0]['fallbacks'] = ['backup']
+        add(dict(good, scoped_models=[*good['scoped_models'], 'backup']),
+            [*routes, {**backup, 'effort': 'low',
+                       'capabilities': {'tools': True, 'limit': {'context': 128000,
+                                                                 'output': 16000}}}],
+            lead='sol')
+
+        routes = copy.deepcopy(base_routes)
+        routes[1]['capabilities']['tools'] = False
+        _, client = generate(profiles, routes, environ=self.env,
+                             lead_policy=dict(good, lead='sol'))
+        self.assertEqual(client['plugins'][0]['options']['adviserModel'],
+                         'local-gateway/astra')
+        _, client = generate(profiles, routes, environ=self.env,
+                             lead_policy=dict(good, lead='sol', adviser='astra'))
+        self.assertEqual(client['plugins'][0]['options']['adviserModel'],
+                         'local-gateway/astra')
+
+        with self.assertRaises(ValueError):
+            generate(self.profiles, base_routes, environ=self.env,
+                     lead_policy={'scoped_models': ['auto', 'work', 'sol'], 'lead': 'sol'})
+        undeclared = [dict(profile) for profile in self.profiles]
+        for profile in undeclared:
+            profile['paid'] = False
+        del undeclared[0]['paid']
+        with self.assertRaises(ValueError):
+            generate(undeclared, base_routes, environ=self.env,
+                     lead_policy={'scoped_models': ['auto', 'work', 'sol'], 'lead': 'sol'})
+
+        claude = {'alias': 'claude', 'profile': 'beta',
+                  'model': 'anthropic/claude-sonnet-5-5',
+                  'capabilities': {'tools': True, 'limit': {'context': 200000,
+                                                            'output': 16000}}}
+        with self.assertRaisesRegex(ValueError, 'subscription-only'):
+            generate(profiles, [base_routes[0], claude], environ=self.env,
+                     subscription_only=True,
+                     lead_policy={'scoped_models': ['auto', 'work', 'sol', 'claude'],
+                                  'lead': 'claude'})
+        fallback_routes = copy.deepcopy(base_routes)
+        fallback_routes[0]['fallbacks'] = ['claude']
+        filtered_claude = {**claude, 'capabilities': {**claude['capabilities'], 'tools': False}}
+        _, client = generate(profiles, [*fallback_routes, filtered_claude], environ=self.env,
+                             subscription_only=True,
+                             lead_policy={'scoped_models': ['auto', 'work', 'sol', 'astra'],
+                                          'lead': 'sol'})
+        self.assertEqual(client['plugins'][0]['options']['leadModel'],
+                         'local-gateway/sol')
+
+        for policy, routes, kwargs in invalid_cases:
+            with self.subTest(policy=policy, routes=routes, kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    generate(profiles, routes, environ=self.env,
+                             lead_policy=policy, **kwargs)
+
     def test_preflight_rejects_invalid_configuration(self):
         cases = []
         p = copy.deepcopy(self.profiles); p[0]['endpoint'] = 'https://work.example.invalid/v1'; cases.append((p, self.routes, self.env))
