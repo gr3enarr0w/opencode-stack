@@ -1,6 +1,7 @@
 """Exercise trial sessions without disturbing an existing OpenCode installation."""
 
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -336,9 +337,181 @@ def exercise_managed(home, binary):
     print("The managed trial launched disposable LiteLLM gateways, persisted a managed session, and stopped them on exit.")
 
 
+def exercise_engram(home, binary, gateway):
+    project = home / "project"
+    project.mkdir()
+    (home / "bin").mkdir()
+    (home / "bin/opencode").symlink_to(binary)
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    prompt = "alpha-" + secrets.token_hex(4)
+    reply = "BASALT" + secrets.token_hex(4)
+    resume_prompt = "beta-" + secrets.token_hex(4)
+    resume_reply = "CEDAR" + secrets.token_hex(4)
+    conversation = json.dumps([reply, resume_reply, prompt, resume_prompt, False])
+    (fixture / prompt).write_text(conversation)
+    (fixture / resume_prompt).write_text(conversation)
+    source = home / "fixture-engram"
+    source.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "directory = Path(os.environ['ENGRAM_DATA_DIR'])\n"
+        "directory.mkdir(parents=True, exist_ok=True)\n"
+        "(directory / 'saved.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "print('Memory saved: fixture')\n"
+    )
+    source.chmod(0o700)
+    personal = home / ".engram/original.json"
+    personal.parent.mkdir(mode=0o700)
+    personal.write_text("ordinary memory")
+    personal_binary = home / ".local/bin/engram"
+    personal_binary.parent.mkdir(parents=True, mode=0o700)
+    (home / ".local").chmod(0o700)
+    personal_binary.write_text("ordinary binary")
+    personal_binary.chmod(0o700)
+    env = {
+        "PATH": str(home / "bin") + os.pathsep + os.environ["PATH"],
+        "HOME": str(home),
+        "TERM": "xterm-256color",
+        "LANG": "en_US.UTF-8",
+        "OPENCODE_TRIAL_GATEWAY_URL": gateway["OPENCODE_FIXTURE_GATEWAY"],
+        "OPENCODE_TRIAL_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+    }
+    trial_root = home / ".local/share/opencode-stack/trial"
+
+    def run(*args, success=True, answer=None):
+        result = subprocess.run(
+            [sys.executable, "-B", str(TRIAL), *args],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL if answer is None else None,
+            input=answer,
+        )
+        assert (result.returncode == 0) == success, (result.returncode, result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    assert "engram binary" in run("--engram-binary", "relative/engram", success=False)
+    assert not trial_root.exists()
+    assert reply in run("--engram-binary", str(source), "--prompt", prompt)
+    installed = trial_root / ".local/bin/engram"
+    plugin = trial_root / "config/opencode/plugins/engram-memory"
+    source_plugin = Path(__file__).resolve().parents[1] / "opencode/plugins/engram-memory"
+    assert installed.read_bytes() == source.read_bytes()
+    assert (installed.stat().st_mode & 0o777) == 0o700
+    assert not installed.is_symlink()
+    assert sorted(entry.name for entry in plugin.iterdir()) == sorted(
+        entry.name for entry in source_plugin.iterdir()
+    )
+    for entry in source_plugin.iterdir():
+        assert (plugin / entry.name).read_bytes() == entry.read_bytes()
+    config = json.loads((trial_root / "config/opencode/opencode.json").read_text())
+    assert config["plugins"] == [{"package": "./plugins/engram-memory"}]
+    assert config["instructions"] == ["./plugins/engram-memory/instructions.md"]
+    assert personal.read_text() == "ordinary memory"
+    assert personal_binary.read_text() == "ordinary binary"
+    assert json.loads(run("--preflight"))["trial_state"] == "existing"
+
+    candidate = {
+        "kind": "checkpoint",
+        "category": "testing",
+        "topic": "testing/fixture-checkpoint",
+        "text": "Trial checkpoint",
+        "evidence": "Fixture isolated memory evidence.",
+        "source": "",
+    }
+    plan = {
+        "candidate_digest": hashlib.sha256(
+            json.dumps(candidate, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest(),
+        "action": "save",
+        "old_id": None,
+        "old_text": None,
+        "fingerprint": None,
+    }
+    policy = plugin / "memory.py"
+    stored = subprocess.run(
+        [sys.executable, "-B", str(policy)],
+        cwd=project,
+        env={"HOME": str(trial_root), "PATH": os.defpath},
+        input=json.dumps({
+            "operation": "commit",
+            "root": str(project),
+            "candidate": candidate,
+            "session": "fixture-session",
+            "verdict": "sprint",
+            "plan": plan,
+            "review": None,
+        }),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stored.returncode == 0, (stored.stdout, stored.stderr)
+    assert json.loads(stored.stdout)["action"] == "saved", stored.stdout
+    saved = trial_root / ".engram/opencode-policy/engram/saved.json"
+    arguments = json.loads(saved.read_text())
+    assert arguments[:3] == [
+        "save", "testing/fixture-checkpoint",
+        "Trial checkpoint\nEvidence: Fixture isolated memory evidence.",
+    ]
+    assert arguments[3] == "--project" and arguments[4].startswith("opencode-")
+    assert arguments[5:7] == ["--type", "checkpoint"] and arguments[7] == "--topic"
+    assert arguments[8].startswith("opencode-memory/")
+    assert sorted(path.name for path in personal.parent.iterdir()) == ["original.json"]
+
+    other = home / "other-engram"
+    other.write_text("#!/bin/sh\necho other\n")
+    other.chmod(0o700)
+    denied = run("--continue", "--engram-binary", str(other), "--prompt", resume_prompt,
+                 success=False)
+    assert "trial configuration has changed" in denied
+    assert installed.read_bytes() == source.read_bytes()
+    original = installed.read_bytes()
+    installed.write_bytes(b"tampered")
+    assert "trial configuration has changed" in run(
+        "--continue", "--prompt", resume_prompt, success=False
+    )
+    assert "trial configuration has changed" in run("--discard", answer="discard\n", success=False)
+    assert not trial_root.with_name("trial.discarded").exists()
+    installed.write_bytes(original)
+    installed.chmod(0o700)
+
+    runtime = trial_root / ".engram/opencode-policy/engram/state.json"
+    runtime.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    runtime.parent.chmod(0o700)
+    runtime.parent.parent.chmod(0o700)
+    runtime.parent.parent.parent.chmod(0o700)
+    runtime.write_text("fresh trial memory")
+    runtime.chmod(0o600)
+    assert resume_reply in run("--continue", "--prompt", resume_prompt)
+    discarded = run("--discard", answer="discard\n")
+    assert "Trial quarantined" in discarded
+    assert not trial_root.exists()
+    quarantined = trial_root.with_name("trial.discarded") / "trial"
+    assert (quarantined / ".local/bin/engram").read_bytes() == source.read_bytes()
+    assert (quarantined / "config/opencode/plugins/engram-memory/memory.py").read_bytes() == (
+        source_plugin / "memory.py"
+    ).read_bytes()
+    assert (quarantined / ".engram/opencode-policy/engram/state.json").read_text() == (
+        "fresh trial memory"
+    )
+    assert json.loads(
+        (quarantined / ".engram/opencode-policy/engram/saved.json").read_text()
+    ) == arguments
+    assert personal.read_text() == "ordinary memory"
+    assert personal_binary.read_text() == "ordinary binary"
+    assert sorted(path.name for path in personal.parent.iterdir()) == ["original.json"]
+    print("The trial installed only a verified Engram copy and bundled plugin, then quarantined them.")
+
+
 if __name__ == "__main__":
     with (tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as managed,
+          tempfile.TemporaryDirectory() as engram_home,
           gateway_session() as first, gateway_session() as second, gateway_session() as third):
         binary = str(Path(os.environ["OPENCODE_TEST_BINARY"]).resolve())
         exercise(Path(tmp), binary, first, second, third)
         exercise_managed(Path(managed), binary)
+        exercise_engram(Path(engram_home), binary, third)
