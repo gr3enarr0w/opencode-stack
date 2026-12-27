@@ -134,7 +134,9 @@ class LifecycleLiveAcceptanceTests(unittest.TestCase):
                 'active_upgrade_refused',
                 'rollback_retains_files',
                 'uninstall_retains_backup_and_fixtures',
+                'opencode_state_preserved_after_uninstall',
                 'archive_then_replacement_batch',
+                'opencode_state_preserved_after_replacement',
             ):
                 self.assertIn(expected, checks)
 

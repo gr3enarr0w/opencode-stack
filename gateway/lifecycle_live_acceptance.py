@@ -155,8 +155,23 @@ def _run_checks(launchctl, root, token):
 
     fixture_files = {
         '.config/opencode/opencode.json': b'{"model":"existing/model","memory":"keep"}\n',
-        '.local/state/opencode/memory.json': b'{"memory":"keep"}\n',
+        '.config/opencode/skills/existing/SKILL.md': b'---\nname: existing\n---\nkeep\n',
         '.config/rex/gateway-private/gateway.env': b'FIXTURE_ONLY=acceptance\n',
+        '.config/rex/gateway/runtime/profiles/existing.json': b'{"profile":"existing"}\n',
+        '.engram/opencode-policy/engram/memory.json': b'{"memory":"keep","profile":"existing"}\n',
+        '.local/share/opencode/auth.json': (
+            b'{"fixture-provider":{"type":"fixture","key":"fixture-only"}}\n'
+        ),
+        '.local/share/opencode/storage/permission/existing.json': (
+            b'{"permission":"allow","fixture":true}\n'
+        ),
+        '.local/share/opencode/storage/session/existing.json': (
+            b'{"id":"ses_existing","memory":"keep"}\n'
+        ),
+        '.local/state/opencode/memory.json': b'{"memory":"keep"}\n',
+        '.local/state/opencode/routing/outcomes.jsonl': (
+            b'{"task":"existing","outcome":"keep"}\n'
+        ),
     }
     protected = {}
     for relative, data in fixture_files.items():
@@ -432,6 +447,7 @@ def _run_checks(launchctl, root, token):
     expect(_snapshot(home) == home_before, 'repeated uninstall changed the disposable home')
     _check_protected(protected, home)
     checks.append('uninstall_retains_backup_and_fixtures')
+    checks.append('opencode_state_preserved_after_uninstall')
 
     archived_backup = agents / (managed_jobs.BACKUP + '.v1-archive')
     archived_journal = agents / (STATE + '.v1-archive')
@@ -461,6 +477,7 @@ def _run_checks(launchctl, root, token):
            'archived prior batch records were not retained')
     _check_protected(protected, home)
     checks.append('archive_then_replacement_batch')
+    checks.append('opencode_state_preserved_after_replacement')
     return {'status': 'passed', 'labels': labels, 'checks': checks}
 
 
