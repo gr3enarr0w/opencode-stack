@@ -20,8 +20,11 @@ credentials appear in reports. Model-generated files are never imported,
 compiled or executed; hosted synthetic acceptance checks use only bounded
 ``ast.parse`` semantic checks or trusted fixture equality.
 
-Only isolated local-routing dispatch receipts are collected. The shared gateway
-usage file is not read, so classified tiers, token coverage and costs remain
+Only isolated local-routing dispatch receipts and explicitly scoped per-arm
+usage snapshots exported to ``HOSTED_DELIVERY_USAGE_DIR`` are collected. Each
+snapshot is keyed by dispatch ID as ``<dispatch_id>.jsonl`` and reconciled with
+``delivery_accounting.reconcile``. The shared gateway usage log is never read;
+missing or incomplete snapshots leave classified tiers, token coverage and costs
 unknown instead of being synthesized. Redacted trace outcomes are retained in
 the manual report and malformed, shell-using, failed, pending or unknown traces
 fail closed.
@@ -45,6 +48,7 @@ for _entry in (str(HERE), str(GATEWAY)):
         sys.path.insert(0, _entry)
 
 import delegation_progress
+import delivery_accounting
 import delivery_comparison_harness as harness
 import install_development_agents
 import verify_live_delivery
@@ -53,9 +57,12 @@ import verify_live_delivery
 VERSION = 1
 OPT_IN_FLAG = "--opt-in-live"
 PROTOCOL_OPT_IN_ENV = "HOSTED_DELIVERY_OPT_IN"
+USAGE_DIR_ENV = "HOSTED_DELIVERY_USAGE_DIR"
 DEFAULT_TIMEOUT = 120
 MAX_RECEIPT_ROWS = 1000
 MAX_RECEIPT_BYTES = 1024 * 1024
+MAX_USAGE_ROWS = 1000
+MAX_USAGE_BYTES = 1024 * 1024
 MAX_PROTOCOL_BYTES = 128 * 1024
 HOSTED_DEVELOPMENT_EXAMPLES = ("development/hosted-synthetic",)
 SHELL_RULE = {"action": "shell", "resource": "*", "effect": "deny"}
@@ -430,6 +437,74 @@ def _read_receipts(root):
     return rows
 
 
+def _read_scoped_usage(root, receipts):
+    directory = root / "usage"
+    if directory.is_symlink():
+        raise harness.RunnerError("invalid_usage")
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        raise harness.RunnerError("invalid_usage")
+    expected = {
+        row.get("dispatch")
+        for row in receipts
+        if isinstance(row, dict) and delivery_accounting.valid_id(row.get("dispatch"))
+    }
+    rows = []
+    total_bytes = 0
+    try:
+        entries = sorted(directory.iterdir(), key=lambda path: path.name)
+    except OSError:
+        raise harness.RunnerError("invalid_usage") from None
+    for path in entries:
+        if path.is_symlink() or not path.is_file() or not path.name.endswith(".jsonl"):
+            raise harness.RunnerError("invalid_usage")
+        dispatch = path.name[: -len(".jsonl")]
+        if not delivery_accounting.valid_id(dispatch) or dispatch not in expected:
+            raise harness.RunnerError("invalid_usage")
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise harness.RunnerError("invalid_usage")
+            total_bytes += info.st_size
+            if info.st_size > MAX_USAGE_BYTES or total_bytes > MAX_USAGE_BYTES:
+                raise harness.RunnerError("invalid_usage")
+            raw = path.read_bytes()
+        except harness.RunnerError:
+            raise
+        except OSError:
+            raise harness.RunnerError("invalid_usage") from None
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            if len(rows) >= MAX_USAGE_ROWS:
+                raise harness.RunnerError("invalid_usage")
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                raise harness.RunnerError("invalid_usage") from None
+            if not isinstance(row, dict) or row.get("dispatch") != dispatch:
+                raise harness.RunnerError("invalid_usage")
+            rows.append(row)
+    return rows
+
+
+def _usage_summary(accounting):
+    return {
+        "complete": accounting["complete"],
+        "dispatches": accounting["dispatches"],
+        "attempts": accounting["attempts"],
+        "duplicates": accounting["duplicates"],
+        "failed_dispatches": list(accounting["failed_dispatches"]),
+        "missing_dispatches": list(accounting["missing_dispatches"]),
+        "by_tier": dict(accounting["by_tier"]),
+        "tiered_output": accounting["tiered_output"],
+        "uncategorized_output": accounting["uncategorized_output"],
+        "output_tokens": accounting["output_tokens"],
+        "problems": dict(accounting["problems"]),
+    }
+
+
 def _trace_payload(summary):
     if summary is None:
         return None
@@ -464,7 +539,8 @@ class HostedAutoRunner(harness.CommandRunner):
         })
         return self.execute(payload, request.workspace)
 
-    def _record(self, payload, *, outcome, error=None, trace=None, blocked=False, receipts=0):
+    def _record(self, payload, *, outcome, error=None, trace=None, blocked=False, receipts=0,
+                usage=0, accounting=None):
         self.observations.append({
             "task_id": payload["task_id"],
             "scenario": payload["scenario"],
@@ -473,7 +549,8 @@ class HostedAutoRunner(harness.CommandRunner):
             "error": error,
             "blocked": blocked,
             "receipt_count": receipts,
-            "usage_count": 0,
+            "usage_count": usage,
+            "usage_accounting": accounting,
             "trace": trace,
         })
 
@@ -507,9 +584,12 @@ class HostedAutoRunner(harness.CommandRunner):
                     root, project, payload["arm"], self.endpoint, self.model,
                     assignment,
                 )
+                usage_dir = root / "usage"
+                _make_directory(usage_dir)
                 env = verify_live_delivery._environment(
                     root, config_path, self._key
                 )
+                env[USAGE_DIR_ENV] = str(usage_dir)
                 command = [
                     self.binary, "run", "--standalone", "--format", "json",
                     "--title", "hosted delivery " + payload["task_id"] + " " + payload["arm"],
@@ -575,15 +655,23 @@ class HostedAutoRunner(harness.CommandRunner):
                     raise harness.RunnerError(code)
                 _assert_profile_unchanged(project, profile_raw)
                 receipts = _read_receipts(root)
+                usage = _read_scoped_usage(root, receipts)
+                try:
+                    accounting = _usage_summary(
+                        delivery_accounting.reconcile(receipts, usage)
+                    )
+                except Exception:
+                    raise harness.RunnerError("invalid_usage") from None
                 if status == "denied":
                     self._record(
                         payload, outcome="blocked", trace=trace,
                         blocked=True, receipts=len(receipts),
+                        usage=len(usage), accounting=accounting,
                     )
                     return harness.ArmOutcome(
                         blocked=True,
                         receipts=tuple(receipts),
-                        usage=(),
+                        usage=tuple(usage),
                     )
                 if payload["arm"] == "direct" and status == "completed":
                     self._record(
@@ -594,12 +682,13 @@ class HostedAutoRunner(harness.CommandRunner):
                 changes = _collect_changes(project, starting)
                 self._record(
                     payload, outcome="present", trace=trace,
-                    receipts=len(receipts),
+                    receipts=len(receipts), usage=len(usage),
+                    accounting=accounting,
                 )
                 return harness.ArmOutcome(
                     changes=changes,
                     receipts=tuple(receipts),
-                    usage=(),
+                    usage=tuple(usage),
                 )
         except OSError:
             if len(self.observations) == recorded_before:
@@ -1786,13 +1875,23 @@ def run_hosted_comparison(
         check_timeout=check_timeout,
         development_examples=list(HOSTED_DEVELOPMENT_EXAMPLES),
     )
+    observations = list(auto_runner.observations)
+    if not any(item["usage_count"] for item in observations):
+        tier_accounting = "unknown_without_isolated_gateway_usage"
+    elif observations and all(
+        (item["usage_accounting"] or {}).get("complete") is True
+        for item in observations
+    ):
+        tier_accounting = "delivery_accounting_reconciled"
+    else:
+        tier_accounting = "unknown_incomplete_isolated_gateway_usage"
     result["hosted_adapter"] = {
         "version": VERSION,
         "opted_in": True,
         "redacted": True,
         "runner": "native_installed_auto",
-        "tier_accounting": "unknown_without_isolated_gateway_usage",
-        "trace_outcomes": list(auto_runner.observations),
+        "tier_accounting": tier_accounting,
+        "trace_outcomes": observations,
     }
     return result
 
