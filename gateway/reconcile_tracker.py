@@ -62,7 +62,10 @@ def file_map(value):
 def read_review(path):
     if path is None:
         return None, {}
-    review = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    return parse_review(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object))
+
+
+def parse_review(review):
     require(fields(review, ("repo", "main_sha", "reviewer", "issues"))
             and text(review["repo"]) and REPO.fullmatch(review["repo"])
             and sha(review["main_sha"]) and text(review["reviewer"])

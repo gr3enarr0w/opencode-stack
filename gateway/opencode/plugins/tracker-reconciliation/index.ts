@@ -5,7 +5,7 @@ import { isAbsolute, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { mergeHint, summarize } from "./workflow.mjs"
 
-type Preview = { result: string; audited?: unknown[]; observed_main_sha?: string }
+type Preview = { result: string; audited?: unknown[]; observed_main_sha?: string; reconciliation?: unknown }
 const script = fileURLToPath(new URL("../../../review_after_merge.py", import.meta.url))
 const pollInterval = 60_000
 
@@ -14,7 +14,8 @@ export default Plugin.define({
   async setup(ctx) {
     // Only the operator environment may authorize the repo, workspace and state.
     const { OPENCODE_TRACKER_REPO: repo, OPENCODE_TRACKER_PROJECT: project,
-      OPENCODE_TRACKER_STATE_DIR: state } = process.env
+      OPENCODE_TRACKER_STATE_DIR: state, OPENCODE_TRACKER_RECONCILE: reconcile } = process.env
+    const apply = reconcile === "1"
     if (!repo || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(repo) || !project || !state ||
         !isAbsolute(project) || !isAbsolute(state)) return
     let approved: string
@@ -37,26 +38,32 @@ export default Plugin.define({
       } catch { return false }
     }
 
-    function run(mode: "before-work" | "catch-up", title?: string): Promise<Preview> {
+    function run(mode: "before-work" | "catch-up", title?: string, previewOnly = false): Promise<Preview> {
       const args = ["-E", "-B", script, mode, "--repo", repo!, "--state-dir", state!]
       if (title) args.push(`--proposed-title=${title}`)
+      if (apply) args.push(previewOnly ? "--preview-reconciliation" : "--reconcile")
+      // A timeout or unreadable stdout cannot rule out writes from an apply run.
+      const failure: Preview = { result: "failed", ...(apply && !previewOnly && { reconciliation: { result: "failed" } }) }
       // Serialize this process's requests; the existing private lock handles other processes.
       const task = tail.then(() => new Promise<Preview>((resolve) => {
-        if (signal.signal.aborted) return resolve({ result: "failed" })
+        if (signal.signal.aborted) return resolve(failure)
         execFile("python3", args, { cwd: approved, signal: signal.signal, timeout: 180_000,
           maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
           try {
             const value = JSON.parse(stdout)
-            if (!error && value.repo === repo!.toLowerCase() && value.result === "ok" && value.tracker_writes === false) {
-              resolve(value)
-              return
+            if (value.repo === repo!.toLowerCase()) {
+              if (!error && value.result === "ok" &&
+                  (value.tracker_writes === false || (apply && !previewOnly && value.tracker_writes === true))) {
+                resolve(value)
+                return
+              }
             }
           } catch { /* Never forward arbitrary command output to the model. */ }
-          resolve({ result: "failed" })
+          resolve(failure)
         })
       }))
       tail = task.catch(() => {})
-      return task.catch(() => ({ result: "failed" }))
+      return task.catch(() => failure)
     }
 
     function startPoll() {
@@ -66,7 +73,8 @@ export default Plugin.define({
         if (signal.signal.aborted) return
         timer = setTimeout(() => {
           void run("catch-up").then(result => {
-            if (result.result !== "ok" || result.audited?.length) turns.clear()
+            if (result.result !== "ok" || result.audited?.length ||
+                (result.reconciliation as { result?: string } | undefined)?.result === "applied") turns.clear()
           }).finally(schedule)
         }, pollInterval)
         timer.unref()
@@ -119,7 +127,8 @@ export default Plugin.define({
             return { content: "Tracker preview refused: expected a single proposed title of at most 256 characters." }
           }
           startPoll()
-          const result = await (title ? refresh(sessionID, title) : turns.get(sessionID) ?? refresh(sessionID))
+          const result = await (apply ? run("before-work", title, true) :
+            title ? refresh(sessionID, title) : turns.get(sessionID) ?? refresh(sessionID))
           return { content: summarize(result) }
         },
       })

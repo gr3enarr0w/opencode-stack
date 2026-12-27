@@ -74,9 +74,60 @@ Tell the user what is verified, what remains and what planned work overlaps.
 Record paths and observed results, distinguishing live, simulated, failed,
 skipped and missing checks. Reuse evidence only where it still applies; do
 not count drafts or a related merge alone as proof. The issue inventory is
-live even in catch-up, not historical. No issue checkboxes, closures, or
-roadmap edits are automatic. Keep partial or uncertain items open and bring
-proposed edits or conflicts to the user rather than overwriting the tracker.
+live even in catch-up, not historical. The default workflow does not write to the tracker. Keep partial or uncertain
+items open and bring proposed edits or conflicts to the user rather than
+overwriting the tracker.
+
+## Opt in to verified checklist and roadmap updates
+
+Use this only with a disposable tracker until the write path is independently
+verified. Enable `OPENCODE_TRACKER_RECONCILE=1` in the operator environment in
+addition to the three settings above, or supply `--reconcile` to the standalone
+watcher or `catch-up`. Existing preview, merge-wake and poll triggers continue
+working; neither issue text nor a model tool argument can authorize writes.
+The preview tool never applies its proposed changes. For a local read-only
+preflight, use `catch-up --preview-reconciliation` with the same repo and state
+arguments.
+
+Provide a private, owner-only file `owner+repo/reconcile-SHA.json` in the state
+directory. It authorizes one application for the named PR at the **current**
+default-branch tip, independently of whether a read-only report already exists.
+Use the existing reviewed evidence format below for `review`. The plan has
+these fields:
+
+- `pr`: the merged PR number whose actual merge SHA is `SHA`.
+- `branch`: the exact default branch name.
+- `review`: the nested evidence object, with `main_sha` equal to `SHA`.
+- `checklists`: an object mapping issue numbers (strings) to objects mapping
+  verified criterion IDs to unique one-based issue-body line numbers. Place
+  only explicitly approved top-level `- [ ] description` tasks in scope;
+  `description` must match the criterion exactly.
+- `roadmap_snapshot`: the current open issue #19 snapshot from the read-only
+  inventory. The body must contain exactly one pair of standalone markers
+  `<!-- tracker-reconciliation:start -->` and `<!-- tracker-reconciliation:end -->`.
+  Only the content between them is replaced, with the PR/SHA, criterion counts,
+  and reviewed overlap leads for the scoped issues.
+
+Use review notes to record what the checks actually exercised (live or fixture),
+what failed or was skipped, and what remains. The program verifies exact issue
+snapshots, Git blobs, and successful check runs on that SHA. Missing evidence
+never promotes a criterion. Catch-up still audits historical merges separately,
+but never uses an older merge's plan to write at a newer tip. Review the newer
+tip separately rather than copying fingerprints from older evidence. No issue
+is closed or commented on by this mode.
+
+A private `reconciled-SHA.json` journal records the intended edits and verified
+paths/check runs, then confirms each body update. A retry never resends an
+already confirmed update; after a lost response it can recognize the exact
+intended body with the same issue identity, but only if a write was already
+attempted. Before updating #19, the tool rechecks that the scoped checklists
+still match their confirmations. Changed bodies, titles, states, or known
+revisions cause a conflict rather than a rebase. If a write is denied
+or another partial failure occurs, inspect `status.json` and the journal; retry
+the same plan at the same tip after resolving the failure. Do not delete the
+journal to force a rewrite. GitHub does not offer atomic issue-body updates
+conditional on both issue revision and branch tip. Avoid concurrent edits and
+merges during apply; changes after the final reads may still race the PATCH.
 
 ## Run the merge queue manually
 
@@ -276,12 +327,16 @@ including catch-up after downtime. Before work it refreshes the tracker and
 surfaces #19's state and overlap leads. A human still needs to review the
 roadmap details, relevant closed issues and discussion, indirect matches,
 implementation and tests, and to record per-criterion findings at the actual
-PR/SHA. Verified checklist edits and #19 updates remain manual; the only
-scripted write is a separate, explicitly authorized single-issue closure.
+PR/SHA. The opt-in plan uses that review to update scoped checklists and the
+managed segment of #19; single-issue closure remains separate. The new write
+path has disposable transport and native workflow fixture scenarios for
+preview, partial failure, recovery, conflict refusal and replay. The prior
+runs above do not verify the new write path.
 
 Production tracker state, target-repository check-run availability and live
 permission denial were not verified here. Reports are live separate API reads,
 not a point-in-time tracker snapshot, and GitHub does not offer the atomic
 precondition needed to eliminate the apply race. Cross-repo links, semantic
-duplicate search, CI without GitHub check runs, review signing and batch edits
-are not supported. Do not enable automatic writes.
+duplicate search, CI without GitHub check runs and review signing are not
+supported. Keep automatic writes disabled on real trackers pending disposable
+end-to-end verification.

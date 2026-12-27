@@ -40,11 +40,14 @@ class Model(BaseHTTPRequestHandler):
         system = "\n".join(text(row.get("content")) for row in messages if row["role"] == "system")
         summary = "\n".join(row for row in system.splitlines() if row.startswith((
             "Tracker reconciliation preview", "Tracker catch-up unavailable", "New merge previews", "Roadmap #19",
-            "Tracker overlap leads", "No tracker writes")))
+            "Tracker overlap leads", "No tracker writes", "Verified reconciliation", "Tracker criterion counts",
+             "Automatic reconciliation did not finish")))
         self.server.observed.append((prompt, summary, tools))
         operation = None
         if not outputs and prompt == "Preview overlapping title" and PLUGIN in tools:
             operation = (PLUGIN, {"operation": "preview", "proposed_title": "Related work"})
+        elif not outputs and prompt == "Preview after a partial update" and PLUGIN in tools:
+            operation = (PLUGIN, {"operation": "preview"})
         elif not outputs and prompt == "Request tracker write" and PLUGIN in tools:
             operation = (PLUGIN, {"operation": "apply"})
         elif not outputs and prompt == "Merge using approved fixture tool" and "shell" in tools:
@@ -81,8 +84,8 @@ def run(binary, tracker):
     root = tracker.root
     for name in ("home", "config/opencode", "data", "cache", "state"):
         (root / name).mkdir(parents=True)
-    # Simulate only the already-authorized merge signal. All tracker API calls
-    # still go through the fixture's strict GET-only assertion.
+    # Simulate the already-authorized merge signal. Tracker reads and scoped
+    # body PATCHes go through the disposable fixture transport.
     gh = root / "gh"
     original = gh.read_text()
     preamble = "\nimport sys\nif sys.argv[1:] == ['pr', 'merge', '12']:\n    print('Fixture merge completed')\n    sys.exit(0)\n"
@@ -150,6 +153,30 @@ def run(binary, tracker):
                 tracker.sync()
                 turn("Recover before work", f"New merge previews: PR #13 at {third}")
                 assert tracker.read("pr-13.json")["roadmap"]["ready_for_authorized_close"] == []
+
+                tracker.prepare_reconciliation(14)
+                turn("Read-only with a plan", "criterion evidence is not verified")
+                assert "patches" not in json.loads(tracker.fixture.read_text())
+                env["OPENCODE_TRACKER_RECONCILE"] = "1"
+                tracker.data["deny_issue"] = 19
+                tracker.sync()
+                turn("Roadmap write denied", "Automatic reconciliation did not finish")
+                tracker.data = json.loads(tracker.fixture.read_text())
+                assert [row[0] for row in tracker.data["patches"]] == [91]
+                turn("Preview after a partial update", "Verified reconciliation preview for PR #14",
+                     "No writes in this preview")
+                assert tracker.data == json.loads(tracker.fixture.read_text())
+                assert tracker.read("status.json")["tracker_writes"] is False
+                del tracker.data["deny_issue"]
+                tracker.sync()
+                turn("Recover verified updates", "Verified reconciliation applied for PR #14",
+                     "#91: 1 verified, 1 unfinished")
+                tracker.data = json.loads(tracker.fixture.read_text())
+                assert [row[0] for row in tracker.data["patches"]] == [91, 19]
+                assert "- [ ] Still pending" in tracker.data["issues"][0][0]["body"]
+                turn("Replay verified updates", "Verified reconciliation already recorded for PR #14")
+                turn("Request tracker write", "Tracker writes denied")
+                assert tracker.data == json.loads(tracker.fixture.read_text())
         finally:
             provider.shutdown()
 

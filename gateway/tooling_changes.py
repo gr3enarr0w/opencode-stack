@@ -18,6 +18,7 @@ GATEWAY_FILES = {
     "service_lifecycle.py", "setup_mac.py", "setup_service.py", "managed_jobs.py", "refresh_tiers.py",
     "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py", "reconcile_tracker.py",
+    "tracker_updates.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
     "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
