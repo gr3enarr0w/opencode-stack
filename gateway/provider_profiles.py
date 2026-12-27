@@ -23,6 +23,13 @@ def is_subscription_model(model):
 
 
 DEFAULT_AGENT = 'orchestrator'
+ORCHESTRATOR_DECISION_GUIDANCE = (
+    'Use the native question tool for unresolved material choices, with short distinct options plus free entry; '
+    'ask once and remember answers across resume. Skip questions already answered or answerable from context, '
+    'continue routine choices without asking, and never silently choose a default. Keep privileged operations '
+    'under native authorization; if the client cannot render forms, ask briefly in plain text, and leave '
+    'dependent actions pending after dismissal or denial. Do not convert arbitrary text into choice cards.'
+)
 ORCHESTRATOR_AGENT = {
     'mode': 'primary',
     'description': (
@@ -45,7 +52,8 @@ ORCHESTRATOR_AGENT = {
         'permission and approval rules for direct and delegated work; ask only about material ambiguities or missing '
         'approvals, include explicit approvals for destructive actions, publication, or spending, and never bypass a denial '
         'through another worker, retry, fallback, or direct action. Never reveal secrets. Preserve explicit project choices, '
-        'honor Auto routing and configured models without pinning models, and never add grants.'
+        'honor Auto routing and configured models without pinning models, and never add grants. '
+        + ORCHESTRATOR_DECISION_GUIDANCE
     ),
 }
 
