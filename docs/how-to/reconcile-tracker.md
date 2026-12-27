@@ -16,6 +16,9 @@ merge tool completions, and polls for external merges. A tool completion only
 triggers a read; GitHub's merge record and fetched ancestry determine the
 review target. Request a preview with a proposed issue title to check exact
 matches. The preview refuses writes and does not treat overlap as completion.
+Its visible summary includes automatic indirect-evidence leads and per-issue
+criterion coverage read from the saved report, and shows an ambiguity guard
+when ambiguous checklist mappings or ambiguous references are detected.
 
 Alternatively, start the repo-scoped watcher in a separate terminal from a
 trusted copy of this repo. Avoid running both against the same state directory;
@@ -196,8 +199,31 @@ python3 gateway/reconcile_tracker.py --repo "$repo" --checkout "$PWD" \
 The JSON inventory walks all pages of open and closed issues, excluding PRs.
 Before starting new work, check `proposed_title_candidates` (exact title after
 case and whitespace normalization) and each issue's `duplicate_candidates`
-(exact titles or explicit reviewed links). Open and closed issues are included
-in both lookups. Candidate matches are leads, not duplicate determinations.
+(exact titles, explicit reviewed links, shared reviewed implementation/test
+paths or shared merged PRs). Open and closed issues are included in both
+lookups. Candidate matches are leads, not duplicate determinations.
+
+Automatic indirect-evidence leads are reported per issue in
+`indirect_evidence` and summarized at the top level and in the
+`inspect_indirect_evidence` roadmap group. They include same-repository issue
+and PR references in the issue body, merged PRs whose diff touches a path
+listed in fresh reviewed evidence, issues sharing reviewed evidence paths, and
+issues sharing a related merged PR. Issue/PR numbers that resolve ambiguously
+are listed in `ambiguous_references` instead of being guessed. Unresolved body
+references are reported separately. These are deterministic leads only: there
+is no semantic or keyword completion matching, and none of them satisfy or
+close a criterion.
+
+Each open issue also reports `criterion_coverage`. Top-level `- [ ]`/`- [x]`
+checklist lines are compared by exact description with the reviewed criteria,
+so each criterion is reported as `verified`, `unfinished`, `unreviewed` or
+`ambiguous` with its line number and reasons. Duplicate checklist descriptions
+and duplicate reviewed criterion descriptions matching a checklist item are
+ambiguity blockers and fail closed for closure and automatic writes. Reviewed
+criteria not mapped to a checklist item are reported individually and matched
+by ID; issues without checklist lines keep that legacy behavior. A checklist
+item missing from the review blocks closure and appears as unreviewed until it
+is reviewed.
 
 Use the `roadmap` groups to decide what to do next:
 
@@ -207,7 +233,8 @@ Use the `roadmap` groups to decide what to do next:
 | `triage_duplicates` | Check possible duplicates before filing or starting work. |
 | `ready_for_authorized_close` | Inspect the evidence and decide whether to authorize a single closure. |
 | `finish_criteria` | Use the criterion descriptions, notes and blockers to plan remaining work or repair evidence. |
-| `needs_review` | Review missing, stale or incomplete evidence before treating the issue as done. |
+| `needs_review` | Review missing, stale, incomplete or ambiguous evidence before treating the issue as done. |
+| `inspect_indirect_evidence` | Check automatically discovered body references, path overlaps and shared evidence/PR leads; they are not completion proof. |
 
 Each open issue's `verified_criteria` lists criteria whose reviewed evidence
 matches the issue snapshot and report SHA, including the implementation and
@@ -347,14 +374,21 @@ managed segment of #19; single-issue closure remains separate.
   native OpenCode fixture workflow through the same disposable transport with
   a follow-up externally merged PR and plan: denied roadmap write, preview
   after the partial update, recovery, replay, and refusal when the issue is
-  reopened after the plan was reviewed. These scenarios use fixture transport
-  and do not establish live GitHub behavior.
+  reopened after the plan was reviewed. It also checks that the actual merge
+  and catch-up reports automatically discover checklist coverage and body-linked
+  indirect evidence and surface them in the native summary. These scenarios
+  use fixture transport and do not establish live GitHub behavior.
+- `gateway/test_reconcile_tracker.py` covers per-criterion checklist coverage
+  (including missing and duplicate/ambiguous criteria), deterministic indirect
+  evidence discovery from body references, changed-path overlaps, shared
+  evidence paths and shared merged PRs, and ambiguous issue/PR references.
 
 Concrete gaps left by the current implementation:
 
-- Automatic writes still do not recompute live or indirect overlap leads at
-  apply time; the roadmap copies overlap leads from the reviewed
-  `duplicate_candidates`, and semantic/indirect matching is not automated.
+- Automatic writes still copy overlap leads from the reviewed
+  `duplicate_candidates` rather than recomputing live indirect leads at apply
+  time; the new indirect leads are read-only preview/report findings, and
+  semantic matching is still not automated.
 - Review notes carry the live/simulated/failed/skipped distinction as free
   text rather than validated structured fields, and the tool does not run or
   infer checks.

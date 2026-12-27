@@ -397,6 +397,134 @@ class ReconcileTrackerTests(unittest.TestCase):
         self.assertEqual(refreshed["open_issues"][0]["verified_criteria"], [self.criterion])
         self.assert_no_write()
 
+    def test_checklist_coverage_reports_each_criterion_and_blocks_missing_or_ambiguous(self):
+        incomplete = dict(self.issue, body="- [ ] Feature works\n- [ ] Second feature\n")
+        self.issue = incomplete
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], []]]
+        self.routes["GET issues/91"] = [self.issue]
+        self.entry["snapshot"] = issue_snapshot(self.issue)["snapshot"]
+        result = self.invoke()
+        issue, = result["open_issues"]
+        coverage = issue["criterion_coverage"]
+        self.assertEqual([(row["description"], row["status"]) for row in coverage["criteria"]],
+                         [("Feature works", "verified"), ("Second feature", "unreviewed")])
+        self.assertEqual({key: coverage[key] for key in
+                          ("verified", "unfinished", "unreviewed", "ambiguous")},
+                         {"verified": 1, "unfinished": 0, "unreviewed": 1, "ambiguous": 0})
+        self.assertEqual(issue["verified_criteria"], [self.criterion])
+        self.assertIn("review does not cover checklist criteria: Second feature", issue["blockers"])
+        self.assertEqual(result["roadmap"]["needs_review"], [91])
+        self.assertEqual(result["roadmap"]["finish_criteria"], [])
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assertEqual(result["criterion_coverage"]["unreviewed"], 1)
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+        self.issue = dict(self.issue, body="- [ ] Feature works\n- [ ] Feature works\n")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], []]]
+        self.routes["GET issues/91"] = [self.issue]
+        self.entry["snapshot"] = issue_snapshot(self.issue)["snapshot"]
+        result = self.invoke()
+        issue, = result["open_issues"]
+        coverage = issue["criterion_coverage"]
+        self.assertEqual(coverage["ambiguous"], 2)
+        self.assertEqual(coverage["verified"], 0)
+        self.assertEqual(issue["verified_criteria"], [])
+        self.assertTrue(any("ambiguous issue checklist criteria" in row for row in issue["blockers"]))
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assertEqual(result["roadmap"]["needs_review"], [91])
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_ambiguous_review_criteria_only_block_matching_checklist_mapping(self):
+        self.issue = dict(self.issue, body="- [ ] Feature works\n")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], []]]
+        self.routes["GET issues/91"] = [self.issue]
+        self.entry["snapshot"] = issue_snapshot(self.issue)["snapshot"]
+        self.entry["criteria"].append(dict(self.criterion, id="extra", description="Extra review note"))
+        result = self.invoke()
+        issue, = result["open_issues"]
+        self.assertEqual(issue["criterion_coverage"]["ambiguous"], 0)
+        self.assertEqual(issue["criterion_coverage"]["verified"], 2)
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [91])
+
+        self.entry["criteria"][-1] = dict(self.criterion, id="duplicate")
+        result = self.invoke()
+        issue, = result["open_issues"]
+        self.assertEqual(issue["criterion_coverage"]["ambiguous"], 1)
+        self.assertEqual(issue["criterion_coverage"]["verified"], 0)
+        self.assertEqual(issue["verified_criteria"], [])
+        self.assertIn("ambiguous review criteria: Feature works", issue["blockers"])
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [])
+        self.assertIn("cannot close", self.invoke("--apply", "91", ok=False))
+
+    def test_automatic_indirect_evidence_discovers_body_links_and_path_overlaps(self):
+        earlier = self.issue_row(80, "Earlier completed work", state="closed")
+        self.issue = dict(self.issue, body="Related to #80 and #73\n- [ ] Feature works\n")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [earlier]]]
+        self.routes["GET issues/91"] = [self.issue]
+        self.entry["snapshot"] = issue_snapshot(self.issue)["snapshot"]
+        self.routes[f"GET {PULLS}"] = [[[dict(
+            number=73, title="Indirect delivery", merged_at="2026-12-01T00:00:00Z",
+            merge_commit_sha=self.commit, base={"ref": "main"})]]]
+        result = self.invoke()
+        issue, = result["open_issues"]
+        pr, = issue["related_merged_prs"]
+        self.assertEqual(pr["number"], 73)
+        self.assertEqual(pr["sources"], ["issue_body_reference", "path_overlap"])
+        self.assertEqual(pr["matched_paths"], ["feature.py", "test_feature.py"])
+        self.assertTrue(pr["on_verified_main"])
+        indirect = issue["indirect_evidence"]
+        self.assertEqual(indirect["referenced_issues"], [{"number": 80, "state": "closed"}])
+        self.assertEqual(indirect["referenced_prs"], [73])
+        self.assertEqual(indirect["path_overlap_prs"], [{
+            "number": 73, "merge_sha": self.commit,
+            "matched_paths": ["feature.py", "test_feature.py"]}])
+        self.assertEqual(result["roadmap"]["inspect_indirect_evidence"], [91])
+        self.assertEqual(result["indirect_evidence"]["issues"], [91])
+        self.assertEqual(result["criterion_coverage"]["verified"], 1)
+        self.assert_no_write()
+
+    def test_shared_review_evidence_and_merge_become_overlap_leads(self):
+        other = self.issue_row(92, "Other work")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [other]]]
+        self.routes["GET issues/92/timeline?per_page=100"] = [[[]]]
+        self.routes[f"GET {PULLS}"] = [[[dict(
+            number=73, title="Shared indirect delivery", merged_at="2026-12-01T00:00:00Z",
+            merge_commit_sha=self.commit, base={"ref": "main"})]]]
+        self.review["issues"].append(dict(
+            number=92, snapshot=issue_snapshot(other)["snapshot"], complete=True,
+            criteria=[dict(self.criterion, id="other-works", description="Other feature works")]))
+        result = self.invoke()
+        issues = {row["number"]: row for row in result["open_issues"]}
+        self.assertEqual(issues[91]["related_merged_prs"][0]["sources"], ["path_overlap"])
+        self.assertEqual(issues[92]["related_merged_prs"][0]["sources"], ["path_overlap"])
+        self.assertEqual([(row["number"], row["sources"]) for row in
+                          issues[91]["duplicate_candidates"]],
+                         [(92, ["shared_evidence_paths", "shared_merged_pr"])])
+        self.assertEqual(issues[91]["indirect_evidence"]["shared_evidence_issues"], [
+            {"number": 92, "state": "open", "paths": ["feature.py", "test_feature.py"]}])
+        self.assertEqual(issues[91]["indirect_evidence"]["shared_merged_pr_issues"],
+                         [{"number": 92, "prs": [73]}])
+        self.assertEqual(result["roadmap"]["triage_duplicates"], [91, 92])
+        self.assertEqual(result["roadmap"]["inspect_indirect_evidence"], [91, 92])
+        self.assert_no_write()
+
+    def test_ambiguous_issue_reference_is_reported_without_guessing(self):
+        collision = self.issue_row(73, "Collision", state="closed")
+        self.issue = dict(self.issue, body="See #73")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [collision]]]
+        self.routes[f"GET {PULLS}"] = [[[dict(
+            number=73, title="Colliding number", merged_at="2026-12-01T00:00:00Z",
+            merge_commit_sha=self.commit, base={"ref": "main"})]]]
+        result = self.invoke(reviewed=False)
+        issue, = result["open_issues"]
+        self.assertEqual(issue["indirect_evidence"]["ambiguous_references"], [73])
+        self.assertEqual(issue["indirect_evidence"]["referenced_issues"], [])
+        self.assertEqual(issue["indirect_evidence"]["referenced_prs"], [])
+        self.assertEqual(issue["related_merged_prs"], [])
+        self.assertEqual(result["indirect_evidence"]["ambiguous_references"], [73])
+        self.assertEqual(result["roadmap"]["inspect_indirect_evidence"], [91])
+        self.assert_no_write()
+
     def test_requires_explicit_evidence_and_complete_review(self):
         self.invoke("--apply", "91", reviewed=False, ok=False)
         self.assertEqual(self.requests, [])

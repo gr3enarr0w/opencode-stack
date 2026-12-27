@@ -40,7 +40,8 @@ class Model(BaseHTTPRequestHandler):
         system = "\n".join(text(row.get("content")) for row in messages if row["role"] == "system")
         summary = "\n".join(row for row in system.splitlines() if row.startswith((
             "Tracker reconciliation preview", "Tracker catch-up unavailable", "New merge previews", "Roadmap #19",
-            "Tracker overlap leads", "No tracker writes", "Verified reconciliation", "Tracker criterion counts",
+            "Tracker overlap leads", "Tracker indirect evidence leads", "Tracker criterion coverage",
+            "Tracker ambiguity guard", "No tracker writes", "Verified reconciliation", "Tracker criterion counts",
              "Automatic reconciliation did not finish")))
         self.server.observed.append((prompt, summary, tools))
         operation = None
@@ -91,9 +92,24 @@ def run(binary, tracker):
     preamble = "\nimport sys\nif sys.argv[1:] == ['pr', 'merge', '12']:\n    print('Fixture merge completed')\n    sys.exit(0)\n"
     shebang, script = original.split("\n", 1)
     gh.write_text(shebang + preamble + script)
+    tracker.data["issues"][0][0]["body"] = (
+        "Related to #19\n- [ ] Fixture capability\n")
     first = tracker.merge(11)
     tracker.data["prs"][0].append({"number": 15, "merged_at": None, "draft": True})
     tracker.sync()
+
+    def assert_automatic_evidence(name):
+        report = tracker.read(name)
+        issue, = report["open_issues"]
+        coverage = issue["criterion_coverage"]
+        rows = {(row["description"], row["status"]) for row in coverage["criteria"]}
+        assert ("Fixture capability", "unreviewed") in rows, coverage
+        assert coverage["unreviewed"] == 1 and coverage["verified"] == 0, coverage
+        assert issue["indirect_evidence"]["referenced_issues"] == [
+            {"number": 19, "state": "closed"}], issue["indirect_evidence"]
+        assert report["indirect_evidence"]["issues"] == [91], report["indirect_evidence"]
+        assert report["criterion_coverage"]["unreviewed"] == 1, report["criterion_coverage"]
+        assert report["roadmap"]["inspect_indirect_evidence"] == [91]
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as provider:
         provider.observed = []
         provider.merged = False
@@ -131,15 +147,21 @@ def run(binary, tracker):
                 turn("Without opt-in", "No tracker preview.", opted_in=False)
                 assert not tracker.output.exists()
                 turn("Before work", f"New merge previews: PR #11 at {first}", "criterion evidence is not verified",
-                     "Tracker overlap leads: #91.")
+                     "Tracker overlap leads: #91.", "Tracker indirect evidence leads: #91.",
+                     "Tracker criterion coverage: 0 verified, 0 unfinished, 1 unreviewed, 0 ambiguous.",
+                     "Tracker criterion coverage by issue: #91: 0 verified, 0 unfinished, 1 unreviewed, 0 ambiguous.")
+                assert_automatic_evidence("pr-11.json")
                 saved = tracker.output / "pr-11.json"
                 identity = saved.stat().st_ino, saved.read_bytes()
                 turn("Preview overlapping title", "Proposed-title overlap leads: #19, #91")
                 turn("Request tracker write", "Tracker writes denied")
                 assert not (tracker.output / "pr-15.json").exists()
 
-                turn("Merge using approved fixture tool", "New merge previews: PR #12 at ")
+                turn("Merge using approved fixture tool", "New merge previews: PR #12 at ",
+                     "Tracker indirect evidence leads: #91.",
+                     "Tracker criterion coverage: 0 verified, 0 unfinished, 1 unreviewed, 0 ambiguous.")
                 assert tracker.read("pr-12.json")["main_sha"] == tracker.data["main"]
+                assert_automatic_evidence("pr-12.json")
                 assert any(prompt == "Merge using approved fixture tool" and "PR #12 at " not in summary
                            for prompt, summary, _ in provider.observed)
                 turn("Replay before work", "New merge previews: none.", "Previously saved merge previews: PR #11 at ")
@@ -152,13 +174,22 @@ def run(binary, tracker):
                 assert not (tracker.output / "pr-13.json").exists()
                 del tracker.data["fail_on_timeline"]
                 tracker.sync()
-                turn("Recover before work", f"New merge previews: PR #13 at {third}")
+                turn("Recover before work", f"New merge previews: PR #13 at {third}",
+                     "Tracker indirect evidence leads: #91.",
+                     "Tracker criterion coverage: 0 verified, 0 unfinished, 1 unreviewed, 0 ambiguous.")
                 assert tracker.read("pr-13.json")["roadmap"]["ready_for_authorized_close"] == []
+                assert_automatic_evidence("pr-13.json")
 
                 tracker.prepare_reconciliation(14)
                 turn("Read-only with a plan", "criterion evidence is not verified",
                      "Tracker overlap leads: #19, #91.")
                 assert "patches" not in json.loads(tracker.fixture.read_text())
+                report14 = tracker.read("pr-14.json")
+                issue14 = next(row for row in report14["open_issues"] if row["number"] == 91)
+                coverage14 = issue14["criterion_coverage"]
+                assert [(row["description"], row["status"]) for row in coverage14["criteria"]] == [
+                    ("Delivered", "unreviewed"), ("Still pending", "unreviewed")]
+                assert issue14["indirect_evidence"]["unresolved_references"] == [42]
                 env["OPENCODE_TRACKER_RECONCILE"] = "1"
                 tracker.data["deny_issue"] = 19
                 tracker.sync()
