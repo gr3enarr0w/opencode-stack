@@ -656,7 +656,11 @@ test("local-orchestrator lead exposes adviser only to matching lead and uses cap
     assert.ok(requestEvent.request.headers.get("x-local-session"))
     assert.ok(requestEvent.request.headers.get("x-local-task"))
     const receipts = await routingReceipts(harness.root)
-    assert.equal(receipts.filter((row) => row.responsibility === "lead").length, 1)
+    const leadReceipts = receipts.filter((row) => row.responsibility === "lead")
+    assert.equal(leadReceipts.length, 1)
+    assert.equal("reason" in leadReceipts[0], false)
+    assert.equal(leadReceipts[0].dispatch, requestEvent.request.headers.get("x-local-dispatch"))
+    assert.equal("tier" in leadReceipts[0], false)
 
     const fetchCalls: Array<{ url: string; init: RequestInit }> = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -675,7 +679,25 @@ test("local-orchestrator lead exposes adviser only to matching lead and uses cap
     assert.equal(body.model, "astra")
     assert.equal(body.stream, false)
     assert.equal("tools" in body, false)
-    assert.ok((await routingReceipts(harness.root)).some((row) => row.responsibility === "adviser"))
+    const adviserReceipts = (await routingReceipts(harness.root))
+      .filter((row) => row.responsibility === "adviser")
+    assert.equal(adviserReceipts.length, 1)
+    assert.equal(adviserReceipts[0].reason, "conflicting_evidence")
+    assert.equal(adviserReceipts[0].dispatch, new Headers(fetchCalls[0].init.headers).get("x-local-dispatch"))
+    const adviserReceiptText = JSON.stringify(adviserReceipts[0])
+    assert.equal(adviserReceiptText.includes("Choose rollout"), false)
+    assert.equal(adviserReceiptText.includes("Fact A"), false)
+    assert.equal(adviserReceiptText.includes("Stay offline"), false)
+
+    const beforeInvalidAdvice = (await routingReceipts(harness.root)).length
+    const invalidReason = await harness.tool!.execute(
+      { ...adviceInput, reason: "private_freeform_reason" },
+      { sessionID: leadSession, signal: new AbortController().signal },
+    )
+    assert.match(invalidReason.content, /^Advice unavailable/)
+    const afterInvalidAdvice = await routingReceipts(harness.root)
+    assert.equal(afterInvalidAdvice.length, beforeInvalidAdvice)
+    assert.equal(afterInvalidAdvice.some((row) => JSON.stringify(row).includes("private_freeform_reason")), false)
   } finally {
     globalThis.fetch = originalFetch
     if (previousKey === undefined) delete process.env.OPENCODE_GATEWAY_KEY
@@ -836,6 +858,9 @@ test("routing hooks run once per provider and preserve local-gateway worker trac
     const after = await routingReceipts(harness.root)
     assert.equal(after.length, before + 1)
     assert.equal(after.at(-1)?.responsibility, "worker")
+    assert.equal("reason" in (after.at(-1) ?? {}), false)
+    assert.equal(after.at(-1)?.dispatch, requestEvent.request.headers.get("x-local-dispatch"))
+    assert.equal("tier" in (after.at(-1) ?? {}), false)
   } finally {
     await harness.dispose()
   }
@@ -887,6 +912,12 @@ test("ordinary orchestrator guidance covers native subagent returns without embe
     assert.match(guidance, /Report any requested read-only result from the completed report/)
     assert.match(guidance, /still verify file changes directly before reporting them/)
     assert.match(guidance, /previously pending tool status or a native no-visible-output reminder for new evidence/)
+    assert.match(guidance, /For a single ordinary edit, use one general worker and verify by direct read after completion/)
+    assert.match(guidance, /Keep routine fixes, known fixes and retries at the current tier/)
+    assert.match(guidance, /return scoped work to Simple or Medium/)
+    assert.match(guidance, /Delegation is not proof of a higher tier/)
+    assert.match(guidance, /escalate only for unresolved consequential conflicts or evidence of a deeper design issue/)
+    assert.match(guidance, /never let a permission denial trigger a workaround/)
   } finally {
     await harness.dispose()
   }
