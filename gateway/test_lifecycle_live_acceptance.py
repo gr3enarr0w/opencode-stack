@@ -127,13 +127,17 @@ class LifecycleLiveAcceptanceTests(unittest.TestCase):
                 self.assertIn(mutated.stem, labels)
             checks = set(report['checks'])
             for expected in (
+                'artifact_provision_and_preview',
                 'activation_interruption_recovered',
+                'upgrade_refuses_unmanaged_artifact',
+                'upgrade_refuses_drifted_artifact',
                 'upgrade_preview_read_only',
                 'upgrade_interruption_journal',
                 'upgrade_interruption_recovered',
                 'upgrade_actual_launchctl',
                 'downgrade_preview_read_only',
                 'downgrade_actual_launchctl',
+                'downgrade_restores_artifacts',
                 'rollback_interruption_recovered',
                 'uninstall_bootout_interruption_recovered',
                 'uninstall_file_interruption_resumable',

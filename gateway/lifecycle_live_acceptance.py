@@ -9,6 +9,7 @@ or configuration directories.
 
 import argparse
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,17 @@ import stage_launchagents
 
 LABEL_PREFIX = 'local.opencodestack.acceptance-'
 STATE = service_lifecycle.STATE
+ARTIFACTS_V1 = {
+    '.config/rex/gateway/runtime/acceptance.json': (
+        b'{"generation":"v1","mode":600}\n', 0o600),
+    '.local/state/opencode/acceptance-helper.sh': (b'#!/bin/sh\nexit 0\n', 0o700),
+}
+ARTIFACTS_V2 = {
+    '.config/rex/gateway/runtime/acceptance.json': (
+        b'{"generation":"v2","mode":700}\n', 0o700),
+    '.local/share/opencode/acceptance-extra.json': (
+        b'{"generation":"v2","extra":true}\n', 0o600),
+}
 
 
 class AcceptanceError(ValueError):
@@ -135,7 +147,7 @@ def _write_fixture(path, data, mode=0o600):
     path.chmod(mode)
 
 
-def _make_stage(root, labels, version):
+def _make_stage(root, labels, version, artifacts=None):
     gateway = root / ('gateway-v' + version)
     gateway.mkdir(mode=0o700)
     for label in labels:
@@ -149,6 +161,20 @@ def _make_stage(root, labels, version):
         (gateway / (label + '.plist')).write_bytes(plistlib.dumps(plist))
     destination = root / ('stage-v' + version)
     stage_launchagents.stage(gateway, destination, record_ownership=True)
+    if artifacts is not None:
+        manifest = destination.with_name(destination.name + '.ownership.json')
+        record = json.loads(manifest.read_bytes())
+        artifacts_dir = destination / managed_jobs.ARTIFACTS
+        artifacts_dir.mkdir(mode=0o700)
+        specs = {}
+        for index, (path, (data, mode)) in enumerate(sorted(artifacts.items())):
+            source = f'source-{index}'
+            (artifacts_dir / source).write_bytes(data)
+            (artifacts_dir / source).chmod(0o600)
+            specs[path] = {'source': source, 'sha256': sha256(data).hexdigest(), 'mode': mode}
+        record = {'version': 2, 'jobs': record['jobs'], 'artifacts': specs}
+        manifest.write_bytes((json.dumps(record, indent=2, sort_keys=True) + '\n').encode())
+        manifest.chmod(0o600)
     return destination
 
 
@@ -159,6 +185,22 @@ def _check_protected(protected, home):
         info = path.lstat()
         actual = (stat.S_IMODE(info.st_mode), info.st_ino, path.read_bytes())
         expect(actual == expected, f'protected fixture changed: {relative}')
+
+
+def _check_artifacts(home, artifacts, inodes=None):
+    result = {}
+    for relative, (data, mode) in sorted(artifacts.items()):
+        path = home / relative
+        expect(path.is_file() and not path.is_symlink(),
+               f'managed artifact missing or redirected: {relative}')
+        info = path.lstat()
+        expect(path.read_bytes() == data and stat.S_IMODE(info.st_mode) == mode
+               and info.st_nlink == 2,
+               f'managed artifact content, mode or anchor drifted: {relative}')
+        if inodes is not None:
+            expect(info.st_ino == inodes[relative], f'managed artifact inode changed: {relative}')
+        result[relative] = info.st_ino
+    return result
 
 
 def _run_checks(launchctl, root, token):
@@ -206,9 +248,11 @@ def _run_checks(launchctl, root, token):
     protected[unrelated.relative_to(home).as_posix()] = (
         stat.S_IMODE(info.st_mode), info.st_ino, b'unrelated sentinel\n')
 
-    stage_v1 = _make_stage(root, labels, '1')
-    stage_v2 = _make_stage(root, labels, '2')
+    stage_v1 = _make_stage(root, labels, '1', ARTIFACTS_V1)
+    stage_v2 = _make_stage(root, labels, '2', ARTIFACTS_V2)
     stage_v2_before = _snapshot(stage_v2)
+    v1_units = names + sorted(ARTIFACTS_V1)
+    v2_units = names + sorted(ARTIFACTS_V2)
     agents_paths = {name: agents / name for name in names}
     for name in names:
         expect(launchctl.loaded(agents_paths[name]) is False,
@@ -217,7 +261,7 @@ def _run_checks(launchctl, root, token):
 
     home_before = _snapshot(home)
     message = managed_jobs.manage(home, stage_v1, 'preview')
-    expect(message == 'Would provision: ' + ', '.join(names),
+    expect(message == 'Would provision: ' + ', '.join(v1_units),
            'fresh managed-file preview did not describe the generated batch')
     expect(_snapshot(home) == home_before, 'managed-file preview changed the disposable home')
     message = manage(home, launchctl, 'activate')
@@ -239,10 +283,12 @@ def _run_checks(launchctl, root, token):
                'provisioned plist is not a private two-link anchor')
         expect(launchctl.loaded(path) is False, 'file apply registered a generated job')
     inodes = {name: agents_paths[name].lstat().st_ino for name in names}
+    artifact_inodes_v1 = _check_artifacts(home, ARTIFACTS_V1)
     message = managed_jobs.manage(home, stage_v1, 'apply')
     expect('All jobs already provisioned' in message, 'completed file apply was not idempotent')
     expect(inodes == {name: agents_paths[name].lstat().st_ino for name in names},
            'repeated file apply replaced provisioned plists')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
     report = preview(home)
     expect(report['managed_launchagents'] == {
         'status': 'applied', 'jobs': names, 'live_jobs': names},
@@ -254,6 +300,7 @@ def _run_checks(launchctl, root, token):
            'preview reported an unexpected lifecycle journal')
     _check_protected(protected, home)
     checks.append('file_provision_and_preview')
+    checks.append('artifact_provision_and_preview')
 
     home_before = _snapshot(home)
     message = manage(home, launchctl, 'activate')
@@ -314,11 +361,54 @@ def _run_checks(launchctl, root, token):
                'repeated activation changed generated registrations')
     checks.append('activation_actual_launchctl')
 
+    unmanaged_extra = home / '.local/share/opencode/acceptance-extra.json'
+    _write_fixture(unmanaged_extra, b'unmanaged artifact sentinel\n')
+    home_before = _snapshot(home)
+    try:
+        manage(home, launchctl, 'upgrade', stage=stage_v2)
+        raise AcceptanceError('unmanaged artifact path was unexpectedly accepted')
+    except ValueError as exc:
+        expect('unmanaged artifact already exists' in str(exc),
+               'unmanaged artifact refusal did not name the ownership check')
+    expect(_snapshot(home) == home_before, 'unmanaged artifact refusal changed the home')
+    expect(_snapshot(stage_v2) == stage_v2_before, 'unmanaged artifact refusal changed the stage')
+    for name in names:
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'unmanaged artifact refusal changed generated registrations')
+    unmanaged_extra.unlink()
+    checks.append('upgrade_refuses_unmanaged_artifact')
+
+    drifted_artifact = home / '.config/rex/gateway/runtime/acceptance.json'
+    drifted_data, drifted_mode = ARTIFACTS_V1['.config/rex/gateway/runtime/acceptance.json']
+    home_before = _snapshot(home)
+    drifted_artifact.write_bytes(b'{"generation":"drifted"}\n')
+    try:
+        try:
+            manage(home, launchctl, 'upgrade', stage=stage_v2)
+            raise AcceptanceError('drifted managed artifact was unexpectedly accepted')
+        except ValueError as exc:
+            expect('drifted artifact' in str(exc),
+                   'drifted artifact refusal did not name the ownership check')
+        expect(_snapshot(stage_v2) == stage_v2_before, 'drift refusal changed the new stage')
+        expect(not (agents / managed_jobs.BACKUP / managed_jobs.UPGRADING).exists()
+               and not (agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS).exists(),
+               'drift refusal marked the retained batch for upgrade')
+        for name in names:
+            expect(launchctl.loaded(agents_paths[name]) is True,
+                   'drift refusal changed generated registrations')
+    finally:
+        drifted_artifact.write_bytes(drifted_data)
+        drifted_artifact.chmod(drifted_mode)
+    expect(_snapshot(home) == home_before, 'drift refusal left the disposable home changed')
+    expect(managed_jobs.inspect_batch(home)['status'] == 'applied',
+           'restored artifact did not verify as applied')
+    checks.append('upgrade_refuses_drifted_artifact')
+
     home_before = _snapshot(home)
     message = manage(home, launchctl, 'upgrade', stage=stage_v2)
     expect(message == (
         f'Would upgrade {launchctl.domain} managed batch (boot out and bootstrap): '
-        + ', '.join(names) + '; previous generation retained for downgrade.'),
+        + ', '.join(v2_units) + '; previous generation retained for downgrade.'),
         'upgrade preview did not describe the generated batch')
     expect(_snapshot(home) == home_before, 'upgrade preview changed the disposable home')
     expect(_snapshot(stage_v2) == stage_v2_before, 'upgrade preview changed the new stage')
@@ -344,6 +434,9 @@ def _run_checks(launchctl, root, token):
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'interrupted', 'active': True, 'pending': names},
         'upgrade interruption did not retain pending journal state')
+    _check_artifacts(home, ARTIFACTS_V2)
+    expect(not (home / '.local/state/opencode/acceptance-helper.sh').exists(),
+           'upgraded batch left the obsolete artifact behind before interruption')
     checks.append('upgrade_interruption_journal')
 
     home_before = _snapshot(home)
@@ -363,6 +456,9 @@ def _run_checks(launchctl, root, token):
                'upgrade recovery did not restore a generated registration')
         expect(agents_paths[name].read_bytes() == (stage_v1 / name).read_bytes(),
                'upgrade recovery did not restore the previous verified plist')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
+    expect(not (home / '.local/share/opencode/acceptance-extra.json').exists(),
+           'upgrade recovery left the new artifact behind')
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'valid', 'active': True, 'pending': []},
         'upgrade recovery did not commit the restored journal state')
@@ -383,11 +479,22 @@ def _run_checks(launchctl, root, token):
                'upgraded plist is not a private two-link anchor')
         expect(launchctl.loaded(agents_paths[name]) is True,
                'upgrade did not register a generated job')
+    _check_artifacts(home, ARTIFACTS_V2)
+    expect(not (home / '.local/state/opencode/acceptance-helper.sh').exists(),
+           'upgrade left the obsolete artifact behind')
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'valid', 'active': True, 'pending': []},
         'upgrade did not commit the active journal state')
     expect((agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS / 'jobs').is_dir(),
            'upgrade did not retain the previous generation')
+    expect((agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS / 'artifacts').is_dir(),
+           'upgrade did not retain the previous artifact generation')
+    report = preview(home)
+    expect(report['managed_launchagents'] == {
+        'status': 'applied', 'jobs': names, 'live_jobs': names},
+        'preview did not report the applied upgraded batch')
+    expect(not report['blocked'], 'preview unexpectedly blocked the applied upgraded batch')
+    _check_protected(protected, home)
     expect(_snapshot(stage_v2) == stage_v2_before, 'upgrade changed the new stage')
     checks.append('upgrade_actual_launchctl')
 
@@ -395,7 +502,7 @@ def _run_checks(launchctl, root, token):
     message = manage(home, launchctl, 'downgrade')
     expect(message == (
         f'Would downgrade {launchctl.domain} managed batch (boot out and bootstrap): '
-        + ', '.join(names) + '; previous generation restored.'),
+        + ', '.join(v1_units) + '; previous generation restored.'),
         'downgrade preview did not describe the generated batch')
     expect(_snapshot(home) == home_before, 'downgrade preview changed the disposable home')
     for name in names:
@@ -412,12 +519,17 @@ def _run_checks(launchctl, root, token):
                'downgrade did not restore the previous verified plist')
         expect(launchctl.loaded(agents_paths[name]) is True,
                'downgrade did not restore a generated registration')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
+    expect(not (home / '.local/share/opencode/acceptance-extra.json').exists(),
+           'downgrade left the newer artifact behind')
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'valid', 'active': True, 'pending': []},
         'downgrade did not commit the active journal state')
     expect(not (agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS).exists(),
            'downgrade retained the previous generation')
+    _check_protected(protected, home)
     checks.append('downgrade_actual_launchctl')
+    checks.append('downgrade_restores_artifacts')
 
     home_before = _snapshot(home)
     try:
@@ -480,6 +592,7 @@ def _run_checks(launchctl, root, token):
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'valid', 'active': False, 'pending': []},
         'rollback did not commit the inactive journal state')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
     message = manage(home, launchctl, 'rollback', True)
     expect('registrations absent' in message, 'repeated rollback was not idempotent')
     checks.append('rollback_retains_files')
@@ -512,6 +625,7 @@ def _run_checks(launchctl, root, token):
            'uninstall interruption did not leave the expected partial registration')
     for name in names:
         expect(agents_paths[name].is_file(), 'uninstall interruption removed a plist before bootout')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
     expect(inspect_lifecycle(home, launchctl.domain) == {
         'status': 'interrupted', 'active': True, 'pending': [names[0]]},
         'uninstall interruption did not retain pending journal state')
@@ -540,6 +654,7 @@ def _run_checks(launchctl, root, token):
                'uninstall file interruption left a generated job registered')
     expect(not agents_paths[names[0]].exists(), 'first plist was not removed before interruption')
     expect(agents_paths[names[1]].is_file(), 'second plist was removed despite interruption')
+    _check_artifacts(home, ARTIFACTS_V1, artifact_inodes_v1)
     expect((agents / managed_jobs.BACKUP / 'rollback').is_dir(),
            'uninstall file interruption did not retain the rollback marker')
     expect(managed_jobs.inspect_batch(home)['status'] == 'interrupted',
@@ -561,6 +676,10 @@ def _run_checks(launchctl, root, token):
         expect(not agents_paths[name].exists(), 'uninstall left a generated plist behind')
         expect(launchctl.loaded(agents_paths[name]) is False,
                'uninstall left a generated job registered')
+    for relative in ARTIFACTS_V1:
+        expect(not (home / relative).exists(), f'uninstall left a managed artifact behind: {relative}')
+    expect(not (home / '.local/share/opencode/acceptance-extra.json').exists(),
+           'uninstall left a newer generation artifact behind')
     expect((agents / managed_jobs.BACKUP / 'rolled-back').is_dir(),
            'uninstall did not retain the rolled-back backup')
     expect((agents / STATE).is_file(), 'uninstall did not retain the lifecycle journal')
@@ -587,6 +706,9 @@ def _run_checks(launchctl, root, token):
         expect(path.read_bytes() == expected and path.read_bytes() != (stage_v1 / name).read_bytes(),
                'replacement batch did not publish the upgraded plist')
         expect(launchctl.loaded(path) is False, 'replacement file apply registered a job')
+    _check_artifacts(home, ARTIFACTS_V2)
+    expect(not (home / '.local/state/opencode/acceptance-helper.sh').exists(),
+           'replacement batch left the obsolete artifact behind')
     message = manage(home, launchctl, 'activate', True)
     expect('registrations loaded' in message, 'replacement batch did not activate')
     for name in names:
@@ -599,6 +721,9 @@ def _run_checks(launchctl, root, token):
         expect(not agents_paths[name].exists(), 'replacement uninstall left a plist behind')
         expect(launchctl.loaded(agents_paths[name]) is False,
                'replacement uninstall left a job registered')
+    for relative in ARTIFACTS_V2:
+        expect(not (home / relative).exists(),
+               f'replacement uninstall left a managed artifact behind: {relative}')
     expect(archived_backup.is_dir() and archived_journal.is_file(),
            'archived prior batch records were not retained')
     _check_protected(protected, home)
