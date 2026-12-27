@@ -1,11 +1,11 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
-import { realpathSync } from "node:fs"
-import { isAbsolute, relative } from "node:path"
+import { readFileSync, realpathSync, statSync } from "node:fs"
+import { isAbsolute, relative, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { mergeHint, summarize } from "./workflow.mjs"
 
-type Preview = { result: string; audited?: unknown[]; observed_main_sha?: string; reconciliation?: unknown }
+type Preview = { result: string; audited?: unknown[]; observed_main_sha?: string; reconciliation?: unknown; inventory_detail?: unknown }
 const script = fileURLToPath(new URL("../../../review_after_merge.py", import.meta.url))
 const pollInterval = 60_000
 
@@ -19,9 +19,11 @@ export default Plugin.define({
     if (!repo || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(repo) || !project || !state ||
         !isAbsolute(project) || !isAbsolute(state)) return
     let approved: string
+    let stateRoot: string
     try {
       approved = realpathSync(project)
-      const rel = relative(approved, realpathSync(state))
+      stateRoot = realpathSync(state)
+      const rel = relative(approved, stateRoot)
       if (!rel || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))) return
     } catch { return }
     const signal = new AbortController()
@@ -36,6 +38,23 @@ export default Plugin.define({
         const { location } = await ctx.session.get({ sessionID })
         return realpathSync(location.directory) === approved
       } catch { return false }
+    }
+
+    function detailReport(value: Record<string, unknown>) {
+      const audited = Array.isArray(value.audited) ? value.audited : []
+      const latest = audited.length && typeof audited[audited.length - 1] === "object"
+        ? audited[audited.length - 1] as { report?: unknown } : undefined
+      const path = typeof value.inventory_report === "string" ? value.inventory_report : latest?.report
+      if (typeof path !== "string" || !isAbsolute(path)) return undefined
+      try {
+        const resolved = realpathSync(path)
+        if (!resolved.startsWith(stateRoot + sep)) return undefined
+        const info = statSync(resolved)
+        if (!info.isFile() || info.size > 4 * 1024 * 1024) return undefined
+        const parsed = JSON.parse(readFileSync(resolved, "utf8"))
+        if (!parsed || typeof parsed !== "object" || parsed.repo !== repo!.toLowerCase()) return undefined
+        return parsed
+      } catch { return undefined }
     }
 
     function run(mode: "before-work" | "catch-up", title?: string, previewOnly = false): Promise<Preview> {
@@ -54,6 +73,8 @@ export default Plugin.define({
             if (value.repo === repo!.toLowerCase()) {
               if (!error && value.result === "ok" &&
                   (value.tracker_writes === false || (apply && !previewOnly && value.tracker_writes === true))) {
+                const detail = detailReport(value)
+                if (detail) value.inventory_detail = detail
                 resolve(value)
                 return
               }
