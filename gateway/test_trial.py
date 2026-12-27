@@ -822,6 +822,242 @@ class TrialTest(unittest.TestCase):
         trial_module.stop_recorded_gateway(root, "http://127.0.0.1:4518/v1")
         self.assertFalse(pid_file.exists())
 
+    def managed_fixture(self):
+        gateway_raw = (json.dumps({
+            "model_list": [{
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "openai/fixture",
+                    "api_base": "http://127.0.0.1:4999/v1",
+                },
+                "model_info": {},
+            }],
+            "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+        }, indent=2) + "\n").encode()
+        profile = self.home / "managed-profile.json"
+        profile.write_text(json.dumps({"profiles": [], "routes": []}))
+        profile.chmod(0o600)
+        return profile, gateway_raw
+
+    def managed_mocks(self, gateway_raw, url):
+        return (
+            mock.patch.object(trial_module, "generate_gateway_config", return_value=gateway_raw),
+            mock.patch.object(trial_module, "allocate_gateway_url", return_value=url),
+        )
+
+    def test_managed_prepare_resume_collision_and_discard(self):
+        profile, gateway_raw = self.managed_fixture()
+        url = "http://127.0.0.1:4519/v1"
+        ordinary = self.ordinary_profile()
+        before_ordinary = ordinary.read_bytes()
+        history = self.home / ".local/state/opencode/session"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"ordinary session")
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, {"OPENCODE_TRIAL_PROFILE": str(profile)}), \
+                generate, allocate:
+            details = trial_module.prepare_managed_trial(self.home, str(profile))
+            self.assertTrue(details["created"])
+            self.assertEqual(details["url"], url)
+            self.assertEqual(details["config_raw"], gateway_raw)
+            manifest = json.loads((self.path / "trial.json").read_text())
+            self.assertEqual(manifest["gateway"]["url"], url)
+            self.assertEqual(
+                trial_module.preflight_trial(self.home, None),
+                {
+                    "state": "existing",
+                    "gateway_mode": "managed",
+                    "gateway_url": url,
+                    "verified_interrupted_staging": [],
+                },
+            )
+            renewed = trial_module.prepare_managed_trial(self.home, str(profile))
+            self.assertFalse(renewed["created"])
+            self.assertEqual(renewed["url"], url)
+            self.assertEqual(renewed["config_raw"], gateway_raw)
+            with self.assertRaisesRegex(ValueError, "trial configuration has changed"):
+                trial_module.prepare_trial(self.home, url)
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+        self.assertEqual(history.read_bytes(), b"ordinary session")
+
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait()
+        pid = self.path / "state/gateway/gateway.pid"
+        pid.write_text(f"{process.pid}\n")
+        pid.chmod(0o600)
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+        self.assertFalse(self.path.exists())
+        quarantine = self.path.with_name("trial.discarded")
+        self.assertTrue((quarantine / "trial/trial.json").is_file())
+        self.assertFalse((quarantine / "trial/state/gateway/gateway.pid").exists())
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+        self.assertEqual(history.read_bytes(), b"ordinary session")
+
+    def test_managed_interrupted_staging_is_verified_and_discardable(self):
+        profile, gateway_raw = self.managed_fixture()
+        url = "http://127.0.0.1:4519/v1"
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, {"OPENCODE_TRIAL_PROFILE": str(profile)}), \
+                generate, allocate:
+            trial_module.prepare_managed_trial(self.home, str(profile))
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        parent = self.path.parent
+        stage = parent / ".trial-deadbeef"
+        (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+        (stage / "state/gateway").mkdir(parents=True, mode=0o700)
+        (stage / "config/opencode/opencode.json").write_bytes(config[:25])
+        (stage / "state/gateway/config.json").write_bytes(gateway_raw)
+        (stage / "state/gateway/url").write_bytes((url + "\n").encode())
+        result = self.call("--preflight", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["trial_state"], "staging")
+        self.assertEqual(report["gateway_mode"], "managed")
+        self.assertEqual(report["verified_interrupted_staging"], [".trial-deadbeef"])
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Interrupted trial staging removed.", result.stdout)
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
+
+        bad = parent / ".trial-badc0ffe"
+        (bad / "config/opencode").mkdir(parents=True, mode=0o700)
+        (bad / "state/gateway").mkdir(parents=True, mode=0o700)
+        (bad / "config/opencode/opencode.json").write_bytes(config)
+        (bad / "state/gateway/url").write_bytes((url + "\n").encode())
+        corrupt = bad / "state/gateway/config.json"
+        corrupt.write_bytes(b'{"model_list":')
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown interrupted trial staging", result.stderr)
+        self.assertTrue(bad.is_dir())
+        self.assertEqual(corrupt.read_bytes(), b'{"model_list":')
+
+    def test_managed_interrupted_staging_refuses_unverified_gateway_files(self):
+        profile, gateway_raw = self.managed_fixture()
+        url = "http://127.0.0.1:4520/v1"
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, {"OPENCODE_TRIAL_PROFILE": str(profile)}), \
+                generate, allocate:
+            trial_module.prepare_managed_trial(self.home, str(profile))
+        config = (self.path / "config/opencode/opencode.json").read_bytes()
+        shutil.rmtree(self.path)
+        parent = self.path.parent
+
+        def build(name, gateway, url_raw):
+            stage = parent / name
+            (stage / "config/opencode").mkdir(parents=True, mode=0o700)
+            (stage / "state/gateway").mkdir(parents=True, mode=0o700)
+            (stage / "config/opencode/opencode.json").write_bytes(config)
+            if gateway is not None:
+                (stage / "state/gateway/config.json").write_bytes(gateway)
+            if url_raw:
+                (stage / "state/gateway/url").write_bytes(url_raw)
+            return stage
+
+        cases = (
+            ("brace_prefix", b'{"model_list":', b""),
+            ("empty", b"", (url + "\n").encode()),
+            ("missing_gateway", None, (url + "\n").encode()),
+        )
+        for name, gateway, url_raw in cases:
+            with self.subTest(case=name):
+                stage = build(f".trial-{name}", gateway, url_raw)
+                before = {
+                    path: path.read_bytes() for path in stage.rglob("*") if path.is_file()
+                }
+                result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("unknown interrupted trial staging", result.stderr)
+                self.assertTrue(stage.is_dir())
+                self.assertEqual(
+                    {
+                        path: path.read_bytes()
+                        for path in stage.rglob("*")
+                        if path.is_file()
+                    },
+                    before,
+                )
+                shutil.rmtree(stage)
+
+    def test_failed_managed_launch_cleans_created_trial_only(self):
+        profile, gateway_raw = self.managed_fixture()
+        url = "http://127.0.0.1:4519/v1"
+        ordinary = self.ordinary_profile()
+        before_ordinary = ordinary.read_bytes()
+        env = {"OPENCODE_TRIAL_PROFILE": str(profile)}
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(trial_module, "find_litellm", return_value=self.binary), \
+                mock.patch.object(trial_module, "managed_gateway",
+                                  side_effect=RuntimeError("gateway failed")), \
+                generate, allocate:
+            with self.assertRaisesRegex(RuntimeError, "gateway failed"):
+                trial_module.launch_managed(self.home, None, self.binary, ["--standalone"])
+            self.assertFalse(self.path.exists())
+            self.assertFalse((self.path.parent / ".trial.lock").exists())
+            self.assertFalse(self.path.parent.exists())
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, env), generate, allocate:
+            trial_module.prepare_managed_trial(self.home, str(profile))
+            before = (
+                (self.path / "trial.json").read_bytes(),
+                (self.path / "config/opencode/opencode.json").read_bytes(),
+                (self.path / "state/gateway/config.json").read_bytes(),
+            )
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(trial_module, "find_litellm", return_value=self.binary), \
+                mock.patch.object(trial_module, "managed_gateway",
+                                  side_effect=RuntimeError("gateway failed")):
+            with self.assertRaisesRegex(RuntimeError, "gateway failed"):
+                trial_module.launch_managed(self.home, None, self.binary, ["--standalone"])
+        self.assertTrue(self.path.is_dir())
+        self.assertEqual(before, (
+            (self.path / "trial.json").read_bytes(),
+            (self.path / "config/opencode/opencode.json").read_bytes(),
+            (self.path / "state/gateway/config.json").read_bytes(),
+        ))
+        self.assertTrue((self.path.parent / ".trial.lock").is_file())
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+
+    def test_managed_gateway_environment_excludes_ambient_secrets(self):
+        config = json.dumps({
+            "model_list": [{
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "openai/fixture",
+                    "api_key": "os.environ/FIXTURE_TRIAL_KEY",
+                },
+                "model_info": {},
+            }],
+            "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+        }).encode()
+        runtime = "/private/tmp/runtime"
+        with mock.patch.dict(os.environ, {
+            "PATH": "/usr/bin",
+            "FIXTURE_TRIAL_KEY": "fixture-key",
+            "OPENAI_API_KEY": "ambient-secret",
+            "ANTHROPIC_API_KEY": "ambient-secret",
+        }, clear=True):
+            env = trial_module.gateway_environment(config, "trial-master", runtime)
+        self.assertEqual(env["FIXTURE_TRIAL_KEY"], "fixture-key")
+        self.assertEqual(env["LITELLM_MASTER_KEY"], "trial-master")
+        for name in ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                     "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            self.assertEqual(env[name], runtime)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("ambient-secret", env.values())
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "missing trial gateway credential"):
+                trial_module.gateway_environment(config, "trial-master", runtime)
+
     def test_invalid_url_and_key(self):
         for url in ("http://localhost:4001/v1", "http://127.0.0.1:4412/v1", "http://127.0.0.1:65536/v1"):
             self.env["OPENCODE_TRIAL_GATEWAY_URL"] = url

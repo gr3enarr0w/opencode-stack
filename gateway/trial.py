@@ -854,22 +854,21 @@ def staging_snapshot(parent, name, url):
         expected_url = (candidate + "\n").encode()
         if url_raw is not None and not expected_url.startswith(url_raw):
             raise ValueError("unknown interrupted trial staging")
-        if manifest_raw is not None:
-            if client != expected_config or url_raw != expected_url or gateway_raw is None:
+        if gateway_raw is not None:
+            if client is None:
                 raise ValueError("unknown interrupted trial staging")
             try:
                 validate_gateway_config_bytes(gateway_raw)
             except ValueError:
                 raise ValueError("unknown interrupted trial staging") from None
+        if (url_raw is not None or manifest_raw is not None) and gateway_raw is None:
+            raise ValueError("unknown interrupted trial staging")
+        if manifest_raw is not None:
+            if client != expected_config or url_raw != expected_url or gateway_raw is None:
+                raise ValueError("unknown interrupted trial staging")
             expected_manifest = manifest_bytes(managed_manifest(client, candidate, gateway_raw))
             if not expected_manifest.startswith(manifest_raw):
                 raise ValueError("unknown interrupted trial staging")
-        elif gateway_raw is not None:
-            try:
-                validate_gateway_config_bytes(gateway_raw)
-            except ValueError:
-                if gateway_raw and not gateway_raw.lstrip().startswith(b"{"):
-                    raise ValueError("unknown interrupted trial staging") from None
 
     try:
         walk(root, ())
