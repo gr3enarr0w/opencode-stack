@@ -39,6 +39,13 @@ NATIVE_ESCAPED_WRITE = "native-escaped-write-" + secrets.token_hex(6)
 CONSULT_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
 CONSULT_WORK = "work-" + secrets.token_hex(6)
 CONSULT_CRITERION = "criterion-" + secrets.token_hex(6)
+ORCHESTRATOR_PARENT = "Update owned.txt with the fixture change " + secrets.token_hex(6)
+ORCHESTRATOR_CHILD = "orchestrator-child-" + secrets.token_hex(6)
+ORCHESTRATOR_EDIT = "orchestrator-owned-" + secrets.token_hex(6)
+ORCHESTRATOR_RESULT = "orchestrator-result-" + secrets.token_hex(6)
+ORCHESTRATOR_FINAL = "orchestrator-final-" + secrets.token_hex(6)
+MISMATCH_PARENT = "Check permission mismatch " + secrets.token_hex(6)
+MISMATCH_FINAL = "mismatch-denied-" + secrets.token_hex(6)
 
 
 def has_line(users, text):
@@ -290,6 +297,75 @@ class DelegationProvider(Provider):
                     ],
                 }
                 finish = "tool_calls"
+        elif ORCHESTRATOR_PARENT in users:
+            if not {"read", "edit", "write", "subagent"} <= tools:
+                return self.send_error(403)
+            results = completed_results(users)
+            if not any(message.get("tool_calls") for message in messages):
+                stage = "orchestrator-dispatch"
+                args = {
+                    "agent": "general",
+                    "description": "EDIT owned.txt",
+                    "prompt": ORCHESTRATOR_CHILD + "\nCriterion: write assigned content",
+                }
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_orchestrator_delegate",
+                            "type": "function",
+                            "function": {"name": "subagent", "arguments": json.dumps(args)},
+                        }
+                    ],
+                }
+                finish = "tool_calls"
+            elif results:
+                if ORCHESTRATOR_RESULT not in results[-1][1]:
+                    return self.send_error(400)
+                stage = "orchestrator-done"
+                delta["content"] = ORCHESTRATOR_FINAL
+        elif has_line(users, ORCHESTRATOR_CHILD):
+            if not tools.issuperset({"read", "write", "edit"}):
+                return self.send_error(403)
+            writes = [
+                call
+                for message in messages
+                for call in message.get("tool_calls") or []
+                if call.get("function", {}).get("name") == "write"
+            ]
+            if not writes:
+                stage = "orchestrator-child-write"
+                delta.pop("content", None)
+                delta["tool_calls"] = [
+                    {
+                        "index": 0,
+                        "id": "call_orchestrator_write",
+                        "type": "function",
+                        "function": {
+                            "name": "write",
+                            "arguments": json.dumps(
+                                {"path": "owned.txt", "content": ORCHESTRATOR_EDIT}
+                            ),
+                        },
+                    }
+                ]
+                finish = "tool_calls"
+            elif (
+                len(writes) != 1
+                or json.loads(writes[0]["function"]["arguments"]).get("path") != "owned.txt"
+            ):
+                return self.send_error(400)
+            else:
+                stage = "orchestrator-child-done"
+                delta["content"] = ORCHESTRATOR_RESULT
+        elif MISMATCH_PARENT in users:
+            if "subagent" in tools or "shell" in tools:
+                return self.send_error(403)
+            if not {"read", "edit", "write"} <= tools:
+                return self.send_error(403)
+            stage = "mismatch-denied"
+            delta["content"] = MISMATCH_FINAL
         elif PARENT in users:
             if not tools:
                 stage = "denied"
@@ -463,6 +539,110 @@ def metered_config(gateway):
         }
     ]
     return config
+
+
+def generated_orchestrator_config(gateway, plugin_name):
+    directory = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    config = json.loads((directory / "opencode.json").read_text())
+    assert config.get("default_agent") == "orchestrator", config.get("default_agent")
+    orchestrator = config.get("agents", {}).get("orchestrator")
+    assert isinstance(orchestrator, dict) and orchestrator.get("mode") == "primary", orchestrator
+    assert orchestrator.get("description") and orchestrator.get("system"), orchestrator
+    config["providers"]["local-gateway"]["settings"]["baseURL"] = gateway["OPENCODE_FIXTURE_GATEWAY"]
+    plugin = directory / plugin_name
+    shutil.copytree(Path(__file__).resolve().parent / "plugins/local-routing", plugin, dirs_exist_ok=True)
+    signals = plugin / "task-signals.ts"
+    origin = gateway["OPENCODE_FIXTURE_GATEWAY"].rstrip("/").removesuffix("/v1")
+    signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", origin))
+    config["plugins"] = [
+        {
+            "package": str(plugin),
+            "options": {"routingSignals": True},
+        }
+    ]
+    return config
+
+
+def exercise_default_orchestrator(gateway):
+    config = generated_orchestrator_config(gateway, "orchestrator-routing")
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+    log.write_text("")
+
+    def verify(project):
+        owned = project / "owned.txt"
+        assert owned.is_file(), list(project.iterdir())
+        assert owned.read_text() == ORCHESTRATOR_EDIT
+        assert not (project / NATIVE_SIBLING).exists(), list(project.iterdir())
+
+    result = run_cli(
+        gateway,
+        config,
+        "Default orchestrator delegation regression",
+        ORCHESTRATOR_PARENT,
+        verify=verify,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    stages = [line for line in log.read_text().splitlines() if line != "background"]
+    assert stages == [
+        "orchestrator-dispatch",
+        "orchestrator-child-write",
+        "orchestrator-child-done",
+        "orchestrator-done",
+    ], stages
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    calls = [
+        (event["part"]["tool"], event["part"]["state"]["status"])
+        for event in events
+        if event["type"] == "tool_use"
+    ]
+    assert calls == [("subagent", "completed")], (stages, calls)
+    texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+    assert texts and texts[-1] == ORCHESTRATOR_FINAL, (stages, texts)
+
+
+def exercise_orchestrator_permission_mismatch(gateway):
+    deny = {"action": "*", "resource": "*", "effect": "deny"}
+
+    def allow(*actions):
+        return [{"action": action, "resource": "*", "effect": "allow"} for action in actions]
+
+    config = generated_orchestrator_config(gateway, "mismatch-routing")
+    config["agents"]["orchestrator"]["permissions"] = [
+        deny,
+        *allow("read", "edit", "write", "subagent"),
+    ]
+    config["agents"]["general"] = {
+        "mode": "subagent",
+        "permissions": [
+            deny,
+            *allow("read", "edit", "write", "shell", "subagent"),
+        ],
+    }
+    log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+    log.write_text("")
+
+    def verify(project):
+        assert not (project / "owned.txt").exists(), list(project.iterdir())
+
+    result = run_cli(
+        gateway,
+        config,
+        "Orchestrator permission mismatch regression",
+        MISMATCH_PARENT,
+        verify=verify,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    stages = [line for line in log.read_text().splitlines() if line != "background"]
+    assert stages == ["mismatch-denied"], stages
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    calls = [
+        (event["part"]["tool"], event["part"]["state"]["status"])
+        for event in events
+        if event["type"] == "tool_use"
+    ]
+    assert not calls, (stages, calls)
+    texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+    assert texts and texts[-1] == MISMATCH_FINAL, (stages, texts)
 
 
 def exercise_native_cli_scope(gateway):
@@ -744,6 +924,9 @@ if __name__ == "__main__":
         exercise(fixture, False)
         exercise(fixture, True)
         exercise_followups(fixture)
+        exercise_default_orchestrator(fixture)
+        exercise_orchestrator_permission_mismatch(fixture)
     print("OpenCode native Auto build path enforced worker scope before writing owned.txt.")
     print("OpenCode refused delegation without permission and resumed after one tool-free child.")
     print("OpenCode continued one worker through two blockers to a final accepted result.")
+    print("OpenCode default orchestrator delegated an Auto edit and denied mismatched permissions.")

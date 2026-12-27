@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_MODEL, producerConsumerGraph, requestsTestChanges, requiresCoordination, requiresProducerConsumerDelegation, TASK_FIELD } from "./plugins/local-routing/task-signals.ts"
 import "./local-routing-attribution.test.ts"
+import "./orchestrator-turn.test.ts"
 
 const parentSession = "parent-session"
 const parentTaskID = "parent-task-id"

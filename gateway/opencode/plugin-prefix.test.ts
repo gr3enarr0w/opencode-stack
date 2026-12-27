@@ -277,6 +277,7 @@ async function withEnv<T>(updates: Record<string, string | undefined>, fn: () =>
 
 function makeHarness(root: string, options: Record<string, unknown>, behavior: ScopeBehavior = {}) {
   const contexts: Array<(event: ContextEvent) => unknown> = []
+  const toolBefore: Array<(event: Record<string, unknown>) => unknown> = []
   const agentCalls: string[] = []
   let formCreateCalls = 0
   let formGetCalls = 0
@@ -316,14 +317,21 @@ function makeHarness(root: string, options: Record<string, unknown>, behavior: S
         return { data: { permissions: rules } }
       },
     },
-    tool: { hook: async () => {} },
+    tool: {
+      hook: async (name: string, handler: (event: Record<string, unknown>) => unknown) => {
+        if (name === "execute.before") toolBefore.push(handler)
+      },
+    },
     event: { subscribe: async function* () {} },
   }
   const applyContext = async (event: ContextEvent) => {
     for (const handler of contexts) await handler(event)
   }
+  const runToolBefore = async (event: Record<string, unknown>) => {
+    for (const handler of toolBefore) await handler(event)
+  }
   return {
-    ctx, agentCalls, applyContext, permissions,
+    ctx, agentCalls, applyContext, runToolBefore, permissions,
     forms: () => ({
       create: formCreateCalls, get: formGetCalls, cancel: formCancelCalls,
     }),
@@ -515,6 +523,11 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
         { action: "edit", resource: "approved.txt", effect: "allow" },
         { action: "edit", resource: "denied.txt", effect: "deny" },
       ]
+      const orchestratorRules: ScopeRule[] = [
+        { action: "edit", resource: "approved.txt", effect: "allow" },
+        { action: "edit", resource: "denied.txt", effect: "deny" },
+        { action: "bash", resource: "run-private-command", effect: "ask" },
+      ]
       await withScenario({ routingSignals: true }, {
         agentPermissions: {
           build: [
@@ -542,6 +555,121 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
         assert.equal(harness.agentCalls.length, 0)
         assert.deepEqual(harness.forms(), { create: 0, get: 0, cancel: 0 })
       })
+
+      const orchestratorPermissions = {
+        build: orchestratorRules,
+        general: orchestratorRules,
+        orchestrator: orchestratorRules,
+      }
+      await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
+        async (harness) => {
+          const event = contextEvent("ses_OrchestratorOrdinary1", {
+            agent: "orchestrator",
+            messages: [{ role: "user", content: "Change approved.txt from 1 to 2 directly." }],
+          })
+          await harness.applyContext(event)
+          const guidance = event.system.filter((part) => part.text.startsWith("Auto delivery:"))
+            .map((part) => part.text).join("\n")
+          assert.ok(guidance.includes("Orchestrate the outcome"))
+          assert.ok(guidance.includes("delegate implementation and testing by default"))
+          assert.ok(guidance.includes("explicit direct authorized edits remain allowed"))
+          assert.ok(guidance.includes("use one general worker and verify by direct read after completion"))
+          assert.ok(!guidance.includes("Never pass sessionID input for EDIT or REVIEW"))
+          assert.ok(!guidance.includes("Keep direct single edits for ordinary requests"))
+          assert.ok(!guidance.includes("Read-only coordinator"))
+          assert.ok(!guidance.includes("Never call edit, write, execute or shell yourself"))
+          assert.deepEqual(event.tools, { read: {}, edit: {}, write: {}, shell: {}, subagent: {} },
+            "ordinary orchestrator keeps authorized direct tools and delegation")
+          assert.deepEqual(harness.agentCalls, ["orchestrator", "general"])
+          assert.deepEqual(harness.forms(), { create: 0, get: 0, cancel: 0 })
+        })
+
+      await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
+        async (harness) => {
+          const event = contextEvent("ses_OrchestratorModelChoice1", {
+            agent: "orchestrator",
+            model: { id: "work" },
+          })
+          await harness.applyContext(event)
+          assert.ok(event.system.some((part) => part.text.startsWith("Auto delivery: Orchestrate")))
+          assert.deepEqual(event.tools, { read: {}, edit: {}, write: {}, shell: {}, subagent: {} },
+            "configured model choice preserves ordinary orchestrator workflow")
+        })
+
+      await withScenario({ routingSignals: true }, {
+        agentPermissions: { orchestrator: orchestratorRules, general: differingRules },
+      }, {}, async (harness) => {
+        const event = contextEvent("ses_OrchestratorMismatch1", { agent: "orchestrator" })
+        await harness.applyContext(event)
+        assert.equal("subagent" in event.tools, false,
+          "unequal effective permissions must not leave orchestrator delegation exposed")
+        assert.ok("edit" in event.tools && "write" in event.tools && "shell" in event.tools)
+        assert.ok(event.system.some((part) =>
+          part.text.includes("effective orchestrator and general permissions differ (not equal)")))
+        assert.ok(!event.system.some((part) => part.text.startsWith("Auto delivery: Orchestrate")))
+        assert.deepEqual(harness.forms(), { create: 0, get: 0, cancel: 0 })
+      })
+
+      await withScenario({ routingSignals: true }, {
+        agentPermissions: { orchestrator: orchestratorRules },
+      }, {}, async (harness) => {
+        const event = contextEvent("ses_OrchestratorUnavailable1", { agent: "orchestrator" })
+        await harness.applyContext(event)
+        assert.equal("subagent" in event.tools, false,
+          "permission lookup failure must fail closed on orchestrator delegation")
+        assert.ok(event.system.some((part) =>
+          part.text.includes("comparison failed or was denied")))
+        assert.ok(!event.system.some((part) => part.text.startsWith("Auto delivery: Orchestrate")))
+      })
+
+      await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
+        async (harness) => {
+          const event = contextEvent("ses_OrchestratorDenied1", {
+            agent: "orchestrator",
+            tools: { read: {}, write: {}, shell: {}, subagent: {} },
+          })
+          await harness.applyContext(event)
+          assert.equal("subagent" in event.tools, false,
+            "a denied edit must not leave orchestrator delegation exposed")
+          assert.ok("write" in event.tools && "shell" in event.tools)
+          assert.ok(event.system.some((part) =>
+            part.text.includes("delegation disabled (edit tool denied or unavailable)")))
+          assert.ok(!event.system.some((part) => part.text.startsWith("Auto delivery: Orchestrate")))
+        })
+
+      await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
+        async (harness) => {
+          const event = contextEvent("ses_OrchestratorScoped1", {
+            agent: "orchestrator",
+            messages: [{
+              role: "user", content: "Fix add and add a regression.",
+              metadata: { localRoutingTask: "task-orchestrator-scoped" },
+            }],
+          })
+          await harness.applyContext(event)
+          assert.deepEqual(event.tools, { read: {}, subagent: {} },
+            "coordination turns retain the scoped delegation workflow")
+          assert.ok(event.system.some((part) =>
+            part.text.startsWith("Auto delivery: Orchestra")
+            && part.text.includes("producer/consumer")
+            && part.text.includes("Never pass sessionID input for EDIT or REVIEW")
+            && !part.text.includes("Read-only coordinator")))
+        })
+
+      await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
+        async (harness) => {
+          const guarded = {
+            sessionID: "ses_OrchestratorGuard1",
+            agent: "orchestrator",
+            tool: "edit",
+            id: "call_orchestrator_guard",
+            input: { path: "approved.txt" },
+          }
+          await assert.rejects(() => harness.runToolBefore(guarded),
+            /Worker scope missing after reload/)
+          await harness.applyContext(contextEvent(guarded.sessionID, { agent: "orchestrator" }))
+          await harness.runToolBefore(guarded)
+        })
 
       assert.deepEqual(await readdir(join(root, "project")), [],
         "the interactive offer must not create project files or change permissions")
