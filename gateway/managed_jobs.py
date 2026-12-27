@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+from secrets import token_hex
 import stat
 import sys
 from xml.parsers.expat import ExpatError
@@ -23,7 +24,15 @@ BACKUP = '.opencode-stack-managed-jobs'
 # Inventory paths are home-relative; journal operations use the LaunchAgents fd.
 SERVICE_JOURNAL_NAME = Path(SERVICE_JOURNAL).name
 PHASES = ('ready', 'applied', 'rollback', 'rolled-back')
+UPGRADING = 'upgrading'
+MARKERS = PHASES + (UPGRADING,)
+ARTIFACTS = 'artifacts'
+PREVIOUS = 'previous'
+STAGING = 'staging'
+ARTIFACT_MODES = (0o600, 0o700)
 JOB_LIMIT = 256 * 1024
+ARTIFACT_LIMIT = 256 * 1024
+MAX_ARTIFACTS = 32
 RECORD_LIMIT = 4 * 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -127,16 +136,68 @@ def validate_plist(name, data):
             f'invalid ProgramArguments: {name}')
 
 
-def read_stage(stack, stage):
+def artifact_path(value):
+    require(isinstance(value, str) and value and value.isascii()
+            and '\\' not in value and '\x00' not in value
+            and not value.startswith('/') and not value.endswith('/'),
+            'invalid artifact path')
+    parts = value.split('/')
+    require(all(part not in ('', '.', '..') for part in parts)
+            and not (len(parts) > 1 and parts[0] == 'Library' and parts[1] == 'LaunchAgents'),
+            'invalid artifact path')
+    return parts
+
+
+def artifact_key(path):
+    return sha256(path.encode('ascii')).hexdigest()
+
+
+def read_stage_batch(stack, stage):
     require(stage.is_absolute() and '..' not in stage.parts and stage.name,
             'expected an absolute stage path without parent traversal')
     parent = absolute_directory(stack, stage.parent)
     fd = directory(stack, parent, stage.name)
     record = read_json(private_file(parent, stage.name + '.ownership.json', RECORD_LIMIT))
-    require(isinstance(record, dict) and record.keys() == {'jobs'}, 'invalid staging manifest')
+    require(isinstance(record, dict) and (
+        record.keys() == {'jobs'}
+        or (record.keys() == {'version', 'jobs', 'artifacts'}
+            and type(record.get('version')) is int and record['version'] == 2)),
+        'invalid staging manifest')
     jobs = record['jobs']
     job_names(jobs)
-    require(set(os.listdir(fd)) == jobs.keys(), 'staging directory differs from manifest')
+    artifacts = {}
+    if 'artifacts' in record:
+        specs = record['artifacts']
+        require(isinstance(specs, dict) and len(specs) <= MAX_ARTIFACTS,
+                'invalid staged artifacts')
+        expected_entries = set(jobs) | {ARTIFACTS}
+        require(set(os.listdir(fd)) == expected_entries,
+                'staging directory differs from manifest')
+        artifacts_fd = directory(stack, fd, ARTIFACTS, private=True)
+        sources = []
+        for path, spec in sorted(specs.items()):
+            artifact_path(path)
+            require(isinstance(spec, dict)
+                    and spec.keys() == {'source', 'sha256', 'mode'},
+                    f'invalid staged artifact entry: {path}')
+            source, digest, mode = spec['source'], spec['sha256'], spec['mode']
+            require(isinstance(source, str) and source and '/' not in source
+                    and source not in ('.', '..') and '\x00' not in source,
+                    f'invalid staged artifact source: {path}')
+            require(sources.count(source) == 0, f'duplicate staged artifact source: {source}')
+            sources.append(source)
+            require(type(mode) is int and mode in ARTIFACT_MODES,
+                    f'invalid staged artifact mode: {path}')
+            require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest),
+                    f'invalid staged artifact digest: {path}')
+            info, data = file_at(artifacts_fd, source, ARTIFACT_LIMIT)
+            require(info.st_nlink == 1, f'hard-linked staged artifact: {path}')
+            require(sha256(data).hexdigest() == digest, f'staged artifact differs: {path}')
+            artifacts[path] = (data, mode)
+        require(set(os.listdir(artifacts_fd)) == set(sources),
+                'staging artifacts differ from manifest')
+    else:
+        require(set(os.listdir(fd)) == jobs.keys(), 'staging directory differs from manifest')
     payloads = {}
     for name, digest in sorted(jobs.items()):
         info, data = file_at(fd, name, JOB_LIMIT)
@@ -145,22 +206,31 @@ def read_stage(stack, stage):
                 and sha256(data).hexdigest() == digest, f'staged file differs: {name}')
         validate_plist(name, data)
         payloads[name] = data
-    return payloads
+    return payloads, artifacts
+
+
+def read_stage(stack, stage):
+    return read_stage_batch(stack, stage)[0]
 
 
 def identity(info):
     return info.st_dev, info.st_ino
 
 
-def write_new(fd, name, data):
+def write_new_mode(fd, name, data, mode):
+    require(mode in ARTIFACT_MODES, 'invalid private file mode')
     file_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                      0o600, dir_fd=fd)
+                      mode, dir_fd=fd)
     with os.fdopen(file_fd, 'wb') as stream:
-        os.fchmod(file_fd, 0o600)
+        os.fchmod(file_fd, mode)
         stream.write(data)
         stream.flush()
         os.fsync(file_fd)
         return identity(os.fstat(file_fd))
+
+
+def write_new(fd, name, data):
+    return write_new_mode(fd, name, data, 0o600)
 
 
 def mark(fd, phase):
@@ -168,49 +238,142 @@ def mark(fd, phase):
     os.fsync(fd)
 
 
-def start_backup(stack, target, payloads):
-    backup = make_directory(stack, target, BACKUP)
-    entries = {name: (write_new(backup, name, data), data) for name, data in payloads.items()}
-    record = {'version': 1, 'target': identity(os.fstat(target)), 'jobs': {
-        name: {'inode': inode, 'data': base64.b64encode(data).decode('ascii')}
-        for name, (inode, data) in entries.items()
-    }}
-    write_new(backup, 'backup.json', json.dumps(record, sort_keys=True).encode('ascii') + b'\n')
-    os.fsync(backup)
-    mark(backup, 'ready')
-    return backup, entries
+def artifact_parent(stack, home_fd, path, create=False):
+    parts = artifact_path(path)
+    parent = home_fd
+    for part in parts[:-1]:
+        try:
+            child = directory(stack, parent, part)
+        except FileNotFoundError:
+            if not create:
+                return None
+            child = make_directory(stack, parent, part)
+        parent = child
+    return parent
 
 
-def read_backup(stack, backup, target):
-    names = set(os.listdir(backup))
-    require('ready' in names, 'incomplete backup initialization; see recovery documentation')
-    phases = names.intersection(PHASES)
-    require('rolled-back' not in phases or 'rollback' in phases, 'invalid backup phase')
-    for phase in phases:
-        fd = directory(stack, backup, phase, private=True)
-        require(not os.listdir(fd), f'unexpected contents in phase marker: {phase}')
-    record = read_json(private_file(backup, 'backup.json', RECORD_LIMIT))
-    target_id = identity(os.fstat(target))
-    require(isinstance(record, dict) and record.keys() == {'version', 'target', 'jobs'}
-            and type(record['version']) is int and record['version'] == 1
-            and record['target'] == list(target_id), 'invalid or relocated backup')
-    jobs = record['jobs']
-    job_names(jobs)
-    require(names <= jobs.keys() | phases | {'backup.json'}, 'unexpected files in backup')
-    entries = {}
-    for name, entry in sorted(jobs.items()):
-        require(name in names, f'missing backup anchor: {name}')
-        require(isinstance(entry, dict) and entry.keys() == {'inode', 'data'}, 'invalid backup entry')
+def encode_job(inode, data):
+    return {'inode': list(inode), 'data': base64.b64encode(data).decode('ascii')}
+
+
+def encode_artifact(inode, data, mode):
+    return {'inode': list(inode), 'data': base64.b64encode(data).decode('ascii'), 'mode': mode}
+
+
+def decode_entries(raw_jobs, raw_artifacts, target_id):
+    jobs = {}
+    artifacts = {}
+    job_names(raw_jobs)
+    require(isinstance(raw_artifacts, dict) and len(raw_artifacts) <= MAX_ARTIFACTS,
+            'invalid backup artifacts')
+    for name, entry in sorted(raw_jobs.items()):
+        require(isinstance(entry, dict) and entry.keys() == {'inode', 'data'},
+                'invalid backup entry')
         inode, encoded = entry['inode'], entry['data']
-        require(isinstance(inode, list) and len(inode) == 2 and all(type(i) is int for i in inode)
-                and inode[0] == target_id[0] and inode[1] > 0 and isinstance(encoded, str),
-                'invalid backup inode or encoding')
+        require(isinstance(inode, list) and len(inode) == 2
+                and all(type(i) is int for i in inode)
+                and inode[0] == target_id[0] and inode[1] > 0
+                and isinstance(encoded, str), 'invalid backup inode or encoding')
         data = base64.b64decode(encoded, validate=True)
         require(len(data) <= JOB_LIMIT, f'oversized backup job: {name}')
         validate_plist(name, data)
-        entries[name] = (tuple(inode), data)
-    require(len({inode for inode, _ in entries.values()}) == len(entries), 'duplicate backup inode')
-    return entries, phases
+        jobs[name] = (tuple(inode), data)
+    for path, entry in sorted(raw_artifacts.items()):
+        artifact_path(path)
+        require(isinstance(entry, dict) and entry.keys() == {'inode', 'data', 'mode'},
+                'invalid backup artifact entry')
+        inode, encoded, mode = entry['inode'], entry['data'], entry['mode']
+        require(isinstance(inode, list) and len(inode) == 2
+                and all(type(i) is int for i in inode)
+                and inode[0] == target_id[0] and inode[1] > 0
+                and isinstance(encoded, str), 'invalid backup inode or encoding')
+        require(type(mode) is int and mode in ARTIFACT_MODES,
+                f'invalid backup artifact mode: {path}')
+        data = base64.b64decode(encoded, validate=True)
+        require(len(data) <= ARTIFACT_LIMIT, f'oversized backup artifact: {path}')
+        artifacts[path] = (tuple(inode), data, mode)
+    require(len({inode for inode, _ in jobs.values()}) == len(jobs), 'duplicate backup inode')
+    artifact_inodes = [inode for inode, _, _ in artifacts.values()]
+    require(len(set(artifact_inodes)) == len(artifact_inodes), 'duplicate backup artifact inode')
+    return jobs, artifacts
+
+
+def read_batch(stack, backup, target):
+    names = set(os.listdir(backup))
+    require('ready' in names, 'incomplete backup initialization; see recovery documentation')
+    markers = names.intersection(MARKERS)
+    require('rolled-back' not in markers or 'rollback' in markers, 'invalid backup phase')
+    for marker in markers:
+        fd = directory(stack, backup, marker, private=True)
+        require(not os.listdir(fd), f'unexpected contents in phase marker: {marker}')
+    record = read_json(private_file(backup, 'backup.json', RECORD_LIMIT))
+    target_id = identity(os.fstat(target))
+    require(isinstance(record, dict)
+            and type(record.get('version')) is int
+            and record.get('target') == list(target_id), 'invalid or relocated backup')
+    phases = markers - {UPGRADING}
+    upgrading = UPGRADING in markers
+    if record['version'] == 1:
+        require(record.keys() == {'version', 'target', 'jobs'}, 'invalid backup record')
+        jobs, artifacts = decode_entries(record['jobs'], {}, target_id)
+        allowed = markers | {'backup.json'} | ({STAGING} if upgrading else set())
+        require(names <= jobs.keys() | allowed, 'unexpected files in backup')
+        for name in jobs:
+            require(name in names, f'missing backup anchor: {name}')
+        previous = None
+        version = 1
+    elif record['version'] == 2:
+        require(record.keys() == {'version', 'target', 'jobs', 'artifacts', 'previous'},
+                'invalid backup record')
+        jobs, artifacts = decode_entries(record['jobs'], record['artifacts'], target_id)
+        previous_raw = record['previous']
+        if previous_raw is None:
+            previous = None
+        else:
+            require(isinstance(previous_raw, dict)
+                    and previous_raw.keys() == {'jobs', 'artifacts'},
+                    'invalid previous generation')
+            previous_jobs, previous_artifacts = decode_entries(
+                previous_raw['jobs'], previous_raw['artifacts'], target_id)
+            previous = {'jobs': previous_jobs, 'artifacts': previous_artifacts}
+        allowed = markers | {'backup.json', ARTIFACTS, PREVIOUS}
+        if upgrading:
+            allowed |= {STAGING}
+        require(names <= jobs.keys() | allowed, 'unexpected files in backup')
+        if not upgrading:
+            require(ARTIFACTS in names, f'missing backup anchor directory: {ARTIFACTS}')
+            anchors = directory(stack, backup, ARTIFACTS, private=True)
+            require(set(os.listdir(anchors))
+                    == {artifact_key(path) for path in artifacts},
+                    'backup artifact anchors differ')
+            if previous is not None:
+                require(PREVIOUS in names, 'missing previous generation anchors')
+                previous_fd = directory(stack, backup, PREVIOUS, private=True)
+                require(set(os.listdir(previous_fd)) == {'jobs', 'artifacts'},
+                        'unexpected previous generation entries')
+                previous_jobs_fd = directory(stack, previous_fd, 'jobs', private=True)
+                require(set(os.listdir(previous_jobs_fd)) == set(previous['jobs']),
+                        'previous job anchors differ')
+                previous_artifacts_fd = directory(stack, previous_fd, 'artifacts', private=True)
+                require(set(os.listdir(previous_artifacts_fd))
+                        == {artifact_key(path) for path in previous['artifacts']},
+                        'previous artifact anchors differ')
+            else:
+                require(PREVIOUS not in names, 'unexpected previous generation anchors')
+        version = 2
+    else:
+        raise ValueError('invalid backup version')
+    return {
+        'version': version, 'record': record, 'jobs': jobs, 'artifacts': artifacts,
+        'previous': previous, 'phases': phases, 'upgrading': upgrading,
+    }
+
+
+def read_backup(stack, backup, target):
+    batch = read_batch(stack, backup, target)
+    require(not batch['artifacts'] and not batch['upgrading'] and batch['previous'] is None,
+            'batch has wider lifecycle state; use the lifecycle command')
+    return batch['jobs'], batch['phases']
 
 
 def inspect_job(target, backup, name, entry, phases):
@@ -232,6 +395,511 @@ def inspect_job(target, backup, name, entry, phases):
     return live is not None
 
 
+def inspect_artifact(stack, home_fd, artifacts_fd, path, entry, phases):
+    key = artifact_key(path)
+    pending = file_at(artifacts_fd, key, ARTIFACT_LIMIT, optional=True)
+    require(pending is None or key in os.listdir(artifacts_fd),
+            f'backup artifact spelling changed: {path}')
+    parent = artifact_parent(stack, home_fd, path)
+    live = None
+    leaf = path.split('/')[-1]
+    if parent is not None:
+        live = file_at(parent, leaf, ARTIFACT_LIMIT, optional=True)
+        require(live is None or leaf in os.listdir(parent),
+                f'artifact destination spelling changed: {path}')
+    links = int(live is not None) + int(pending is not None)
+    inode, data, mode = entry
+    for info, content in (item for item in (live, pending) if item is not None):
+        require(identity(info) == inode and content == data and info.st_nlink == links
+                and stat.S_IMODE(info.st_mode) == mode,
+                f'unmanaged or drifted artifact: {path}')
+    require(pending is not None, f'missing backup artifact anchor: {path}')
+    if 'rolled-back' in phases:
+        require(live is None, f'artifact appeared after rollback: {path}')
+    elif 'applied' in phases and 'rollback' not in phases:
+        require(live is not None, f'missing managed artifact: {path}')
+    return live is not None
+
+
+def inspect_previous(stack, backup, previous):
+    require(previous is not None, 'no previous managed generation retained')
+    previous_fd = directory(stack, backup, PREVIOUS, private=True)
+    jobs_fd = directory(stack, previous_fd, 'jobs', private=True)
+    artifacts_fd = directory(stack, previous_fd, 'artifacts', private=True)
+    require(set(os.listdir(previous_fd)) == {'jobs', 'artifacts'},
+            'unexpected previous generation entries')
+    require(set(os.listdir(jobs_fd)) == set(previous['jobs']),
+            'previous job anchors differ')
+    require(set(os.listdir(artifacts_fd))
+            == {artifact_key(path) for path in previous['artifacts']},
+            'previous artifact anchors differ')
+    for name, (inode, data) in previous['jobs'].items():
+        info, content = file_at(jobs_fd, name, JOB_LIMIT)
+        require(identity(info) == inode and content == data and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600,
+                f'previous job anchor drifted: {name}')
+    for path, (inode, data, mode) in previous['artifacts'].items():
+        key = artifact_key(path)
+        info, content = file_at(artifacts_fd, key, ARTIFACT_LIMIT)
+        require(identity(info) == inode and content == data and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == mode,
+                f'previous artifact anchor drifted: {path}')
+
+
+def save_backup_record(backup, record):
+    scratch = 'backup.json.' + token_hex(8) + '.tmp'
+    data = json.dumps(record, sort_keys=True).encode('ascii') + b'\n'
+    fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=backup)
+    try:
+        os.fchmod(fd, 0o600)
+        stream = os.fdopen(fd, 'wb')
+        fd = None
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(scratch, 'backup.json', src_dir_fd=backup, dst_dir_fd=backup)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(scratch, dir_fd=backup)
+        except OSError:
+            pass
+        raise
+    os.fsync(backup)
+
+
+def clear_marker(stack, fd, marker):
+    marker_fd = directory(stack, fd, marker, private=True)
+    require(not os.listdir(marker_fd), f'unexpected contents in phase marker: {marker}')
+    os.rmdir(marker, dir_fd=fd)
+    os.fsync(fd)
+
+
+def remove_internal_tree(stack, parent, name, nested=False):
+    tree = directory(stack, parent, name, private=True, optional=True)
+    if tree is None:
+        return
+    if nested:
+        for child in ('jobs', 'artifacts'):
+            child_fd = directory(stack, tree, child, private=True, optional=True)
+            if child_fd is None:
+                continue
+            for entry in os.listdir(child_fd):
+                info, _ = file_at(child_fd, entry, max(JOB_LIMIT, ARTIFACT_LIMIT))
+                require(info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in ARTIFACT_MODES,
+                        f'unexpected staged anchor: {entry}')
+                os.unlink(entry, dir_fd=child_fd)
+            os.rmdir(child, dir_fd=tree)
+        require(not os.listdir(tree), f'unexpected contents in {name}')
+    else:
+        for entry in os.listdir(tree):
+            info, _ = file_at(tree, entry, max(JOB_LIMIT, ARTIFACT_LIMIT))
+            require(info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in ARTIFACT_MODES,
+                    f'unexpected staged anchor: {entry}')
+            os.unlink(entry, dir_fd=tree)
+    os.rmdir(name, dir_fd=parent)
+    os.fsync(parent)
+
+
+def remove_previous_tree(stack, backup):
+    previous_fd = directory(stack, backup, PREVIOUS, private=True, optional=True)
+    if previous_fd is None:
+        return
+    for child in ('jobs', 'artifacts'):
+        child_fd = directory(stack, previous_fd, child, private=True, optional=True)
+        if child_fd is None:
+            continue
+        require(not os.listdir(child_fd), f'unexpected previous anchor in {child}')
+        os.rmdir(child, dir_fd=previous_fd)
+    require(not os.listdir(previous_fd), 'unexpected contents in previous generation')
+    os.rmdir(PREVIOUS, dir_fd=backup)
+    os.fsync(backup)
+
+
+def _file_kind(parent, name, entry, limit, mode, links=None):
+    if parent is None:
+        return 'absent', None
+    item = file_at(parent, name, limit, optional=True)
+    if item is None:
+        return 'absent', None
+    info, content = item
+    require(name in os.listdir(parent), f'destination spelling changed: {name}')
+    inode, data = entry[:2]
+    if (identity(info) == inode and content == data
+            and stat.S_IMODE(info.st_mode) == mode
+            and (links is None or info.st_nlink == links)):
+        return 'match', info
+    return 'foreign', info
+
+
+def _unlink_known(parent, name, entry, limit, mode):
+    kind, info = _file_kind(parent, name, entry, limit, mode, links=2)
+    if kind == 'absent':
+        return False
+    require(kind == 'match', f'unmanaged or drifted file during upgrade: {name}')
+    os.unlink(name, dir_fd=parent)
+    return True
+
+
+def _live_owned(item, entries, label, kind):
+    if item is None:
+        return False
+    info, content = item
+    for entry in entries:
+        inode, data = entry[:2]
+        mode = entry[2] if len(entry) == 3 else 0o600
+        if (identity(info) == inode and content == data
+                and stat.S_IMODE(info.st_mode) == mode
+                and info.st_nlink in (1, 2)):
+            return True
+    raise ValueError(f'unmanaged or drifted {kind} during upgrade rollback: {label}')
+
+
+def restore_previous_batch(stack, home_fd, target, backup, batch):
+    previous = batch['previous']
+    require(previous is not None, 'no previous managed generation retained')
+    old_jobs = dict(previous['jobs'])
+    old_artifacts = dict(previous['artifacts'])
+    new_jobs = batch['jobs']
+    new_artifacts = batch['artifacts']
+    staging = directory(stack, backup, STAGING, private=True, optional=True)
+    staging_jobs = None if staging is None else directory(
+        stack, staging, 'jobs', private=True, optional=True)
+    staging_artifacts = None if staging is None else directory(
+        stack, staging, 'artifacts', private=True, optional=True)
+    previous_fd = directory(stack, backup, PREVIOUS, private=True, optional=True)
+    previous_jobs = None if previous_fd is None else directory(
+        stack, previous_fd, 'jobs', private=True, optional=True)
+    previous_artifacts = None if previous_fd is None else directory(
+        stack, previous_fd, 'artifacts', private=True, optional=True)
+    artifacts_fd = directory(stack, backup, ARTIFACTS, private=True, optional=True)
+
+    # Remove every live file that belongs to either generation; links are rebuilt below.
+    for name in set(old_jobs) | set(new_jobs):
+        item = file_at(target, name, JOB_LIMIT, optional=True)
+        if item is None:
+            continue
+        entries = [candidate[name] for candidate in (old_jobs, new_jobs) if name in candidate]
+        require(_live_owned(item, entries, name, 'file'),
+                f'unmanaged or drifted file during upgrade rollback: {name}')
+        os.unlink(name, dir_fd=target)
+    os.fsync(target)
+    for path in set(old_artifacts) | set(new_artifacts):
+        parent = artifact_parent(stack, home_fd, path)
+        if parent is None:
+            continue
+        item = file_at(parent, path.split('/')[-1], ARTIFACT_LIMIT, optional=True)
+        if item is None:
+            continue
+        entries = [candidate[path]
+                   for candidate in (old_artifacts, new_artifacts) if path in candidate]
+        require(_live_owned(item, entries, path, 'artifact'),
+                f'unmanaged or drifted artifact during upgrade rollback: {path}')
+        os.unlink(path.split('/')[-1], dir_fd=parent)
+        os.fsync(parent)
+
+    # Remove new anchors from any prepared location.
+    for name, entry in new_jobs.items():
+        for parent in (staging_jobs, backup, previous_jobs):
+            if parent is None:
+                continue
+            kind, _ = _file_kind(parent, name, entry, JOB_LIMIT, 0o600, links=1)
+            if kind == 'foreign':
+                # An old-generation anchor at the same path is allowed; it is handled below.
+                old = old_jobs.get(name)
+                if old is not None:
+                    old_kind, _ = _file_kind(parent, name, old, JOB_LIMIT, 0o600, links=1)
+                    if old_kind == 'match':
+                        continue
+                raise ValueError(f'foreign file during upgrade rollback: {name}')
+            if kind == 'match':
+                os.unlink(name, dir_fd=parent)
+    for path, entry in new_artifacts.items():
+        key = artifact_key(path)
+        for parent in (staging_artifacts, artifacts_fd, previous_artifacts):
+            if parent is None:
+                continue
+            kind, _ = _file_kind(parent, key, entry, ARTIFACT_LIMIT, entry[2], links=1)
+            if kind == 'foreign':
+                old = old_artifacts.get(path)
+                if old is not None:
+                    old_kind, _ = _file_kind(
+                        parent, key, old, ARTIFACT_LIMIT, old[2], links=1)
+                    if old_kind == 'match':
+                        continue
+                raise ValueError(f'foreign artifact during upgrade rollback: {path}')
+            if kind == 'match':
+                os.unlink(key, dir_fd=parent)
+
+    if artifacts_fd is None:
+        artifacts_fd = make_directory(stack, backup, ARTIFACTS)
+    # Restore old job anchors, preserving their inodes when still present.
+    for name, entry in sorted(old_jobs.items()):
+        found = []
+        for parent in (backup, previous_jobs, staging_jobs):
+            if parent is None:
+                continue
+            kind, _ = _file_kind(parent, name, entry, JOB_LIMIT, 0o600, links=1)
+            if kind == 'foreign':
+                raise ValueError(f'foreign file during upgrade rollback: {name}')
+            if kind == 'match':
+                found.append(parent)
+        if not found:
+            inode = write_new(backup, name, entry[1])
+            old_jobs[name] = (inode, entry[1])
+        else:
+            keep = backup if backup in found else found[0]
+            if keep is not backup:
+                os.rename(name, name, src_dir_fd=keep, dst_dir_fd=backup)
+            for duplicate in found:
+                if duplicate is not keep:
+                    os.unlink(name, dir_fd=duplicate)
+    # Restore old artifact anchors.
+    for path, entry in sorted(old_artifacts.items()):
+        key = artifact_key(path)
+        found = []
+        for parent in (artifacts_fd, previous_artifacts, staging_artifacts):
+            if parent is None:
+                continue
+            kind, _ = _file_kind(parent, key, entry, ARTIFACT_LIMIT, entry[2], links=1)
+            if kind == 'foreign':
+                raise ValueError(f'foreign artifact during upgrade rollback: {path}')
+            if kind == 'match':
+                found.append(parent)
+        if not found:
+            inode = write_new_mode(artifacts_fd, key, entry[1], entry[2])
+            old_artifacts[path] = (inode, entry[1], entry[2])
+        else:
+            keep = artifacts_fd if artifacts_fd in found else found[0]
+            if keep is not artifacts_fd:
+                os.rename(key, key, src_dir_fd=keep, dst_dir_fd=artifacts_fd)
+            for duplicate in found:
+                if duplicate is not keep:
+                    os.unlink(key, dir_fd=duplicate)
+    os.fsync(backup)
+
+    # Publish exact prior files again.
+    for name, entry in sorted(old_jobs.items()):
+        require(_file_kind(backup, name, entry, JOB_LIMIT, 0o600, links=1)[0] == 'match',
+                f'missing restored anchor: {name}')
+        require(file_at(target, name, JOB_LIMIT, optional=True) is None,
+                f'file appeared during upgrade rollback: {name}')
+        os.link(name, name, src_dir_fd=backup, dst_dir_fd=target, follow_symlinks=False)
+    os.fsync(target)
+    for path, entry in sorted(old_artifacts.items()):
+        key = artifact_key(path)
+        require(_file_kind(artifacts_fd, key, entry, ARTIFACT_LIMIT, entry[2], links=1)[0] == 'match',
+                f'missing restored artifact anchor: {path}')
+        parent = artifact_parent(stack, home_fd, path, create=True)
+        require(file_at(parent, path.split('/')[-1], ARTIFACT_LIMIT, optional=True) is None,
+                f'artifact appeared during upgrade rollback: {path}')
+        os.link(key, path.split('/')[-1], src_dir_fd=artifacts_fd, dst_dir_fd=parent,
+                follow_symlinks=False)
+        os.fsync(parent)
+
+    remove_internal_tree(stack, backup, STAGING, nested=True)
+    remove_previous_tree(stack, backup)
+    record = {
+        'version': 2, 'target': list(identity(os.fstat(target))),
+        'jobs': {name: encode_job(inode, data) for name, (inode, data) in old_jobs.items()},
+        'artifacts': {path: encode_artifact(inode, data, mode)
+                      for path, (inode, data, mode) in old_artifacts.items()},
+        'previous': None,
+    }
+    save_backup_record(backup, record)
+    result = {
+        'version': 2, 'record': record, 'jobs': old_jobs, 'artifacts': old_artifacts,
+        'previous': None, 'phases': set(batch['phases']), 'upgrading': False,
+    }
+    batch_live_status(stack, home_fd, target, backup, result)
+    return result
+
+
+def finish_upgrade(stack, backup):
+    clear_marker(stack, backup, UPGRADING)
+
+
+def recover_upgrade_batch(stack, home_fd, target, backup):
+    batch = read_batch(stack, backup, target)
+    require(batch['upgrading'], 'no interrupted upgrade to recover')
+    if batch['previous'] is not None:
+        return restore_previous_batch(stack, home_fd, target, backup, batch)
+    # The record was not advanced yet (or was already restored before a crash).
+    remove_internal_tree(stack, backup, STAGING, nested=True)
+    remove_previous_tree(stack, backup)
+    artifacts_fd = directory(stack, backup, ARTIFACTS, private=True, optional=True)
+    if batch['version'] == 2 and artifacts_fd is None:
+        make_directory(stack, backup, ARTIFACTS)
+    if batch['version'] == 1:
+        for name, entry in batch['jobs'].items():
+            require(_file_kind(backup, name, entry, JOB_LIMIT, 0o600)[0] == 'match',
+                    f'missing backup anchor: {name}')
+    result = {**batch, 'upgrading': False}
+    batch_live_status(stack, home_fd, target, backup, result)
+    return result
+
+
+def upgrade_batch(stack, home_fd, target, backup, batch, payloads, artifacts):
+    require(not batch['upgrading'], 'upgrade already interrupted; recover first')
+    require('applied' in batch['phases'] and 'rollback' not in batch['phases']
+            and 'rolled-back' not in batch['phases'], 'managed batch is not applied')
+    require(batch['previous'] is None,
+            'only one previous managed generation is retained; downgrade before upgrading again')
+    require(set(payloads) == set(batch['jobs']),
+            'upgrade stage must contain the same LaunchAgent names')
+    old_jobs, old_artifacts = batch['jobs'], batch['artifacts']
+    for path in artifacts:
+        if path not in old_artifacts:
+            parent = artifact_parent(stack, home_fd, path)
+            if parent is not None:
+                require(file_at(parent, path.split('/')[-1], ARTIFACT_LIMIT, optional=True)
+                        is None, f'unmanaged artifact already exists: {path}')
+    current = batch_live_status(stack, home_fd, target, backup, batch)
+    require(all(current['jobs'].values()) and all(current['artifacts'].values()),
+            'managed batch files must all be present before upgrade')
+    mark(backup, UPGRADING)
+    staging = make_directory(stack, backup, STAGING)
+    staging_jobs = make_directory(stack, staging, 'jobs')
+    staging_artifacts = make_directory(stack, staging, 'artifacts')
+    new_jobs = {}
+    for name, data in sorted(payloads.items()):
+        new_jobs[name] = (write_new(staging_jobs, name, data), data)
+    new_artifacts = {}
+    for path, (data, mode) in sorted(artifacts.items()):
+        new_artifacts[path] = (
+            write_new_mode(staging_artifacts, artifact_key(path), data, mode), data, mode)
+    record = {
+        'version': 2, 'target': list(identity(os.fstat(target))),
+        'jobs': {name: encode_job(inode, data)
+                 for name, (inode, data) in new_jobs.items()},
+        'artifacts': {path: encode_artifact(inode, data, mode)
+                      for path, (inode, data, mode) in new_artifacts.items()},
+        'previous': {
+            'jobs': {name: encode_job(inode, data)
+                     for name, (inode, data) in old_jobs.items()},
+            'artifacts': {path: encode_artifact(inode, data, mode)
+                          for path, (inode, data, mode) in old_artifacts.items()},
+        },
+    }
+    save_backup_record(backup, record)
+    previous_fd = make_directory(stack, backup, PREVIOUS)
+    previous_jobs = make_directory(stack, previous_fd, 'jobs')
+    previous_artifacts = make_directory(stack, previous_fd, 'artifacts')
+    artifacts_fd = directory(stack, backup, ARTIFACTS, private=True, optional=True)
+
+    for name, entry in sorted(old_jobs.items()):
+        require(_file_kind(backup, name, entry, JOB_LIMIT, 0o600)[0] == 'match',
+                f'missing backup anchor: {name}')
+        os.rename(name, name, src_dir_fd=backup, dst_dir_fd=previous_jobs)
+        if _unlink_known(target, name, entry, JOB_LIMIT, 0o600):
+            pass
+    os.fsync(target)
+    if old_artifacts:
+        require(artifacts_fd is not None, 'missing backup artifact anchors')
+        for path, entry in sorted(old_artifacts.items()):
+            key = artifact_key(path)
+            require(_file_kind(artifacts_fd, key, entry, ARTIFACT_LIMIT, entry[2])[0] == 'match',
+                    f'missing backup artifact anchor: {path}')
+            os.rename(key, key, src_dir_fd=artifacts_fd, dst_dir_fd=previous_artifacts)
+            parent = artifact_parent(stack, home_fd, path)
+            require(parent is not None, f'missing managed artifact: {path}')
+            require(_unlink_known(parent, path.split('/')[-1], entry, ARTIFACT_LIMIT, entry[2]),
+                    f'missing managed artifact: {path}')
+            os.fsync(parent)
+    if artifacts_fd is None:
+        artifacts_fd = make_directory(stack, backup, ARTIFACTS)
+    for name in sorted(payloads):
+        os.rename(name, name, src_dir_fd=staging_jobs, dst_dir_fd=backup)
+    for path in sorted(artifacts):
+        key = artifact_key(path)
+        os.rename(key, key, src_dir_fd=staging_artifacts, dst_dir_fd=artifacts_fd)
+    for name in sorted(payloads):
+        os.link(name, name, src_dir_fd=backup, dst_dir_fd=target, follow_symlinks=False)
+    os.fsync(target)
+    for path in sorted(artifacts):
+        key = artifact_key(path)
+        parent = artifact_parent(stack, home_fd, path, create=True)
+        require(file_at(parent, path.split('/')[-1], ARTIFACT_LIMIT, optional=True) is None,
+                f'artifact appeared during upgrade: {path}')
+        os.link(key, path.split('/')[-1], src_dir_fd=artifacts_fd, dst_dir_fd=parent,
+                follow_symlinks=False)
+        os.fsync(parent)
+    remove_internal_tree(stack, backup, STAGING, nested=True)
+    result = {
+        'version': 2, 'record': record, 'jobs': new_jobs, 'artifacts': new_artifacts,
+        'previous': {'jobs': old_jobs, 'artifacts': old_artifacts},
+        'phases': set(batch['phases']), 'upgrading': False,
+    }
+    validate = {**result, 'previous': None}
+    batch_live_status(stack, home_fd, target, backup, validate)
+    return result
+
+
+def downgrade_batch(stack, home_fd, target, backup, batch):
+    require(not batch['upgrading'], 'upgrade already interrupted; recover first')
+    require('applied' in batch['phases'] and 'rollback' not in batch['phases']
+            and 'rolled-back' not in batch['phases'], 'managed batch is not applied')
+    require(batch['previous'] is not None, 'no previous managed generation to restore')
+    current = batch_live_status(stack, home_fd, target, backup, batch)
+    require(all(current['jobs'].values()) and all(current['artifacts'].values()),
+            'managed batch files must all be present before downgrade')
+    inspect_previous(stack, backup, batch['previous'])
+    mark(backup, UPGRADING)
+    return restore_previous_batch(stack, home_fd, target, backup,
+                                  {**batch, 'upgrading': True})
+
+
+def start_backup(stack, target, home_fd, payloads, artifacts):
+    backup = make_directory(stack, target, BACKUP)
+    entries = {name: (write_new(backup, name, data), data) for name, data in payloads.items()}
+    if not artifacts:
+        record = {'version': 1, 'target': identity(os.fstat(target)), 'jobs': {
+            name: encode_job(inode, data) for name, (inode, data) in entries.items()
+        }}
+        batch = {'version': 1, 'record': record, 'jobs': entries, 'artifacts': {},
+                 'previous': None, 'phases': {'ready'}, 'upgrading': False}
+    else:
+        artifacts_fd = make_directory(stack, backup, ARTIFACTS)
+        artifact_entries = {
+            path: (write_new_mode(artifacts_fd, artifact_key(path), data, mode), data, mode)
+            for path, (data, mode) in artifacts.items()
+        }
+        record = {
+            'version': 2, 'target': identity(os.fstat(target)),
+            'jobs': {name: encode_job(inode, data)
+                     for name, (inode, data) in entries.items()},
+            'artifacts': {path: encode_artifact(inode, data, mode)
+                          for path, (inode, data, mode) in artifact_entries.items()},
+            'previous': None,
+        }
+        batch = {'version': 2, 'record': record, 'jobs': entries,
+                 'artifacts': artifact_entries, 'previous': None,
+                 'phases': {'ready'}, 'upgrading': False}
+    write_new(backup, 'backup.json', json.dumps(record, sort_keys=True).encode('ascii') + b'\n')
+    os.fsync(backup)
+    mark(backup, 'ready')
+    return backup, batch
+
+
+def batch_live_status(stack, home_fd, target, backup, batch):
+    status = {'jobs': {}, 'artifacts': {}}
+    for name, entry in batch['jobs'].items():
+        status['jobs'][name] = inspect_job(target, backup, name, entry, batch['phases'])
+    if batch['artifacts']:
+        anchors = directory(stack, backup, ARTIFACTS, private=True)
+        for path, entry in batch['artifacts'].items():
+            status['artifacts'][path] = inspect_artifact(
+                stack, home_fd, anchors, path, entry, batch['phases'])
+    else:
+        require(batch['version'] == 1 or ARTIFACTS not in os.listdir(backup)
+                or not os.listdir(directory(stack, backup, ARTIFACTS, private=True)),
+                'unexpected artifact anchors')
+    return status
+
+
 def inspect_batch(home):
     """Return a read-only summary of the retained managed LaunchAgent batch."""
     try:
@@ -245,20 +913,25 @@ def inspect_batch(home):
                 stack, target, BACKUP, private=True, optional=True)
             if backup is None:
                 return {'status': 'absent', 'jobs': [], 'live_jobs': []}
-            entries, phases = read_backup(stack, backup, target)
+            batch = read_batch(stack, backup, target)
+            entries = batch['jobs']
+            if batch['upgrading']:
+                return {'status': 'interrupted', 'jobs': sorted(entries), 'live_jobs': []}
             try:
-                status = {name: inspect_job(target, backup, name, entry, phases)
-                          for name, entry in entries.items()}
+                status = batch_live_status(stack, home_fd, target, backup, batch)
+                if batch['previous'] is not None:
+                    inspect_previous(stack, backup, batch['previous'])
             except (OSError, ValueError, RecursionError):
                 return {'status': 'drift', 'jobs': sorted(entries), 'live_jobs': []}
-            live = sorted(name for name, present in status.items() if present)
+            live = sorted(name for name, present in status['jobs'].items() if present)
+            phases = batch['phases']
             if 'rolled-back' in phases:
                 state = 'rolled-back'
             elif 'rollback' in phases:
                 state = 'interrupted'
             elif 'applied' in phases:
                 state = 'applied'
-            elif live:
+            elif live or any(status['artifacts'].values()):
                 state = 'interrupted'
             else:
                 state = 'ready'
@@ -294,33 +967,45 @@ def manage(home, stage, mode):
             if mode == 'rollback':
                 return 'No managed backup; nothing to roll back.'
             require(stage is not None, '--stage is required for a new batch')
-            payloads = read_stage(stack, stage)
+            payloads, artifacts = read_stage_batch(stack, stage)
             for name in payloads:
                 require(file_at(target, name, JOB_LIMIT, optional=True) is None,
                         f'unmanaged destination already exists: {name}')
+            for path in artifacts:
+                parent = artifact_parent(stack, home_fd, path)
+                if parent is not None:
+                    require(file_at(parent, path.split('/')[-1], ARTIFACT_LIMIT, optional=True)
+                            is None, f'unmanaged artifact already exists: {path}')
+            units = list(payloads) + list(artifacts)
             if mode == 'preview':
-                return 'Would provision: ' + ', '.join(payloads)
+                return 'Would provision: ' + ', '.join(units)
             if library is None:
                 library = make_directory(stack, home_fd, 'Library')
             if target is None:
                 target = make_directory(stack, library, 'LaunchAgents')
-            backup, entries = start_backup(stack, target, payloads)
-            phases = {'ready'}
+            backup, batch = start_backup(stack, target, home_fd, payloads, artifacts)
         else:
-            entries, phases = read_backup(stack, backup, target)
+            batch = read_batch(stack, backup, target)
+            require(not batch['upgrading'], 'upgrade interrupted; use service_lifecycle.py recover')
             if stage is not None:
-                require(read_stage(stack, stage) == {name: data for name, (_, data) in entries.items()},
+                staged_jobs, staged_artifacts = read_stage_batch(stack, stage)
+                require(staged_jobs == {name: data for name, (_, data) in batch['jobs'].items()}
+                        and staged_artifacts == {path: (data, mode)
+                                                for path, (_, data, mode)
+                                                in batch['artifacts'].items()},
                         'stage does not match retained backup')
-        status = {name: inspect_job(target, backup, name, entry, phases)
-                  for name, entry in entries.items()}
+        phases = batch['phases']
+        raw_status = batch_live_status(stack, home_fd, target, backup, batch)
+        status = {**raw_status['jobs'], **raw_status['artifacts']}
+        units = list(batch['jobs']) + list(batch['artifacts'])
         if 'rolled-back' in phases:
             require(mode != 'apply', 'batch was rolled back; archive the backup before a new apply')
             return 'Batch already rolled back.'
         if mode == 'preview':
             if 'rollback' in phases:
-                remaining = [name for name, live in status.items() if live]
+                remaining = [unit for unit, live in status.items() if live]
                 return 'Rollback interrupted; rerun --rollback. Remaining: ' + (', '.join(remaining) or 'none')
-            pending = [name for name, live in status.items() if not live]
+            pending = [unit for unit, live in status.items() if not live]
             if 'applied' in phases:
                 return 'All jobs already provisioned.'
             return 'Would finish provisioning: ' + (', '.join(pending) or 'none')
@@ -331,7 +1016,8 @@ def manage(home, stage, mode):
             phases.add('rollback')
         require(mode == 'rollback' or 'rollback' not in phases, 'rerun --rollback before any new apply')
         os.fsync(backup)
-        for name, entry in entries.items():
+        anchors = batch['artifacts'] and directory(stack, backup, ARTIFACTS, private=True)
+        for name, entry in batch['jobs'].items():
             live = inspect_job(target, backup, name, entry, phases)
             if mode == 'rollback' and live:
                 os.unlink(name, dir_fd=target)
@@ -339,12 +1025,24 @@ def manage(home, stage, mode):
                 # Publish without clobbering. Keep the anchor to pin the inode;
                 # backup.json holds an independent copy of the original bytes.
                 os.link(name, name, src_dir_fd=backup, dst_dir_fd=target, follow_symlinks=False)
+        for path, entry in batch['artifacts'].items():
+            live = inspect_artifact(stack, home_fd, anchors, path, entry, phases)
+            if mode == 'rollback' and live:
+                parent = artifact_parent(stack, home_fd, path)
+                os.unlink(path.split('/')[-1], dir_fd=parent)
+                os.fsync(parent)
+            elif mode == 'apply' and not live:
+                parent = artifact_parent(stack, home_fd, path, create=True)
+                os.link(artifact_key(path), path.split('/')[-1],
+                        src_dir_fd=anchors, dst_dir_fd=parent, follow_symlinks=False)
+                os.fsync(parent)
         os.fsync(target)
-        for name, entry in entries.items():
-            live = inspect_job(target, backup, name, entry, phases)
-            require(live == (mode == 'apply'), f'unexpected final state: {name}')
+        final = batch_live_status(stack, home_fd, target, backup, batch)
+        for section in ('jobs', 'artifacts'):
+            for unit, live in final[section].items():
+                require(live == (mode == 'apply'), f'unexpected final state: {unit}')
         mark(backup, 'rolled-back' if mode == 'rollback' else 'applied')
-        return f'{"Rolled back" if mode == "rollback" else "Provisioned"} batch: ' + ', '.join(entries)
+        return f'{"Rolled back" if mode == "rollback" else "Provisioned"} batch: ' + ', '.join(units)
 
 
 def main():
