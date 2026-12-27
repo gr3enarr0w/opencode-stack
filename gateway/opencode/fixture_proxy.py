@@ -16,32 +16,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from provider_profiles import generate
 
 
-@contextmanager
-def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None, assignment_routing=False, effort_routing=False):
-    root = Path(root)
+def generate_inputs(upstream_url: str, upstream_key: str, *, recovery_key=None,
+                    assignment_routing=False, effort_routing=False):
     url = urlparse(upstream_url)
     if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/v1"
             or url.username or url.password or url.query or url.fragment):
         raise ValueError("Expected only the isolated loopback fixture upstream")
+    classifier_url = upstream_url.removesuffix("/v1")
+    profile = {
+        "profiles": [
+            {"id": "fixture", "operator": "fixture", "account": "fixture", "connected": True,
+             "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"},
+            {"id": "backup", "operator": "fixture", "account": "backup", "connected": True,
+             "endpoint": upstream_url, "api_key_env": "FIXTURE_BACKUP_KEY"},
+            {"id": "local", "operator": "local", "account": "local", "connected": True,
+             "endpoint": classifier_url},
+        ],
+        "routes": [
+            {"profile": "fixture", "alias": "light", "model": "openai/fixture-light", "capabilities": {"limit": {"context": 1000000, "output": 65536}, "efforts": ["low", "high"]},
+             "fallbacks": ["deep"] if recovery_key else []},
+            {"profile": "backup" if recovery_key else "fixture", "alias": "deep", "model": "openai/fixture-deep", "capabilities": {"limit": {"context": 1000000, "output": 65536}, "efforts": ["low", "medium", "high"]}},
+            {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"},
+        ],
+        "routing": {
+            "assignment_routing": assignment_routing, "effort_routing": effort_routing,
+            "classifier": "decider", "default": "light",
+            "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]},
+        },
+    }
+    environ = {"FIXTURE_UPSTREAM_KEY": upstream_key, "FIXTURE_BACKUP_KEY": recovery_key}
+    return profile, environ
+
+
+@contextmanager
+def proxy(root: Path, upstream_url: str, upstream_key: str, *, recovery_key=None, assignment_routing=False, effort_routing=False):
+    profile, environ = generate_inputs(
+        upstream_url, upstream_key, recovery_key=recovery_key,
+        assignment_routing=assignment_routing, effort_routing=effort_routing,
+    )
+    root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     (root / "home").mkdir(exist_ok=True)
     classifier_url = upstream_url.removesuffix("/v1")
     config, client_config = generate(
-        [{"id": "fixture", "operator": "fixture", "account": "fixture", "connected": True,
-          "endpoint": upstream_url, "api_key_env": "FIXTURE_UPSTREAM_KEY"},
-         {"id": "backup", "operator": "fixture", "account": "backup", "connected": True,
-          "endpoint": upstream_url, "api_key_env": "FIXTURE_BACKUP_KEY"},
-         {"id": "local", "operator": "local", "account": "local", "connected": True,
-          "endpoint": classifier_url}],
-        [{"profile": "fixture", "alias": "light", "model": "openai/fixture-light", "capabilities": {"limit": {"context": 1000000, "output": 65536}, "efforts": ["low", "high"]},
-          "fallbacks": ["deep"] if recovery_key else []},
-         {"profile": "backup" if recovery_key else "fixture", "alias": "deep", "model": "openai/fixture-deep", "capabilities": {"limit": {"context": 1000000, "output": 65536}, "efforts": ["low", "medium", "high"]}},
-         {"profile": "local", "alias": "decider", "model": "strands_decider/strands-decider:2b-nvfp4"}],
-        environ={"FIXTURE_UPSTREAM_KEY": upstream_key, "FIXTURE_BACKUP_KEY": recovery_key},
-        allow_paid=False, recovery=bool(recovery_key),
-        routing={"assignment_routing": assignment_routing, "effort_routing": effort_routing,
-                 "classifier": "decider", "default": "light",
-                 "tiers": {"SIMPLE": ["light"], "MEDIUM": ["light"], "COMPLEX": ["deep"], "REASONING": ["deep"]}},
+        profile["profiles"], profile["routes"], environ=environ,
+        allow_paid=False, recovery=bool(recovery_key), routing=profile["routing"],
     )
     if config["router_settings"].get("model_group_alias", {}).get("work") != "auto":
         raise ValueError("Legacy work must resolve to the canonical auto route")

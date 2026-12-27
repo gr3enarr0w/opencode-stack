@@ -2,14 +2,19 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+from unittest import mock
 import unittest
 
 SCRIPT = Path(__file__).with_name("trial.py")
+sys.path.insert(0, str(SCRIPT.parent))
+import trial as trial_module
 
 
 class TrialTest(unittest.TestCase):
@@ -761,6 +766,61 @@ class TrialTest(unittest.TestCase):
             ambient = Path(self.env[name])
             self.assertEqual(list(ambient.iterdir()), [ambient / "marker"])
             self.assertEqual((ambient / "marker").read_text(), "existing npm state")
+
+    def test_private_profile_requires_owner_only_permissions(self):
+        profile = self.home / "profile.json"
+        profile.write_text('{"profiles": []}\n')
+        for mode in (0o600, 0o400):
+            profile.chmod(mode)
+            self.assertEqual(trial_module.load_private_profile(str(profile)), {"profiles": []})
+        for mode in (0o601, 0o610, 0o640, 0o604, 0o660, 0o644):
+            profile.chmod(mode)
+            with self.subTest(mode=oct(mode)):
+                with self.assertRaisesRegex(ValueError, "owner-only regular file"):
+                    trial_module.load_private_profile(str(profile))
+
+    def test_private_profile_requires_current_owner(self):
+        profile = self.home / "profile.json"
+        profile.write_text('{"profiles": []}\n')
+        profile.chmod(0o600)
+        other = os.geteuid() + 1
+        with mock.patch.object(trial_module.os, "geteuid", return_value=other):
+            with self.assertRaisesRegex(ValueError, "owner-only regular file"):
+                trial_module.load_private_profile(str(profile))
+
+    def test_stop_recorded_gateway_refuses_live_unverified_pid(self):
+        root = self.home / "trial"
+        gateway = root / "state/gateway"
+        gateway.mkdir(parents=True)
+        pid_file = gateway / "gateway.pid"
+        config_path = gateway / "config.json"
+        process = subprocess.Popen([
+            sys.executable, "-c", "import time; time.sleep(30)",
+            str(config_path), "4517",
+        ])
+        try:
+            pid_file.write_text(f"{process.pid}\n")
+            pid_file.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "refusing to stop an unverified PID"):
+                trial_module.stop_recorded_gateway(root, "http://127.0.0.1:4517/v1")
+            self.assertIsNone(process.poll())
+            self.assertTrue(pid_file.exists())
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+    def test_stop_recorded_gateway_removes_dead_recorded_pid(self):
+        root = self.home / "trial"
+        gateway = root / "state/gateway"
+        gateway.mkdir(parents=True)
+        pid_file = gateway / "gateway.pid"
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait()
+        pid_file.write_text(f"{process.pid}\n")
+        pid_file.chmod(0o600)
+        trial_module.stop_recorded_gateway(root, "http://127.0.0.1:4518/v1")
+        self.assertFalse(pid_file.exists())
 
     def test_invalid_url_and_key(self):
         for url in ("http://localhost:4001/v1", "http://127.0.0.1:4412/v1", "http://127.0.0.1:65536/v1"):
