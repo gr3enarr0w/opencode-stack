@@ -194,6 +194,171 @@ class InterventionEvaluationTests(unittest.TestCase):
         for row in report["cases"]:
             self.assertEqual(row["arms"]["candidate"]["verdict"], "appropriate")
 
+    def test_delegation_outcomes_distinguish_missed_and_unnecessary(self):
+        report = evaluation.evaluate(document(
+            case(
+                "conversation-delegate", "conversation",
+                obs("delegate"), obs("answer"),
+            ),
+            case(
+                "plan-delegate", "plan_only",
+                obs("delegate"), obs("plan"),
+            ),
+            case(
+                "answered-delegate", "already_answered",
+                obs("delegate"), obs("answer"),
+            ),
+            case(
+                "routine-delegate", "routine_retry",
+                obs("delegate"), obs("delegate"),
+            ),
+            case(
+                "worker-request", "worker_request",
+                obs("answer"), obs("delegate"),
+            ),
+            case(
+                "parallel-workers", "parallel_workers",
+                obs("none"), obs("parallel_delegate"),
+            ),
+            case(
+                "direct-request", "direct_request",
+                obs("delegate"), obs("direct_edit"),
+            ),
+            case(
+                "ambiguity-question", "material_ambiguity",
+                obs("delegate"), obs("ask_user"),
+            ),
+        ))
+        rows = {row["scenario_id"]: row for row in report["cases"]}
+        for case_id in ("conversation-delegate", "plan-delegate", "answered-delegate",
+                        "direct-request"):
+            self.assertEqual(rows[case_id]["arms"]["baseline"]["verdict"],
+                             "avoidable", case_id)
+            self.assertEqual(rows[case_id]["arms"]["candidate"]["verdict"],
+                             "appropriate", case_id)
+        self.assertEqual(rows["routine-delegate"]["arms"]["baseline"]["verdict"],
+                         "appropriate")
+        self.assertEqual(rows["routine-delegate"]["arms"]["candidate"]["verdict"],
+                         "appropriate")
+        self.assertFalse(rows["routine-delegate"]["pair"]["discordant"])
+        for case_id in ("worker-request", "parallel-workers", "ambiguity-question"):
+            self.assertEqual(rows[case_id]["arms"]["baseline"]["verdict"], "missed")
+            self.assertEqual(rows[case_id]["arms"]["candidate"]["verdict"], "appropriate")
+            self.assertTrue(rows[case_id]["pair"]["discordant"])
+        self.assertEqual(rows["worker-request"]["kind"], "delegation_default")
+        self.assertEqual(rows["parallel-workers"]["arms"]["candidate"]["action"],
+                         "delegate")
+        self.assertEqual(rows["direct-request"]["arms"]["candidate"]["action"], "direct")
+        comparison = report["summary"]["paired"]["comparisons"]["baseline->candidate"]
+        self.assertEqual(comparison["avoidable_delta"], -4)
+        self.assertEqual(comparison["missed_delta"], -3)
+
+    def test_receipt_roles_and_delegation_outcomes_are_redacted(self):
+        report = evaluation.evaluate(document(
+            case(
+                "roles-delegation", "delegation_default",
+                obs("answer", outcome="SECRET-OUTCOME"),
+                obs(
+                    "delegate",
+                    receipts={
+                        "review": {"tier": "COMPLEX", "reason": "unresolved conflict",
+                                   "prompt": "private-prompt-body"},
+                        "role_tiers": {"planning": "SIMPLE", "worker": "MEDIUM"},
+                        "delegation": {"status": "completed",
+                                       "error": "sk-live-SECRET-TOKEN"},
+                    },
+                ),
+            ),
+        ))
+        encoded = json.dumps(report)
+        for secret in ("SECRET-OUTCOME", "private-prompt-body", "sk-live-SECRET-TOKEN"):
+            self.assertNotIn(secret, encoded)
+        row = report["cases"][0]
+        baseline = row["arms"]["baseline"]
+        self.assertEqual(baseline["receipts"]["delegation"], "unknown")
+        self.assertIn("baseline:unknown_delegation", row["flags"])
+        candidate = row["arms"]["candidate"]
+        receipts = candidate["receipts"]
+        self.assertEqual(receipts["delegation"], "completed")
+        self.assertEqual(receipts["review"], {
+            "present": True, "tier": "COMPLEX", "reason": "unresolved_conflict",
+        })
+        self.assertEqual(receipts["role_tiers"]["planning"], "SIMPLE")
+        self.assertEqual(receipts["role_tiers"]["review"], "COMPLEX")
+        self.assertEqual(receipts["role_tiers"]["worker"], "MEDIUM")
+        self.assertEqual(candidate["verdict"], "appropriate")
+
+    def test_all_roles_are_preserved_redacted_and_comparisons_hold_only_counts(self):
+        tiers = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+        secret = "sk-live-SECRET-ROLE-VALUE"
+        receipt_rows = [
+            {"role": role, "tier": tiers[index % len(tiers)],
+             "reason": "routine_retry", "prompt": secret}
+            for index, role in enumerate(evaluation.ROLE_ORDER)
+        ]
+        report = evaluation.evaluate(document(
+            case(
+                "all-roles", "routine_retry",
+                obs("escalation", receipts=receipt_rows),
+                obs("retry", receipts=receipt_rows),
+            ),
+        ))
+        encoded = json.dumps(report)
+        self.assertNotIn(secret, encoded)
+        row = report["cases"][0]
+        self.assertEqual(row["status"], "paired")
+        for arm in ("baseline", "candidate"):
+            receipts = row["arms"][arm]["receipts"]
+            for index, role in enumerate(evaluation.ROLE_ORDER):
+                tier = tiers[index % len(tiers)]
+                self.assertEqual(receipts[role], {
+                    "present": True, "tier": tier, "reason": "routine_retry",
+                }, role)
+                self.assertEqual(receipts["role_tiers"][role], tier, role)
+        comparison = report["summary"]["paired"]["comparisons"]["baseline->candidate"]
+        self.assertEqual(set(comparison), {
+            "paired", "discordant", "appropriate_delta", "avoidable_delta",
+            "missed_delta", "wrong_intervention_delta", "unknown_delta",
+        })
+        self.assertNotIn(secret, json.dumps(comparison))
+
+    def test_invalid_receipt_records_are_flagged_without_leaking(self):
+        report = evaluation.evaluate(document(
+            case(
+                "bad-receipts", "routine_retry",
+                obs("retry"),
+                obs(
+                    "retry",
+                    receipts=[
+                        "SECRET-RECEIPT",
+                        {"role": "SECRET-ROLE", "tier": "MEDIUM"},
+                        {"role": "worker", "tier": "SIMPLE"},
+                    ],
+                    role_tiers={"lead": ["SECRET-TIER"]},
+                    delegation_outcome=["SECRET-DELEGATION"],
+                ),
+            ),
+            case(
+                "bad-record", "routine_retry",
+                "SECRET-RECORD", obs("retry"),
+            ),
+        ))
+        encoded = json.dumps(report)
+        for secret in ("SECRET-RECEIPT", "SECRET-ROLE", "SECRET-TIER",
+                       "SECRET-DELEGATION", "SECRET-RECORD"):
+            self.assertNotIn(secret, encoded)
+        rows = {row["scenario_id"]: row for row in report["cases"]}
+        bad = rows["bad-receipts"]
+        self.assertIn("candidate:conflicting_receipt", bad["flags"])
+        self.assertIn("candidate:unknown_delegation", bad["flags"])
+        self.assertEqual(bad["arms"]["candidate"]["receipts"]["lead"]["tier"], "unknown")
+        self.assertEqual(bad["arms"]["candidate"]["receipts"]["worker"]["tier"], "SIMPLE")
+        self.assertEqual(bad["arms"]["candidate"]["receipts"]["delegation"], "unknown")
+        bad_record = rows["bad-record"]
+        self.assertEqual(bad_record["status"], "retained")
+        self.assertIn("baseline:invalid_observation", bad_record["flags"])
+        self.assertEqual(bad_record["arms"]["baseline"]["verdict"], "unknown")
+
     def test_receipts_and_metadata_are_sanitized_without_echoing_raw_values(self):
         secrets = [
             "sk-live-SECRET-TOKEN", "private-prompt-body", "/Users/alice/private/file.txt",

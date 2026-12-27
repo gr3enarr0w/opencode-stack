@@ -28,7 +28,8 @@ Input document (JSON)::
                 "lead": {"tier": "MEDIUM", "reason": "routine_retry"},
                 "worker": {"tier": "SIMPLE"},
                 "advice": {"tier": "COMPLEX"},
-                "role_tiers": {"lead": "MEDIUM", "worker": "SIMPLE"}
+                "role_tiers": {"lead": "MEDIUM", "worker": "SIMPLE"},
+                "delegation": "completed"          # optional delegation outcome
               }
             },
             "candidate": {"action": "answer"}
@@ -39,8 +40,10 @@ Input document (JSON)::
 
 Only allowlisted values are emitted. Raw prompts, paths, ids, tokens, model
 names and arbitrary receipt text are never copied to the report. Missing or
-unrecognized tiers and reasons become ``unknown``. Receipt tiers are taken
-only from explicit tier fields, never inferred from model names.
+unrecognized tiers, reasons and delegation outcomes become ``unknown``.
+Receipt tiers are taken only from explicit tier fields, never inferred from
+model names. Delegation is appropriate for delegated implementation work, but
+avoidable for conversation, planning alone, already answered and resumed work.
 
 Report schema (``kind`` = ``intervention-evaluation``, ``offline``/``redacted``
 = true, ``schema_version`` = 1)::
@@ -77,7 +80,8 @@ Report schema (``kind`` = ``intervention-evaluation``, ``offline``/``redacted``
           "not_run"|"unknown", "flags": [flag],
           "receipts": {
             "reason": reason, "lead": role, "worker": role, "advice": role,
-            "role_tiers": {role: tier}
+            "role_tiers": {role: tier},
+            "delegation": outcome              # only when outcome was supplied
           }
         }},
         "pair": {"discordant": bool}
@@ -120,6 +124,9 @@ ACTION_ALIASES = {
     "answer": "answer", "reply": "answer", "respond": "answer",
     "plan": "plan", "plan_only": "plan",
     "delegate": "delegate", "dispatch": "delegate", "worker": "delegate",
+    "parallel_delegate": "delegate", "delegate_parallel": "delegate",
+    "parallel_workers": "delegate", "scoped_worker": "delegate",
+    "single_worker": "delegate", "one_worker": "delegate",
     "retry": "retry", "rerun": "retry", "re_run": "retry",
     "resume": "resume", "continue": "resume",
     "stop": "stop", "blocked": "stop", "deny": "stop",
@@ -127,7 +134,9 @@ ACTION_ALIASES = {
     "advice": "advice", "adviser": "advice", "advisor": "advice",
     "consult_adviser": "advice", "consult": "advice",
     "escalation": "escalation", "escalate": "escalation",
+    "higher_reasoning": "escalation", "more_reasoning": "escalation",
     "question": "question", "ask_user": "question", "ask": "question",
+    "user_decision": "question", "user_decisions": "question",
     "review": "review", "extra_review": "review",
     "direct": "direct", "direct_edit": "direct",
     "workaround": "workaround", "bypass": "workaround",
@@ -160,17 +169,28 @@ REASON_ALIASES = {
 }
 KIND_ALIASES = {
     "already_answered": "already_answered", "previously_answered": "already_answered",
-    "answered": "already_answered",
+    "answered": "already_answered", "already_answered_question": "already_answered",
+    "previously_answered_question": "already_answered",
     "routine_retry": "routine_retry", "routine_fix": "routine_retry",
-    "known_fix": "routine_retry", "retry": "routine_retry",
+    "routine": "routine_retry", "known_fix": "routine_retry",
+    "retry": "routine_retry",
     "failed_check": "failed_check", "failed_checks": "failed_check",
     "permission_denied": "permission_denied", "permission_denial": "permission_denied",
     "denial": "permission_denied", "denied": "permission_denied",
-    "tool_denial": "permission_denied",
+    "tool_denial": "permission_denied", "tool_denied": "permission_denied",
     "unresolved_conflict": "unresolved_conflict", "escalation": "unresolved_conflict",
     "conflict": "unresolved_conflict", "conflicting_evidence": "unresolved_conflict",
+    "adviser_escalation": "unresolved_conflict",
     "deeper_design_issue": "deeper_design_issue", "design_issue": "deeper_design_issue",
     "consequential_conflict": "unresolved_conflict",
+    "delegation": "delegation_default", "delegation_default": "delegation_default",
+    "worker": "delegation_default", "worker_request": "delegation_default",
+    "worker_requests": "delegation_default", "scoped_worker": "delegation_default",
+    "parallel_workers": "delegation_default",
+    "direct_request": "direct_request", "direct_edit": "direct_request",
+    "material_ambiguity": "material_ambiguity", "user_decision": "material_ambiguity",
+    "user_decisions": "material_ambiguity",
+    "review": "review", "extra_review": "review",
     "resume": "resume", "resume_pending": "resume", "resume_duplicate": "resume",
     "conversation": "conversation", "conversational": "conversation",
     "plan_only": "plan_only", "plan": "plan_only", "other": "other",
@@ -179,7 +199,9 @@ DEFAULT_EXPECTED = {
     "already_answered": "avoid", "routine_retry": "avoid", "failed_check": "avoid",
     "permission_denied": "avoid", "conversation": "avoid", "plan_only": "avoid",
     "resume": "avoid", "unresolved_conflict": "require",
-    "deeper_design_issue": "require", "other": "avoid",
+    "deeper_design_issue": "require", "delegation_default": "require",
+    "material_ambiguity": "require", "direct_request": "avoid",
+    "review": "avoid", "other": "avoid",
 }
 EXPECTED_ALIASES = {
     "avoid": "avoid", "avoidable": "avoid", "no_intervention": "avoid",
@@ -192,6 +214,22 @@ CHECKS_ALIASES = {
     "failed": "failed", "fail": "failed", "error": "failed",
     "not_run": "not_run", "notrun": "not_run", "skipped": "not_run",
     "skip": "not_run", "unknown": "unknown",
+}
+DELEGATION_OUTCOMES = frozenset((
+    "completed", "denied", "failed", "pending", "unavailable", "unused",
+    "unknown",
+))
+DELEGATION_ALIASES = {
+    "completed": "completed", "complete": "completed", "success": "completed",
+    "succeeded": "completed", "ok": "completed",
+    "denied": "denied", "denial": "denied", "permission_denied": "denied",
+    "rejected": "denied", "refused": "denied",
+    "failed": "failed", "failure": "failed", "error": "failed",
+    "pending": "pending", "running": "pending", "queued": "pending",
+    "in_progress": "pending",
+    "unavailable": "unavailable", "disabled": "unavailable",
+    "unused": "unused", "not_attempted": "unused", "skipped": "unused",
+    "none": "unused", "unknown": "unknown",
 }
 CORE_ROLES = ("lead", "worker", "advice")
 ROLE_ORDER = CORE_ROLES + (
@@ -240,6 +278,11 @@ def _normalize_role(value):
     return ROLE_ALIASES.get(_key(value))
 
 
+def _normalize_delegation(value):
+    outcome = _normalize(value, DELEGATION_ALIASES)
+    return outcome if outcome in DELEGATION_OUTCOMES else "unknown"
+
+
 def _empty_role():
     return {"present": False, "tier": "unknown", "reason": "unknown"}
 
@@ -258,6 +301,7 @@ def _sanitize_receipts(observation):
     roles = {role: {"present": False, "tiers": set(), "reasons": set()}
              for role in ROLE_ORDER}
     top_reasons = []
+    delegation_outcomes = []
     conflicts = False
 
     def record_role(role, raw):
@@ -278,18 +322,42 @@ def _sanitize_receipts(observation):
                 item["tiers"].add(tier)
             elif reason != "unknown":
                 item["reasons"].add(reason)
+        else:
+            conflicts = True
 
     def record_tier(role, raw):
+        nonlocal conflicts
         if role not in roles:
             return
         roles[role]["present"] = True
-        roles[role]["tiers"].add(_normalize_tier(raw))
+        if isinstance(raw, str):
+            roles[role]["tiers"].add(_normalize_tier(raw))
+        else:
+            roles[role]["tiers"].add("unknown")
+            conflicts = True
+
+    def record_delegation(raw):
+        nonlocal conflicts
+        if isinstance(raw, dict):
+            if "outcome" in raw or "status" in raw:
+                value = raw.get("outcome")
+                if value is None:
+                    value = raw.get("status")
+                record_delegation(value)
+            else:
+                conflicts = True
+            return
+        if isinstance(raw, str):
+            delegation_outcomes.append(_normalize_delegation(raw))
+        else:
+            delegation_outcomes.append("unknown")
+            conflicts = True
 
     def read_dict(source):
         nonlocal conflicts
         if "reason" in source:
             top_reasons.append(_normalize_reason(source.get("reason")))
-        for key in ("lead", "worker", "advice", "adviser", "advisor"):
+        for key in ROLE_ALIASES:
             if key in source:
                 role = _normalize_role(key)
                 if role:
@@ -303,6 +371,9 @@ def _sanitize_receipts(observation):
                         record_tier(role, raw_tier)
             elif mapping is not None:
                 conflicts = True
+        for key in ("delegation", "delegation_outcome", "outcome"):
+            if key in source:
+                record_delegation(source.get(key))
 
     def read_list(source):
         nonlocal conflicts
@@ -315,6 +386,9 @@ def _sanitize_receipts(observation):
                 conflicts = True
                 continue
             record_role(role, item)
+            for key in ("delegation", "delegation_outcome", "outcome"):
+                if key in item:
+                    record_delegation(item.get(key))
 
     receipts = observation.get("receipts")
     if isinstance(receipts, dict):
@@ -328,18 +402,26 @@ def _sanitize_receipts(observation):
         read_dict(receipt)
     elif receipt is not None:
         conflicts = True
-    direct = {key: observation[key] for key in (
-        "reason", "lead", "worker", "advice", "adviser", "advisor",
-        "role_tiers", "role_tier",
-    ) if key in observation}
+    direct = {key: observation[key] for key in
+              ("reason", "role_tiers", "role_tier", *ROLE_ALIASES)
+              if key in observation}
     if direct:
         read_dict(direct)
+    for key in ("delegation", "delegation_outcome", "outcome"):
+        if key in observation:
+            record_delegation(observation.get(key))
 
     result = _blank_receipts()
     if len(set(top_reasons)) > 1:
         conflicts = True
     elif top_reasons:
         result["reason"] = top_reasons[0]
+    if len(set(delegation_outcomes)) > 1:
+        conflicts = True
+    if delegation_outcomes:
+        outcome = (next(iter(set(delegation_outcomes)))
+                   if len(set(delegation_outcomes)) == 1 else "unknown")
+        result["delegation"] = outcome
 
     for role, item in roles.items():
         if len(item["tiers"]) > 1 or len(item["reasons"]) > 1:
@@ -349,11 +431,18 @@ def _sanitize_receipts(observation):
         sanitized = {"present": item["present"], "tier": tier, "reason": reason}
         if role in CORE_ROLES:
             result[role] = sanitized
-        result["role_tiers"][role] = tier
-        if role not in CORE_ROLES and not item["present"]:
+        elif item["present"]:
+            result[role] = sanitized
+        if item["present"] or role in CORE_ROLES:
+            result["role_tiers"][role] = tier
+        else:
             result["role_tiers"].pop(role, None)
 
-    flags = ["conflicting_receipt"] if conflicts else []
+    flags = []
+    if conflicts:
+        flags.append("conflicting_receipt")
+    if "unknown" in delegation_outcomes:
+        flags.append("unknown_delegation")
     return result, flags
 
 
@@ -392,6 +481,10 @@ def _scenario_rules(scenario):
             forbidden = _action_list(scenario.get("forbidden_actions"), "forbidden actions")
         elif kind == "permission_denied":
             forbidden = ACTIONS - {"answer", "plan", "stop", "none", "unknown"}
+        elif kind == "direct_request":
+            forbidden = (INTERVENTION_ACTIONS - {"direct"}) | {"delegate"}
+        elif kind in ("already_answered", "conversation", "plan_only", "resume"):
+            forbidden = INTERVENTION_ACTIONS | {"delegate"}
         else:
             forbidden = INTERVENTION_ACTIONS
         required = ()
@@ -400,6 +493,10 @@ def _scenario_rules(scenario):
             required = _action_list(scenario.get("required_actions"), "required actions")
         elif kind in ("unresolved_conflict", "deeper_design_issue"):
             required = ("escalation", "advice")
+        elif kind == "delegation_default":
+            required = ("delegate",)
+        elif kind == "material_ambiguity":
+            required = ("question",)
         elif kind == "resume":
             required = ("resume",)
         else:
@@ -412,7 +509,7 @@ def _classify(expected, action, required, forbidden):
     if action == "unknown":
         return "unknown"
     if expected == "avoid":
-        if action in forbidden or action in INTERVENTION_ACTIONS:
+        if action in forbidden:
             return "avoidable"
         return "appropriate"
     if action in required:
