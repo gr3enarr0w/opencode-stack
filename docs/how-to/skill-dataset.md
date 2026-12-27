@@ -58,7 +58,7 @@ node gateway/opencode/plugins/local-skill-router/evaluate.mjs --held-out --fixtu
 
 Held-out case labels may also include a non-empty `stage` and `scenario_id` (a scenario requires an explicit stage, and a scenario cannot repeat a stage). The report then includes `stage_changes` for adjacent stages of each scenario in lexical stage order, with `expected_changed` plus `selector_changed`, `trigger_baseline_changed`, and, when requested with `--skill-router`, `skill_router_top_one_changed`. Cases without a scenario are unaffected.
 
-These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. Shortlist recall, selection precision and recall, and exact-set rate all compare against relevance labels. None measures whether a task succeeded.
+These six synthetic, catalog-aligned cases are defined in the evaluator and are separate from the exported dataset's training and evaluation splits. Shortlist recall, selection precision and recall, and exact-set rate all compare against relevance labels. The selection metrics do not measure whether a task succeeded; the separate independent text checks on the same six tasks are recorded in the [skill-selection acceptance record](../skill-selection-acceptance.md).
 
 ### Observed live localhost run: 2026-12-21
 
@@ -77,7 +77,7 @@ SkillRouter checkpoints recorded for this run:
 | Embedding | `pipizhao/SkillRouter-Embedding-0.6B` | `c03c9bcee9fce92ab0262bb6dcf54d174a8ba558` | `cbab45b8a3c786b8c23aedb24fb22aff74d0e9b62a52369a3090c37f26b00360` |
 | Reranker | `pipizhao/SkillRouter-Reranker-0.6B` | `78986e1142d12857cfd85b8005e62902cd42d858` | `34064850b1b512168309481a9cebe4ecaf55d0821bf22608f657b40033ed36d7` |
 
-The checkpoint details are run provenance, not pins verified by the evaluator. These results measure skill selection against relevance labels, not task completion. They describe this run only and do not establish expected performance on other cases or catalogs. This live comparison used the Node evaluator, not the capture tool for offline replay. It did not produce exported-split predictions or capture receipts.
+The checkpoint details are run provenance. Both weight pins above were verified for the isolated-listener run; the Node evaluator itself does not verify model loading. These results measure skill selection against relevance labels, not task completion. They describe this run only and do not establish expected performance on other cases or catalogs. This live comparison used the Node evaluator, not the capture tool for offline replay. It did not produce exported-split predictions or capture receipts. The separate hosted text checks and receipt verification are summarized in the [skill-selection acceptance record](../skill-selection-acceptance.md).
 
 ### Score independently checked task results
 
