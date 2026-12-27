@@ -70,6 +70,8 @@ def run(binary, *, live=False):
     subprocess.run([sys.executable, "-B", HERE / "test_scope_prompt.py"], check=True, env=env, timeout=150)
     subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
                    check=True, env=env, timeout=240)
+    subprocess.run([sys.executable, "-B", HERE / "test_tracker_reconciliation_integration.py", "--binary", binary],
+                   check=True, env=env, timeout=240)
 
 
 if __name__ == "__main__":

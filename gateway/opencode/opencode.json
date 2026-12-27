@@ -87,6 +87,9 @@
     },
     {
       "package": "./plugins/local-skill-router"
+    },
+    {
+      "package": "./plugins/tracker-reconciliation"
     }
   ],
   "permissions": [
