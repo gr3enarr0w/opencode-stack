@@ -1,0 +1,478 @@
+"""Regression tests for the macOS provisioning orchestrator using disposable homes."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io, json, os, plistlib, tempfile, types, unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service
+
+SECRET = 'provision-mac-fixture-provider-secret-41'
+
+
+class FakeLaunchctl:
+    def __init__(self):
+        self.domain = f'gui/{os.getuid()}'
+        self.loaded_paths = set()
+
+    def loaded(self, path):
+        return str(path) in self.loaded_paths
+
+    def change(self, path, active):
+        (self.loaded_paths.add if active else self.loaded_paths.discard)(str(path))
+
+
+class ProvisionMacTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home, self.source = self.root / 'home', self.root / 'source'
+        for path in (self.home, self.source):
+            path.mkdir(mode=0o700)
+        for name in ('setup_mac.py', 'migrate_profile.py', 'provider_profiles.py',
+                     'provision_runtime.py'):
+            (self.source / name).write_text('# fixture\n', encoding='utf-8')
+            (self.source / name).chmod(0o600)
+        template = self.source / 'local.opencodestack.litellm.plist'
+        template.write_bytes(plistlib.dumps({
+            'Label': 'local.opencodestack.litellm',
+            'ProgramArguments': ['/bin/sh', '__OPENCODE_STACK_GATEWAY__/run-service.sh', 'litellm'],
+        }))
+        template.chmod(0o600)
+        opencode = self.source / 'opencode'
+        plugins = opencode / 'plugins'
+        plugins.mkdir(parents=True)
+        (opencode / 'opencode.json').write_text(json.dumps({
+            'plugins': [
+                {'package': '@tarquinen/opencode-dcp@3.2.2'},
+                {'package': './plugins/local-routing', 'options': {'routingSignals': True}},
+                {'package': './plugins/engram-memory'},
+                {'package': './plugins/engram-decision-review'},
+                {'package': './plugins/local-skill-router'},
+                {'package': './plugins/tracker-reconciliation'},
+            ],
+            'instructions': [
+                './sprint-instructions.md',
+                './plugins/engram-memory/instructions.md',
+            ],
+        }), encoding='utf-8')
+        (opencode / 'sprint-instructions.md').write_text('# fixture instructions\n', encoding='utf-8')
+        for name in ('local-routing', 'engram-memory', 'engram-decision-review',
+                     'local-skill-router', 'tracker-reconciliation'):
+            plugin = plugins / name
+            plugin.mkdir()
+            (plugin / 'index.ts').write_text('// fixture plugin\n', encoding='utf-8')
+        (plugins / 'engram-memory' / 'instructions.md').write_text(
+            '# fixture memory instructions\n', encoding='utf-8')
+        self.profile = self.root / 'providers.json'
+        self.profile.write_text(json.dumps({
+            'profiles': [{'id': 'fixture', 'connected': True, 'operator': 'local operator',
+                          'account': 'fixture account', 'endpoint': 'http://127.0.0.1:12345/v1',
+                          'api_key_env': 'FIXTURE_PROVIDER_KEY'}],
+            'routes': [{'alias': 'local-chat', 'profile': 'fixture',
+                        'model': 'openai/local-chat'}],
+        }), encoding='utf-8')
+        self.profile.chmod(0o600)
+        clean = {'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT',
+                 'XDG_CONFIG_HOME', 'OPENCODE_GATEWAY_KEY', 'OPENCODE_ORCHESTRATOR_KEY',
+                 'FIXTURE_PROVIDER_KEY', 'FIXTURE_LEAD_KEY', 'FIXTURE_ADVISER_KEY'}
+        self.env = {k: v for k, v in os.environ.items() if k not in clean}
+        self.env.update({'HOME': str(self.home), 'FIXTURE_PROVIDER_KEY': SECRET,
+                         'OPENCODE_GATEWAY_KEY': 'gateway-fixture-key',
+                         'OPENCODE_ORCHESTRATOR_KEY': 'orchestrator-fixture-key'})
+
+    def generated(self, env):
+        with patch.dict(os.environ, env, clear=False):
+            outputs, _ = setup_mac.generate_configs(types.SimpleNamespace(
+                profile=self.profile, no_paid=False, recovery=False))
+        return outputs
+
+    def local_tool(self):
+        def run(gateway, script, args, home, env, label, timeout=120):
+            argv = [str(arg) for arg in args]
+            home, name = Path(home), Path(script).name
+            arg = lambda flag: argv[argv.index(flag) + 1]
+            if name == 'provision_runtime.py':
+                package = Path(gateway)
+                for part in provision_mac.DCP_REL.split('/'):
+                    package = package / part
+                    package.mkdir(mode=0o700, exist_ok=True)
+                metadata = package / 'package.json'
+                metadata.write_text(json.dumps({
+                    'name': '@tarquinen/opencode-dcp', 'version': '3.2.2',
+                }), encoding='utf-8')
+                metadata.chmod(0o600)
+                return
+            if name == 'setup_mac.py':
+                if '--prepare' in argv:
+                    setup_mac.prepare(home, Path(gateway), Path(arg('--prepare')), self.generated(env))
+                elif '--rollback-service' in argv:
+                    setup_service.rollback_inputs(home, True)
+                elif '--provision-service' in argv:
+                    setup_service.provision_inputs(home, Path(gateway), Path(arg('--profile')), True)
+                elif '--stage' in argv and '--apply' in argv:
+                    managed_jobs.manage(home, Path(arg('--stage')) / 'LaunchAgents', 'apply')
+                elif '--stage' in argv:
+                    setup_mac.verify_stage_configs(Path(arg('--stage')))
+                else:
+                    raise AssertionError(f'unexpected setup_mac args: {argv}')
+            elif name == 'migrate_profile.py':
+                profile = Path(arg('--profile')) if '--profile' in argv else None
+                with redirect_stdout(io.StringIO()):
+                    migrate_profile.migrate(
+                        types.SimpleNamespace(action=argv[0], profile=profile, home=home),
+                        home / '.config/opencode')
+            else:
+                raise AssertionError(f'unexpected tool: {name}')
+        return run
+
+    def activate(self, launchctl):
+        def run(home, launchctl_factory):
+            home = Path(home)
+            if service_lifecycle.inspect_lifecycle(home, launchctl.domain).get('status') == 'interrupted':
+                service_lifecycle.manage(home, launchctl, 'recover', apply=True)
+            return setup_service.activate(home, launchctl, apply=True), launchctl
+        return run
+
+    def apply_healthy(self, launchctl):
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac, '_run_tool', new=self.local_tool()), \
+                patch.object(provision_mac, '_activate', new=self.activate(launchctl)):
+            applied = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=True,
+                launchctl_factory=lambda: launchctl,
+                health_check=lambda home, env: 'local roster verified without inference',
+                sleep=lambda interval: None)
+        self.assertEqual(applied['status'], 'applied', applied.get('error'))
+        return applied
+
+    def test_cli_preview_is_read_only_and_reports_plan(self):
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = provision_mac.main(
+                    ['--home', str(self.home), '--gateway', str(self.source)], env=self.env)
+        self.assertEqual(code, 0, err.getvalue())
+        report = json.loads(out.getvalue())
+        self.assertEqual((report['mode'], report['status'], report['installation']),
+                         ('preview', 'ready', 'fresh'))
+        self.assertTrue(report['profile_required'])
+        self.assertEqual(report['conflicts'], [])
+        self.assertTrue({'activation', 'health'} <= set(report['steps']))
+        self.assertEqual(list(self.home.iterdir()), [])
+        transcript = out.getvalue() + err.getvalue()
+        self.assertNotIn(str(self.root), transcript)
+        self.assertNotIn(SECRET, transcript)
+
+    def test_missing_prerequisites_block_apply_without_activation(self):
+        findings = ['ERROR: macOS is required by the documented installation.',
+                    'ERROR: Missing git; install it before setup.']
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=(findings, 1)):
+            preview = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False)
+            applied = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=True,
+                launchctl_factory=lambda: self.fail('must not activate'))
+        self.assertEqual((preview['status'], preview['prerequisites']), ('ready', findings))
+        self.assertEqual((applied['status'], applied['conflicts'], applied['steps']),
+                         ('blocked', ['host prerequisites are incomplete'], {}))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_credential_errors_block_apply_and_apply_requires_profile(self):
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)):
+            good = provision_mac.inspect_profile(self.profile, self.env)
+            self.assertEqual((good['missing_credentials'], good['routing'],
+                              good['credentials']),
+                             ([], 'fixed', ['FIXTURE_PROVIDER_KEY', 'OPENCODE_GATEWAY_KEY']))
+            bad_env = dict(self.env, OPENCODE_GATEWAY_KEY='change_me')
+            bad_env.pop('FIXTURE_PROVIDER_KEY')
+            bad = provision_mac.inspect_profile(self.profile, bad_env)
+            self.assertEqual(bad['missing_credentials'],
+                             ['FIXTURE_PROVIDER_KEY', 'OPENCODE_GATEWAY_KEY'])
+            blocked = provision_mac.provision(
+                self.home, self.source, self.profile, bad_env, apply=True,
+                launchctl_factory=lambda: self.fail('must not activate'))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                no_profile = provision_mac.main(
+                    ['--home', str(self.home), '--gateway', str(self.source), '--apply'],
+                    env=self.env)
+        self.assertEqual((blocked['status'], blocked['missing_credentials']),
+                         ('blocked', bad['missing_credentials']))
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(no_profile, 1)
+        self.assertIn('Apply requires --profile', err.getvalue())
+        self.assertNotIn(str(self.root), out.getvalue() + err.getvalue())
+
+    def test_apply_health_retry_drift_block_and_full_rollback(self):
+        launchctl, sleeps = FakeLaunchctl(), []
+        unrelated = self.home / '.zshrc'
+        unrelated.write_text('export KEEP=1\n', encoding='utf-8')
+        healthy = {'ok': False}
+
+        def health(home, env):
+            if not healthy['ok']:
+                raise provision_mac.ProvisionError('Cannot verify the local gateway roster.')
+            return 'local roster exposes auto and work; no inference was sent'
+
+        owned_ports = [
+            'WARN: Port 4412 (LiteLLM) cannot be bound; identify its owner before proceeding.',
+            'WARN: Port 4414 (PostgreSQL) cannot be bound; identify its owner before proceeding.',
+        ]
+        with patch.object(provision_mac.setup_preflight, 'inspect',
+                          side_effect=[([], 0), (owned_ports, 0)]), \
+                patch.object(provision_mac, '_run_tool', new=self.local_tool()), \
+                patch.object(provision_mac, '_activate', new=self.activate(launchctl)):
+            failed = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=True,
+                launchctl_factory=lambda: launchctl, health_check=health, sleep=sleeps.append)
+            self.assertEqual((failed['status'], failed['steps']['activation'],
+                              failed['steps']['service_inputs']),
+                             ('failed', 'applied', 'applied'))
+            self.assertIn('rerun apply', failed['error'])
+            self.assertNotIn('health', failed['steps'])
+            self.assertEqual(len(sleeps), provision_mac.HEALTH_ATTEMPTS - 1)
+            self.assertTrue(launchctl.loaded_paths)
+
+            healthy['ok'] = True
+            provider = setup_service.profile_path(self.home)
+            inode = provider.stat().st_ino
+            retried = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=True,
+                launchctl_factory=lambda: launchctl, health_check=health, sleep=sleeps.append)
+            self.assertEqual((retried['status'], retried['steps']['stage'],
+                              retried['steps']['launchagents'], retried['steps']['service_inputs'],
+                              retried['steps']['migration']),
+                             ('applied', 'verified existing', 'already managed',
+                              'already applied', 'already applied'))
+            self.assertEqual((retried['lifecycle'], provider.stat().st_ino),
+                             ({'status': 'valid', 'active': True}, inode))
+            self.assertEqual(retried['conflicts'], [])
+            self.assertNotIn(SECRET, json.dumps(retried))
+            self.assertNotIn(str(self.root), json.dumps(retried))
+
+            installed = self.home / provision_mac.GATEWAY_REL
+            installed_file = installed / 'setup_mac.py'
+            installed_file.write_bytes(installed_file.read_bytes() + b'# drift\n')
+            drifted = provision_mac.rollback(
+                self.home, self.source, self.env, apply=False,
+                launchctl_factory=lambda: launchctl)
+            self.assertEqual((drifted['status'], drifted['source']),
+                             ('blocked', 'preserved untracked gateway directory'))
+            self.assertIn('installed gateway source ownership cannot be verified',
+                          drifted['conflicts'])
+            self.assertTrue(installed_file.exists())
+            drifted_bytes = installed_file.read_bytes()
+            self.assertEqual(drifted_bytes,
+                             (self.source / 'setup_mac.py').read_bytes() + b'# drift\n')
+            blocked_apply = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl)
+            self.assertEqual((blocked_apply['status'], blocked_apply['source']),
+                             ('blocked', 'preserved untracked gateway directory'))
+            self.assertEqual(installed_file.read_bytes(), drifted_bytes)
+            self.assertTrue(launchctl.loaded_paths)
+            installed_file.write_bytes((self.source / 'setup_mac.py').read_bytes())
+
+            plan = provision_mac.rollback(
+                self.home, self.source, self.env, apply=False,
+                launchctl_factory=lambda: launchctl)
+            self.assertEqual((plan['status'], plan['lifecycle'], plan['service_inputs'],
+                              plan['migration'], plan['source'], plan['stage']),
+                             ('planned', 'uninstall', 'rollback', 'rollback',
+                              'remove copied source', 'remove'))
+            self.assertTrue(provider.exists())
+            rolled = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl)
+            self.assertEqual(rolled['status'], 'rolled-back')
+            self.assertEqual(rolled['steps'], {
+                'launchagents': 'uninstalled', 'service_inputs': 'rolled-back',
+                'migration': 'rolled-back',
+                'source': 'removed copied source; retained runtime',
+                'stage': 'removed', 'ownership': 'removed'})
+        self.assertEqual(launchctl.loaded_paths, set())
+        for path in (self.home / provision_mac.STAGE_REL,
+                     self.home / provision_mac.RECORD_REL, provider,
+                     self.home / '.config/opencode/opencode.json'):
+            self.assertFalse(path.exists())
+        self.assertFalse((installed / 'setup_mac.py').exists())
+        self.assertFalse((installed / provision_mac.SOURCE_MANIFEST).exists())
+        self.assertEqual([path.name for path in installed.iterdir()], ['runtime'])
+        self.assertTrue((installed / provision_mac.DCP_REL / 'package.json').is_file())
+        self.assertEqual(unrelated.read_text(encoding='utf-8'), 'export KEEP=1\n')
+
+    def test_apply_derives_runtime_plugins_and_instructions_without_touching_stage(self):
+        limit = {'context': 256000, 'input': 256000, 'output': 32000}
+        profile = self.root / 'lead-providers.json'
+        profile.write_text(json.dumps({
+            'profiles': [
+                {'id': 'lead', 'connected': True, 'operator': 'local operator',
+                 'account': 'fixture lead', 'endpoint': 'http://127.0.0.1:12345/v1',
+                 'api_key_env': 'FIXTURE_LEAD_KEY', 'paid': False},
+                {'id': 'adviser', 'connected': True, 'operator': 'local operator',
+                 'account': 'fixture adviser', 'endpoint': 'http://127.0.0.1:12346/v1',
+                 'api_key_env': 'FIXTURE_ADVISER_KEY', 'paid': False},
+            ],
+            'routes': [
+                {'alias': 'sol', 'profile': 'lead', 'model': 'openai/gpt-6.2-sol',
+                 'effort': 'medium', 'capabilities': {
+                     'image': False, 'tools': True, 'reasoning': 'effort',
+                     'efforts': ['low', 'medium', 'high'], 'limit': dict(limit)}},
+                {'alias': 'astra', 'profile': 'adviser', 'model': 'openai/gpt-6.3-astra',
+                 'effort': 'high', 'capabilities': {
+                     'image': False, 'tools': True, 'reasoning': 'effort',
+                     'efforts': ['low', 'high'], 'limit': dict(limit)}},
+            ],
+            'lead_policy': {'scoped_models': ['auto', 'work', 'sol', 'astra'],
+                            'lead': 'sol', 'adviser': 'astra'},
+        }), encoding='utf-8')
+        profile.chmod(0o600)
+        self.profile = profile
+        self.env.update({'FIXTURE_LEAD_KEY': 'lead-fixture-key',
+                         'FIXTURE_ADVISER_KEY': 'adviser-fixture-key'})
+        launchctl = FakeLaunchctl()
+        local = self.local_tool()
+        seen_profiles = []
+
+        def recording(gateway, script, args, home, env, label, timeout=120):
+            argv = [str(arg) for arg in args]
+            if Path(script).name == 'migrate_profile.py' and '--profile' in argv:
+                temporary = Path(argv[argv.index('--profile') + 1])
+                seen_profiles.append((
+                    temporary,
+                    temporary.stat().st_mode & 0o777,
+                    temporary.parent.stat().st_mode & 0o777,
+                ))
+            return local(gateway, script, args, home, env, label, timeout)
+
+        def apply():
+            return provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=True,
+                launchctl_factory=lambda: launchctl,
+                health_check=lambda home, env: 'local roster verified without inference',
+                sleep=lambda interval: None)
+
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac, '_run_tool', new=recording), \
+                patch.object(provision_mac, '_activate', new=self.activate(launchctl)):
+            applied = apply()
+            self.assertEqual(applied['status'], 'applied', applied.get('error'))
+            installed = self.home / provision_mac.GATEWAY_REL
+            stage = self.home / provision_mac.STAGE_REL
+            stage_bytes = (stage / 'opencode.json').read_bytes()
+            staged = json.loads(stage_bytes)
+            client_path = self.home / provision_mac.CLIENT_REL
+            client = json.loads(client_path.read_text(encoding='utf-8'))
+            self.assertEqual([entry['package'] for entry in client['plugins']], [
+                str(installed / provision_mac.DCP_REL),
+                str(installed / 'opencode/plugins/local-routing'),
+                str(installed / 'opencode/plugins/engram-memory'),
+                str(installed / 'opencode/plugins/engram-decision-review'),
+                str(installed / 'opencode/plugins/local-skill-router'),
+                str(installed / 'opencode/plugins/tracker-reconciliation'),
+            ])
+            self.assertEqual(client['plugins'][1]['options'], {
+                'routingSignals': True,
+                'leadModel': 'local-gateway/sol',
+                'adviserModel': 'local-gateway/astra',
+            })
+            self.assertEqual(client['instructions'], [
+                str(installed / 'opencode/sprint-instructions.md'),
+                str(installed / 'opencode/plugins/engram-memory/instructions.md'),
+            ])
+            self.assertEqual(client.get('permissions'), staged.get('permissions'))
+            self.assertEqual(client.get('mcp'), staged.get('mcp'))
+            self.assertEqual(staged['plugins'][0]['package'], './plugins/local-routing')
+            self.assertEqual((stage / 'opencode.json').read_bytes(), stage_bytes)
+            first_bytes = client_path.read_bytes()
+
+            resumed = apply()
+            self.assertEqual(resumed['status'], 'applied', resumed.get('error'))
+            self.assertEqual(resumed['steps']['migration'], 'already applied')
+            self.assertEqual(client_path.read_bytes(), first_bytes)
+            self.assertEqual((stage / 'opencode.json').read_bytes(), stage_bytes)
+            self.assertEqual(len(seen_profiles), 2)
+            for temporary, file_mode, directory_mode in seen_profiles:
+                self.assertEqual((file_mode, directory_mode), (0o600, 0o700))
+                self.assertNotIn(stage, temporary.parents)
+                self.assertFalse(temporary.exists())
+                self.assertFalse(temporary.parent.exists())
+
+    def test_rollback_retains_runtime_and_unrelated_entries(self):
+        launchctl = FakeLaunchctl()
+        self.apply_healthy(launchctl)
+        installed = self.home / provision_mac.GATEWAY_REL
+        runtime_file = installed / 'runtime' / 'state' / 'checkpoint.bin'
+        runtime_file.parent.mkdir(parents=True, mode=0o700)
+        runtime_file.write_bytes(b'retained-runtime-state')
+        unrelated_dir = installed / 'custom-notes'
+        unrelated_dir.mkdir(mode=0o700)
+        unrelated_file = unrelated_dir / 'keep.txt'
+        unrelated_file.write_text('keep unrelated entry\n', encoding='utf-8')
+        empty_unrelated = installed / 'empty-unrelated'
+        empty_unrelated.mkdir(mode=0o700)
+        home_file = self.home / '.zshrc'
+        home_file.write_text('export KEEP=1\n', encoding='utf-8')
+
+        plan = provision_mac.rollback(
+            self.home, self.source, self.env, apply=False,
+            launchctl_factory=lambda: launchctl)
+        self.assertEqual((plan['status'], plan['source']),
+                         ('planned', 'remove copied source'))
+        with patch.object(provision_mac, '_run_tool', new=self.local_tool()):
+            rolled = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl)
+        self.assertEqual(rolled['status'], 'rolled-back', rolled.get('error'))
+        self.assertEqual(rolled['steps']['source'],
+                         'removed copied source; retained other files')
+        self.assertFalse((installed / 'setup_mac.py').exists())
+        self.assertFalse((installed / provision_mac.SOURCE_MANIFEST).exists())
+        self.assertEqual(runtime_file.read_bytes(), b'retained-runtime-state')
+        self.assertEqual(unrelated_file.read_text(encoding='utf-8'),
+                         'keep unrelated entry\n')
+        self.assertTrue(empty_unrelated.is_dir())
+        self.assertEqual(home_file.read_text(encoding='utf-8'), 'export KEEP=1\n')
+        self.assertFalse((self.home / provision_mac.STAGE_REL).exists())
+        self.assertFalse((self.home / provision_mac.RECORD_REL).exists())
+        self.assertEqual(launchctl.loaded_paths, set())
+
+    def test_rollback_preserves_untracked_gateway_without_executing_it(self):
+        launchctl = FakeLaunchctl()
+        self.apply_healthy(launchctl)
+        installed = self.home / provision_mac.GATEWAY_REL
+        (installed / provision_mac.SOURCE_MANIFEST).unlink()
+        sentinel = installed / 'untracked-marker.txt'
+        sentinel.write_text('preserve untracked directory\n', encoding='utf-8')
+        local = self.local_tool()
+        calls = []
+
+        def recording(gateway, script, args, home, env, label, timeout=120):
+            calls.append((Path(gateway), Path(script).name))
+            return local(gateway, script, args, home, env, label, timeout)
+
+        plan = provision_mac.rollback(
+            self.home, self.source, self.env, apply=False,
+            launchctl_factory=lambda: launchctl)
+        self.assertEqual((plan['status'], plan['source']),
+                         ('planned', 'preserved untracked gateway directory'))
+        with patch.object(provision_mac, '_run_tool', new=recording):
+            rolled = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl)
+        self.assertEqual(rolled['status'], 'rolled-back', rolled.get('error'))
+        self.assertEqual(rolled['steps']['source'],
+                         'preserved untracked gateway directory')
+        self.assertTrue(calls)
+        self.assertTrue(all(gateway == self.source for gateway, _ in calls))
+        self.assertEqual(sentinel.read_text(encoding='utf-8'),
+                         'preserve untracked directory\n')
+        self.assertFalse((self.home / provision_mac.STAGE_REL).exists())
+        self.assertFalse((self.home / provision_mac.RECORD_REL).exists())
+        self.assertEqual(launchctl.loaded_paths, set())
+
+
+if __name__ == '__main__':
+    unittest.main()

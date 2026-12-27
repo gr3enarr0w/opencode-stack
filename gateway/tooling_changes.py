@@ -16,6 +16,7 @@ GATEWAY_FILES = {
     "assignment_classifier.py", "assignment_rubric.py", "effort_decision.py", "select_classifier.py", "compare_local_classifiers.py",
     "plan_readiness.py", "planning_decisions.py", "planning_dispatch.py", "planning_comparison.py", "child_brief.py",
     "service_lifecycle.py", "setup_mac.py", "setup_service.py", "managed_jobs.py", "refresh_tiers.py",
+    "provision_mac.py", "provision_runtime.py", "test_provision_mac.py", "test_provision_runtime.py",
     "keychain_provision.py", "keychain_live_acceptance.py",
     "refresh_routing.py", "replay_tiers.py",
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py", "reconcile_tracker.py",
