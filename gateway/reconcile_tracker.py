@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlencode
 import re
 import subprocess
 import sys
@@ -109,6 +110,8 @@ def sha256_string(value):
 
 
 class Tracker:
+    default_branch = "main"
+
     def __init__(self, repo, checkout):
         self.repo = repo
         self.checkout = checkout
@@ -180,7 +183,9 @@ class Tracker:
         return result
 
     def merges(self):
-        rows = self.pages("pulls?state=closed&base=main&sort=created&direction=asc&per_page=100")
+        query = urlencode(dict(state="closed", base=self.default_branch, sort="created",
+                               direction="asc", per_page=100))
+        rows = self.pages(f"pulls?{query}")
         result = {}
         for row in rows:
             require("merged_at" in row, "missing PR merge status")
@@ -189,7 +194,7 @@ class Tracker:
             pr = row.get("number")
             require(number(pr) and text(row.get("title")) and text(row["merged_at"])
                     and sha(row.get("merge_commit_sha")) and isinstance(row.get("base"), dict)
-                    and row["base"].get("ref") == "main", "invalid merged PR record")
+                    and row["base"].get("ref") == self.default_branch, "invalid merged PR record")
             require(pr not in result, "duplicate merged PR in paginated inventory; retry")
             result[pr] = {"number": pr, "title": row["title"], "merged_at": row["merged_at"],
                           "merge_sha": row["merge_commit_sha"]}

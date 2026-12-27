@@ -28,6 +28,9 @@ args = sys.argv[1:]
 for i, arg in enumerate(args):
     if arg == "https://github.com/fixture/project.git":
         assert "fetch" in args
+        assert "credential.https://github.com.helper=!gh auth git-credential" in args
+        assert "http.followRedirects=false" in args
+        assert "credential.helper=" in args
         args[i] = os.environ["FIXTURE_REMOTE"]
         os.environ["GIT_ALLOW_PROTOCOL"] = "file"
         break
@@ -39,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from urllib.parse import quote
 args = sys.argv[1:]
 assert args[:5] == ["api", "--hostname", "github.com", "--method", "GET"], args
 repo = "repos/fixture/project"
@@ -47,17 +51,19 @@ path = Path(os.environ["FIXTURE_DATA"])
 data = json.loads(path.read_text())
 with path.with_suffix(".log").open("a") as log:
     log.write(endpoint + "\\n")
+branch = data.get("branch", "main")
 if endpoint == repo:
-    output = {"default_branch": data.get("branch", "main")}
-elif endpoint == repo + "/git/ref/heads/main":
-    output = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": data["main"]}}
+    output = {"default_branch": branch, "private": True}
+elif endpoint == repo + "/git/ref/heads/" + quote(branch, safe="/"):
+    output = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": data["main"]}}
 else:
     assert "--paginate" in args and "--slurp" in args, args
     if endpoint == repo + "/issues/91/timeline?per_page=100" and data.get("fail_on_timeline"):
         sys.exit("fixture tracker read failed")
     output = {
-        repo + "/pulls?state=closed&base=main&sort=created&direction=asc&per_page=100": data["prs"],
+        repo + "/pulls?state=closed&base=" + quote(branch, safe="") + "&sort=created&direction=asc&per_page=100": data["prs"],
         repo + "/issues?state=all&sort=created&direction=asc&per_page=100": data["issues"],
+        repo + "/issues/19/timeline?per_page=100": [[], []],
         repo + "/issues/91/timeline?per_page=100": data["timeline"],
         repo + "/issues/92/timeline?per_page=100": [[], []],
     }[endpoint]
@@ -114,7 +120,7 @@ class ReviewAfterMergeTest(unittest.TestCase):
     def merge(self, number):
         commit = self.commit(f"Squash PR {number} outside OpenCode")
         self.data["main"] = commit
-        self.data["prs"][1].append(dict(number=number, title=f"PR {number}", base={"ref": "main"},
+        self.data["prs"][1].append(dict(number=number, title=f"PR {number}", base={"ref": self.data.get("branch", "main")},
                                         merge_commit_sha=commit, merged_at=f"2026-12-{number:02}T00:00:00Z"))
         self.data["timeline"][1].append({"event": "cross-referenced", "source": {"issue": {
             "repository_url": f"https://api.github.com/repos/{REPO}", "number": number,
@@ -216,6 +222,40 @@ class ReviewAfterMergeTest(unittest.TestCase):
             self.assertEqual([], idle["audited"])
             self.assertEqual(expected, self.tracker_reads())
 
+    def test_before_work_follows_the_actual_default_branch(self):
+        branch = "release/stable"
+        self.git("branch", "-m", branch)
+        self.data["branch"] = branch
+        merged = self.merge(11)
+        self.sync()
+        report = self.run_cli("before-work")
+        self.assertEqual(branch, report["default_branch"])
+        self.assertEqual(merged, self.read("pr-11.json")["main_sha"])
+        self.assertEqual(branch, self.read("pr-11.json")["default_branch"])
+
+    def test_before_work_refreshes_tracker_without_a_new_merge_or_completion_claim(self):
+        merged = self.merge(11)
+        self.sync()
+        self.run_cli("catch-up")  # The watcher already processed this external merge.
+        path = self.output / "pr-11.json"
+        saved = path.stat().st_ino, path.read_bytes()
+        self.data["issues"][0].append(dict(self.issue(92, "open"), title="Newly proposed work"))
+        self.data["issues"][1][0] = self.issue(19, "open")
+        self.sync()
+        result = subprocess.run(self.command("before-work", "--proposed-title", " newly PROPOSED work "),
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([], report["audited"])
+        self.assertEqual([{"pr": 11, "merge_sha": merged}], report["saved_merges"])
+        self.assertEqual({"number": 19, "state": "open"}, report["inventory"]["roadmap_19"])
+        self.assertEqual([19, 91, 92], report["inventory"]["needs_review"])
+        self.assertEqual([92], report["inventory"]["proposed_title_candidates"])
+        self.assertEqual([], report["inventory"]["verified_complete"])
+        self.assertEqual("missing", report["inventory"]["criterion_evidence"])
+        self.assertIs(report["tracker_writes"], False)
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+
     def test_catch_up_retries_tracker_failure_without_republishing_saved_reports(self):
         first = self.merge(11)
         self.sync()
@@ -266,9 +306,16 @@ class ReviewAfterMergeTest(unittest.TestCase):
             self.assertEqual(list(range(11, number + 1)), [row["number"] for row in
                              issue["related_merged_prs"] if row["on_verified_main"]])
         self.assertEqual(2, len(self.run_cli("summary")["saved_reports"]))
-        self.data["branch"] = "other"
+        self.data["branch"] = "bad branch"
         self.sync()
         self.assertIn("default branch", self.run_cli("catch-up", code=1)["error"])
+
+    def test_automatic_tracker_refuses_patch_before_invoking_transport(self):
+        tracker = audit_cli.MergeTracker(REPO, self.root)
+        with patch.object(tracker, "run") as run:
+            with self.assertRaisesRegex(audit_cli.ReconcileError, "tracker writes denied"):
+                tracker.api("issues/91", patch={"state": "closed"})
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

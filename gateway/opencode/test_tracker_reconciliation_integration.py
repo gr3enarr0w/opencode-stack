@@ -1,0 +1,166 @@
+"""Native OpenCode turns through LiteLLM with a disposable tracker and real Git history."""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+
+from fixture_proxy import proxy
+from test_review_after_merge import REPO, ReviewAfterMergeTest
+
+HERE = Path(__file__).resolve().parent
+PLUGIN = "tracker_reconciliation_preview"
+
+
+def text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(part["text"] for part in content or [] if part.get("type") == "text")
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if (self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer fixture-only"
+                or data["model"] not in ("fixture-light", "fixture-deep")):
+            return self.send_error(403)
+        messages = data["messages"]
+        user = max(i for i, row in enumerate(messages) if row["role"] == "user")
+        prompt = text(messages[user]["content"])
+        specs = {row["function"]["name"]: row["function"].get("parameters", {})
+                 for row in data.get("tools", []) if "function" in row}
+        tools = specs.keys()
+        outputs = [text(row.get("content")) for row in messages[user + 1:] if row["role"] == "tool"]
+        system = "\n".join(text(row.get("content")) for row in messages if row["role"] == "system")
+        summary = "\n".join(row for row in system.splitlines() if row.startswith((
+            "Tracker reconciliation preview", "Tracker catch-up unavailable", "New merge previews", "Roadmap #19",
+            "Tracker overlap leads", "No tracker writes")))
+        self.server.observed.append((prompt, summary, tools))
+        operation = None
+        if not outputs and prompt == "Preview overlapping title" and PLUGIN in tools:
+            operation = (PLUGIN, {"operation": "preview", "proposed_title": "Related work"})
+        elif not outputs and prompt == "Request tracker write" and PLUGIN in tools:
+            operation = (PLUGIN, {"operation": "apply"})
+        elif not outputs and prompt == "Merge using approved fixture tool" and "shell" in tools:
+            # The fixture merge happens only after the initial context is recorded.
+            if not self.server.merged:
+                self.server.tracker.merge(12)
+                self.server.tracker.sync()
+                self.server.merged = True
+            args = {"command": "gh pr merge 12"}
+            if "description" in specs["shell"].get("required", []):
+                args["description"] = "Verified fixture merge signal"
+            operation = ("shell", args)
+        if operation:
+            tool, args = operation
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_tracker_fixture",
+                "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]}
+            finish = "tool_calls"
+        else:
+            result = "\n".join(outputs) if prompt != "Merge using approved fixture tool" else ""
+            delta = {"role": "assistant", "content": result or summary or "No tracker preview."}
+            finish = "stop"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        meta = {"id": "chatcmpl-tracker", "object": "chat.completion.chunk", "created": 1, "model": data["model"]}
+        for payload in ({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                        {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}}):
+            self.wfile.write(("data: " + json.dumps({**meta, **payload}) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def run(binary, tracker):
+    root = tracker.root
+    for name in ("home", "config/opencode", "data", "cache", "state"):
+        (root / name).mkdir(parents=True)
+    # Simulate only the already-authorized merge signal. All tracker API calls
+    # still go through the fixture's strict GET-only assertion.
+    gh = root / "gh"
+    original = gh.read_text()
+    preamble = "\nimport sys\nif sys.argv[1:] == ['pr', 'merge', '12']:\n    print('Fixture merge completed')\n    sys.exit(0)\n"
+    shebang, script = original.split("\n", 1)
+    gh.write_text(shebang + preamble + script)
+    first = tracker.merge(11)
+    tracker.data["prs"][0].append({"number": 15, "merged_at": None, "draft": True})
+    tracker.sync()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as provider:
+        provider.observed = []
+        provider.merged = False
+        provider.tracker = tracker
+        Thread(target=provider.serve_forever, daemon=True).start()
+        try:
+            with proxy(root / "proxy", f"http://127.0.0.1:{provider.server_port}/v1", "fixture-only") as (endpoint, key):
+                config = json.loads((HERE / "opencode.json").read_text())
+                shipped = next(row for row in config["plugins"] if row["package"] == "./plugins/tracker-reconciliation")
+                config["plugins"] = [{"package": str(HERE / shipped["package"])}]
+                config["instructions"] = []
+                config["model"] = "local-gateway/light"
+                models = config["providers"]["local-gateway"]["models"]
+                models["light"] = models["work"]
+                config["permissions"] = [{"action": "*", "resource": "*", "effect": "allow"}]
+                config["providers"]["local-gateway"]["settings"] = {"baseURL": endpoint, "apiKey": key}
+                target = root / "config/opencode/opencode.json"
+                target.write_text(json.dumps(config))
+                env = {name: tracker.env[name] for name in ("PATH", "FIXTURE_DATA", "FIXTURE_GIT", "FIXTURE_REMOTE")}
+                env.update(HOME=str(root / "home"), OPENCODE_CONFIG=str(target),
+                           OPENCODE_DISABLE_FREE_MODELS="1", OPENCODE_DISABLE_MODELS_FETCH="1",
+                           OPENCODE_TRACKER_REPO=REPO, OPENCODE_TRACKER_PROJECT=str(tracker.remote),
+                           OPENCODE_TRACKER_STATE_DIR=str(tracker.state))
+                env.update({f"XDG_{name.upper()}_HOME": str(root / name) for name in ("config", "data", "cache", "state")})
+
+                def turn(prompt, *expected, opted_in=True):
+                    settings = env if opted_in else {k: v for k, v in env.items() if not k.startswith("OPENCODE_TRACKER_")}
+                    result = subprocess.run([binary, "run", "--standalone", prompt], cwd=tracker.remote,
+                                            env=settings, text=True, capture_output=True, timeout=45)
+                    assert result.returncode == 0, result.stderr
+                    for marker in expected:
+                        assert marker in result.stdout, (marker, result.stdout, result.stderr)
+                    return result.stdout
+
+                turn("Without opt-in", "No tracker preview.", opted_in=False)
+                assert not tracker.output.exists()
+                turn("Before work", f"New merge previews: PR #11 at {first}", "criterion evidence is not verified")
+                saved = tracker.output / "pr-11.json"
+                identity = saved.stat().st_ino, saved.read_bytes()
+                turn("Preview overlapping title", "Proposed-title overlap leads: #19, #91")
+                turn("Request tracker write", "Tracker writes denied")
+                assert not (tracker.output / "pr-15.json").exists()
+
+                turn("Merge using approved fixture tool", "New merge previews: PR #12 at ")
+                assert tracker.read("pr-12.json")["main_sha"] == tracker.data["main"]
+                assert any(prompt == "Merge using approved fixture tool" and "PR #12 at " not in summary
+                           for prompt, summary, _ in provider.observed)
+                turn("Replay before work", "New merge previews: none.", "Previously saved merge previews: PR #11 at ")
+                assert identity == (saved.stat().st_ino, saved.read_bytes())
+
+                third = tracker.merge(13)
+                tracker.data["fail_on_timeline"] = True
+                tracker.sync()
+                turn("Tracker outage", "Tracker catch-up unavailable; do not treat this as clearance")
+                assert not (tracker.output / "pr-13.json").exists()
+                del tracker.data["fail_on_timeline"]
+                tracker.sync()
+                turn("Recover before work", f"New merge previews: PR #13 at {third}")
+                assert tracker.read("pr-13.json")["roadmap"]["ready_for_authorized_close"] == []
+        finally:
+            provider.shutdown()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    args = parser.parse_args()
+    tracker = ReviewAfterMergeTest()
+    try:
+        tracker.setUp()
+        run(args.binary.resolve(), tracker)
+    finally:
+        tracker.doCleanups()
