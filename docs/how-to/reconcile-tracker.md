@@ -125,9 +125,13 @@ still match their confirmations. Changed bodies, titles, states, or known
 revisions cause a conflict rather than a rebase. If a write is denied
 or another partial failure occurs, inspect `status.json` and the journal; retry
 the same plan at the same tip after resolving the failure. Do not delete the
-journal to force a rewrite. GitHub does not offer atomic issue-body updates
-conditional on both issue revision and branch tip. Avoid concurrent edits and
-merges during apply; changes after the final reads may still race the PATCH.
+journal to force a rewrite. An incomplete journal is bound to its plan digest at
+that tip, and there is no built-in abandon or supersede command for a fresh
+review of the same SHA; if an external edit or reopen makes that plan stale,
+resolve the conflict and wait for a new default-branch tip rather than editing
+the journal. GitHub does not offer atomic issue-body updates conditional on both
+issue revision and branch tip. Avoid concurrent edits and merges during apply;
+changes after the final reads may still race the PATCH.
 
 ## Run the merge queue manually
 
@@ -320,7 +324,7 @@ or an OpenCode session.
 | Live, private disposable tracker (prior run) | `gateway/review_after_merge.py` catch-up reported one merge, then none on replay, surfaced an overlapping title and made zero tracker writes. The read-only preview reported issue #2 as needing review. `gateway/reconcile_tracker.py` refused inconsistent evidence, closed the verified synthetic issue once after explicit authorization and returned `already_closed` on replay. The unrelated issue stayed open. The disposable repo is archived. A subsequent read-only check verified that issue #1 remained closed and #2 remained open. |
 | Live failure and follow-up (prior run) | Private HTTPS fetch failed before the command-scoped, host-scoped `gh` helper change. Six focused tests and the native OpenCode fixture passed after the change. |
 | Simulated (prior run) | `gateway/opencode/test_tracker_reconciliation_integration.py` exercises the real OpenCode CLI through LiteLLM with a fixture model and tracker: opt-in, before-work summary, recognized merge, overlap, missing-evidence refusal, write denial, replay and outage recovery. It doesn't establish live GitHub write-denial behavior. `gateway/test_review_after_merge.py` and `gateway/test_reconcile_tracker.py` cover per-PR SHA reporting, paginated inventory, draft exclusion, partial/reopened/stale evidence, final-read conflicts and explicit closure. |
-| Regression checks | All 26 focused tests passed, including late merge discovery, HTTP 403 write denial and HTTP 429 evidence-read recovery. Error responses came from the fixture CLI. |
+| Regression checks (prior run) | All 26 focused tests passed, including late merge discovery, HTTP 403 write denial and HTTP 429 evidence-read recovery. Error responses came from the fixture CLI. The extended disposable scenarios above were added afterward and are not included in that count. |
 
 The opted-in workflow saves a separate read-only report per observed merge,
 including catch-up after downtime. Before work it refreshes the tracker and
@@ -328,11 +332,37 @@ surfaces #19's state and overlap leads. A human still needs to review the
 roadmap details, relevant closed issues and discussion, indirect matches,
 implementation and tests, and to record per-criterion findings at the actual
 PR/SHA. The opt-in plan uses that review to update scoped checklists and the
-managed segment of #19; single-issue closure remains separate. The new write
-path has disposable transport and native workflow fixture scenarios for
-preview, partial failure, recovery, conflict refusal and replay. The prior
-runs above do not verify the new write path.
+managed segment of #19; single-issue closure remains separate.
 
+### Added fixture regression coverage (not a live-service run)
+
+- `gateway/test_review_after_merge.py` covers two consecutive externally merged
+  PRs with a separate opt-in plan at each merge tip: preview before each apply,
+  exact checklist and #19 updates, reviewed overlap leads, preservation of an
+  unrelated open issue and dependency text, draft exclusion, and replay with no
+  writes. It also checks a read-only preview after a partial failure before
+  recovery, and rejects a closed-then-reopened issue with stale evidence
+  without writes.
+- `gateway/opencode/test_tracker_reconciliation_integration.py` extends the
+  native OpenCode fixture workflow through the same disposable transport with
+  a follow-up externally merged PR and plan: denied roadmap write, preview
+  after the partial update, recovery, replay, and refusal when the issue is
+  reopened after the plan was reviewed. These scenarios use fixture transport
+  and do not establish live GitHub behavior.
+
+Concrete gaps left by the current implementation:
+
+- Automatic writes still do not recompute live or indirect overlap leads at
+  apply time; the roadmap copies overlap leads from the reviewed
+  `duplicate_candidates`, and semantic/indirect matching is not automated.
+- Review notes carry the live/simulated/failed/skipped distinction as free
+  text rather than validated structured fields, and the tool does not run or
+  infer checks.
+- An incomplete journal cannot be superseded by a fresh review at the same
+  default-branch tip after an external edit or reopen, and reconciliation mode
+  neither closes issues nor posts comments.
+
+The prior live and regression runs above do not verify the new write path.
 Production tracker state, target-repository check-run availability and live
 permission denial were not verified here. Reports are live separate API reads,
 not a point-in-time tracker snapshot, and GitHub does not offer the atomic
