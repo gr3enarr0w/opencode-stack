@@ -128,6 +128,12 @@ class LifecycleLiveAcceptanceTests(unittest.TestCase):
             checks = set(report['checks'])
             for expected in (
                 'activation_interruption_recovered',
+                'upgrade_preview_read_only',
+                'upgrade_interruption_journal',
+                'upgrade_interruption_recovered',
+                'upgrade_actual_launchctl',
+                'downgrade_preview_read_only',
+                'downgrade_actual_launchctl',
                 'rollback_interruption_recovered',
                 'uninstall_bootout_interruption_recovered',
                 'uninstall_file_interruption_resumable',

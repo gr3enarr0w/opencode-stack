@@ -73,6 +73,27 @@ class InterruptAfterChange:
             raise KeyboardInterrupt('intentional acceptance interruption')
 
 
+class InterruptOnActivation:
+    """Delegate to real launchctl and interrupt after one real bootstrap."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.triggered = False
+
+    @property
+    def domain(self):
+        return self.inner.domain
+
+    def loaded(self, path):
+        return self.inner.loaded(path)
+
+    def change(self, path, active):
+        self.inner.change(path, active)
+        if active and not self.triggered:
+            self.triggered = True
+            raise KeyboardInterrupt('intentional acceptance upgrade interruption')
+
+
 class InterruptingOS:
     """Module proxy that interrupts after the first verified plist unlink."""
 
@@ -292,6 +313,111 @@ def _run_checks(launchctl, root, token):
         expect(launchctl.loaded(agents_paths[name]) is True,
                'repeated activation changed generated registrations')
     checks.append('activation_actual_launchctl')
+
+    home_before = _snapshot(home)
+    message = manage(home, launchctl, 'upgrade', stage=stage_v2)
+    expect(message == (
+        f'Would upgrade {launchctl.domain} managed batch (boot out and bootstrap): '
+        + ', '.join(names) + '; previous generation retained for downgrade.'),
+        'upgrade preview did not describe the generated batch')
+    expect(_snapshot(home) == home_before, 'upgrade preview changed the disposable home')
+    expect(_snapshot(stage_v2) == stage_v2_before, 'upgrade preview changed the new stage')
+    for name in names:
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'upgrade preview changed generated registrations')
+    checks.append('upgrade_preview_read_only')
+
+    upgrader = InterruptOnActivation(launchctl)
+    try:
+        manage(home, upgrader, 'upgrade', True, stage_v2)
+        raise AcceptanceError('upgrade interruption did not propagate')
+    except KeyboardInterrupt:
+        pass
+    expect(upgrader.triggered, 'upgrade interruption did not reach a real activation')
+    for name in names:
+        expect(agents_paths[name].read_bytes() == (stage_v2 / name).read_bytes(),
+               'upgraded plist was not published before bootstrap interruption')
+    expect(launchctl.loaded(agents_paths[names[0]]) is True,
+           'first upgraded job was not registered before interruption')
+    expect(launchctl.loaded(agents_paths[names[1]]) is False,
+           'second upgraded job registered despite interruption')
+    expect(inspect_lifecycle(home, launchctl.domain) == {
+        'status': 'interrupted', 'active': True, 'pending': names},
+        'upgrade interruption did not retain pending journal state')
+    checks.append('upgrade_interruption_journal')
+
+    home_before = _snapshot(home)
+    message = manage(home, launchctl, 'recover')
+    expect(message == (
+        f'Would restore the previous managed generation and {launchctl.domain} '
+        'registrations to loaded.'), 'upgrade recover preview did not describe restoration')
+    expect(_snapshot(home) == home_before, 'upgrade recover preview changed the disposable home')
+    expect(launchctl.loaded(agents_paths[names[0]]) is True
+           and launchctl.loaded(agents_paths[names[1]]) is False,
+           'upgrade recover preview changed generated registrations')
+    message = manage(home, launchctl, 'recover', True)
+    expect(message == 'Restored previous managed generation and registrations.',
+           'recover did not restore the previous managed generation')
+    for name in names:
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'upgrade recovery did not restore a generated registration')
+        expect(agents_paths[name].read_bytes() == (stage_v1 / name).read_bytes(),
+               'upgrade recovery did not restore the previous verified plist')
+    expect(inspect_lifecycle(home, launchctl.domain) == {
+        'status': 'valid', 'active': True, 'pending': []},
+        'upgrade recovery did not commit the restored journal state')
+    expect(not (agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS).exists(),
+           'upgrade recovery retained the previous generation')
+    expect(not (agents / managed_jobs.BACKUP / managed_jobs.UPGRADING).exists(),
+           'upgrade recovery retained the interruption marker')
+    checks.append('upgrade_interruption_recovered')
+
+    message = manage(home, launchctl, 'upgrade', True, stage_v2)
+    expect(message == (
+        f'{launchctl.domain} upgraded; registrations loaded; '
+        'previous generation retained.'), 'upgrade did not complete on the generated batch')
+    for name in names:
+        expect(agents_paths[name].read_bytes() == (stage_v2 / name).read_bytes(),
+               'upgrade did not publish the new verified plist')
+        expect(agents_paths[name].stat().st_nlink == 2,
+               'upgraded plist is not a private two-link anchor')
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'upgrade did not register a generated job')
+    expect(inspect_lifecycle(home, launchctl.domain) == {
+        'status': 'valid', 'active': True, 'pending': []},
+        'upgrade did not commit the active journal state')
+    expect((agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS / 'jobs').is_dir(),
+           'upgrade did not retain the previous generation')
+    expect(_snapshot(stage_v2) == stage_v2_before, 'upgrade changed the new stage')
+    checks.append('upgrade_actual_launchctl')
+
+    home_before = _snapshot(home)
+    message = manage(home, launchctl, 'downgrade')
+    expect(message == (
+        f'Would downgrade {launchctl.domain} managed batch (boot out and bootstrap): '
+        + ', '.join(names) + '; previous generation restored.'),
+        'downgrade preview did not describe the generated batch')
+    expect(_snapshot(home) == home_before, 'downgrade preview changed the disposable home')
+    for name in names:
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'downgrade preview changed generated registrations')
+    checks.append('downgrade_preview_read_only')
+
+    message = manage(home, launchctl, 'downgrade', True)
+    expect(message == (
+        f'{launchctl.domain} downgraded; registrations loaded; '
+        'previous generation restored.'), 'downgrade did not restore the previous generation')
+    for name in names:
+        expect(agents_paths[name].read_bytes() == (stage_v1 / name).read_bytes(),
+               'downgrade did not restore the previous verified plist')
+        expect(launchctl.loaded(agents_paths[name]) is True,
+               'downgrade did not restore a generated registration')
+    expect(inspect_lifecycle(home, launchctl.domain) == {
+        'status': 'valid', 'active': True, 'pending': []},
+        'downgrade did not commit the active journal state')
+    expect(not (agents / managed_jobs.BACKUP / managed_jobs.PREVIOUS).exists(),
+           'downgrade retained the previous generation')
+    checks.append('downgrade_actual_launchctl')
 
     home_before = _snapshot(home)
     try:

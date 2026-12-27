@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import plistlib
 import subprocess
@@ -277,6 +278,184 @@ class ManagedJobsTests(unittest.TestCase):
         for mode in ((), ('--apply',), ('--rollback',)):
             self.assertIn('incomplete backup', self.cli(*mode, ok=False))
         self.assertEqual(list(self.target.iterdir()), [self.backup])
+
+    def make_artifact_stage(self, name, marker, artifacts):
+        stage = self.root / name
+        stage.mkdir()
+        jobs = {}
+        for job_name in self.names:
+            data = plistlib.dumps({
+                'Label': job_name[:-6],
+                'ProgramArguments': ['/bin/sh', '__OPENCODE_STACK_GATEWAY__/run.sh', marker],
+            })
+            (stage / job_name).write_bytes(data)
+            jobs[job_name] = managed_jobs.sha256(data).hexdigest()
+        artifacts_dir = stage / managed_jobs.ARTIFACTS
+        artifacts_dir.mkdir()
+        artifacts_dir.chmod(0o700)
+        specs = {}
+        for index, (path, (data, mode)) in enumerate(sorted(artifacts.items())):
+            source = f'source-{index}'
+            source_path = artifacts_dir / source
+            source_path.write_bytes(data)
+            source_path.chmod(0o600)
+            specs[path] = {
+                'source': source,
+                'sha256': managed_jobs.sha256(data).hexdigest(),
+                'mode': mode,
+            }
+        record = {'version': 2, 'jobs': jobs, 'artifacts': specs}
+        manifest = self.root / (name + '.ownership.json')
+        manifest.write_text(json.dumps(record))
+        manifest.chmod(0o600)
+        return stage
+
+    def _open_batch(self, stack):
+        home_fd = managed_jobs.absolute_directory(stack, self.home)
+        library = managed_jobs.directory(stack, home_fd, 'Library')
+        target = managed_jobs.directory(stack, library, 'LaunchAgents')
+        backup = managed_jobs.directory(stack, target, managed_jobs.BACKUP, private=True)
+        return home_fd, target, backup
+
+    def upgrade_stage(self, stage, *, finish=True):
+        with ExitStack() as stack:
+            home_fd, target, backup = self._open_batch(stack)
+            batch = managed_jobs.read_batch(stack, backup, target)
+            payloads, artifacts = managed_jobs.read_stage_batch(stack, stage)
+            result = managed_jobs.upgrade_batch(
+                stack, home_fd, target, backup, batch, payloads, artifacts)
+            if finish:
+                managed_jobs.finish_upgrade(stack, backup)
+            return result
+
+    def recover_upgrade(self):
+        with ExitStack() as stack:
+            home_fd, target, backup = self._open_batch(stack)
+            result = managed_jobs.recover_upgrade_batch(stack, home_fd, target, backup)
+            managed_jobs.finish_upgrade(stack, backup)
+            return result
+
+    def downgrade_stage(self, *, finish=True):
+        with ExitStack() as stack:
+            home_fd, target, backup = self._open_batch(stack)
+            batch = managed_jobs.read_batch(stack, backup, target)
+            result = managed_jobs.downgrade_batch(
+                stack, home_fd, target, backup, batch)
+            if finish:
+                managed_jobs.finish_upgrade(stack, backup)
+            return result
+
+    def test_upgrade_and_downgrade_batches_restore_artifacts_and_inodes(self):
+        config = '.config/rex/gateway/runtime/config.json'
+        extra = '.local/state/opencode/cache.json'
+        stage_v1 = self.make_artifact_stage(
+            'stage-v1-art', 'v1', {config: (b'one\n', 0o600)})
+        stage_v2 = self.make_artifact_stage(
+            'stage-v2-art', 'v2',
+            {config: (b'two\n', 0o700), extra: (b'{"cache":1}\n', 0o600)})
+        self.assertIn('Provisioned batch:', managed_jobs.manage(self.home, stage_v1, 'apply'))
+        live = self.home / config
+        old_artifact_inode = live.stat().st_ino
+        old_artifact = live.read_bytes()
+        old_jobs = {name: (self.target / name).read_bytes() for name in self.names}
+        old_job_inodes = {name: (self.target / name).stat().st_ino for name in self.names}
+        self.assertEqual(live.read_bytes(), b'one\n')
+        self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(live.stat().st_nlink, 2)
+        result = self.upgrade_stage(stage_v2, finish=False)
+        self.assertEqual(sorted(result['jobs']), sorted(self.names))
+        self.assertEqual(managed_jobs.inspect_batch(self.home), {
+            'status': 'interrupted', 'jobs': sorted(self.names), 'live_jobs': []})
+        self.assertEqual((self.home / extra).read_bytes(), b'{"cache":1}\n')
+        self.assertEqual(live.read_bytes(), b'two\n')
+        self.assertEqual(live.stat().st_mode & 0o777, 0o700)
+        self.assertNotEqual(live.stat().st_ino, old_artifact_inode)
+        recovered = self.recover_upgrade()
+        self.assertIsNone(recovered['previous'])
+        self.assertFalse(recovered['upgrading'])
+        for name in self.names:
+            self.assertEqual((self.target / name).read_bytes(), old_jobs[name])
+            self.assertEqual((self.target / name).stat().st_ino, old_job_inodes[name])
+            self.assertEqual((self.target / name).stat().st_nlink, 2)
+        self.assertEqual(live.read_bytes(), old_artifact)
+        self.assertEqual(live.stat().st_ino, old_artifact_inode)
+        self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(live.stat().st_nlink, 2)
+        self.assertFalse((self.home / extra).exists())
+        self.assertEqual(managed_jobs.inspect_batch(self.home), {
+            'status': 'applied', 'jobs': sorted(self.names), 'live_jobs': sorted(self.names)})
+        self.upgrade_stage(stage_v2)
+        self.assertEqual(live.read_bytes(), b'two\n')
+        self.assertEqual(managed_jobs.inspect_batch(self.home)['status'], 'applied')
+        with self.assertRaisesRegex(ValueError, 'previous managed generation'):
+            self.upgrade_stage(stage_v1)
+        changed = self.downgrade_stage()
+        self.assertIsNone(changed['previous'])
+        self.assertEqual(sorted(changed['jobs']), sorted(self.names))
+        for name in self.names:
+            self.assertEqual((self.target / name).read_bytes(), old_jobs[name])
+            self.assertEqual((self.target / name).stat().st_ino, old_job_inodes[name])
+        self.assertEqual(live.read_bytes(), old_artifact)
+        self.assertEqual(live.stat().st_ino, old_artifact_inode)
+        self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.home / extra).exists())
+
+    def test_upgrade_interruptions_before_and_during_generation_swap_recover(self):
+        config = '.config/rex/gateway/runtime/config.json'
+        stage_v1 = self.make_artifact_stage(
+            'stage-v1-art', 'v1', {config: (b'one\n', 0o600)})
+        stage_v2 = self.make_artifact_stage(
+            'stage-v2-art', 'v2', {config: (b'two\n', 0o700)})
+        managed_jobs.manage(self.home, stage_v1, 'apply')
+        live = self.home / config
+        old_artifact = live.read_bytes()
+        old_artifact_inode = live.stat().st_ino
+        old_jobs = {name: (self.target / name).read_bytes() for name in self.names}
+        old_job_inodes = {name: (self.target / name).stat().st_ino for name in self.names}
+        # Stop after staging but before the backup record advances.
+        with patch.object(managed_jobs, 'save_backup_record',
+                          side_effect=OSError('fixture interrupted record update')):
+            with self.assertRaisesRegex(OSError, 'fixture interrupted record update'):
+                self.upgrade_stage(stage_v2)
+        self.assertTrue((self.backup / managed_jobs.STAGING).is_dir())
+        self.assertEqual(managed_jobs.inspect_batch(self.home)['status'], 'interrupted')
+        self.recover_upgrade()
+        for name in self.names:
+            self.assertEqual((self.target / name).read_bytes(), old_jobs[name])
+            self.assertEqual((self.target / name).stat().st_ino, old_job_inodes[name])
+        self.assertEqual(live.read_bytes(), old_artifact)
+        self.assertEqual(live.stat().st_ino, old_artifact_inode)
+        self.assertFalse((self.backup / managed_jobs.STAGING).exists())
+        # Stop after moving the first old anchor and removing its live link.
+        rename = os.rename
+        renames = []
+
+        def fail_second_rename(src, dst, **kwargs):
+            renames.append((src, dst))
+            if len(renames) == 2:
+                raise OSError('fixture interrupted generation move')
+            return rename(src, dst, **kwargs)
+
+        with patch.object(managed_jobs.os, 'rename', side_effect=fail_second_rename):
+            with self.assertRaisesRegex(OSError, 'fixture interrupted generation move'):
+                self.upgrade_stage(stage_v2)
+        self.assertFalse((self.target / self.names[0]).exists())
+        self.assertTrue((self.target / self.names[1]).exists())
+        self.assertEqual(managed_jobs.inspect_batch(self.home)['status'], 'interrupted')
+        self.recover_upgrade()
+        for name in self.names:
+            self.assertEqual((self.target / name).read_bytes(), old_jobs[name])
+            self.assertEqual((self.target / name).stat().st_ino, old_job_inodes[name])
+            self.assertEqual((self.target / name).stat().st_nlink, 2)
+        self.assertEqual(live.read_bytes(), old_artifact)
+        self.assertEqual(live.stat().st_ino, old_artifact_inode)
+        self.assertEqual(live.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.home / '.local/state/opencode/cache.json').exists())
+        self.assertEqual(managed_jobs.inspect_batch(self.home), {
+            'status': 'applied', 'jobs': sorted(self.names), 'live_jobs': sorted(self.names)})
+        self.upgrade_stage(stage_v2)
+        self.assertEqual(live.read_bytes(), b'two\n')
+        self.assertEqual(live.stat().st_mode & 0o777, 0o700)
 
 
 if __name__ == '__main__':
