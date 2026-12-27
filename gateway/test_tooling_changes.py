@@ -43,7 +43,7 @@ class ToolingChangeTests(unittest.TestCase):
                      "gateway/managed_jobs.py", "gateway/refresh_tiers.py",
                      "gateway/refresh_routing.py", "gateway/replay_tiers.py",
                      "gateway/review_after_merge.py", "gateway/verification_record.py",
-                     "gateway/check_merge_queue.py"):
+                     "gateway/check_merge_queue.py", "gateway/tracker_updates.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 

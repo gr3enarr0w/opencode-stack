@@ -15,6 +15,8 @@ from unittest.mock import patch
 # Also support discovery from the repository root, not just direct execution.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
     import review_after_merge as audit_cli
+    from reconcile_tracker import ReconcileError, issue_snapshot
+    from tracker_updates import END, START, check_target, checklist_body, digest, roadmap_body
 
 
 CLI = Path(__file__).resolve().with_name("review_after_merge.py")
@@ -44,7 +46,9 @@ from pathlib import Path
 import sys
 from urllib.parse import quote
 args = sys.argv[1:]
-assert args[:5] == ["api", "--hostname", "github.com", "--method", "GET"], args
+assert args[:4] == ["api", "--hostname", "github.com", "--method"], args
+method = args[4]
+assert method in ("GET", "PATCH"), args
 repo = "repos/fixture/project"
 endpoint = args[-1]
 path = Path(os.environ["FIXTURE_DATA"])
@@ -55,9 +59,35 @@ branch = data.get("branch", "main")
 if endpoint == repo:
     output = {"default_branch": branch, "private": True}
 elif endpoint == repo + "/git/ref/heads/" + quote(branch, safe="/"):
-    output = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": data["main"]}}
+    moved = data.get("tip_after_first_patch") if data.get("patches") else None
+    if data.get("patches") and data.pop("edit_checklist_after_first_patch", False):
+        row = next(row for page in data["issues"] for row in page if row["number"] == 91)
+        row["body"] += "Edited by checklist owner.\\n"
+        path.write_text(json.dumps(data))
+    output = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": moved or data["main"]}}
+elif endpoint.startswith(repo + "/issues/") and endpoint.rsplit("/", 1)[1].isdigit():
+    issue = int(endpoint.rsplit("/", 1)[1])
+    output = next(row for page in data["issues"] for row in page if row["number"] == issue)
+    if method == "PATCH":
+        assert issue in (19, 91) and "--input" in args, args
+        edit = json.load(sys.stdin)
+        assert set(edit) == {"body"}, edit
+        if data.get("deny_issue") == issue:
+            sys.exit("fixture write denied")
+        output.update(edit, updated_at="2026-12-25T00:00:00Z")
+        data.setdefault("patches", []).append([issue, edit])
+        pending = path.with_suffix(".write")
+        pending.write_text(json.dumps(data))
+        pending.replace(path)
+        if issue == data.get("lose_response_for"):
+            sys.exit("fixture response lost after write")
 else:
-    assert "--paginate" in args and "--slurp" in args, args
+    assert method == "GET" and "--paginate" in args and "--slurp" in args, args
+    if endpoint.startswith(repo + "/commits/"):
+        commit = endpoint.split("/")[4]
+        print(json.dumps([{"check_runs": [{"id": check, "head_sha": commit, "status": "completed",
+                                          "conclusion": "success"} for check in data.get("checks", {}).get(commit, [])]}]))
+        sys.exit(0)
     if endpoint == repo + "/issues/91/timeline?per_page=100" and data.get("fail_on_timeline"):
         sys.exit("fixture tracker read failed")
     output = {
@@ -69,6 +99,38 @@ else:
     }[endpoint]
 print(json.dumps(output))
 '''
+
+
+class TrackerUpdateGuardsTest(unittest.TestCase):
+    def test_exact_checklist_edit_is_idempotent(self):
+        before = "Heading\r\n- [ ] Delivered\r\n- [X] Also done\n- [ ] Still pending"
+        expected = before.replace("[ ] Delivered", "[x] Delivered")
+        selected = {"first": 2, "second": 3}
+        verified = {"first": {"description": "Delivered"}, "second": {"description": "Also done"}}
+        self.assertEqual(expected, checklist_body(before, selected, verified))
+        self.assertEqual(expected, checklist_body(expected, selected, verified))
+
+    def test_roadmap_preserves_unmanaged_text_and_refuses_ambiguous_markers(self):
+        body = f"Plans\r\n{START}\r\nOld text\r\n{END}\r\nOwner note"
+        expected = body.replace("Old text", "New text")
+        self.assertEqual(expected, roadmap_body(body, ["New text"]))
+        self.assertEqual(expected, roadmap_body(expected, ["New text"]))
+        for invalid in (body.replace(END, START), f"{END}\n{START}", body + f" ({START})"):
+            with self.subTest(body=invalid), self.assertRaisesRegex(ReconcileError, "managed markers"):
+                roadmap_body(invalid, ["New text"])
+
+    def test_desired_body_at_unexpected_revision_requires_a_prior_attempt(self):
+        row = {"number": 91, "title": "Fixture", "state": "open", "body": "- [x] Delivered",
+               "updated_at": "2026-12-25T00:00:00Z"}
+        expected = issue_snapshot(dict(row, body="- [ ] Delivered"))["snapshot"]
+        intent = {"identity": {key: row[key] for key in ("number", "title", "state")}, "body": row["body"]}
+        with self.assertRaisesRegex(ReconcileError, "changed during reconciliation"):
+            check_target(row, expected, intent)
+        intent["attempted"] = True
+        self.assertEqual(issue_snapshot(row), check_target(row, expected, intent))
+        intent["confirmed"] = issue_snapshot(row)["snapshot"]
+        with self.assertRaisesRegex(ReconcileError, "changed after its body update"):
+            check_target(dict(row, updated_at="2026-12-26T00:00:00Z"), expected, intent)
 
 
 class ReviewAfterMergeTest(unittest.TestCase):
@@ -331,6 +393,172 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.assertEqual([], report["roadmap"]["ready_for_authorized_close"])
         self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
         self.assertEqual([], self.run_cli("catch-up")["audited"])
+
+    def prepare_reconciliation(self, pr):
+        issue = self.data["issues"][0][0]
+        issue["body"] = "## Acceptance criteria\r\n- [ ] Delivered\r\n- [ ] Still pending\r\n\r\nDepends on #42\r\n"
+        roadmap = dict(self.issue(19, "open"), body=(
+            "Plans maintained by hand.\n\n<!-- tracker-reconciliation:start -->\n"
+            "Old summary\n<!-- tracker-reconciliation:end -->\n\nKeep this note.\n"))
+        self.data["issues"][1][0] = roadmap
+        for name in ("implementation.py", "test_implementation.py"):
+            (self.remote / name).write_text(f"# {name}\n")
+            self.git("add", name)
+        commit = self.merge(pr)
+        self.data["checks"] = {commit: [123]}
+        review = dict(repo=REPO, main_sha=commit, reviewer="fixture reviewer", issues=[dict(
+            number=91, snapshot=issue_snapshot(issue)["snapshot"], complete=True,
+            related_prs=[pr], duplicate_candidates=[19], criteria=[dict(
+                id="delivered", description="Delivered", status="met", note="Simulated fixture assertion",
+                implementation={"implementation.py": self.git("rev-parse", "HEAD:implementation.py")},
+                tests={"test_implementation.py": self.git("rev-parse", "HEAD:test_implementation.py")}, checks=[123]),
+                dict(id="pending", description="Still pending", status="unfinished", note="Not implemented")])])
+        plan = dict(pr=pr, branch=self.data.get("branch", "main"), review=review,
+                    checklists={"91": {"delivered": 2}}, roadmap_snapshot=issue_snapshot(roadmap)["snapshot"])
+        self.output.mkdir(mode=0o700, exist_ok=True)
+        path = self.output / f"reconcile-{commit}.json"
+        path.write_text(json.dumps(plan))
+        path.chmod(0o600)
+        self.sync()
+        return plan, path
+
+    def opt_in(self, flag="--reconcile", code=0):
+        result = subprocess.run(self.command("before-work", flag), env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(code, result.returncode, result.stderr or result.stdout)
+        return json.loads(result.stdout)
+
+    def test_automatic_checklists_and_roadmap_preview_recover_and_replay(self):
+        self.merge(10)
+        plan, path = self.prepare_reconciliation(11)
+        self.data["issues"][0].append(self.issue(92, "open"))
+        self.data["prs"][0].append({"number": 13, "merged_at": None, "draft": True})
+        self.sync()
+        self.run_cli("before-work")  # Existing read-only receipts do not consume a write plan.
+        self.assertEqual("planned", self.opt_in("--preview-reconciliation")["reconciliation"]["result"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+        self.data["deny_issue"] = 19
+        self.sync()
+        refused = self.opt_in(code=1)
+        self.assertIn("fixture write denied", refused["error"])
+        self.data = json.loads(self.fixture.read_text())
+        self.assertEqual([91], [row[0] for row in self.data["patches"]])
+        original = self.data["issues"][0][0]["body"]
+        self.assertEqual("## Acceptance criteria\r\n- [x] Delivered\r\n- [ ] Still pending\r\n\r\nDepends on #42\r\n", original)
+        del self.data["deny_issue"]
+        self.sync()
+        recovered = self.opt_in()
+        self.assertEqual("applied", recovered["reconciliation"]["result"])
+        self.data = json.loads(self.fixture.read_text())
+        self.assertEqual([91, 19], [row[0] for row in self.data["patches"]])
+        roadmap = self.data["issues"][1][0]["body"]
+        self.assertTrue(roadmap.startswith("Plans maintained by hand.\n\n"))
+        self.assertTrue(roadmap.endswith("\n\nKeep this note.\n"))
+        self.assertIn(f"PR #11 at `{plan['review']['main_sha']}`", roadmap)
+        self.assertIn("1 verified; 1 unfinished", roadmap)
+        self.assertEqual("open", self.data["issues"][0][0]["state"])
+        self.assertEqual(self.issue(92, "open"), self.data["issues"][0][1])
+        self.assertFalse((self.output / "pr-13.json").exists())
+        self.assertEqual("replayed", self.opt_in()["reconciliation"]["result"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+        self.merge(12)
+        self.sync()
+        self.assertEqual("missing", self.opt_in()["reconciliation"]["result"])
+        self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+
+    def test_automatic_updates_recover_lost_response_but_refuse_later_edits(self):
+        plan, _ = self.prepare_reconciliation(11)
+        self.data["lose_response_for"] = 91
+        self.sync()
+        self.assertIn("fixture response lost", self.opt_in(code=1)["error"])
+        self.data = json.loads(self.fixture.read_text())
+        self.assertEqual([91], [row[0] for row in self.data["patches"]])
+        self.assertEqual("planned", self.opt_in("--preview-reconciliation")["reconciliation"]["result"])
+        del self.data["lose_response_for"]
+        self.data["issues"][1][0]["body"] += "Edited by roadmap owner.\n"
+        self.sync()
+        self.assertIn("issue #19 changed", self.opt_in(code=1)["error"])
+        self.assertEqual([91], [row[0] for row in json.loads(self.fixture.read_text())["patches"]])
+        self.assertFalse(self.read(f"reconciled-{plan['review']['main_sha']}.json")["complete"])
+
+    def test_automatic_updates_reject_old_pr_and_unreviewed_line_in_current_plan(self):
+        older = self.merge(10)
+        plan, path = self.prepare_reconciliation(11)
+        plan["pr"] = 10
+        path.write_text(json.dumps(plan))
+        self.assertIn("landed PR at the current", self.opt_in(code=1)["error"])
+        plan["pr"] = 11
+        plan["checklists"]["91"]["delivered"] = 3
+        path.write_text(json.dumps(plan))
+        self.assertIn("not an exact checklist line match", self.opt_in(code=1)["error"])
+        self.assertEqual(older, self.read("pr-10.json")["main_sha"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+
+    def test_automatic_updates_stop_when_live_tip_moves_after_a_patch(self):
+        plan, _ = self.prepare_reconciliation(11)
+        main = plan["review"]["main_sha"]
+        roadmap_before = self.data["issues"][1][0]
+        # Keep the initial fetch at the reviewed tip. The API exposes the new SHA
+        # only after the first PATCH.
+        self.git("switch", "--detach", main)
+        self.data["tip_after_first_patch"] = self.commit("New default-branch tip")
+        self.sync()
+        self.assertEqual("GitHub default branch changed; reconcile again with fresh evidence",
+                         self.opt_in(code=1)["error"])
+        saved = json.loads(self.fixture.read_text())
+        self.assertEqual([91], [row[0] for row in saved["patches"]])
+        self.assertEqual(roadmap_before, saved["issues"][1][0])
+        journal = self.read(f"reconciled-{main}.json")
+        self.assertFalse(journal["complete"])
+        self.assertNotIn("attempted", journal["intents"]["19"])
+
+    def test_automatic_updates_recheck_checklists_after_live_tip_read(self):
+        plan, _ = self.prepare_reconciliation(11)
+        roadmap_before = self.data["issues"][1][0]
+        self.data["edit_checklist_after_first_patch"] = True
+        self.sync()
+        failure = self.opt_in(code=1)
+        self.assertIn("issue #91 changed", failure["error"])
+        saved = json.loads(self.fixture.read_text())
+        self.assertEqual([91], [row[0] for row in saved["patches"]])
+        self.assertIn("Edited by checklist owner.", saved["issues"][0][0]["body"])
+        self.assertEqual(roadmap_before, saved["issues"][1][0])
+        journal = self.read(f"reconciled-{plan['review']['main_sha']}.json")
+        self.assertFalse(journal["complete"])
+        self.assertNotIn("attempted", journal["intents"]["19"])
+
+    def test_automatic_updates_recover_lost_roadmap_response_without_resending(self):
+        plan, _ = self.prepare_reconciliation(11)
+        self.data["lose_response_for"] = 19
+        self.sync()
+        self.assertIn("fixture response lost", self.opt_in(code=1)["error"])
+        saved = json.loads(self.fixture.read_text())
+        self.assertEqual([91, 19], [row[0] for row in saved["patches"]])
+        result = self.opt_in()
+        self.assertEqual("applied", result["reconciliation"]["result"])
+        self.assertFalse(result["tracker_writes"])
+        self.assertEqual(saved, json.loads(self.fixture.read_text()))
+        self.assertTrue(self.read(f"reconciled-{plan['review']['main_sha']}.json")["complete"])
+
+    def test_automatic_updates_refuse_incomplete_journal_claiming_replay(self):
+        plan, _ = self.prepare_reconciliation(11)
+        path = self.output / f"reconciled-{plan['review']['main_sha']}.json"
+        audit_cli.publish(path, {"plan": digest(plan), "complete": True, "intents": {}})
+        result = self.opt_in(code=1)
+        self.assertIn("invalid reconciliation journal", result["error"])
+        self.assertFalse(result["tracker_writes"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+
+    def test_automatic_updates_refuse_stale_issue_and_checks(self):
+        self.prepare_reconciliation(11)
+        self.data["checks"] = {}
+        self.sync()
+        self.assertIn("not verified", self.opt_in(code=1)["error"])
+        self.data["checks"] = {self.data["main"]: [123]}
+        self.data["issues"][0][0]["updated_at"] = "2026-12-23T00:00:00Z"  # Reopened since review.
+        self.sync()
+        self.assertIn("changed", self.opt_in(code=1)["error"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
 
     def test_automatic_tracker_refuses_patch_before_invoking_transport(self):
         tracker = audit_cli.MergeTracker(REPO, self.root)

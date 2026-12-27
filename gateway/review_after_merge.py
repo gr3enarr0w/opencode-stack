@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, read-only post-merge tracker audits for a user-led OpenCode session."""
+"""Opt-in post-merge tracker audits and explicitly scoped verified reconciliation."""
 
 import argparse
 from datetime import datetime, timezone
@@ -20,7 +20,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from check_merge_queue import AuditTracker, private_file, read_cursor, save_cursor, unseen_merges
-from reconcile_tracker import REPO, ReconcileError, Reconciliation, require, sha
+from reconcile_tracker import REPO, ReconcileError, Reconciliation, number, require, sha
+from tracker_updates import reconcile
 
 
 class MergeTracker(AuditTracker):
@@ -56,26 +57,38 @@ class MergeTracker(AuditTracker):
         require(patch is None, "tracker writes denied in automatic reconciliation")
         return super().api(endpoint, paginate=paginate)
 
-    def observe_main(self):
+    def update_verified_body(self, issue, body):
+        require(number(issue) and isinstance(body, str), "invalid verified body update")
+        return super().api(f"issues/{issue}", patch={"body": body})
+
+    def remote_tip(self):
         metadata = json.loads(self.run(["gh", "api", "--hostname", "github.com", "--method",
                                         "GET", f"repos/{self.repo}"]).stdout)
         branch = metadata.get("default_branch") if isinstance(metadata, dict) else None
         require(isinstance(branch, str) and branch and not branch.startswith("-")
                 and self.git("check-ref-format", f"refs/heads/{branch}", codes=(0, 1)).returncode == 0,
                 "invalid GitHub default branch")
-        self.default_branch = branch
         head = f"refs/heads/{branch}"
         ref = self.api("git/ref/heads/" + quote(branch, safe="/"))
         obj = ref.get("object") if isinstance(ref, dict) else None
         require(isinstance(obj, dict) and ref.get("ref") == head
                 and obj.get("type") == "commit" and sha(obj.get("sha")), "invalid GitHub default branch ref")
-        main = obj["sha"]
+        return branch, head, obj["sha"], metadata.get("private") is True
+
+    def verify_live_tip(self, expected):
+        branch, _, main, _ = self.remote_tip()
+        require((branch, main) == (self.default_branch, expected),
+                "GitHub default branch changed; reconcile again with fresh evidence")
+
+    def observe_main(self):
+        branch, head, main, private = self.remote_tip()
+        self.default_branch = branch
         local = "refs/tracker/main"
         if self.git("rev-parse", "--verify", local, codes=(0, 128)).stdout.strip() != main.encode():
             # Use the same authenticated GitHub CLI as the inventory, only for
             # this private HTTPS fetch. Never place a token in Git arguments.
             auth = ()
-            if metadata.get("private") is True:
+            if private:
                 auth = ("-c", "credential.helper=", "-c",
                         "credential.https://github.com.helper=!gh auth git-credential",
                         "-c", "http.followRedirects=false")
@@ -139,7 +152,7 @@ def inventory_summary(report):
             "verified_complete": [], "criterion_evidence": "missing"}
 
 
-def audit(repo, directory, status, *, before_work=False, proposed_title=None):
+def audit(repo, directory, status, *, before_work=False, proposed_title=None, updates=None):
     history = directory / "history.git"
     # One tracker per cycle keeps the live inventory and timeline caches local.
     tracker = MergeTracker(repo, directory)
@@ -161,7 +174,8 @@ def audit(repo, directory, status, *, before_work=False, proposed_title=None):
 
     # Scan even at the same tip: a PR can appear in GitHub's inventory after
     # the ref has already advanced. The report itself is the delivery marker.
-    for pr in unseen_merges(tracker, None, main):
+    merges = unseen_merges(tracker, None, main)
+    for pr in merges:
         path = directory / f"pr-{pr['number']}.json"
         try:
             existing = read_json(path)
@@ -190,12 +204,20 @@ def audit(repo, directory, status, *, before_work=False, proposed_title=None):
                                   "needs_review": report["roadmap"]["needs_review"],
                                   "roadmap_19": roadmap["state"] if roadmap else "missing"})
         publish(directory / "status.json", dict(status, result="in_progress"))
+    if updates is not None:
+        status["reconciliation"] = reconcile(tracker, directory, main, merges, status,
+                                             apply=updates == "apply", publish=publish)
+        # The per-merge audit retains its original live inventory. Refresh the
+        # before-work inventory after any confirmed writes in this cycle.
+        if status["tracker_writes"]:
+            tracker.__dict__.pop("_issue_inventory", None)
+            tracker._cross_references.clear()
     if before_work:
         tracker.snapshot = main
         report = preview(tracker, proposed_title)
         path = directory / "before-work.json"
         publish(path, dict(report, default_branch=tracker.default_branch,
-                           audited_at=status["attempted_at"], tracker_writes=False))
+                           audited_at=status["attempted_at"], tracker_writes=status["tracker_writes"]))
         status["inventory"] = inventory_summary(report)
         status["inventory_report"] = str(path)
         status["saved_merges"] = saved
@@ -206,7 +228,7 @@ def audit(repo, directory, status, *, before_work=False, proposed_title=None):
 AUDIT_ERRORS = (ReconcileError, OSError, ValueError, subprocess.TimeoutExpired)
 
 
-def cycle(repo, directory, *, before_work=False, proposed_title=None):
+def cycle(repo, directory, *, before_work=False, proposed_title=None, updates=None):
     with private_file(directory / "audit.lock", os.O_RDWR | os.O_CREAT) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -215,7 +237,7 @@ def cycle(repo, directory, *, before_work=False, proposed_title=None):
         status = {"repo": repo, "result": "ok", "audited": [], "tracker_writes": False,
                   "attempted_at": datetime.now(timezone.utc).isoformat()}
         try:
-            audit(repo, directory, status, before_work=before_work, proposed_title=proposed_title)
+            audit(repo, directory, status, before_work=before_work, proposed_title=proposed_title, updates=updates)
         except AUDIT_ERRORS as error:
             status.update(result="failed", error=str(error))
         publish(directory / "status.json", status)
@@ -229,7 +251,14 @@ def main(argv=None):
     parser.add_argument("--repo", required=True, help="GitHub.com OWNER/REPO")
     parser.add_argument("--state-dir", type=Path, required=True, help="existing private directory outside the checkout")
     parser.add_argument("--interval", type=int, default=60, help="seconds between watch attempts (default: 60)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview-reconciliation", dest="updates", action="store_const", const="preview",
+                      help="verify the private plan for the current tip without applying it")
+    mode.add_argument("--reconcile", dest="updates", action="store_const", const="apply",
+                      help="allow only body updates authorized by a private current-tip plan")
     args = parser.parse_args(argv)
+    if args.updates is not None and args.mode == "summary":
+        parser.error("summary does not read or apply reconciliation plans")
     if not REPO.fullmatch(args.repo) or args.repo.split("/")[1] in (".", ".."):
         parser.error("--repo must be a GitHub.com OWNER/REPO")
     if args.interval < 1:
@@ -257,7 +286,7 @@ def main(argv=None):
         while True:
             try:
                 status = cycle(repo, directory, before_work=args.mode == "before-work",
-                               proposed_title=args.proposed_title)
+                               proposed_title=args.proposed_title, updates=args.updates)
             except AUDIT_ERRORS as error:
                 status = {"repo": repo, "result": "failed", "error": str(error), "tracker_writes": False}
             print(json.dumps(status), flush=True)
