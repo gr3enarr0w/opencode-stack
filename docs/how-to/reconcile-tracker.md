@@ -1,11 +1,25 @@
-# Reconcile the GitHub tracker against main
+# Reconcile the GitHub tracker against the default branch
 
 ## Opt in to post-merge audits for this OpenCode workflow
 
-Nothing starts automatically when you open the project. A user can start the
-repo-scoped watcher in a separate terminal, from a trusted copy of this repo.
-Use a dedicated, empty mode-0700 state directory outside the checkout and the
-exact GitHub `OWNER/REPO` for this project. The first run initializes a
+Nothing starts by default. Use a dedicated, empty mode-0700 state directory
+outside the checkout. To enable the native read-only preview, set these in the
+operator environment before launching the OpenCode configuration that includes
+the `tracker-reconciliation` plugin:
+
+- `OPENCODE_TRACKER_REPO`: exact GitHub `OWNER/REPO` to read.
+- `OPENCODE_TRACKER_PROJECT`: absolute path to the approved project directory.
+- `OPENCODE_TRACKER_STATE_DIR`: absolute path to the private state directory.
+
+In the opted-in project, the plugin refreshes before work and after recognized
+merge tool completions, and polls for external merges. A tool completion only
+triggers a read; GitHub's merge record and fetched ancestry determine the
+review target. Request a preview with a proposed issue title to check exact
+matches. The preview refuses writes and does not treat overlap as completion.
+
+Alternatively, start the repo-scoped watcher in a separate terminal from a
+trusted copy of this repo. Avoid running both against the same state directory;
+concurrent runs fail fast on the state lock. The first run initializes a
 disposable bare Git repository there. It does not install hooks, change
 OpenCode permissions, or check out or execute the fetched project code.
 
@@ -17,10 +31,12 @@ python3 -E -B gateway/review_after_merge.py watch --repo OWNER/REPO \
 
 Use Python 3.9+, Git 2.31+, and authenticated `gh` with read-only access and
 `gh api --paginate --slurp` support. Use trusted executables on `PATH`. Git
-must also be able to read the repo over HTTPS without prompting; the watcher
-ignores system and global Git configuration and does not install credential
-helpers. The target's default branch must be `main`; other branches are
-rejected rather than substituted. Stop the watcher with Ctrl-C.
+must also be able to read the repo over HTTPS without prompting. The watcher
+ignores system and global Git configuration; for private repos it uses a
+command-scoped `gh` credential helper for `https://github.com` with redirects
+disabled. No helper is installed. The watcher and native preview discover
+the target's actual default branch through GitHub. Stop the standalone
+watcher with Ctrl-C.
 
 The watcher polls GitHub (every 60 seconds by default, configurable with
 `--interval`). Detection is not instantaneous, and it does not depend on who
@@ -245,8 +261,27 @@ These regressions use real disposable Git repositories and a scripted `gh`
 on `PATH`. The post-merge suite launches the watcher CLI and redirects the
 GitHub fetch to a local fixture; it does not need GitHub credentials, network
 or an OpenCode session.
-Live API interoperability and the target repo's check availability need
-separate verification. This first version does not handle cross-repo links,
-semantic duplicate search, CI providers that don't publish GitHub check runs,
-review signing, batch edits, or atomic writes. Reports are live separate API
-reads, not a point-in-time tracker snapshot.
+
+### Issue #91 acceptance evidence and remaining work
+
+| Check | Evidence and limits |
+| --- | --- |
+| Live, private disposable tracker (prior run) | `gateway/review_after_merge.py` catch-up reported one merge, then none on replay, surfaced an overlapping title and made zero tracker writes. The read-only preview reported issue #2 as needing review. `gateway/reconcile_tracker.py` refused inconsistent evidence, closed the verified synthetic issue once after explicit authorization and returned `already_closed` on replay. The unrelated issue stayed open. The disposable repo is archived. A subsequent read-only check verified that issue #1 remained closed and #2 remained open. |
+| Live failure and follow-up (prior run) | Private HTTPS fetch failed before the command-scoped, host-scoped `gh` helper change. Six focused tests and the native OpenCode fixture passed after the change. |
+| Simulated (prior run) | `gateway/opencode/test_tracker_reconciliation_integration.py` exercises the real OpenCode CLI through LiteLLM with a fixture model and tracker: opt-in, before-work summary, recognized merge, overlap, missing-evidence refusal, write denial, replay and outage recovery. It doesn't establish live GitHub write-denial behavior. `gateway/test_review_after_merge.py` and `gateway/test_reconcile_tracker.py` cover per-PR SHA reporting, paginated inventory, draft exclusion, partial/reopened/stale evidence, final-read conflicts and explicit closure. |
+| Regression checks | All 26 focused tests passed, including late merge discovery, HTTP 403 write denial and HTTP 429 evidence-read recovery. Error responses came from the fixture CLI. |
+
+The opted-in workflow saves a separate read-only report per observed merge,
+including catch-up after downtime. Before work it refreshes the tracker and
+surfaces #19's state and overlap leads. A human still needs to review the
+roadmap details, relevant closed issues and discussion, indirect matches,
+implementation and tests, and to record per-criterion findings at the actual
+PR/SHA. Verified checklist edits and #19 updates remain manual; the only
+scripted write is a separate, explicitly authorized single-issue closure.
+
+Production tracker state, target-repository check-run availability and live
+permission denial were not verified here. Reports are live separate API reads,
+not a point-in-time tracker snapshot, and GitHub does not offer the atomic
+precondition needed to eliminate the apply race. Cross-repo links, semantic
+duplicate search, CI without GitHub check runs, review signing and batch edits
+are not supported. Do not enable automatic writes.

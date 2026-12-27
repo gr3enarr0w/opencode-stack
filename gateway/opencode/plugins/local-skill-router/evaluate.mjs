@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Compare skill selection and optionally score externally observed task results.
-import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { join, resolve, dirname, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { buildIndex, candidates, compatible, selectWithStatus } from './selector.mjs'
 
@@ -15,9 +16,59 @@ function optionValue(name) {
   if (!value || value.startsWith('--')) throw new Error(`${name} requires a value`)
   return value
 }
+function sha256(data) {
+  return createHash('sha256').update(data).digest('hex')
+}
+function nonEmptyText(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+function objectFields(value, required, optional = []) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  return required.every(key => keys.includes(key)) &&
+    keys.every(key => required.includes(key) || optional.includes(key))
+}
+const CHECK_STATUSES = new Set(['passed', 'failed', 'timeout', 'error'])
+function verifiedChecks(checks, label) {
+  if (!Array.isArray(checks) || !checks.length) throw new Error(`${label}: expected at least one acceptance check`)
+  const seen = new Set()
+  let success = true
+  for (const [index, check] of checks.entries()) {
+    const where = `${label}/checks/${index}`
+    if (!objectFields(check, ['id', 'status', 'exit_code', 'timed_out', 'error'])) {
+      throw new Error(`${where}: invalid fields`)
+    }
+    if (!nonEmptyText(check.id) || seen.has(check.id)) {
+      throw new Error(`${where}: expected a unique criterion id`)
+    }
+    seen.add(check.id)
+    if (!CHECK_STATUSES.has(check.status)) throw new Error(`${where}: invalid status`)
+    if (!Number.isInteger(check.exit_code) || check.exit_code < -255 || check.exit_code > 255) {
+      throw new Error(`${where}: expected an integer exit code`)
+    }
+    if (typeof check.timed_out !== 'boolean') throw new Error(`${where}: timed_out must be a boolean`)
+    if (!(check.error === null || nonEmptyText(check.error))) {
+      throw new Error(`${where}: error must be null or non-empty text`)
+    }
+    let valid
+    if (check.status === 'passed') {
+      valid = check.exit_code === 0 && !check.timed_out && check.error === null
+    } else if (check.status === 'failed') {
+      valid = check.exit_code !== 0 && !check.timed_out && check.error === null
+    } else if (check.status === 'timeout') {
+      valid = check.timed_out && check.error === null
+    } else {
+      valid = !check.timed_out && check.error !== null
+    }
+    if (!valid) throw new Error(`${where}: status does not match the check result`)
+    success = success && check.status === 'passed'
+  }
+  return success
+}
 const catalogArg = optionValue('--catalog')
 const root = catalogArg ? resolve(catalogArg) : fileURLToPath(new URL('../../upstream-skills/', import.meta.url))
-const catalog = JSON.parse(readFileSync(join(root, 'catalog.json'), 'utf8'))
+const catalogBytes = readFileSync(join(root, 'catalog.json'))
+const catalog = JSON.parse(catalogBytes.toString('utf8'))
 const index = buildIndex(root, catalog)
 const defaultCases = [
   { query: 'Reproduce this bug and audit missing tests', required: ['bug-reproduction-brief', 'test-gap-audit'] },
@@ -71,7 +122,13 @@ function loadCases(path) {
   })
 }
 const casesPath = optionValue('--cases')
+const exportDir = optionValue('--export')
+const protocolPath = optionValue('--task-protocol')
 if (casesPath && !heldOut) throw new Error('Use --cases with --held-out')
+if (protocolPath && !heldOut) throw new Error('Use --task-protocol with --held-out')
+const taskProtocol = protocolPath
+  ? (() => { const bytes = readFileSync(resolve(protocolPath)); return { bytes, sha256: sha256(bytes) } })()
+  : null
 const cases = casesPath ? loadCases(casesPath) : heldOut ? heldOutCases : defaultCases
 if (heldOut) {
   const eligibleIds = new Set(index.map(entry => entry.id))
@@ -89,31 +146,85 @@ if (heldOut) {
 }
 const resultArg = args.indexOf('--task-results')
 let taskResults = null
+let taskResultsPath = null
+let taskResultsBytes = null
+const evidenceArtifacts = new Map()
 if (resultArg !== -1) {
   const path = args[resultArg + 1]
   if (!heldOut || !path || path.startsWith('--') || resultArg !== args.lastIndexOf('--task-results')) {
     throw new Error('Use --task-results <file> once with --held-out')
   }
+  taskResultsPath = resolve(path)
   taskResults = loadTaskResults(path)
 }
 
 function taskKey(query, selected) { return JSON.stringify([query, selected]) }
 
 function loadTaskResults(path) {
-  const records = JSON.parse(readFileSync(path, 'utf8'))
+  const bytes = readFileSync(path)
+  const records = JSON.parse(bytes.toString('utf8'))
   if (!Array.isArray(records)) throw new Error('Expected a JSON array of task results')
   const results = new Map()
+  let base
+  try { base = realpathSync(dirname(resolve(path))) } catch { throw new Error('Task results directory is unreadable') }
   for (const [i, record] of records.entries()) {
     const { query, selected, success, evidence } = record || {}
     if (!cases.some(example => example.query === query)) throw new Error(`Unknown held-out query in task result ${i + 1}`)
     if (!Array.isArray(selected) || !selected.every(id => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) ||
-        new Set(selected).size !== selected.length || typeof success !== 'boolean' || typeof evidence !== 'string' || !evidence.trim()) {
+        new Set(selected).size !== selected.length || typeof success !== 'boolean') {
+      throw new Error(`Invalid task result ${i + 1}: expected unique selected IDs, boolean success, and an evidence reference`)
+    }
+    let stored
+    if (nonEmptyText(evidence)) {
+      stored = { success, evidence }
+    } else if (objectFields(evidence, ['path', 'sha256']) && nonEmptyText(evidence.path) &&
+               typeof evidence.sha256 === 'string' && /^[0-9a-f]{64}$/.test(evidence.sha256)) {
+      if (!taskProtocol) throw new Error('Verified task evidence requires --task-protocol')
+      if (isAbsolute(evidence.path) || evidence.path.split(/[\\/]/).includes('..')) {
+        throw new Error(`Task result ${i + 1}: evidence path must stay inside the results directory`)
+      }
+      let source
+      let data
+      try { source = realpathSync(resolve(base, evidence.path)) } catch { throw new Error(`Task result ${i + 1}: unreadable evidence file`) }
+      const rel = relative(base, source)
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        throw new Error(`Task result ${i + 1}: evidence path must stay inside the results directory`)
+      }
+      try { data = readFileSync(source) } catch { throw new Error(`Task result ${i + 1}: unreadable evidence file`) }
+      if (sha256(data) !== evidence.sha256) throw new Error(`Task result ${i + 1}: evidence SHA-256 mismatch`)
+      let verified
+      try { verified = JSON.parse(data.toString('utf8')) } catch { throw new Error(`Task result ${i + 1}: invalid verification JSON`) }
+      const label = `Task result ${i + 1} evidence`
+      if (!objectFields(verified, ['version', 'query', 'selected', 'protocol_sha256', 'checks'], ['evidence_kind'])) {
+        throw new Error(`${label}: invalid verification record`)
+      }
+      if (!Number.isInteger(verified.version) || verified.version !== 1) {
+        throw new Error(`${label}: unsupported verification version`)
+      }
+      if (verified.query !== query || !Array.isArray(verified.selected) ||
+          verified.selected.length !== selected.length ||
+          verified.selected.some((id, position) => id !== selected[position])) {
+        throw new Error(`${label}: verification record does not match the task selection`)
+      }
+      if (verified.protocol_sha256 !== taskProtocol.sha256) {
+        throw new Error(`${label}: verification record does not match the pinned task protocol`)
+      }
+      if ('evidence_kind' in verified && !nonEmptyText(verified.evidence_kind)) {
+        throw new Error(`${label}: evidence_kind must be non-empty text`)
+      }
+      if (verifiedChecks(verified.checks, label) !== success) {
+        throw new Error(`${label}: declared success does not match the evidence`)
+      }
+      evidenceArtifacts.set(evidence.sha256, data)
+      stored = { success, evidence: evidence.path, evidence_sha256: evidence.sha256, verified: true }
+    } else {
       throw new Error(`Invalid task result ${i + 1}: expected unique selected IDs, boolean success, and an evidence reference`)
     }
     const key = taskKey(query, selected)
     if (results.has(key)) throw new Error(`Duplicate task result ${i + 1}: ${key}`)
-    results.set(key, { success, evidence })
+    results.set(key, stored)
   }
+  taskResultsBytes = bytes
   return results
 }
 const fixture = args.includes('--fixture')
@@ -216,9 +327,94 @@ function reportTaskSuccess() {
   for (const key of taskResults.keys()) {
     if (!matched.has(key)) throw new Error(`Task result does not match a current selection: ${key}`)
   }
-  return summary
+  function paired(first, second, firstName, secondName) {
+    let observed = 0, bothPassed = 0, bothFailed = 0, onlyFirst = 0, onlySecond = 0
+    for (const row of detail) {
+      const left = row.verified_task_success[first]
+      const right = row.verified_task_success[second]
+      if (!left || !right) continue
+      observed++
+      if (left.success && right.success) bothPassed++
+      else if (!left.success && !right.success) bothFailed++
+      else if (left.success) onlyFirst++
+      else onlySecond++
+    }
+    return {
+      observed,
+      unknown: cases.length - observed,
+      both_passed: bothPassed,
+      both_failed: bothFailed,
+      [`only_${firstName}_passed`]: onlyFirst,
+      [`only_${secondName}_passed`]: onlySecond,
+      [`${firstName}_minus_${secondName}_rate`]: observed ? (onlyFirst - onlySecond) / observed : null,
+    }
+  }
+  const pairedSummary = {
+    selector_vs_trigger_baseline: paired('selector', 'trigger_baseline', 'selector', 'trigger_baseline'),
+    ...(compareRanker ? {
+      selector_vs_skill_router_top_one: paired('selector', 'skill_router_top_one', 'selector', 'skill_router_top_one'),
+    } : {}),
+  }
+  return { summary, paired: pairedSummary }
 }
-const verifiedTaskSuccess = taskResults ? reportTaskSuccess() : null
+let verifiedTaskSuccess = null
+let pairedVerifiedTaskSuccess = null
+if (taskResults) {
+  const taskReport = reportTaskSuccess()
+  verifiedTaskSuccess = taskReport.summary
+  pairedVerifiedTaskSuccess = taskReport.paired
+}
+function exportEvidence(destination, report, cases) {
+  if (existsSync(destination)) throw new Error('Evidence export destination already exists')
+  mkdirSync(destination, { recursive: true })
+  try {
+    mkdirSync(join(destination, 'inputs'))
+    mkdirSync(join(destination, 'evidence'))
+    const reportText = JSON.stringify(report, null, 2) + '\n'
+    writeFileSync(join(destination, 'report.json'), reportText)
+    const inputs = []
+    const caseBytes = Buffer.from(JSON.stringify(cases, null, 2) + '\n')
+    writeFileSync(join(destination, 'inputs/cases.json'), caseBytes)
+    inputs.push({ name: 'cases', path: 'inputs/cases.json', sha256: sha256(caseBytes) })
+    writeFileSync(join(destination, 'inputs/catalog.json'), catalogBytes)
+    inputs.push({ name: 'catalog', path: 'inputs/catalog.json', sha256: sha256(catalogBytes) })
+    if (taskResultsPath) {
+      writeFileSync(join(destination, 'inputs/task-results.json'), taskResultsBytes)
+      inputs.push({ name: 'task_results', path: 'inputs/task-results.json', sha256: sha256(taskResultsBytes) })
+    }
+    if (taskProtocol) {
+      writeFileSync(join(destination, 'inputs/task-protocol'), taskProtocol.bytes)
+      inputs.push({ name: 'task_protocol', path: 'inputs/task-protocol', sha256: taskProtocol.sha256 })
+    }
+    const queriesByDigest = new Map()
+    for (const [key, value] of (taskResults ?? new Map()).entries()) {
+      if (!value.evidence_sha256) continue
+      const [query] = JSON.parse(key)
+      const queries = queriesByDigest.get(value.evidence_sha256) ?? new Set()
+      queries.add(query)
+      queriesByDigest.set(value.evidence_sha256, queries)
+    }
+    const evidence = []
+    for (const [digest, data] of [...evidenceArtifacts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+      if (sha256(data) !== digest) throw new Error(`Evidence changed after verification: ${digest}`)
+      const path = `evidence/${digest}.json`
+      writeFileSync(join(destination, path), data)
+      evidence.push({ path, sha256: digest, queries: [...(queriesByDigest.get(digest) ?? [])].sort() })
+    }
+    const index = {
+      version: 1,
+      evaluator: 'local-skill-router/evaluate.mjs',
+      report: { path: 'report.json', sha256: sha256(Buffer.from(reportText)) },
+      inputs: inputs.sort((left, right) => left.name.localeCompare(right.name)),
+      evidence,
+    }
+    writeFileSync(join(destination, 'index.json'), JSON.stringify(index, null, 2) + '\n')
+    return index
+  } catch (error) {
+    rmSync(destination, { recursive: true, force: true })
+    throw error
+  }
+}
 const sameSet = (left, right) => left.length === right.length && left.every(id => right.includes(id))
 function stageChanges() {
   if (!heldOut) return []
@@ -249,7 +445,7 @@ function stageChanges() {
   }
   return changes
 }
-console.log(JSON.stringify({
+const output = {
   mode: fixture ? 'oracle fixture' : 'local Strands',
   ...(heldOut ? { dataset: 'synthetic held-out' } : {}),
   cases: cases.length,
@@ -262,7 +458,10 @@ console.log(JSON.stringify({
   classifier_failures: classifierFailures,
   elapsed_ms: Math.round(totalMs),
   verified_task_success: verifiedTaskSuccess,
+  paired_verified_task_success: pairedVerifiedTaskSuccess,
   note: (taskResults ? 'Task success uses supplied execution evidence only; no task was executed by this evaluator.' : 'Labeled selection only; no task was executed.') +
     ' Baseline uses the highest-weight literal trigger as a proxy for the prior classifier choice.' +
     (heldOut && fixture ? ' The oracle fixture uses the labels to answer shortlisted questions; it does not measure Strands classifier quality.' : ''),
-}, null, 2))
+}
+if (exportDir) exportEvidence(resolve(exportDir), output, cases)
+console.log(JSON.stringify(output, null, 2))

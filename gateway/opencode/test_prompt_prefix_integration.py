@@ -297,7 +297,8 @@ def run_shipped_plugins_scenario():
                          "gateway/opencode/plugins", "gateway/opencode/upstream-skills"):
                 (root / name).mkdir(parents=True, exist_ok=True)
             plugins = root / "gateway/opencode/plugins"
-            for name in ("local-routing", "engram-memory", "engram-decision-review", "local-skill-router"):
+            for name in ("local-routing", "engram-memory", "engram-decision-review", "local-skill-router",
+                         "tracker-reconciliation"):
                 shutil.copytree(source / "plugins" / name, plugins / name, dirs_exist_ok=True)
             # No skill workflows are copied, so local-skill-router stays loaded without recommendations.
             shutil.copy2(source / "upstream-skills/catalog.json",
@@ -321,6 +322,7 @@ def run_shipped_plugins_scenario():
                 shipped_plugins.append(mapped)
             assert [Path(plugin["package"]).name for plugin in shipped_plugins] == [
                 "local-routing", "engram-memory", "engram-decision-review", "local-skill-router",
+                "tracker-reconciliation",
             ], "The fixture must load the shipped local plugin set and order"
             assert shipped_plugins[0].get("options", {}).get("routingSignals") is True, (
                 "The fixture must keep the shipped routingSignals option enabled")

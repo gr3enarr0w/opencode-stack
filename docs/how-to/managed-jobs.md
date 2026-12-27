@@ -83,6 +83,34 @@ lifecycle operations.
 Run `python3 -m unittest discover -s gateway -p test_service_lifecycle.py` for
 the isolated regression tests. They invoke a fake subprocess, not `/bin/launchctl`.
 
+## Isolated live macOS acceptance
+
+Run `python3 -B gateway/lifecycle_live_acceptance.py` from an unprivileged
+macOS GUI session to exercise the managed lifecycle against the real
+`/bin/launchctl`. Each run creates a disposable temporary home and unique
+labels beginning with `local.opencodestack.acceptance-`, stages harmless
+never-scheduled `RunAtLoad=false` jobs whose program is `/usr/bin/true`, and
+removes its temporary root after booting out any generated registrations. It
+does not read or change the user's LaunchAgents, configuration, memory or
+credentials.
+
+The run checks read-only previews, managed-file provisioning, refusal of an
+active-batch upgrade, interruption after the first `bootstrap` or `bootout`
+followed by `recover`, interruption during uninstall file removal followed by
+resumed `uninstall`, registration rollback that keeps plists, and uninstall
+that removes only verified live plists while retaining its backup and journal.
+Throughout these steps it verifies that pre-existing OpenCode settings,
+sessions, credentials, permission grants, memory, a separate profile, and an
+unrelated LaunchAgent remain unchanged by mode, inode and exact bytes. It then
+archives those retained records and provisions, activates and uninstalls a
+replacement batch with the same generated labels, checking the same existing
+state after the replacement and its uninstall. A failed run still attempts to
+boot out only its generated registrations and retains the temporary root for
+inspection if launchctl cannot confirm cleanup.
+
+The isolated regression test uses a fake launchctl subprocess for the same
+flow: `python3 -m unittest discover -s gateway -p test_lifecycle_live_acceptance.py`.
+
 ## File backup and recovery
 
 - The CLI handles one batch at a time. Every staged destination must be absent

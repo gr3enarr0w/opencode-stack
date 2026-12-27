@@ -12,9 +12,15 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
 
 if __package__:
     from .install_inventory import open_home, validate_backup
@@ -29,33 +35,56 @@ STORAGE = ("data", "cache", "state")
 TRIAL_ENTRIES = {"trial.json", "config", *STORAGE}
 STAGE_NAME = re.compile(r"\.trial-[A-Za-z0-9_-]+")
 STAGE_TEMP_NAME = re.compile(r"\.trial-[a-z0-9_]{8}")
+GATEWAY_CONFIG = "config.json"
+GATEWAY_URL = "url"
+GATEWAY_PID = "gateway.pid"
+GATEWAY_LOG = "gateway.log"
+GATEWAY_FILES = {GATEWAY_CONFIG, GATEWAY_URL, GATEWAY_PID, GATEWAY_LOG}
+GATEWAY_ENTRIES = set(GATEWAY_FILES)
 STAGE_LAYOUT = {
     (): {"config", "data", "cache", "state", "trial.json"},
     ("config",): {"opencode"},
     ("config", "opencode"): {"opencode.json"},
     ("data",): set(),
     ("cache",): set(),
-    ("state",): set(),
+    ("state",): {"gateway"},
+    ("state", "gateway"): GATEWAY_FILES,
 }
-STAGE_FILES = {(): {"trial.json"}, ("config", "opencode"): {"opencode.json"}}
+STAGE_FILES = {
+    (): {"trial.json"},
+    ("config", "opencode"): {"opencode.json"},
+    ("state", "gateway"): {GATEWAY_CONFIG, GATEWAY_URL},
+}
 NPM_CACHE = "npm"
 DISCARD_LAYOUT = {
     (): TRIAL_ENTRIES,
     ("config",): {"opencode"},
     ("cache",): {"opencode", NPM_CACHE, "yarn"},
     ("data",): {"opencode", "opentui", "yarn"},
-    ("state",): {"opencode"},
+    ("state",): {"opencode", "gateway"},
+    ("state", "gateway"): GATEWAY_FILES,
     ("cache", "yarn"): {"v6"},
     ("cache", "yarn", "v6"): {".tmp"},
     ("cache", "yarn", "v6", ".tmp"): set(),
     ("data", "yarn"): {"global"},
     ("data", "yarn", "global"): set(),
 }
+DISCARD_FILES = {
+    (): {"trial.json"},
+    ("config", "opencode"): {"opencode.json"},
+    ("state", "gateway"): GATEWAY_FILES,
+}
 QUARANTINE = "trial.discarded"
 ORDINARY_URL = "http://127.0.0.1:4412/v1"
 ADOPTION_BACKUP = ".opencode-stack-adoption.json"
 PROFILE = "opencode.json"
 PROFILE_LIMIT = 1024 * 1024
+GATEWAY_CONFIG_LIMIT = 10_000_000
+GATEWAY_PROFILE_LIMIT = 10_000_000
+GATEWAY_PROFILE_ENV = "OPENCODE_TRIAL_PROFILE"
+GATEWAY_EXECUTABLE_ENV = "OPENCODE_TRIAL_LITELLM"
+GATEWAY_TIMEOUT = 50
+ENV_REFERENCE = re.compile(r"os\.environ/([A-Za-z_][A-Za-z0-9_]*)")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -99,6 +128,116 @@ def validate_url(url):
 
 def config_bytes(url):
     return (json.dumps(client_config(url), indent=2) + "\n").encode()
+
+
+def managed_manifest(client_raw, url, gateway_raw):
+    record = ownership_record(client_raw)
+    record["gateway"] = {
+        "url": url,
+        "config": hashlib.sha256(gateway_raw).hexdigest(),
+    }
+    return record
+
+
+def manifest_bytes(record):
+    return (json.dumps(record) + "\n").encode()
+
+
+def client_gateway_url(raw):
+    try:
+        config = json.loads(raw)
+        settings = config["providers"]["local-gateway"]["settings"]
+        url = settings["baseURL"]
+    except (TypeError, KeyError, ValueError, json.JSONDecodeError):
+        raise ValueError("trial configuration has changed") from None
+    if not isinstance(url, str) or loopback_port(url) in (None, 4412) or raw != config_bytes(url):
+        raise ValueError("trial configuration has changed")
+    return url
+
+
+def read_bounded_file(parent, name, limit, message="invalid or linked trial file"):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check_owned(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(message)
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(message)
+        current = entry_info(parent, name)
+        if current is None or file_token(info) != file_token(current):
+            raise ValueError(message)
+        return raw
+
+
+def validate_gateway_files(state_fd, manifest, actual_url):
+    if manifest.get("gateway") is None:
+        if entry_info(state_fd, "gateway") is None:
+            return
+        try:
+            gateway = os.open("gateway", DIR_FLAGS, dir_fd=state_fd)
+        except OSError:
+            raise ValueError("trial configuration has changed") from None
+        try:
+            check_owned(os.fstat(gateway))
+            check_private(os.fstat(gateway), "directory")
+            if os.listdir(gateway):
+                raise ValueError("trial configuration has changed")
+        finally:
+            os.close(gateway)
+        return
+    try:
+        fd = os.open("gateway", DIR_FLAGS, dir_fd=state_fd)
+    except OSError:
+        raise ValueError("trial configuration has changed") from None
+    try:
+        check_owned(os.fstat(fd))
+        check_private(os.fstat(fd), "directory")
+        gateway_record = manifest.get("gateway")
+        if (type(gateway_record) is not dict
+                or set(gateway_record) != {"url", "config"}
+                or gateway_record.get("url") != actual_url
+                or not isinstance(gateway_record.get("config"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", gateway_record["config"])):
+            raise ValueError("trial configuration has changed")
+        try:
+            raw = read_bounded_file(fd, GATEWAY_CONFIG, GATEWAY_CONFIG_LIMIT,
+                                    "trial configuration has changed")
+        except OSError:
+            raise ValueError("trial configuration has changed") from None
+        if hashlib.sha256(raw).hexdigest() != gateway_record["config"]:
+            raise ValueError("trial configuration has changed")
+        try:
+            config = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("trial configuration has changed") from None
+        if (type(config) is not dict or not isinstance(config.get("model_list"), list)
+                or not any(isinstance(row, dict) and row.get("model_name") == "auto"
+                           for row in config["model_list"])
+                or type(config.get("general_settings")) is not dict
+                or "database_url" in config["general_settings"]):
+            raise ValueError("trial configuration has changed")
+        try:
+            url_raw = read_bounded_file(fd, GATEWAY_URL, 1024, "trial configuration has changed")
+        except OSError:
+            raise ValueError("trial configuration has changed") from None
+        if url_raw != (actual_url + "\n").encode():
+            raise ValueError("trial configuration has changed")
+        if entry_info(fd, GATEWAY_PID) is not None:
+            try:
+                pid_raw = read_bounded_file(fd, GATEWAY_PID, 32, "trial configuration has changed")
+            except OSError:
+                raise ValueError("trial configuration has changed") from None
+            if not re.fullmatch(rb"[1-9][0-9]{0,9}\n?", pid_raw):
+                raise ValueError("trial configuration has changed")
+        if entry_info(fd, GATEWAY_LOG) is not None:
+            info = os.stat(GATEWAY_LOG, dir_fd=fd, follow_symlinks=False)
+            check_owned(info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("trial configuration has changed")
+    finally:
+        os.close(fd)
 
 
 def delegation_preflight(url):
@@ -181,7 +320,7 @@ def read_trial_file(parent, name):
         return raw
 
 
-def validate_trial(root, url):
+def validate_trial(root, url=None):
     with ExitStack() as stack:
         def directory(parent, name, private=False):
             fd = os.open(name, DIR_FLAGS, dir_fd=parent)
@@ -195,27 +334,53 @@ def validate_trial(root, url):
         check_owned(os.fstat(root))
         check_private(os.fstat(root), "directory")
         config = directory(directory(root, "config", private=True), "opencode", private=True)
+        state_fd = None
         for folder in STORAGE:
             storage = directory(root, folder, private=True)
+            if folder == "state":
+                state_fd = storage
             # Client storage directories may not exist until after launch.
             for name in sorted(DISCARD_LAYOUT[(folder,)]):
                 if entry_info(storage, name) is not None:
                     directory(storage, name)
         raw = read_trial_file(config, "opencode.json")
-        manifest = json.loads(read_trial_file(root, "trial.json"))
+        try:
+            manifest = json.loads(read_trial_file(root, "trial.json"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("trial configuration has changed") from None
+        actual_url = client_gateway_url(raw)
         if (
-            raw != config_bytes(url)
-            or type(manifest) is not dict
+            type(manifest) is not dict
             or type(manifest.get("version")) is not int
-            or manifest != ownership_record(raw)
+            or manifest.get("version") != 1
+            or manifest.get("digest") != hashlib.sha256(raw).hexdigest()
         ):
             raise ValueError("trial configuration has changed")
+        gateway_record = manifest.get("gateway")
+        if gateway_record is None:
+            if manifest != ownership_record(raw):
+                raise ValueError("trial configuration has changed")
+            if url is None:
+                raise ValueError(
+                    "set OPENCODE_TRIAL_GATEWAY_URL to a dedicated http://127.0.0.1:PORT/v1 (not port 4412)"
+                )
+            if actual_url != url:
+                raise ValueError("trial configuration has changed")
+            mode = "external"
+        else:
+            if set(manifest) != {"version", "digest", "gateway"}:
+                raise ValueError("trial configuration has changed")
+            if url is not None and actual_url != url:
+                raise ValueError("trial configuration has changed")
+            mode = "managed"
+        validate_gateway_files(state_fd, manifest, actual_url)
+        return mode, actual_url
 
 
-def validate_existing_trial(parent, url):
+def validate_existing_trial(parent, url=None):
     root = os.open("trial", DIR_FLAGS, dir_fd=parent)
     try:
-        validate_trial(root, url)
+        return validate_trial(root, url)
     finally:
         os.close(root)
 
@@ -248,18 +413,27 @@ def preflight_trial(home, url):
     """Check trial conflicts and verified staging without changing the home."""
     parent = existing_trial_parent(home)
     if parent is None:
-        return {"state": "fresh", "verified_interrupted_staging": []}
+        return {
+            "state": "fresh",
+            "gateway_mode": "managed" if url is None else "external",
+            "verified_interrupted_staging": [],
+        }
     try:
         check_owned(os.fstat(parent))
         if entry_info(parent, LOCK) is not None:
             with trial_lock(parent, create=False):
                 pass
         has_trial = entry_info(parent, "trial") is not None
+        result = {}
         if has_trial:
-            validate_existing_trial(parent, url)
+            mode, actual_url = validate_existing_trial(parent, url)
+            result.update(gateway_mode=mode, gateway_url=actual_url)
         staging = staging_snapshots(parent, url)
         state = "existing" if has_trial else "staging" if staging else "fresh"
-        return {"state": state, "verified_interrupted_staging": sorted(staging)}
+        if not has_trial:
+            result["gateway_mode"] = "managed" if url is None else "external"
+        result.update(state=state, verified_interrupted_staging=sorted(staging))
+        return result
     finally:
         os.close(parent)
 
@@ -267,12 +441,15 @@ def preflight_trial(home, url):
 def preflight_report(home, url):
     state = preflight_trial(home, url)
     key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
+    profile = os.environ.get(GATEWAY_PROFILE_ENV, "")
+    managed = state.get("gateway_mode") == "managed"
     overrides = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
-    return {
+    report = {
         "mode": "preflight",
-        "gateway_url": url,
-        "gateway_key": "present" if key.strip() else "missing",
+        "gateway_mode": "managed" if managed else "external",
+        "gateway_url": state.get("gateway_url", url),
+        "gateway_key": "managed" if managed else ("present" if key.strip() else "missing"),
         "trial_state": state["state"],
         "verified_interrupted_staging": state["verified_interrupted_staging"],
         "isolation": {
@@ -281,6 +458,7 @@ def preflight_report(home, url):
             "trial_data": ".local/share/opencode-stack/trial/data",
             "trial_cache": ".local/share/opencode-stack/trial/cache",
             "trial_state": ".local/share/opencode-stack/trial/state",
+            "trial_gateway": ".local/share/opencode-stack/trial/state/gateway",
             "trial_npm_cache": ".local/share/opencode-stack/trial/cache/npm",
             "ordinary_paths": [".config/opencode", ".local/state/opencode", ".config/rex/gateway"],
             "ignored_client_overrides": sorted(name for name in overrides if os.environ.get(name)),
@@ -289,8 +467,9 @@ def preflight_report(home, url):
                 "same-account tools can still access other files and working directories."
             ),
             "separate_services": (
-                "The trial uses a dedicated, already-running LiteLLM endpoint and does not provision "
-                "or share LiteLLM, Engram memory, MCP grants, plugins, or logs."
+                "The trial uses a separate, dedicated LiteLLM endpoint (either a disposable "
+                "managed local process or a separate already-running endpoint) and does not share "
+                "LiteLLM data, Engram memory, MCP grants, plugins, or logs."
             ),
             "not_imported": (
                 "Existing OpenCode configuration, accounts, sessions, grants, plugins, and memory "
@@ -298,6 +477,17 @@ def preflight_report(home, url):
             ),
         },
     }
+    if managed:
+        report["gateway_profile"] = "present" if profile.strip() else "missing"
+    return report
+
+
+def write_private_file(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def prepare_trial(home, url):
@@ -307,21 +497,206 @@ def prepare_trial(home, url):
     raw = config_bytes(url)
     with trial_parent(home, create=True) as parent, trial_lock(parent, create=True):
         if entry_info(parent, "trial") is not None:
-            validate_existing_trial(parent, url)
+            mode, _ = validate_existing_trial(parent, url)
+            if mode != "external":
+                raise ValueError("trial configuration has changed")
         cleanup_staging(parent, url)
         if entry_info(parent, "trial") is None:
             temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
             try:
                 for folder in ("config", "config/opencode", *STORAGE):
                     (temp / folder).mkdir(mode=0o700)
-                (temp / CONFIG).write_bytes(raw)
-                (temp / "trial.json").write_text(json.dumps(ownership_record(raw)) + "\n")
+                write_private_file(temp / CONFIG, raw)
+                write_private_file(temp / "trial.json",
+                                   (json.dumps(ownership_record(raw)) + "\n").encode())
                 os.rename(temp, path)
             finally:
                 if temp.exists():
                     shutil.rmtree(temp)
         validate_existing_trial(parent, url)
     return path
+
+
+def load_private_profile(path_text):
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(
+            f"set {GATEWAY_PROFILE_ENV} to a private provider profile for the managed trial gateway"
+        )
+    path = Path(path_text)
+    if not path.is_absolute():
+        raise ValueError(f"{GATEWAY_PROFILE_ENV} must be an absolute path")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise ValueError("trial provider profile is unavailable or linked") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise ValueError("trial provider profile must be an owner-only regular file")
+        raw = stream.read(GATEWAY_PROFILE_LIMIT + 1)
+        if len(raw) > GATEWAY_PROFILE_LIMIT:
+            raise ValueError("oversized trial provider profile")
+        current = os.stat(path, follow_symlinks=False)
+        if file_token(info) != file_token(current):
+            raise ValueError("trial provider profile changed during inspection")
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise ValueError("trial provider profile is not valid JSON") from None
+
+
+def generate_gateway_config(profile):
+    if not isinstance(profile, dict):
+        raise ValueError("trial provider profile must be a JSON object")
+    if profile.get("connectors"):
+        raise ValueError("trial provider profile cannot configure MCP connectors or grants")
+    if __package__:
+        from .provider_profiles import generate
+    else:
+        from provider_profiles import generate
+    subscription_only = profile.get("subscription_only", False)
+    effort_routing = profile.get("effort_routing", False)
+    if type(subscription_only) is not bool or type(effort_routing) is not bool:
+        raise ValueError("trial profile boolean settings are invalid")
+    try:
+        gateway, _ = generate(
+            profile.get("profiles"), profile.get("routes"), profile.get("helpers"),
+            environ=os.environ, allow_paid=False, recovery=False,
+            routing=profile.get("routing"), subscription_only=subscription_only,
+            effort_routing=effort_routing,
+        )
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"invalid trial provider profile: {exc}") from None
+    settings = gateway.get("general_settings")
+    if not isinstance(settings, dict):
+        raise ValueError("invalid trial provider profile")
+    settings.pop("database_url", None)
+    settings["master_key"] = "os.environ/LITELLM_MASTER_KEY"
+    if not any(isinstance(row, dict) and row.get("model_name") == "auto"
+               for row in gateway.get("model_list", [])):
+        raise ValueError("trial provider profile must provide an auto route")
+    raw = (json.dumps(gateway, indent=2, allow_nan=False) + "\n").encode()
+    validate_gateway_config_bytes(raw)
+    return raw
+
+
+def validate_gateway_config_bytes(raw):
+    try:
+        config = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise ValueError("invalid trial gateway configuration") from None
+    if (type(config) is not dict or not isinstance(config.get("model_list"), list)
+            or not any(isinstance(row, dict) and row.get("model_name") == "auto"
+                       for row in config["model_list"])
+            or type(config.get("general_settings")) is not dict
+            or "database_url" in config["general_settings"]):
+        raise ValueError("invalid trial gateway configuration")
+    return config
+
+
+def gateway_environment_names(config_raw):
+    try:
+        text = config_raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("invalid trial gateway configuration") from None
+    return set(ENV_REFERENCE.findall(text)) - {"LITELLM_MASTER_KEY"}
+
+
+def allocate_gateway_url():
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if port != 4412:
+            return f"http://127.0.0.1:{port}/v1"
+
+
+def find_litellm():
+    override = os.environ.get(GATEWAY_EXECUTABLE_ENV)
+    if override is not None:
+        if not override.strip():
+            raise ValueError(f"{GATEWAY_EXECUTABLE_ENV} must name an executable")
+        candidates = [Path(override)]
+    else:
+        candidates = [Path(sys.executable).with_name("litellm")]
+        found = shutil.which("litellm")
+        if found:
+            candidates.append(Path(found))
+        candidates.append(Path.home() / ".config/rex/gateway/runtime/litellm-venv/bin/litellm")
+    for candidate in candidates:
+        if (candidate.is_absolute() and candidate.is_file()
+                and os.access(candidate, os.X_OK)):
+            return candidate
+    raise ValueError("trial LiteLLM executable was not found")
+
+
+def read_managed_gateway_config(parent):
+    root = os.open("trial", DIR_FLAGS, dir_fd=parent)
+    try:
+        state = os.open("state", DIR_FLAGS, dir_fd=root)
+        try:
+            gateway = os.open("gateway", DIR_FLAGS, dir_fd=state)
+            try:
+                return read_bounded_file(gateway, GATEWAY_CONFIG, GATEWAY_CONFIG_LIMIT,
+                                         "trial configuration has changed")
+            finally:
+                os.close(gateway)
+        finally:
+            os.close(state)
+    finally:
+        os.close(root)
+
+
+def prepare_managed_trial(home, profile_text):
+    preflight = preflight_trial(home, None)
+    generated = None
+    url = None
+    if preflight["state"] != "existing":
+        gateway_raw = generate_gateway_config(load_private_profile(profile_text))
+        url = allocate_gateway_url()
+        generated = (url, gateway_raw)
+    base = home.joinpath(*TRIAL_PARENT)
+    path = base / "trial"
+    with trial_parent(home, create=True) as parent, trial_lock(parent, create=True):
+        if entry_info(parent, "trial") is not None:
+            mode, actual_url = validate_existing_trial(parent, None)
+            if mode != "managed":
+                raise ValueError("trial configuration has changed")
+            return {
+                "path": path,
+                "url": actual_url,
+                "config_raw": read_managed_gateway_config(parent),
+                "created": False,
+            }
+        if generated is None:
+            gateway_raw = generate_gateway_config(load_private_profile(profile_text))
+            url = allocate_gateway_url()
+        else:
+            url, gateway_raw = generated
+        cleanup_staging(parent, None)
+        raw = config_bytes(url)
+        record = managed_manifest(raw, url, gateway_raw)
+        temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
+        try:
+            for folder in ("config", "config/opencode", *STORAGE, "state/gateway"):
+                (temp / folder).mkdir(mode=0o700)
+            write_private_file(temp / CONFIG, raw)
+            write_private_file(temp / "state" / "gateway" / GATEWAY_CONFIG, gateway_raw)
+            write_private_file(temp / "state" / "gateway" / GATEWAY_URL,
+                               (url + "\n").encode())
+            write_private_file(temp / "trial.json", manifest_bytes(record))
+            os.rename(temp, path)
+        finally:
+            if temp.exists():
+                shutil.rmtree(temp, ignore_errors=True)
+        validate_existing_trial(parent, None)
+        return {
+            "path": path,
+            "url": url,
+            "config_raw": gateway_raw,
+            "created": True,
+        }
 
 
 def discard_snapshot(parent, url):
@@ -351,7 +726,8 @@ def discard_snapshot(parent, url):
         for name in names:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             child_path = (*path, name)
-            if allowed is not None and child_path != ("trial.json",) and not stat.S_ISDIR(info.st_mode):
+            if (allowed is not None and name not in DISCARD_FILES.get(path, set())
+                    and not stat.S_ISDIR(info.st_mode)):
                 raise ValueError(f"unknown trial contents (under {category})")
             snapshot[child_path] = fingerprint(info)
             if stat.S_ISDIR(info.st_mode):
@@ -385,8 +761,6 @@ def staging_snapshot(parent, name, url):
     root = os.open(name, DIR_FLAGS, dir_fd=parent)
     snapshot = {}
     contents = {}
-    config = config_bytes(url)
-    manifest = (json.dumps(ownership_record(config)) + "\n").encode()
 
     def fingerprint(info):
         check_owned(info)
@@ -397,15 +771,15 @@ def staging_snapshot(parent, name, url):
             raise ValueError("unknown interrupted trial staging")
         return snapshot_token(info)
 
-    def read_staged_file(fd, filename):
+    def read_staged_file(fd, filename, limit):
         staged = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(staged, "rb") as stream:
             opened = os.fstat(stream.fileno())
             check_owned(opened)
             if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
                 raise ValueError("unknown interrupted trial staging")
-            raw = stream.read(4097)
-            if len(raw) > 4096:
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
                 raise ValueError("unknown interrupted trial staging")
             current = entry_info(fd, filename)
             if current is None or file_token(opened) != file_token(current):
@@ -423,10 +797,8 @@ def staging_snapshot(parent, name, url):
             if item in STAGE_FILES.get(path, set()):
                 if not stat.S_ISREG(current.st_mode):
                     raise ValueError("unknown interrupted trial staging")
-                raw = read_staged_file(fd, item)
-                expected = manifest if child == ("trial.json",) else config
-                if not expected.startswith(raw):
-                    raise ValueError("unknown interrupted trial staging")
+                limit = GATEWAY_CONFIG_LIMIT if child == ("state", "gateway", GATEWAY_CONFIG) else 4096
+                raw = read_staged_file(fd, item, limit)
                 contents[child] = raw
             elif not stat.S_ISDIR(current.st_mode) or child not in STAGE_LAYOUT:
                 raise ValueError("unknown interrupted trial staging")
@@ -438,11 +810,89 @@ def staging_snapshot(parent, name, url):
                 finally:
                     os.close(child_fd)
 
+    def validate_managed_stage():
+        client = contents.get(("config", "opencode", "opencode.json"))
+        gateway_raw = contents.get(("state", "gateway", GATEWAY_CONFIG))
+        url_raw = contents.get(("state", "gateway", GATEWAY_URL))
+        manifest_raw = contents.get(("trial.json",))
+
+        def staged_url(raw):
+            if raw is None or not raw.endswith(b"\n"):
+                return None
+            try:
+                candidate = raw[:-1].decode("ascii")
+            except UnicodeDecodeError:
+                return None
+            return candidate if loopback_port(candidate) not in (None, 4412) and \
+                raw == (candidate + "\n").encode() else None
+
+        candidate = url
+        if candidate is None:
+            candidate = staged_url(url_raw)
+        if candidate is None and client is not None:
+            try:
+                full_url = client_gateway_url(client)
+            except ValueError:
+                full_url = None
+            if full_url is not None and config_bytes(full_url) == client:
+                candidate = full_url
+        if candidate is None and manifest_raw is not None:
+            try:
+                parsed = json.loads(manifest_raw)
+                record_url = parsed.get("gateway", {}).get("url")
+                if isinstance(record_url, str) and loopback_port(record_url) not in (None, 4412):
+                    candidate = record_url
+            except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
+                pass
+        if candidate is None:
+            if not contents:
+                return
+            raise ValueError("unknown interrupted trial staging")
+        expected_config = config_bytes(candidate)
+        if client is not None and not expected_config.startswith(client):
+            raise ValueError("unknown interrupted trial staging")
+        expected_url = (candidate + "\n").encode()
+        if url_raw is not None and not expected_url.startswith(url_raw):
+            raise ValueError("unknown interrupted trial staging")
+        if gateway_raw is not None:
+            if client is None:
+                raise ValueError("unknown interrupted trial staging")
+            try:
+                validate_gateway_config_bytes(gateway_raw)
+            except ValueError:
+                raise ValueError("unknown interrupted trial staging") from None
+        if (url_raw is not None or manifest_raw is not None) and gateway_raw is None:
+            raise ValueError("unknown interrupted trial staging")
+        if manifest_raw is not None:
+            if client != expected_config or url_raw != expected_url or gateway_raw is None:
+                raise ValueError("unknown interrupted trial staging")
+            expected_manifest = manifest_bytes(managed_manifest(client, candidate, gateway_raw))
+            if not expected_manifest.startswith(manifest_raw):
+                raise ValueError("unknown interrupted trial staging")
+
     try:
         walk(root, ())
-        if (("trial.json",) in snapshot
-                and contents.get(("config", "opencode", "opencode.json")) != config):
-            raise ValueError("unknown interrupted trial staging")
+        managed_stage = ("state", "gateway") in snapshot
+        if managed_stage:
+            validate_managed_stage()
+        else:
+            if not contents:
+                pass
+            elif url is None:
+                raise ValueError("unknown interrupted trial staging")
+            else:
+                config = config_bytes(url)
+                manifest = manifest_bytes(ownership_record(config))
+                for path, raw in contents.items():
+                    expected = manifest if path == ("trial.json",) else config
+                    if path == ("config", "opencode", "opencode.json") or path == ("trial.json",):
+                        if not expected.startswith(raw):
+                            raise ValueError("unknown interrupted trial staging")
+                    else:
+                        raise ValueError("unknown interrupted trial staging")
+                if (("trial.json",) in contents
+                        and contents.get(("config", "opencode", "opencode.json")) != config):
+                    raise ValueError("unknown interrupted trial staging")
         current = entry_info(parent, name)
         if current is None or snapshot[()] != fingerprint(current):
             raise ValueError("trial staging changed during inspection")
@@ -525,8 +975,323 @@ def cleanup_staging(parent, url):
         remove_staging(parent, name, url, snapshot)
 
 
+def read_gateway_pid(trial_root):
+    path = Path(trial_root) / "state" / "gateway" / GATEWAY_PID
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError("invalid or linked trial gateway process file") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check_owned(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("invalid or linked trial gateway process file")
+        raw = stream.read(33)
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}\n?", raw):
+        raise ValueError("invalid trial gateway process file")
+    return int(raw.strip())
+
+
+def process_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_recorded_gateway(trial_root, url):
+    pid = read_gateway_pid(trial_root)
+    if pid is None:
+        return
+    if process_exists(pid):
+        raise ValueError(
+            "recorded trial gateway process is still running; "
+            "refusing to stop an unverified PID"
+        )
+    remove_gateway_pid(trial_root)
+
+
+def remove_gateway_pid(trial_root):
+    path = Path(trial_root) / "state" / "gateway" / GATEWAY_PID
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def open_gateway_log(trial_root):
+    directory = Path(trial_root) / "state" / "gateway"
+    try:
+        dir_fd = os.open(directory, DIR_FLAGS)
+    except OSError:
+        raise ValueError("invalid trial gateway log") from None
+    try:
+        fd = os.open(GATEWAY_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                     0o600, dir_fd=dir_fd)
+        info = os.fstat(fd)
+        check_owned(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise ValueError("invalid trial gateway log")
+        return fd
+    except OSError:
+        raise ValueError("invalid trial gateway log") from None
+    finally:
+        os.close(dir_fd)
+
+
+def write_gateway_pid(trial_root, pid):
+    directory = Path(trial_root) / "state" / "gateway"
+    dir_fd = os.open(directory, DIR_FLAGS)
+    try:
+        try:
+            fd = os.open(GATEWAY_PID, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                         0o600, dir_fd=dir_fd)
+        except OSError:
+            raise ValueError("invalid trial gateway process file") from None
+        with os.fdopen(fd, "wb") as stream:
+            info = os.fstat(stream.fileno())
+            check_owned(info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("invalid trial gateway process file")
+            stream.write(f"{pid}\n".encode())
+            stream.flush()
+    finally:
+        os.close(dir_fd)
+
+
+def gateway_environment(config_raw, key, runtime):
+    names = gateway_environment_names(config_raw)
+    missing = sorted(name for name in names if not os.environ.get(name, "").strip())
+    if missing:
+        raise ValueError(
+            "missing trial gateway credential environment: " + ", ".join(missing)
+        )
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": runtime,
+        "TMPDIR": runtime,
+        "XDG_CONFIG_HOME": runtime,
+        "XDG_DATA_HOME": runtime,
+        "XDG_CACHE_HOME": runtime,
+        "XDG_STATE_HOME": runtime,
+        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        "LITELLM_MASTER_KEY": key,
+        "LITELLM_TELEMETRY": "False",
+        "PYTHONPATH": str(Path(__file__).resolve().parent),
+    }
+    for name in ("LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                 "REQUESTS_CA_BUNDLE"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    for name in names:
+        env[name] = os.environ[name]
+    return env
+
+
+def wait_for_gateway(process, url, key):
+    client = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + GATEWAY_TIMEOUT
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            request = Request(url + "/models", headers={"Authorization": "Bearer " + key})
+            with client.open(request, timeout=2) as response:
+                if response.status == 200:
+                    data = json.load(response)
+                    models = {
+                        row.get("id") for row in data.get("data", [])
+                        if isinstance(row, dict)
+                    }
+                    if "auto" in models:
+                        break
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError):
+            pass
+        time.sleep(0.2)
+    else:
+        raise RuntimeError(
+            f"managed trial gateway failed to start (exit={process.poll()})"
+        )
+    try:
+        invalid = Request(url + "/models", headers={"Authorization": "Bearer invalid"})
+        client.open(invalid, timeout=3).close()
+    except HTTPError as error:
+        if error.code not in (401, 403):
+            raise RuntimeError(
+                f"managed trial gateway rejected health validation with HTTP {error.code}"
+            ) from None
+    except (URLError, TimeoutError, OSError):
+        raise RuntimeError("managed trial gateway health validation failed") from None
+    else:
+        raise RuntimeError("managed trial gateway accepted an invalid trial key")
+
+
+def terminate_gateway(process):
+    try:
+        if os.getpgid(process.pid) == process.pid:
+            os.killpg(process.pid, signal.SIGTERM)
+        elif process.poll() is None:
+            process.terminate()
+    except ProcessLookupError:
+        pass
+    if process.poll() is None:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.getpgid(process.pid) == process.pid:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+@contextmanager
+def managed_gateway(trial_root, config_raw, url, executable):
+    port = loopback_port(url)
+    if port in (None, 4412):
+        raise ValueError("managed trial gateway has an invalid loopback endpoint")
+    validate_gateway_config_bytes(config_raw)
+    stop_recorded_gateway(trial_root, url)
+    key = "sk-" + secrets.token_hex(24)
+    config_path = Path(trial_root) / "state" / "gateway" / GATEWAY_CONFIG
+    runtime = tempfile.TemporaryDirectory(prefix="opencode-trial-gateway-")
+    process = None
+    log_fd = None
+    try:
+        env = gateway_environment(config_raw, key, runtime.name)
+        log_fd = open_gateway_log(trial_root)
+        process = subprocess.Popen(
+            [str(executable), "--config", str(config_path),
+             "--host", "127.0.0.1", "--port", str(port)],
+            env=env, cwd=runtime.name, stdin=subprocess.DEVNULL,
+            stdout=log_fd, stderr=subprocess.STDOUT, close_fds=True,
+            start_new_session=True,
+        )
+        write_gateway_pid(trial_root, process.pid)
+        wait_for_gateway(process, url, key)
+        yield key
+    finally:
+        if process is not None:
+            terminate_gateway(process)
+            remove_gateway_pid(trial_root)
+        if log_fd is not None:
+            os.close(log_fd)
+        runtime.cleanup()
+
+
+def client_environment(path, key):
+    npm_cache = str(path / "cache" / NPM_CACHE)
+    env = {
+        "HOME": str(path),
+        "XDG_CONFIG_HOME": str(path / "config"),
+        "XDG_DATA_HOME": str(path / "data"),
+        "XDG_CACHE_HOME": str(path / "cache"),
+        "XDG_STATE_HOME": str(path / "state"),
+        "npm_config_cache": npm_cache,
+        "NPM_CONFIG_CACHE": npm_cache,
+        "PATH": os.environ.get("PATH", os.defpath),
+        "OPENCODE_GATEWAY_KEY": key,
+        "OPENCODE_CONFIG": str(path / CONFIG),
+        "OPENCODE_DISABLE_FREE_MODELS": "1",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+    }
+    for name in ("TERM", "LANG"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    return env
+
+
+def start_client(binary, extra, env):
+    return subprocess.Popen([str(binary), *extra], env=env)
+
+
+def wait_client(process):
+    previous = {}
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, stop)
+        except (OSError, ValueError):
+            pass
+    try:
+        code = process.wait()
+        return code if code >= 0 else 128 - code
+    finally:
+        for signum, handler in previous.items():
+            try:
+                signal.signal(signum, handler)
+            except (OSError, ValueError):
+                pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def cleanup_created_trial(home, path):
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        check_owned(info)
+        check_private(info, "directory")
+        shutil.rmtree(path)
+    lock = path.parent / LOCK
+    try:
+        lock_info = os.stat(lock, follow_symlinks=False)
+    except FileNotFoundError:
+        lock_info = None
+    if lock_info is not None and stat.S_ISREG(lock_info.st_mode) and lock_info.st_uid == os.geteuid():
+        lock.unlink()
+    current = path.parent
+    for _ in range(len(TRIAL_PARENT)):
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
+
+
+def launch_managed(home, args, binary, extra):
+    executable = find_litellm()
+    details = prepare_managed_trial(home, os.environ.get(GATEWAY_PROFILE_ENV, ""))
+    path = details["path"]
+    try:
+        with managed_gateway(path, details["config_raw"], details["url"], executable) as key:
+            print(delegation_preflight(details["url"]), flush=True)
+            process = start_client(binary, extra, client_environment(path, key))
+            return wait_client(process)
+    except SystemExit:
+        raise
+    except (ValueError, OSError, RuntimeError, AssertionError):
+        if details["created"]:
+            cleanup_created_trial(home, path)
+        raise
+
+
 def discard_trial(home):
     base = home.joinpath(*TRIAL_PARENT)
+    explicit = os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", "")
+    expected_url = validate_url(explicit) if explicit else None
     with ExitStack() as stack:
         try:
             parent = stack.enter_context(trial_parent(home, create=False))
@@ -543,11 +1308,14 @@ def discard_trial(home):
         lock = stack.enter_context(trial_lock(
             parent, create=not has_trial and entry_info(parent, LOCK) is None
         ))
-        url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
-        staging = staging_snapshots(parent, url)
+        trial_mode = None
+        trial_url = None
+        if has_trial:
+            trial_mode, trial_url = validate_existing_trial(parent, expected_url)
+        staging = staging_snapshots(parent, expected_url)
         if not has_trial and not staging:
             raise ValueError("no trial to discard")
-        before = discard_snapshot(parent, url) if has_trial else None
+        before = discard_snapshot(parent, expected_url) if has_trial else None
         if has_trial and entry_info(parent, QUARANTINE) is not None:
             raise ValueError("trial quarantine already exists")
         path = base / "trial"
@@ -576,11 +1344,13 @@ def discard_trial(home):
             or current_lock is None
             or not os.path.samestat(current_lock, lock)
             or current_lock.st_nlink != 1
-            or staging_snapshots(parent, url) != staging
-            or (has_trial and discard_snapshot(parent, url) != before)
+            or staging_snapshots(parent, expected_url) != staging
+            or (has_trial and discard_snapshot(parent, expected_url) != before)
         ):
             raise ValueError("trial changed after preview")
         check_owned(current_lock)
+        if has_trial and trial_mode == "managed":
+            stop_recorded_gateway(path, trial_url)
         if has_trial:
             # Reserve the destination atomically, including collisions after the preview.
             try:
@@ -597,7 +1367,7 @@ def discard_trial(home):
                 os.rmdir(QUARANTINE, dir_fd=parent)
                 raise
         for name, snapshot in staging.items():
-            remove_staging(parent, name, url, snapshot)
+            remove_staging(parent, name, expected_url, snapshot)
         if has_trial:
             print(f"Trial quarantined at {str(destination)!r}.")
         if staging:
@@ -702,15 +1472,19 @@ def adoption_profile(before, url):
 
 
 def adopt_profile(home, ordinary_url):
-    trial_url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
-    if loopback_port(ordinary_url) is None or ordinary_url == trial_url:
-        raise ValueError("ordinary gateway must be a distinct http://127.0.0.1:PORT/v1 endpoint")
+    explicit = os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", "")
+    expected_url = validate_url(explicit) if explicit else None
     with ExitStack() as stack:
         parent = stack.enter_context(trial_parent(home, create=False))
         if os.fstat(parent).st_mode & 0o077:
             raise ValueError("trial parent is not private")
         lock = stack.enter_context(trial_lock(parent, create=False))
-        trial_before = discard_snapshot(parent, trial_url)
+        if entry_info(parent, "trial") is None:
+            raise ValueError("no trial to adopt")
+        _, trial_url = validate_existing_trial(parent, expected_url)
+        if loopback_port(ordinary_url) is None or ordinary_url == trial_url:
+            raise ValueError("ordinary gateway must be a distinct http://127.0.0.1:PORT/v1 endpoint")
+        trial_before = discard_snapshot(parent, expected_url)
         directory, path = stack.enter_context(ordinary_directory(home))
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if entry_info(directory, ADOPTION_BACKUP) is not None:
@@ -738,7 +1512,8 @@ def adopt_profile(home, ordinary_url):
         current_lock = entry_info(current_parent, LOCK)
         if (not os.path.samestat(os.fstat(current_parent), os.fstat(parent))
                 or current_lock is None or not os.path.samestat(current_lock, lock)
-                or current_lock.st_nlink != 1 or discard_snapshot(parent, trial_url) != trial_before):
+                or current_lock.st_nlink != 1
+                or discard_snapshot(parent, expected_url) != trial_before):
             raise ValueError("trial changed after preview")
         check_owned(current_lock)
         check_ordinary(home, directory, original)
@@ -834,13 +1609,19 @@ def main(argv=None):
             rollback_adoption(home)
             return 0
         if args.preflight:
-            url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
+            explicit = os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", "")
+            url = validate_url(explicit) if explicit else None
             print(json.dumps(preflight_report(home, url), indent=2, sort_keys=True))
             return 0
-        url = validate_url(os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", ""))
-        key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
-        if not key.strip():
-            raise ValueError("missing trial gateway key in OPENCODE_TRIAL_GATEWAY_KEY")
+        explicit = os.environ.get("OPENCODE_TRIAL_GATEWAY_URL", "")
+        if explicit:
+            url = validate_url(explicit)
+            key = os.environ.get("OPENCODE_TRIAL_GATEWAY_KEY", "")
+            if not key.strip():
+                raise ValueError("missing trial gateway key in OPENCODE_TRIAL_GATEWAY_KEY")
+        else:
+            url = None
+            key = None
         binary = Path((shutil.which("opencode") if args.binary is None else args.binary) or "")
         if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError("binary must be an absolute executable file")
@@ -851,30 +1632,14 @@ def main(argv=None):
             if not args.prompt.strip() or args.prompt.startswith("-"):
                 raise ValueError("expected a nonempty prompt without a leading dash")
             extra = ["run", *extra, args.prompt]
+        if url is None:
+            return launch_managed(home, args, binary, extra)
         path = prepare_trial(home, url)
-        npm_cache = str(path / "cache" / NPM_CACHE)
-        env = {
-            "HOME": str(path),
-            "XDG_CONFIG_HOME": str(path / "config"),
-            "XDG_DATA_HOME": str(path / "data"),
-            "XDG_CACHE_HOME": str(path / "cache"),
-            "XDG_STATE_HOME": str(path / "state"),
-            "npm_config_cache": npm_cache,
-            "NPM_CONFIG_CACHE": npm_cache,
-            "PATH": os.environ.get("PATH", os.defpath),
-            "OPENCODE_GATEWAY_KEY": key,
-            "OPENCODE_CONFIG": str(path / CONFIG),
-            "OPENCODE_DISABLE_FREE_MODELS": "1",
-            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-            "OPENCODE_DISABLE_MODELS_FETCH": "true",
-            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
-        }
-        for name in ("TERM", "LANG"):
-            if name in os.environ:
-                env[name] = os.environ[name]
+        env = client_environment(path, key)
         print(delegation_preflight(url), flush=True)
         os.execve(str(binary), [str(binary), *extra], env)
-    except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, RecursionError,
+            RuntimeError, AssertionError) as exc:
         print(f"trial: {exc}", file=sys.stderr)
         return 2
 

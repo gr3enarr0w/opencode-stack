@@ -8,7 +8,15 @@ import stat
 import subprocess
 from pathlib import Path
 
-from development_agents import REVIEW_DIFF, RUN_TEST, _paths, build_agents
+from development_agents import (
+    DIFF_CHECK_COMMANDS,
+    REVIEW_DIFF,
+    REVIEW_DIFF_COMMAND,
+    RUN_TEST,
+    RUN_TEST_COMMAND,
+    _paths,
+    build_agents,
+)
 
 
 _SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
@@ -496,9 +504,574 @@ def install(project, assignment, action, *, interactive=False, gateway_alias="au
     return result
 
 
+_CHECK_LIMIT = 1024 * 1024
+_CHECK_BASE_ROLES = (
+    "stack-orchestrator",
+    "stack-developer",
+    "stack-reviewer",
+    "stack-tester",
+)
+_CHECK_DELEGATES = ("stack-developer", "stack-reviewer", "stack-tester")
+_CHECK_MODES = {
+    "stack-orchestrator": "primary",
+    "stack-developer": "subagent",
+    "stack-reviewer": "subagent",
+    "stack-tester": "subagent",
+    "stack-delivery": "primary",
+    "stack-auto": "primary",
+}
+_CHECK_ROLE_ACTIONS = {
+    "stack-orchestrator": {"read", "subagent"},
+    "stack-developer": {"read", "edit"},
+    "stack-reviewer": {"read", "shell"},
+    "stack-tester": {"read", "edit", "shell"},
+    "stack-delivery": {"read", "edit"},
+    "stack-auto": {"read", "edit", "subagent"},
+}
+_CHECK_MODEL = re.compile(r"local-gateway/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_CHECK_POLICY_FAILURES = frozenset({
+    "invalid_settings", "unexpected_settings_field", "missing_roles", "unexpected_agents",
+    "unexpected_default_agent", "missing_default_agent", "invalid_role",
+    "unexpected_role_field", "invalid_role_shape", "invalid_role_mode",
+    "invalid_role_model", "inconsistent_role_model", "invalid_permissions",
+    "duplicate_permission_rule", "missing_wildcard_deny",
+    "unexpected_permission_rule", "wildcard_grant", "unexpected_action",
+    "unexpected_role_action", "unexpected_resource", "unexpected_subagent",
+    "unexpected_shell_command", "unexpected_shell_target",
+    "executable_test_editable", "overlapping_edit_scope",
+    "inconsistent_role_scope", "pending_offer_scope_mismatch",
+})
+_CHECK_SNAPSHOT_FAILURES = frozenset({
+    "missing_source_offer_snapshot", "unexpected_source_offer",
+    "invalid_source_offer_snapshot", "unreadable_source_offer_snapshot",
+    "substituted_source_offer",
+})
+_CHECK_PATH_FAILURES = frozenset({"substituted_assignment_path", "unreadable_assignment_path"})
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _add_failure(failures, code):
+    if code not in failures:
+        failures.append(code)
+
+
+def _checked_regular_bytes(path, limit=_CHECK_LIMIT):
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("linked_or_non_file")
+    if info.st_size > limit:
+        raise ValueError("oversized")
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        current = os.fstat(descriptor)
+        if (
+            stat.S_ISLNK(current.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or current.st_dev != info.st_dev
+            or current.st_ino != info.st_ino
+            or current.st_size > limit
+        ):
+            raise ValueError("linked_or_non_file")
+        stream = os.fdopen(descriptor, "rb")
+        descriptor = None
+        try:
+            raw = stream.read(limit + 1)
+        finally:
+            stream.close()
+    except OSError as exc:
+        raise ValueError("unreadable") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if len(raw) > limit:
+        raise ValueError("oversized")
+    return raw
+
+
+def _check_assignment_path(project, name, failures):
+    path = project
+    for index, part in enumerate(name.split("/")):
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            _add_failure(failures, "unreadable_assignment_path")
+            return
+        if stat.S_ISLNK(info.st_mode):
+            _add_failure(failures, "substituted_assignment_path")
+            return
+        last = index == len(name.split("/")) - 1
+        if last:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                _add_failure(failures, "substituted_assignment_path")
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            _add_failure(failures, "substituted_assignment_path")
+            return
+
+
+def _inspect_installed_settings(data, failures, report):
+    info = {
+        "default_agent": None,
+        "roles": [],
+        "developer_edits": [],
+        "tester_edits": [],
+        "pending_offers": None,
+        "shell_commands": [],
+        "delegates": {},
+    }
+    if not isinstance(data, dict):
+        _add_failure(failures, "invalid_settings")
+        return info
+    if set(data) - {"agents", "default_agent"}:
+        _add_failure(failures, "unexpected_settings_field")
+    agents = data.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        _add_failure(failures, "invalid_settings")
+        return info
+    info["roles"] = sorted(agents)
+    info["default_agent"] = data.get("default_agent") if isinstance(data.get("default_agent"), str) else None
+    base = set(_CHECK_BASE_ROLES)
+    present = set(agents)
+    if not base <= present:
+        _add_failure(failures, "missing_roles")
+    if {"stack-delivery", "stack-auto"} <= present:
+        _add_failure(failures, "unexpected_agents")
+    if present - base - {"stack-delivery", "stack-auto"}:
+        _add_failure(failures, "unexpected_agents")
+    if "stack-delivery" in present:
+        expected_default = "stack-delivery"
+        default_required = True
+    elif "stack-auto" in present:
+        expected_default = "stack-auto"
+        default_required = True
+    else:
+        expected_default = "stack-orchestrator"
+        default_required = False
+    if "default_agent" in data:
+        if data.get("default_agent") != expected_default:
+            _add_failure(failures, "unexpected_default_agent")
+    elif default_required:
+        _add_failure(failures, "missing_default_agent")
+
+    models = set()
+    for name, agent in agents.items():
+        if not isinstance(agent, dict):
+            _add_failure(failures, "invalid_role")
+            continue
+        expected_mode = _CHECK_MODES.get(name)
+        if expected_mode is not None and agent.get("mode") != expected_mode:
+            _add_failure(failures, "invalid_role_mode")
+        allowed_fields = {"mode", "system", "description", "steps", "permissions"}
+        if name in _CHECK_BASE_ROLES:
+            allowed_fields.add("model")
+        if set(agent) - allowed_fields:
+            _add_failure(failures, "unexpected_role_field")
+        if {"mode", "system", "description", "steps", "permissions"} - set(agent):
+            _add_failure(failures, "invalid_role_shape")
+        for field in ("system", "description"):
+            value = agent.get(field)
+            if not isinstance(value, str) or not value:
+                _add_failure(failures, "invalid_role_shape")
+        steps = agent.get("steps")
+        if type(steps) is not int or steps <= 0:
+            _add_failure(failures, "invalid_role_shape")
+        if name in _CHECK_BASE_ROLES:
+            model = agent.get("model")
+            if not isinstance(model, str) or not _CHECK_MODEL.fullmatch(model):
+                _add_failure(failures, "invalid_role_model")
+            else:
+                models.add(model)
+        elif "model" in agent:
+            _add_failure(failures, "unexpected_role_field")
+    if len(models) > 1:
+        _add_failure(failures, "inconsistent_role_model")
+
+    parsed = {}
+    for name in sorted(present & set(_CHECK_MODES)):
+        agent = agents.get(name)
+        if not isinstance(agent, dict):
+            continue
+        raw = agent.get("permissions")
+        if not isinstance(raw, list) or not raw:
+            _add_failure(failures, "invalid_permissions")
+            continue
+        rules = []
+        for item in raw:
+            if not isinstance(item, dict) or set(item) != {"action", "resource", "effect"}:
+                _add_failure(failures, "invalid_permissions")
+                continue
+            action, resource, effect = item["action"], item["resource"], item["effect"]
+            if (
+                not all(isinstance(value, str) and value for value in (action, resource, effect))
+                or effect not in ("allow", "deny", "ask")
+            ):
+                _add_failure(failures, "invalid_permissions")
+                continue
+            rules.append((action, resource, effect))
+        if not rules:
+            continue
+        if rules[0] != ("*", "*", "deny"):
+            _add_failure(failures, "missing_wildcard_deny")
+        entry = {"read": {}, "edit": {}, "shell": [], "subagent": {}}
+        seen = set()
+        for index, (action, resource, effect) in enumerate(rules):
+            key = (action, resource, effect)
+            if key in seen:
+                _add_failure(failures, "duplicate_permission_rule")
+            seen.add(key)
+            if index == 0 and key == ("*", "*", "deny"):
+                continue
+            if action == "*" or resource == "*":
+                _add_failure(failures, "wildcard_grant")
+                continue
+            if effect == "deny":
+                _add_failure(failures, "unexpected_permission_rule")
+                continue
+            if action not in {"read", "edit", "shell", "subagent"}:
+                _add_failure(failures, "unexpected_action")
+                continue
+            if action not in _CHECK_ROLE_ACTIONS[name]:
+                _add_failure(failures, "unexpected_role_action")
+                continue
+            if action in ("read", "edit"):
+                try:
+                    _paths([resource])
+                except ValueError:
+                    _add_failure(failures, "unexpected_resource")
+                    continue
+                mapping = entry[action]
+                folded = resource.casefold()
+                if folded in {existing.casefold() for existing in mapping}:
+                    _add_failure(failures, "duplicate_permission_rule")
+                    continue
+                mapping[resource] = effect
+            elif action == "subagent":
+                if resource not in _CHECK_DELEGATES:
+                    _add_failure(failures, "unexpected_subagent")
+                    continue
+                if effect != "allow":
+                    _add_failure(failures, "unexpected_permission_rule")
+                    continue
+                entry["subagent"][resource] = effect
+            else:
+                entry["shell"].append((resource, effect))
+        parsed[name] = entry
+
+    for name in ("stack-orchestrator", "stack-auto"):
+        if name in parsed and set(parsed[name]["subagent"]) != set(_CHECK_DELEGATES):
+            _add_failure(failures, "unexpected_subagent")
+
+    def read_map(name):
+        return parsed.get(name, {}).get("read", {})
+
+    def edit_map(name):
+        return parsed.get(name, {}).get("edit", {})
+
+    developer_reads = read_map("stack-developer")
+    allowed_reads = {path: effect for path, effect in developer_reads.items() if effect == "allow"}
+    pending = {path for path, effect in developer_reads.items() if effect == "ask"}
+    if "stack-developer" in parsed:
+        info["pending_offers"] = sorted(pending)
+    if "stack-developer" in parsed and "stack-reviewer" in parsed:
+        if read_map("stack-reviewer") != developer_reads:
+            _add_failure(failures, "inconsistent_role_scope")
+    if "stack-developer" in parsed and "stack-tester" in parsed:
+        if read_map("stack-tester") != allowed_reads:
+            _add_failure(failures, "inconsistent_role_scope")
+    if "stack-orchestrator" in parsed:
+        orchestrator_reads = parsed["stack-orchestrator"]["read"]
+        if "stack-developer" in parsed and orchestrator_reads != allowed_reads:
+            _add_failure(failures, "inconsistent_role_scope")
+        if any(effect != "allow" for effect in orchestrator_reads.values()):
+            _add_failure(failures, "inconsistent_role_scope")
+    developer_edits = edit_map("stack-developer")
+    tester_edits = edit_map("stack-tester")
+    if (
+        {path.casefold() for path in developer_edits}
+        & {path.casefold() for path in tester_edits}
+    ):
+        _add_failure(failures, "overlapping_edit_scope")
+    if not set(developer_edits) <= set(developer_reads):
+        _add_failure(failures, "inconsistent_role_scope")
+    if not set(tester_edits) <= set(read_map("stack-tester")):
+        _add_failure(failures, "inconsistent_role_scope")
+    if pending and "stack-developer" in parsed:
+        for path in pending:
+            if developer_edits.get(path) != "ask":
+                _add_failure(failures, "pending_offer_scope_mismatch")
+    if "stack-delivery" in parsed:
+        delivery = parsed["stack-delivery"]
+        if "stack-developer" in parsed and (
+            delivery["read"] != developer_reads
+            or delivery["edit"] != developer_edits
+            or delivery["shell"]
+            or delivery["subagent"]
+        ):
+            _add_failure(failures, "inconsistent_role_scope")
+        if delivery["shell"] or delivery["subagent"]:
+            _add_failure(failures, "inconsistent_role_scope")
+    if "stack-auto" in parsed:
+        auto = parsed["stack-auto"]
+        if "stack-developer" in parsed and (
+            auto["read"] != developer_reads
+            or auto["edit"] != developer_edits
+        ):
+            _add_failure(failures, "inconsistent_role_scope")
+        if "stack-orchestrator" in parsed and auto["subagent"] != parsed["stack-orchestrator"]["subagent"]:
+            _add_failure(failures, "inconsistent_role_scope")
+        if auto["shell"]:
+            _add_failure(failures, "inconsistent_role_scope")
+
+    reviewer = parsed.get("stack-reviewer")
+    if reviewer is not None:
+        for command, _ in reviewer["shell"]:
+            if not command.startswith(REVIEW_DIFF_COMMAND):
+                _add_failure(failures, "unexpected_shell_command")
+                continue
+            path = command[len(REVIEW_DIFF_COMMAND):]
+            try:
+                _paths([path])
+            except ValueError:
+                _add_failure(failures, "unexpected_shell_target")
+                continue
+            if reviewer["read"].get(path) != "allow":
+                _add_failure(failures, "unexpected_shell_target")
+    tester = parsed.get("stack-tester")
+    if tester is not None:
+        executable_tests = set(DIFF_CHECK_COMMANDS.values())
+        for command, _ in tester["shell"]:
+            if command in executable_tests:
+                continue
+            if not command.startswith(RUN_TEST_COMMAND):
+                _add_failure(failures, "unexpected_shell_command")
+                continue
+            path = command[len(RUN_TEST_COMMAND):]
+            try:
+                _paths([path])
+            except ValueError:
+                _add_failure(failures, "unexpected_shell_target")
+                continue
+            if not path.endswith(".py") or tester["read"].get(path) != "allow":
+                _add_failure(failures, "unexpected_shell_target")
+                continue
+            if any(existing.casefold() == path.casefold() for existing in tester["edit"]):
+                _add_failure(failures, "executable_test_editable")
+
+    info["developer_edits"] = sorted(developer_edits)
+    info["tester_edits"] = sorted(tester_edits)
+    info["shell_commands"] = sorted({
+        command
+        for entry in parsed.values()
+        for command, _ in entry["shell"]
+    })
+    info["delegates"] = {
+        name: sorted(entry["subagent"])
+        for name, entry in sorted(parsed.items())
+        if entry["subagent"]
+    }
+    report["_parsed_permissions"] = parsed
+    return info
+
+
+def _inspect_source_offers(project, snapshot, pending, failures):
+    try:
+        info = os.lstat(snapshot)
+    except FileNotFoundError:
+        if pending:
+            _add_failure(failures, "missing_source_offer_snapshot")
+        return
+    except OSError:
+        _add_failure(failures, "invalid_source_offer_snapshot")
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        _add_failure(failures, "invalid_source_offer_snapshot")
+        return
+    try:
+        raw = _checked_regular_bytes(snapshot)
+    except ValueError as exc:
+        code = "invalid_source_offer_snapshot" if str(exc) == "linked_or_non_file" else "unreadable_source_offer_snapshot"
+        _add_failure(failures, code)
+        return
+    try:
+        identities = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _add_failure(failures, "invalid_source_offer_snapshot")
+        return
+    if not isinstance(identities, dict) or not identities:
+        _add_failure(failures, "invalid_source_offer_snapshot")
+        return
+    leaves = set()
+    for name, value in identities.items():
+        if (
+            not isinstance(name, str)
+            or not _source_path(name)
+            or not isinstance(value, list)
+            or len(value) not in (2, 3)
+            or any(type(part) is not int or part < 0 for part in value)
+        ):
+            _add_failure(failures, "invalid_source_offer_snapshot")
+            return
+        if len(value) == 3:
+            leaves.add(name)
+    if not leaves or any(Path(name).suffix.lower() not in _SOURCE_SUFFIXES for name in leaves):
+        _add_failure(failures, "invalid_source_offer_snapshot")
+        return
+    if pending is not None:
+        pending = set(pending)
+        if pending - leaves:
+            _add_failure(failures, "missing_source_offer_snapshot")
+        if leaves - pending:
+            _add_failure(failures, "unexpected_source_offer")
+    try:
+        expected = _offer_snapshot(project, sorted(leaves))
+    except (OSError, ValueError):
+        _add_failure(failures, "substituted_source_offer")
+        return
+    if expected != raw:
+        _add_failure(failures, "substituted_source_offer")
+
+
+def check_installed(project):
+    """Read-only verification of installed project role permissions and path integrity."""
+    project = Path(project)
+    failures = []
+    report = {
+        "mode": "development-role-scope-check",
+        "read_only": True,
+        "installed": False,
+        "ok": False,
+        "checks": {
+            "settings_regular": False,
+            "role_permissions_closed": False,
+            "scope_denials": False,
+            "path_integrity": False,
+            "source_offers": False,
+        },
+        "scope": {
+            "default_agent": None,
+            "roles": [],
+            "developer_edits": [],
+            "tester_edits": [],
+            "pending_offers": [],
+            "shell_commands": [],
+            "delegates": {},
+        },
+        "denied": {
+            "mcp_denied": False,
+            "out_of_scope_paths_denied": False,
+            "reviewer_edit_denied": False,
+            "orchestrator_edit_denied": False,
+            "orchestrator_shell_denied": False,
+            "unapproved_child_launch_denied": False,
+            "shell_workaround_denied": False,
+            "developer_shell_denied": False,
+        },
+        "failures": failures,
+    }
+    try:
+        info = os.lstat(project)
+    except (OSError, ValueError) as exc:
+        raise ValueError("expected an existing project directory") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("expected an existing project directory")
+    folder = project / ".opencode"
+    try:
+        folder_info = os.lstat(folder)
+    except FileNotFoundError:
+        _add_failure(failures, "missing_role_settings")
+        return report
+    except OSError:
+        _add_failure(failures, "unreadable_settings")
+        return report
+    if stat.S_ISLNK(folder_info.st_mode) or not stat.S_ISDIR(folder_info.st_mode):
+        _add_failure(failures, "linked_settings_directory")
+        return report
+    target = folder / "opencode.json"
+    try:
+        target_info = os.lstat(target)
+    except FileNotFoundError:
+        _add_failure(failures, "missing_role_settings")
+        return report
+    except OSError:
+        _add_failure(failures, "unreadable_settings")
+        return report
+    if stat.S_ISLNK(target_info.st_mode) or not stat.S_ISREG(target_info.st_mode) or target_info.st_nlink != 1:
+        _add_failure(failures, "linked_settings")
+        return report
+    try:
+        raw = _checked_regular_bytes(target)
+    except ValueError as exc:
+        if str(exc) == "linked_or_non_file":
+            _add_failure(failures, "linked_settings")
+        else:
+            _add_failure(failures, "unreadable_settings")
+        return report
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _add_failure(failures, "invalid_settings")
+        return report
+    if not isinstance(data, dict):
+        _add_failure(failures, "invalid_settings")
+        return report
+    report["installed"] = True
+    scope = _inspect_installed_settings(data, failures, report)
+    for key, value in scope.items():
+        report["scope"][key] = value
+    parsed = report.pop("_parsed_permissions", {})
+    for name, entry in parsed.items():
+        for action in ("read", "edit"):
+            for path in entry[action]:
+                _check_assignment_path(project, path, failures)
+    _inspect_source_offers(project, folder / "development-source-offers.json",
+                           scope["pending_offers"], failures)
+
+    policy_ok = not any(code in _CHECK_POLICY_FAILURES for code in failures)
+    report["denied"] = {
+        "mcp_denied": policy_ok,
+        "out_of_scope_paths_denied": policy_ok,
+        "reviewer_edit_denied": policy_ok and not parsed.get("stack-reviewer", {}).get("edit"),
+        "orchestrator_edit_denied": policy_ok and not parsed.get("stack-orchestrator", {}).get("edit"),
+        "orchestrator_shell_denied": policy_ok and not parsed.get("stack-orchestrator", {}).get("shell"),
+        "unapproved_child_launch_denied": policy_ok and not any(
+            code in {"unexpected_subagent", "unexpected_action", "unexpected_role_action"}
+            for code in failures
+        ),
+        "shell_workaround_denied": policy_ok and not any(
+            code in {"unexpected_shell_command", "unexpected_shell_target", "unexpected_role_action"}
+            for code in failures
+        ),
+        "developer_shell_denied": policy_ok and not parsed.get("stack-developer", {}).get("shell"),
+    }
+    report["checks"] = {
+        "settings_regular": True,
+        "role_permissions_closed": policy_ok,
+        "scope_denials": all(report["denied"].values()),
+        "path_integrity": not any(code in _CHECK_PATH_FAILURES for code in failures),
+        "source_offers": scope["pending_offers"] is not None and not any(
+            code in _CHECK_SNAPSHOT_FAILURES for code in failures
+        ),
+    }
+    report["ok"] = not failures and all(report["checks"].values())
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preview", "install", "remove", "start"))
+    parser.add_argument("action", choices=("preview", "install", "remove", "start", "check"))
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--assignment", type=Path, help="Preapproved JSON assignment")
     parser.add_argument("--prompt", help="Initial user message for start")
@@ -514,6 +1087,25 @@ def main():
     parser.add_argument("--adaptive", action="store_true",
                         help="Install a stack-auto project entry (inherits the client model) for preview, install and remove")
     args = parser.parse_args()
+    if args.action == "check":
+        if (
+            args.assignment is not None
+            or args.prompt is not None
+            or args.gateway_alias != "auto"
+            or args.edit
+            or args.test
+            or args.check
+            or args.offer_source_dir
+            or args.direct
+            or args.adaptive
+        ):
+            parser.error("check accepts only --project")
+        try:
+            report = check_installed(args.project)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ok"] else 1
     interactive = bool(args.edit or args.test or args.check or args.offer_source_dir)
     if args.prompt is not None and args.action != "start":
         parser.error("--prompt requires start")

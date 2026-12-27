@@ -27,6 +27,8 @@ from preview_install import preview
 from provider_profiles import generate
 from setup_preflight import inspect as inspect_prerequisites
 from stage_launchagents import stage, verify_access, write_new
+import service_lifecycle
+import setup_service
 
 
 CLIENT_OVERRIDES = ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME')
@@ -116,7 +118,9 @@ def prepare(home, gateway, destination, outputs):
             record = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('ascii')
             write_new(directory, STAGE_CONFIG_MANIFEST, record, created)
             try:
-                return stage(gateway, destination / 'LaunchAgents', record_ownership=True)
+                return setup_service.stage_wired(
+                    gateway, destination / 'LaunchAgents', setup_service.wrapper_path(home)
+                )
             except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError,
                     RecursionError, plistlib.InvalidFileException, ExpatError):
                 raise SetupError('Cannot stage LaunchAgents. Check the gateway directory and templates.') from None
@@ -376,6 +380,7 @@ def build_handoff(home):
     return {
         'note': ('Read-only handoff only; no lifecycle registration, service activation, trial '
                  'launch, adoption, or discard was performed.'),
+        'service_inputs': setup_service.inspect_inputs(home),
         'lifecycle': lifecycle_handoff(state),
         'trial': trial_handoff(home),
     }
@@ -401,6 +406,40 @@ def check_health(bundle, port):
         raise SetupError('Cannot verify the local gateway roster. Check the staged config and service status.') from None
 
 
+def manage_service_inputs(home, gateway, profile, apply):
+    try:
+        return setup_service.provision_inputs(home, gateway, profile, apply)
+    except setup_service.ServiceError as exc:
+        raise SetupError(str(exc)) from None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SetupError('Cannot provision private launchd inputs. Check paths, ownership, '
+                         'permissions and the provider profile.') from None
+
+
+def rollback_service_inputs(home, apply):
+    try:
+        return setup_service.rollback_inputs(home, apply)
+    except setup_service.ServiceError as exc:
+        raise SetupError(str(exc)) from None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SetupError('Cannot roll back private launchd inputs. Inspect their paths and '
+                         'ownership before retrying.') from None
+
+
+def activate_setup(home, apply):
+    if sys.platform != 'darwin' or os.getuid() != os.geteuid() or os.getuid() == 0:
+        raise SetupError('Service activation requires macOS and the unprivileged account that owns '
+                         'the logged-in GUI session.')
+    launchctl = service_lifecycle.Launchctl(('/bin/launchctl',), os.getuid())
+    try:
+        return setup_service.activate(home, launchctl, apply)
+    except setup_service.ServiceError as exc:
+        raise SetupError(str(exc)) from None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SetupError('Cannot activate managed LaunchAgents. Check private inputs, retained '
+                         'files and launchd state before retrying.') from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path, default=Path.home(),
@@ -411,10 +450,17 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--prepare', type=Path, metavar='DESTINATION',
                        help='Write configs, plists and a manifest to a new private directory')
-    modes.add_argument('--apply', action='store_true', help='Provision managed job files without loading them')
     modes.add_argument('--rollback', action='store_true', help='Roll back managed job files using the retained backup')
     modes.add_argument('--health', action='store_true', help='Check only the staged client and the local model roster')
     modes.add_argument('--prerequisites', action='store_true', help='Check runtime prerequisites and loopback port conflicts')
+    modes.add_argument('--provision-service', action='store_true',
+                       help='Preview or apply the private provider profile and LiteLLM wrapper')
+    modes.add_argument('--rollback-service', action='store_true',
+                       help='Preview or apply removal of managed private service inputs')
+    modes.add_argument('--activate', action='store_true',
+                       help='Preview or apply activation through the managed service lifecycle')
+    parser.add_argument('--apply', action='store_true',
+                        help='Provision managed job files, or confirm private input or activation previews')
     parser.add_argument('--stage', type=Path, metavar='BUNDLE',
                         help='Prepared bundle to preview, apply or health-check')
     parser.add_argument('--port', type=int, help='Health check port (default: 4412; must match staged client)')
@@ -423,17 +469,27 @@ def main():
     parser.add_argument('--no-paid', action='store_true', help='Reject enabled paid routes')
     parser.add_argument('--recovery', action='store_true', help='Generate a recovery profile (requires --no-paid)')
     args = parser.parse_args()
+    service_mode = args.provision_service or args.rollback_service or args.activate
+    if args.apply and (args.prepare is not None or args.rollback or args.health
+                       or args.prerequisites):
+        parser.error('--apply cannot be combined with this mode')
     if args.trial and args.prepare is None:
         parser.error('--trial requires --prepare')
+    if args.provision_service and args.profile is None:
+        parser.error('--provision-service requires --profile')
     if args.profile is None and (args.prepare is not None or args.no_paid or args.recovery):
         parser.error('--prepare and provider options require --profile')
-    if args.stage is not None and (args.prepare is not None or args.rollback or args.prerequisites):
-        parser.error('--stage cannot be combined with --prepare, --rollback or --prerequisites')
+    if args.stage is not None and (args.prepare is not None or args.rollback or args.prerequisites
+                                   or service_mode):
+        parser.error('--stage cannot be combined with this mode')
     if args.health and args.stage is None:
         parser.error('--health requires --stage')
     if args.port is not None and (not args.health or not 1 <= args.port <= 65535):
         parser.error('--port requires --health and a port from 1 to 65535')
-    if args.profile is not None and (args.rollback or args.prerequisites or (args.apply and args.stage is None)):
+    if args.profile is not None and (args.rollback or args.prerequisites or args.rollback_service
+                                     or args.activate
+                                     or (args.apply and args.stage is None
+                                         and not args.provision_service)):
         parser.error('--profile is not used in this mode')
 
     try:
@@ -476,6 +532,26 @@ def main():
             print('Existing installation detected. Review the options or explicitly select --trial.', file=sys.stderr)
             return 1
     try:
+        if args.provision_service:
+            report.update(mode='provision-service', action='apply' if args.apply else 'preview')
+            report['service_inputs'] = manage_service_inputs(
+                args.home, args.gateway, args.profile, args.apply
+            )
+            report['handoff'] = build_handoff(args.home)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        if args.rollback_service:
+            report.update(mode='rollback-service', action='apply' if args.apply else 'preview')
+            report['service_inputs'] = rollback_service_inputs(args.home, args.apply)
+            report['handoff'] = build_handoff(args.home)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        if args.activate:
+            report.update(mode='activate', action='apply' if args.apply else 'preview')
+            report['activation'] = activate_setup(args.home, args.apply)
+            report['handoff'] = build_handoff(args.home)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
         if args.prerequisites:
             findings, status = inspect_prerequisites(args.home, os.environ)
             report.update(mode='prerequisites', findings=findings)

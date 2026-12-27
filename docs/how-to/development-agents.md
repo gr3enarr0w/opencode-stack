@@ -179,6 +179,55 @@ snapshot, even when the path is still eligible. If a checked launch or
 removal refuses changed offers, review the settings and snapshot before
 manually removing and reinstalling them.
 
+## Check installed scope in an existing project
+
+To verify the installed project roles without writing settings or starting a
+session, run the read-only check against the project directory:
+
+```sh
+python3 gateway/install_development_agents.py check --project "$project"
+```
+
+It reads `.opencode/opencode.json` and, when present,
+`.opencode/development-source-offers.json`, and prints a JSON report. Exit status
+0 means the settings are regular files, each role has the leading wildcard deny
+with only its allowed exact paths, commands and delegated roles, reviewer and
+orchestrator edits, shell workarounds, unapproved child launches and MCP grants
+are denied, assigned path components are still single regular non-linked files,
+and any source-offer snapshot still matches the current offered file identities.
+Exit status 1 reports scope failures in the JSON report; exit status 2 reports
+an invalid project argument or unsupported invocation. The check does not
+change permissions, inspect global or ancestor configuration, run commands,
+prompt for approval, or establish hosted model behavior. A changed assigned
+developer file can be a legitimate edit; the check verifies its path identity
+rather than comparing its content.
+
+### Acceptance evidence and limits
+
+Local fixtures verify per-role MCP denial with an enabled loopback MCP server
+and a merged configuration that allows the MCP tool, broad permissions and
+actions outside the project roles. A separate control session using the same
+merged configuration reaches that tool, while the scoped roles and their native
+children do not expose or call it. Native fixtures also cover reviewer and
+orchestrator write denial, developer shell and delegation denial, tester command
+restrictions, sibling and external path denial, and denied child launches.
+Installation and the read-only check detect post-install symlink and hard-link
+substitution of assigned files, their parent directories and pending source
+offer files; the source-offer snapshot also detects content changes.
+
+The check is a declaration and filesystem preflight. It does not inspect global
+or ancestor settings, merge order, plugins or MCP server definitions, and it
+cannot predict arbitrary future runtime behavior. New paths outside the
+installed scope still require updated settings and a new session.
+
+Hosted Auto controls completed four checks twice on disposable copies of the
+main branch with an added calculator fixture. A final read-only check on a copy
+of an existing checkout accepted the installed roles, rejected a substituted
+symlink, and allowed clean removal after the original path was restored. This
+used disposable copies, not a live user checkout. Scripted checks and a zero CLI
+exit status do not establish hosted task completion; inspect the actual files
+and Git diff, including untracked files.
+
 ## Choose a project gateway alias
 
 All four roles default to `local-gateway/auto`. To use another existing
