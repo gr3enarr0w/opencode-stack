@@ -60,7 +60,23 @@ python3 -B gateway/acceptance_mac.py
 
 It creates a private temporary home, uses the checkout's seven real LaunchAgent templates, and drives the setup CLI through fresh preview, generation, staging, managed job provisioning, repeat provisioning, private input preview and provisioning, wrapper syntax validation, wrong-order refusal, simulated lifecycle activation, rollback, uninstall, and repeat rollback refusal. It seeds unrelated user files and verifies they are preserved. Platform checks include macOS `plutil -lint` for staged plists when available. `launchctl` and `security` shims make any accidental invocation fail loudly, and lifecycle registration uses an in-memory launchctl double rather than the logged-in domain. It never reads or writes user Keychain items, personal profiles, home state, or network listeners, and it prints a JSON report containing only isolated checks and fixture labels.
 
-The rehearsal does not replace device-only activation: create private Keychain items through approved local flows, provision or migrate the database and local model runtimes, check the chosen loopback ports and listeners, bootstrap the managed LaunchAgents in the logged-in GUI domain, and verify the effective client alias, loaded plugins, gateway roster, and any authorized inference in a live session. Its regression test is `python3 -B -m unittest discover -s gateway -p test_acceptance_mac.py` or the default unit discovery.
+The rehearsal does not replace device-only activation: create private Keychain items for actual credentials through approved local flows, provision or migrate the database and local model runtimes, check the chosen loopback ports and listeners, bootstrap the managed LaunchAgents in the logged-in GUI domain, and verify the effective client alias, loaded plugins, gateway roster, and any authorized inference in a live session. Its regression test is `python3 -B -m unittest discover -s gateway -p test_acceptance_mac.py` or the default unit discovery.
+
+## Isolated ephemeral Keychain acceptance
+
+On an unprivileged macOS GUI session, run the separate Keychain acceptance harness:
+
+```sh
+python3 -B gateway/keychain_live_acceptance.py
+```
+
+It creates a disposable private home and an ephemeral Keychain at `Library/Keychains/opencode-acceptance.keychain-db` inside that home using the real `/usr/bin/security` CLI and fixture-only credential values. This fixed non-login name keeps isolated unlock working; macOS refused `unlock-keychain` with status 51 when the isolated file used the login filename. It drives the setup CLI through fresh preview, prepare, managed LaunchAgent apply, private service-input provisioning and wrapper syntax validation. It then previews, creates, verifies, repeats and cleans up only the isolated Keychain items with the real `/usr/bin/security` CLI, and verifies that seeded unrelated home files and a sibling Keychains entry remain unchanged while the isolated home's production `login.keychain-db` path stays absent. The generated production wrapper is left unchanged and checked separately for its `$HOME/Library/Keychains/login.keychain-db` and service references and with shell syntax validation; it is not executed against the ephemeral Keychain, and real login-path lookup remains a separate verification. A failed run attempts to remove the managed Keychain and disposable temporary root before reporting a safe diagnostic. Failure diagnostics identify the failing acceptance stage, `security` operation, exit status, and a small set of recognized error categories such as item-not-found or user-interaction-not-allowed; they do not print fixture values, passwords, or absolute paths. This keeps host failures diagnosable without reading or modifying real credentials.
+
+It never opens or modifies the caller's real login Keychain, keychain search list, LaunchAgents, services or provider credentials, and it does not load jobs or prove a fresh-device installation. Offline regressions inject a fake `security` command:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_keychain*.py'
+```
 
 ## Regression suite
 
