@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildIndex, candidates, compatible, select, selectWithStatus } from './selector.mjs'
@@ -329,6 +330,129 @@ test('evaluate CLI excludes unavailable classifier selections from verified task
     assert.notEqual(rejected.status, 0)
     assert.match(rejected.stderr, /does not match a current selection/)
     assert.equal(rejected.stdout, '')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('evaluate CLI verifies pinned task evidence and exports a repeatable bundle', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-verified-outcomes-'))
+  try {
+    const query = 'Convert 90 minutes to hours.'
+    const protocol = 'pinned acceptance protocol v1\n'
+    const protocolPath = join(root, 'protocol.txt')
+    writeFileSync(protocolPath, protocol)
+    const protocolSha = createHash('sha256').update(protocol).digest('hex')
+    const record = {
+      version: 1,
+      query,
+      selected: [],
+      protocol_sha256: protocolSha,
+      checks: [{ id: 'acceptance-check', status: 'passed', exit_code: 0, timed_out: false, error: null }],
+    }
+    const evidenceBytes = Buffer.from(JSON.stringify(record, null, 2) + '\n')
+    const evidenceSha = createHash('sha256').update(evidenceBytes).digest('hex')
+    writeFileSync(join(root, 'evidence.json'), evidenceBytes)
+    const resultsPath = join(root, 'results.json')
+    writeFileSync(resultsPath, JSON.stringify([
+      { query, selected: [], success: true, evidence: { path: 'evidence.json', sha256: evidenceSha } },
+    ]))
+
+    const args = ['--held-out', '--task-results', resultsPath, '--task-protocol', protocolPath]
+    const report = runEvaluation(args)
+    const expectedSuccess = {
+      verified: 1, succeeded: 1, failed: 0, unknown: report.cases - 1,
+      coverage: 1 / report.cases, success_rate: 1,
+    }
+    assert.deepEqual(report.verified_task_success.selector, expectedSuccess)
+    assert.deepEqual(report.verified_task_success.trigger_baseline, expectedSuccess)
+    assert.deepEqual(report.paired_verified_task_success.selector_vs_trigger_baseline, {
+      observed: 1,
+      unknown: report.cases - 1,
+      both_passed: 1,
+      both_failed: 0,
+      only_selector_passed: 0,
+      only_trigger_baseline_passed: 0,
+      selector_minus_trigger_baseline_rate: 0,
+    })
+    const row = report.detail.find(item => item.query === query)
+    assert.deepEqual(row.verified_task_success.selector, {
+      success: true, evidence: 'evidence.json', evidence_sha256: evidenceSha, verified: true,
+    })
+    assert.deepEqual(row.verified_task_success.trigger_baseline, row.verified_task_success.selector)
+
+    const bundle = join(root, 'bundle')
+    const exported = runEvaluation([...args, '--export', bundle])
+    assert.equal(exported.cases, report.cases)
+    const reportBytes = readFileSync(join(bundle, 'report.json'))
+    assert.deepEqual(JSON.parse(reportBytes.toString('utf8')), exported)
+    const index = JSON.parse(readFileSync(join(bundle, 'index.json'), 'utf8'))
+    assert.equal(index.version, 1)
+    assert.equal(index.evaluator, 'local-skill-router/evaluate.mjs')
+    assert.equal(index.report.sha256, createHash('sha256').update(reportBytes).digest('hex'))
+    assert.deepEqual(index.inputs.map(item => item.name), ['cases', 'catalog', 'task_protocol', 'task_results'])
+    for (const entry of index.inputs) {
+      const bytes = readFileSync(join(bundle, entry.path))
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256)
+    }
+    assert.deepEqual(index.evidence, [{
+      path: `evidence/${evidenceSha}.json`, sha256: evidenceSha, queries: [query],
+    }])
+    assert.deepEqual(readFileSync(join(bundle, index.evidence[0].path)), evidenceBytes)
+
+    const refused = evaluate([...args, '--export', bundle])
+    assert.notEqual(refused.status, 0)
+    assert.match(refused.stderr, /already exists/)
+    assert.equal(refused.stdout, '')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('evaluate CLI rejects unverified or inconsistent task evidence', () => {
+  const root = mkdtempSync(join(tmpdir(), 'skill-bad-evidence-'))
+  try {
+    const query = 'Convert 90 minutes to hours.'
+    const protocol = 'pinned acceptance protocol v1\n'
+    const protocolPath = join(root, 'protocol.txt')
+    writeFileSync(protocolPath, protocol)
+    const protocolSha = createHash('sha256').update(protocol).digest('hex')
+    const resultsPath = join(root, 'results.json')
+    const evidencePath = join(root, 'evidence.json')
+    const passed = { id: 'acceptance-check', status: 'passed', exit_code: 0, timed_out: false, error: null }
+
+    function reject({ checks = [passed], success = true, recordOverrides = {}, raw = null,
+      tamper = false, omitProtocol = false, directEvidence = null } = {}, error) {
+      let ref
+      if (directEvidence) {
+        ref = directEvidence
+      } else {
+        const record = { version: 1, query, selected: [], protocol_sha256: protocolSha,
+          checks, ...recordOverrides }
+        const bytes = raw === null ? Buffer.from(JSON.stringify(record)) : Buffer.from(raw)
+        writeFileSync(evidencePath, bytes)
+        ref = { path: 'evidence.json', sha256: createHash('sha256').update(bytes).digest('hex') }
+        if (tamper) writeFileSync(evidencePath, Buffer.concat([bytes, Buffer.from('\n')]))
+      }
+      writeFileSync(resultsPath, JSON.stringify([{ query, selected: [], success, evidence: ref }]))
+      const args = ['--held-out', '--task-results', resultsPath]
+      if (!omitProtocol) args.push('--task-protocol', protocolPath)
+      const result = evaluate(args)
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, error)
+      assert.equal(result.stdout, '')
+    }
+
+    reject({ checks: [{ ...passed, status: 'failed', exit_code: 1 }] }, /declared success does not match/)
+    reject({ success: false }, /declared success does not match/)
+    reject({ recordOverrides: { protocol_sha256: '0'.repeat(64) } }, /does not match the pinned task protocol/)
+    reject({ recordOverrides: { selected: ['code-review'] } }, /does not match the task selection/)
+    reject({ checks: [{ ...passed, exit_code: 1 }] }, /status does not match the check result/)
+    reject({ checks: [passed, passed] }, /expected a unique criterion id/)
+    reject({ checks: [] }, /expected at least one acceptance check/)
+    reject({ recordOverrides: { version: 2 } }, /unsupported verification version/)
+    reject({ recordOverrides: { extra: true } }, /invalid verification record/)
+    reject({ raw: '{' }, /invalid verification JSON/)
+    reject({ tamper: true }, /evidence SHA-256 mismatch/)
+    reject({ omitProtocol: true }, /requires --task-protocol/)
+    reject({ directEvidence: { path: '../evidence.json', sha256: '0'.repeat(64) } },
+      /evidence path must stay inside the results directory/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from compare_skill_selection import ARTIFACTS, main, run
+from compare_skill_selection import ARTIFACTS, export_evidence, main, run, verify_export
 
 
 def case(case_id, task, expected, split="held-out", **extra):
@@ -186,6 +186,139 @@ class CompareSkillSelectionTest(unittest.TestCase):
                 main()
         self.assertEqual(error.exception.code, 1)
         self.assertIn("capture receipt does not match", stderr.getvalue())
+
+    def evidence_ref(self, case_id, selected, *, passed=True, checks=None,
+                     filename="verification.json", **overrides):
+        record = {
+            "version": 1,
+            "case_id": case_id,
+            "selected": selected,
+            "protocol_sha256": self.manifest["inputs"]["task_protocol"]["sha256"],
+            "checks": checks if checks is not None else [{
+                "id": "acceptance", "status": "passed" if passed else "failed",
+                "exit_code": 0 if passed else 1, "timed_out": False, "error": None,
+            }],
+        }
+        record.update(overrides)
+        return self.pin(filename, json.dumps(record))
+
+    def test_independently_verified_outcomes_and_evidence_export(self):
+        rows = []
+        for result, passed, filename in (
+                (self.results[0], False, "ev-ranker.json"),
+                (self.results[1], True, "ev-strands.json"),
+                (self.results[2], True, "ev-empty.json")):
+            rows.append(dict(result, evidence=self.evidence_ref(
+                result["id"], result["selected"], passed=passed, filename=filename)))
+        self.manifest["inputs"]["task_results"] = self.pin_json("task_results", rows)
+        report = self.report()
+        self.assertEqual(report["outcome_verification"], {
+            "observed": 3, "independently_verified": 3, "reference_only": 0,
+        })
+        for row in report["detail"]:
+            for strategy in ARTIFACTS:
+                outcome = row[strategy]["task_result"]
+                if outcome is not None:
+                    self.assertIs(outcome["verified"], True)
+                    digest = hashlib.sha256((self.root / outcome["evidence"]).read_bytes()).hexdigest()
+                    self.assertEqual(outcome["evidence_sha256"], digest)
+        bundle = self.root / "bundle"
+        index = export_evidence(report, self.path, bundle)
+        self.assertEqual(index["evaluator"], "compare_skill_selection")
+        self.assertEqual(len(index["evidence"]), 3)
+        self.assertEqual(sorted(path.name for path in (bundle / "inputs").iterdir()),
+                         ["manifest.json", "task-protocol", "task-results.json"])
+        self.assertEqual(verify_export(bundle), {
+            "valid": True, "evaluator": "compare_skill_selection",
+            "report_sha256": index["report"]["sha256"], "inputs": 3, "evidence_files": 3,
+        })
+        self.assertEqual(json.loads((bundle / "report.json").read_text()), json.loads(json.dumps(report)))
+        repeat = self.root / "bundle-repeat"
+        export_evidence(report, self.path, repeat)
+        for relative in ("index.json", "report.json", "inputs/manifest.json",
+                         "inputs/task-results.json", "inputs/task-protocol"):
+            self.assertEqual((bundle / relative).read_bytes(), (repeat / relative).read_bytes())
+        self.assertTrue(verify_export(repeat)["valid"])
+
+        cli_bundle = self.root / "cli-bundle"
+        with patch("sys.argv", ["compare_skill_selection.py", "--manifest", str(self.path),
+                                "--export", str(cli_bundle)]), redirect_stdout(io.StringIO()) as stdout:
+            main()
+        self.assertEqual(json.loads(stdout.getvalue())["outcome_verification"]["independently_verified"], 3)
+        with patch("sys.argv", ["compare_skill_selection.py", "--verify-export", str(cli_bundle)]), \
+                redirect_stdout(io.StringIO()) as verified:
+            main()
+        self.assertEqual(json.loads(verified.getvalue())["valid"], True)
+
+        copied = next((cli_bundle / "evidence").iterdir())
+        copied.write_bytes(copied.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            verify_export(cli_bundle)
+        with patch("sys.argv", ["compare_skill_selection.py", "--verify-export", str(cli_bundle)]), \
+                redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("SHA-256 mismatch", stderr.getvalue())
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            export_evidence(report, self.path, bundle)
+        with patch("sys.argv", ["compare_skill_selection.py", "--manifest", str(self.path),
+                                "--export", str(bundle)]), redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("already exists", stderr.getvalue())
+
+        changed = self.root / "ev-ranker.json"
+        original = changed.read_bytes()
+        changed.write_bytes(original + b"\n")
+        partial = self.root / "partial-bundle"
+        with self.assertRaisesRegex(ValueError, "Evidence file changed after verification"):
+            export_evidence(report, self.path, partial)
+        self.assertFalse(partial.exists())
+        changed.write_bytes(original)
+
+    def test_rejects_unverified_or_inconsistent_task_evidence(self):
+        base = self.results[2]
+        checks_passed = [{"id": "acceptance", "status": "passed", "exit_code": 0,
+                          "timed_out": False, "error": None}]
+
+        def reject(evidence, error, *, tamper=False):
+            rows = [dict(base, success=True, evidence=evidence)]
+            self.manifest["inputs"]["task_results"] = self.pin_json("task_results", rows)
+            if tamper:
+                file = self.root / evidence["path"]
+                file.write_bytes(file.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, error):
+                self.report()
+
+        failed = [{"id": "acceptance", "status": "failed", "exit_code": 1,
+                   "timed_out": False, "error": None}]
+        reject(self.evidence_ref("no-match", [], filename="mismatch.json", checks=failed),
+               "declared success does not match the evidence")
+        reject(self.evidence_ref("no-match", ["spec"], filename="selected.json", checks=checks_passed),
+               "does not match the task selection")
+        reject(self.evidence_ref("other", [], filename="case.json", checks=checks_passed),
+               "does not match the task selection")
+        reject(self.evidence_ref("no-match", [], filename="protocol.json", checks=checks_passed,
+                                 protocol_sha256="0" * 64),
+               "does not match the pinned task protocol")
+        reject(self.evidence_ref("no-match", [], filename="badcheck.json", checks=[
+            {"id": "acceptance", "status": "passed", "exit_code": 1,
+             "timed_out": False, "error": None}]), "status does not match the check result")
+        reject(self.evidence_ref("no-match", [], filename="duplicate.json", checks=checks_passed * 2),
+               "expected a unique criterion id")
+        reject(self.evidence_ref("no-match", [], filename="empty.json", checks=[]),
+               "expected at least one acceptance check")
+        reject(self.pin("invalid.json", "{"), "invalid verification JSON")
+        reject(self.evidence_ref("no-match", [], filename="version.json", version=2,
+                                 checks=checks_passed), "unsupported verification version")
+        reject(self.evidence_ref("no-match", [], filename="extra.json", checks=checks_passed,
+                                 extra=True), "invalid verification record")
+        reject({"path": "../outside.json", "sha256": "0" * 64}, "relative path inside")
+        reject(self.evidence_ref("no-match", [], filename="tampered.json", checks=checks_passed),
+               "SHA-256 mismatch", tamper=True)
+        reject("   ", "Invalid task result evidence")
 
     def test_rejects_cross_split_leakage_even_with_valid_pins(self):
         leaked = dict(self.cases[0], id="leaked", split="train")

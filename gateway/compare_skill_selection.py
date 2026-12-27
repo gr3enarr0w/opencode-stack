@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 from itertools import combinations
 from pathlib import Path
 from statistics import mean
@@ -18,6 +19,8 @@ ARTIFACTS = {
 }
 STRATEGIES = tuple(ARTIFACTS)
 OBSERVATIONS = ("latency_ms", "prompt_bytes")
+CHECK_STATUSES = {"passed", "failed", "timeout", "error"}
+EVIDENCE_VERSION = 1
 
 
 def text(value):
@@ -32,11 +35,22 @@ def skill_list(value):
     return isinstance(value, list) and all(text(item) for item in value)
 
 
+def contained(root, raw, label):
+    if (not text(raw) or Path(raw).is_absolute()
+            or any(part == ".." for part in Path(raw).parts)):
+        raise ValueError(f"{label}: expected a relative path inside the manifest directory")
+    base = Path(root).resolve()
+    candidate = (base / raw).resolve()
+    if not candidate.is_relative_to(base):
+        raise ValueError(f"{label}: path escapes the manifest directory")
+    return candidate
+
+
 def verified_file(root, ref, label, *, load=False):
     if (not fields(ref, {"path", "sha256"}) or not text(ref["path"])
             or not isinstance(ref["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])):
         raise ValueError(f"{label}: expected a path and lowercase SHA-256 pin")
-    with (root / ref["path"]).open("rb") as stream:
+    with contained(root, ref["path"], label).open("rb") as stream:
         if load:
             data = stream.read()
             digest = hashlib.sha256(data)
@@ -49,6 +63,70 @@ def verified_file(root, ref, label, *, load=False):
 
 def jsonl(data):
     return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
+def verified_json(data, label):
+    try:
+        return json.loads(data.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{label}: invalid verification JSON") from exc
+
+
+def check_success(value, label):
+    """Derive pass/fail from raw check records instead of trusting the declared result."""
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{label}: expected at least one acceptance check")
+    seen = set()
+    success = True
+    for index, check in enumerate(value):
+        where = f"{label}/checks/{index}"
+        if not fields(check, {"id", "status", "exit_code", "timed_out", "error"}):
+            raise ValueError(f"{where}: invalid fields")
+        check_id, status = check["id"], check["status"]
+        exit_code, timed_out, error = check["exit_code"], check["timed_out"], check["error"]
+        if not text(check_id) or check_id in seen:
+            raise ValueError(f"{where}: expected a unique criterion id")
+        seen.add(check_id)
+        if not isinstance(status, str) or status not in CHECK_STATUSES:
+            raise ValueError(f"{where}: invalid status")
+        if type(exit_code) is not int or not -255 <= exit_code <= 255:
+            raise ValueError(f"{where}: expected an integer exit code")
+        if type(timed_out) is not bool:
+            raise ValueError(f"{where}: timed_out must be a boolean")
+        if error is not None and not text(error):
+            raise ValueError(f"{where}: error must be null or non-empty text")
+        if status == "passed":
+            valid = exit_code == 0 and not timed_out and error is None
+        elif status == "failed":
+            valid = exit_code != 0 and not timed_out and error is None
+        elif status == "timeout":
+            valid = timed_out and error is None
+        else:
+            valid = not timed_out and error is not None
+        if not valid:
+            raise ValueError(f"{where}: status does not match the check result")
+        success = success and status == "passed"
+    return success
+
+
+def task_evidence(data, expected_id, expected_selected, protocol_sha256, label):
+    record = verified_json(data, label)
+    if not fields(record, {"version", "case_id", "selected", "protocol_sha256", "checks"},
+                  {"evidence_kind"}):
+        raise ValueError(f"{label}: invalid verification record")
+    if type(record["version"]) is not int or record["version"] != EVIDENCE_VERSION:
+        raise ValueError(f"{label}: unsupported verification version")
+    if record["case_id"] != expected_id or record["selected"] != expected_selected:
+        raise ValueError(f"{label}: verification record does not match the task selection")
+    if record["protocol_sha256"] != protocol_sha256:
+        raise ValueError(f"{label}: verification record does not match the pinned task protocol")
+    if "evidence_kind" in record and not text(record["evidence_kind"]):
+        raise ValueError(f"{label}: evidence_kind must be non-empty text")
+    return check_success(record["checks"], label)
 
 
 def predictions(records, ids, strategy):
@@ -93,21 +171,36 @@ def policy_from(data):
     return eligible, conflicts
 
 
-def task_results(records, selections):
+def task_results(records, selections, root, protocol_sha256):
     results = {}
     if not isinstance(records, list):
         raise ValueError("Expected a JSON array of task results")
     for row in records:
         if (not fields(row, {"id", "selected", "success", "evidence"}) or not text(row["id"])
-                or not skill_list(row["selected"]) or type(row["success"]) is not bool
-                or not text(row["evidence"])):
+                or not skill_list(row["selected"]) or type(row["success"]) is not bool):
             raise ValueError("Invalid task result")
         key = (row["id"], tuple(row["selected"]))
         if key in results:
             raise ValueError(f"Duplicate task result: {key}")
         if key not in selections:
             raise ValueError(f"Task result does not match a captured selection: {key}")
-        results[key] = {"success": row["success"], "evidence": row["evidence"]}
+        evidence = row["evidence"]
+        if text(evidence):
+            stored = {"success": row["success"], "evidence": evidence}
+        elif (isinstance(evidence, dict) and set(evidence) == {"path", "sha256"}
+              and text(evidence["path"]) and isinstance(evidence["sha256"], str)
+              and re.fullmatch(r"[0-9a-f]{64}", evidence["sha256"])):
+            label = f"Task result {key} evidence"
+            data = verified_file(root, evidence, label, load=True)
+            verified = task_evidence(data, row["id"], row["selected"],
+                                     protocol_sha256, label)
+            if verified is not row["success"]:
+                raise ValueError(f"{label}: declared success does not match the evidence")
+            stored = {"success": row["success"], "evidence": evidence["path"],
+                      "evidence_sha256": evidence["sha256"], "verified": True}
+        else:
+            raise ValueError("Invalid task result evidence")
+        results[key] = stored
     return results
 
 
@@ -173,6 +266,7 @@ def compare(cases, captures, eligible, conflicts, outcomes):
     ranker, strands = STRATEGIES
     checked_pairs = [(row[ranker]["task_result"]["success"], row[strands]["task_result"]["success"])
                      for row in detail if all(row[s]["task_result"] is not None for s in STRATEGIES)]
+    verified_outcomes = sum(result.get("verified") is True for result in outcomes.values())
     return {
         "cases": len(detail), "paired_selections": len(paired), "strategies": summaries,
         "paired_strands_minus_skill_router": {
@@ -185,6 +279,11 @@ def compare(cases, captures, eligible, conflicts, outcomes):
             "both_passed": checked_pairs.count((True, True)), "both_failed": checked_pairs.count((False, False)),
             "only_strands_passed": checked_pairs.count((False, True)),
             "only_skill_router_passed": checked_pairs.count((True, False)),
+        },
+        "outcome_verification": {
+            "observed": len(outcomes),
+            "independently_verified": verified_outcomes,
+            "reference_only": len(outcomes) - verified_outcomes,
         },
         "detail": detail,
     }
@@ -245,16 +344,169 @@ def run(manifest_path):
         pinned(inputs["task_protocol"], "task_protocol")
         selections = {(case_id, tuple(row["predicted_skills"])) for capture in captures.values()
                       for case_id, row in capture.items() if row["predicted_skills"] is not None}
-        outcomes = task_results(json.loads(pinned(inputs["task_results"], "task_results", load=True)), selections)
+        outcomes = task_results(
+            json.loads(pinned(inputs["task_results"], "task_results", load=True)),
+            selections, path.parent, inputs["task_protocol"]["sha256"])
     return {"provenance": manifest, **compare(cases, captures, eligible, conflicts, outcomes)}
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _export_input(root, bundle, entry, name, source_ref, target):
+    data = verified_file(root, source_ref, name, load=True)
+    (bundle / target).write_bytes(data)
+    entry.append({"name": name, "path": target, "sha256": source_ref["sha256"]})
+
+
+def export_evidence(report, manifest_path, destination):
+    """Write a new, deterministic evidence bundle for a comparison report."""
+    manifest_path = Path(manifest_path)
+    bundle = Path(destination)
+    if bundle.exists():
+        raise ValueError("Evidence export destination already exists")
+    manifest = report["provenance"]
+    root = manifest_path.parent
+    inputs = manifest.get("inputs", {})
+    created = False
+    try:
+        bundle.mkdir(parents=True)
+        created = True
+        (bundle / "inputs").mkdir()
+        (bundle / "evidence").mkdir()
+        report_bytes = json_bytes(report)
+        (bundle / "report.json").write_bytes(report_bytes)
+        input_entries = []
+        manifest_bytes = manifest_path.read_bytes()
+        if not json.loads(manifest_bytes.decode("utf-8")) == manifest:
+            raise ValueError("Manifest file changed during evaluation")
+        (bundle / "inputs/manifest.json").write_bytes(manifest_bytes)
+        input_entries.append({"name": "manifest", "path": "inputs/manifest.json",
+                              "sha256": _sha256(manifest_bytes)})
+        for name, target in (("task_results", "inputs/task-results.json"),
+                             ("task_protocol", "inputs/task-protocol")):
+            if name in inputs:
+                _export_input(root, bundle, input_entries, name, inputs[name], target)
+        artifacts = {}
+        for row in report["detail"]:
+            for strategy in STRATEGIES:
+                outcome = row[strategy].get("task_result")
+                if not outcome or "evidence_sha256" not in outcome:
+                    continue
+                digest = outcome["evidence_sha256"]
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError("Invalid verified evidence digest in report")
+                source = contained(root, outcome["evidence"], "evidence export")
+                try:
+                    data = source.read_bytes()
+                except OSError as exc:
+                    raise ValueError(f"Evidence file is unreadable: {outcome['evidence']}") from exc
+                if _sha256(data) != digest:
+                    raise ValueError(f"Evidence file changed after verification: {outcome['evidence']}")
+                artifacts.setdefault(digest, (data, set()))[1].add(row["id"])
+        evidence_entries = []
+        for digest, (data, case_ids) in sorted(artifacts.items()):
+            path = f"evidence/{digest}.json"
+            (bundle / path).write_bytes(data)
+            evidence_entries.append({"path": path, "sha256": digest, "case_ids": sorted(case_ids)})
+        index = {
+            "version": 1,
+            "evaluator": "compare_skill_selection",
+            "report": {"path": "report.json", "sha256": _sha256(report_bytes)},
+            "inputs": sorted(input_entries, key=lambda item: item["name"]),
+            "evidence": evidence_entries,
+        }
+        (bundle / "index.json").write_bytes(json_bytes(index))
+        return index
+    except BaseException:
+        if created:
+            shutil.rmtree(bundle, ignore_errors=True)
+        raise
+
+
+def _bundle_ref(bundle, ref, label, *, allow_extra=()):
+    if not fields(ref, {"path", "sha256"}, allow_extra) or not text(ref["path"]):
+        raise ValueError(f"{label}: invalid bundle reference")
+    if not isinstance(ref["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"]):
+        raise ValueError(f"{label}: invalid SHA-256")
+    path = contained(bundle, ref["path"], label)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{label}: unreadable bundle file") from exc
+    if _sha256(data) != ref["sha256"]:
+        raise ValueError(f"{label}: SHA-256 mismatch")
+    return data
+
+
+def verify_export(destination):
+    """Check bundle digests and JSON structure without executing any task or service."""
+    bundle = Path(destination)
+    try:
+        index = json.loads((bundle / "index.json").read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Evidence bundle index is unreadable or invalid") from exc
+    if (not fields(index, {"version", "evaluator", "report", "inputs", "evidence"})
+            or type(index["version"]) is not int or index["version"] != 1
+            or not text(index["evaluator"]) or not isinstance(index["inputs"], list)
+            or not isinstance(index["evidence"], list)):
+        raise ValueError("Evidence bundle index has invalid fields")
+    report_data = _bundle_ref(bundle, index["report"], "report", allow_extra=())
+    try:
+        report = json.loads(report_data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Evidence bundle report is invalid JSON") from exc
+    if not isinstance(report, dict):
+        raise ValueError("Evidence bundle report must be a JSON object")
+    names = set()
+    for index_number, entry in enumerate(index["inputs"]):
+        label = f"inputs/{index_number}"
+        _bundle_ref(bundle, entry, label, allow_extra=("name",))
+        if "name" not in entry or not text(entry["name"]) or entry["name"] in names:
+            raise ValueError(f"{label}: expected a unique input name")
+        names.add(entry["name"])
+    paths = set()
+    for index_number, entry in enumerate(index["evidence"]):
+        label = f"evidence/{index_number}"
+        data = _bundle_ref(bundle, entry, label, allow_extra=("case_ids", "queries"))
+        if entry["path"] in paths:
+            raise ValueError(f"{label}: duplicate evidence path")
+        paths.add(entry["path"])
+        if "case_ids" in entry and not skill_list(entry["case_ids"]):
+            raise ValueError(f"{label}: invalid case_ids")
+        if "queries" in entry and not skill_list(entry["queries"]):
+            raise ValueError(f"{label}: invalid queries")
+        try:
+            json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"{label}: evidence file is invalid JSON") from exc
+    return {
+        "valid": True,
+        "evaluator": index["evaluator"],
+        "report_sha256": index["report"]["sha256"],
+        "inputs": len(index["inputs"]),
+        "evidence_files": len(index["evidence"]),
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", required=True, help="Trusted comparison manifest with local SHA-256 pins")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--manifest", help="Trusted comparison manifest with local SHA-256 pins")
+    target.add_argument("--verify-export", help="Check an exported evidence bundle directory")
+    parser.add_argument("--export", help="Write a new evidence bundle directory for the comparison")
     args = parser.parse_args()
+    if args.verify_export and args.export:
+        parser.error("--export requires --manifest")
     try:
-        print(json.dumps(run(args.manifest), indent=2, sort_keys=True, allow_nan=False))
+        if args.verify_export:
+            print(json.dumps(verify_export(args.verify_export), indent=2, sort_keys=True))
+        else:
+            report = run(args.manifest)
+            if args.export:
+                export_evidence(report, args.manifest, args.export)
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     except (ValueError, OSError, OverflowError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
 
