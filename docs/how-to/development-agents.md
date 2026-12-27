@@ -1,5 +1,22 @@
 # Delegate a scoped development task
 
+## Default orchestrator
+
+Fresh sessions open in Orchestrator unless you or the project selected another default.
+It uses your configured model. Build and Plan remain available.
+
+Ask a question for a brief answer, or request a plan to stop before implementation.
+For changes, Orchestrator delegates coding and testing by default. It can run independent
+assignments in parallel, review results, request corrections and check completed work
+before resuming. Ask it to edit directly when you want it to handle a change itself.
+
+Normal permissions and approvals apply either way. The Auto plugin withholds delegation
+if it cannot confirm that Orchestrator and the native `general` worker have matching
+permissions apart from questions. For file-level restrictions, use the optional
+`stack-orchestrator` project roles below.
+
+## Native Build workflow
+
 In a trusted checkout, choose `local-gateway/auto` and use OpenCode's built-in
 `build` agent with `routingSignals` enabled in the `local-routing` plugin
 options. No project role installation or agent flags are required. Routine
@@ -40,11 +57,11 @@ python3 gateway/opencode/auto_scope.py --project "$project"
 ```
 
 The JSON report checks whether inspected settings identify the ordinary Auto
-target (`build` with `local-gateway/auto`) and lists only explicit configured
-permission rules. Resource paths and patterns are redacted. Configured `deny`
-rules are identified as configuration denials, not runtime user denials; `ask`
-rules require a runtime user decision and may be allowed or denied. Runtime user
-denials remain `unknown` before launch.
+target (`build` or `Orchestrator` with `local-gateway/auto`) and lists only
+explicit configured permission rules. Resource paths and patterns are
+redacted. Configured `deny` rules are identified as configuration denials, not
+runtime user denials; `ask` rules require a runtime user decision and may be
+allowed or denied. Runtime user denials remain `unknown` before launch.
 
 The command reads configuration only. It does not prompt, open a form, write
 profiles, change permissions, or start OpenCode. It does not resolve native
@@ -54,8 +71,8 @@ otherwise unsupported configuration produces `unknown` rather than guessed
 scope. When `OPENCODE_DISABLE_PROJECT_CONFIG` disables project configuration,
 the report says so and does not read project configuration files.
 
-Ordinary interactive OpenCode sessions for the `build` agent with
-`local-gateway/auto` are offered this scope by the stack CLI entrypoint
+Ordinary interactive OpenCode sessions for the `build` or `Orchestrator` agent
+with `local-gateway/auto` are offered this scope by the stack CLI entrypoint
 (`gateway/opencode/opencode_stack.py`) in the terminal before it executes
 OpenCode. The entrypoint runs the read-only resolver and only offers when the
 report is verified ordinary Auto with complete configured rules and enabled
