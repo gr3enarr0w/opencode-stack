@@ -172,7 +172,8 @@ def generate_guarded(profile, policies, environ=None):
     gateway['router_settings']['num_retries'] = 0
     for alias in paid:
         del client['providers']['local-gateway']['models'][alias]
-    # Select explicitly; normal development agents keep their own permissions.
+    # Keep the guarded profile free of a global default; select the text-only agent explicitly.
+    client.pop('default_agent', None)
     client.setdefault('agents', {})[TEXT_ONLY_AGENT] = {
         'mode': 'primary',
         'model': client['model'],

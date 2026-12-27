@@ -8,6 +8,7 @@ import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
 import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, producerConsumerGraph, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 import { nativeBehaviorSelected } from "./scope-offer.ts"
+import { createOrchestratorTurnGuard } from "./orchestrator-turn.ts"
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -47,6 +48,15 @@ function redactCredentialLines(summary: string) {
 
 const checkpointStart = "<!-- OpenCode native checkpoint -->"
 const checkpointEnd = "<!-- End OpenCode native checkpoint -->"
+
+const orchestratorBaseGuidance = "Auto delivery: Orchestrate the outcome from the first conversation through sign-off. Answer conversational questions directly and briefly; for planning alone, deliver the plan and stop. For a clear build request, proceed without a separate planning step. Discover only relevant source and test paths, scope work, define acceptance criteria and delegate implementation and testing by default to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Orchestrator may use direct tools for research, coordination, verification, intervention and explicitly requested permitted edits when needed; explicit direct authorized edits remain allowed. Respect existing permissions. Ask only about material ambiguities or missing approvals. A denial must never trigger a workaround through another worker, direct action, retry or fallback."
+
+const ordinaryOrchestratorGuidance = orchestratorBaseGuidance
+  + " For a single ordinary edit, use one general worker and verify by direct read after completion. Do not use REVIEW or RESUME protocol outside scoped jobs. Wait for worker completion before reporting. Do not infer authority from prompts."
+
+const orchestratorAutoDeliveryGuidance = ordinaryOrchestratorGuidance
+  + " Apply the following scoped protocol ONLY when edit tools are unavailable and the assignment is coordinated. For ordinary edits never start REVIEW, wait for the worker, read the result yourself and report once."
+  + " Never pass sessionID input for EDIT or REVIEW. For explicitly named files DO NOT discover or list directories with glob, grep or read; read only those named paths as exact workspace-relative paths, never '.' or absolute paths. When this turn restricts tools to coordination, follow the scoped workflows below and delegate implementation. On producer/consumer coordination assignments with explicitly named files: read only the named files and their constraints. For independent producers send one fresh general worker call per producer in the SAME response with description EXACTLY 'EDIT <producer path>' and no sessionID input, each owning only its assigned file; never combine producers or a producer with the consumer. Give each producer its exact path, objective, observable Criterion lines for that file only, and schema or unchanged-file restrictions outside Criterion lines. Wait for every producer's DELIVERED result and fresh REVIEW with evidence before any dependent work. After each producer reports DELIVERED, call agent general with description exactly 'REVIEW <that producer sessionID>' and no sessionID input. Never make a producer depend on the consumer. Never dispatch the consumer before every producer's fresh REVIEW returns VERIFIED: the runner enforces ordering and rejects a consumer reserved early, a missing producer, or partial, unrelated, unknown or stale dependencies. For the dependent consumer send one fresh general worker call with description EXACTLY 'EDIT <consumer path>' and no sessionID input. OMIT Depends-on entirely: in detected producer/consumer mode the trusted graph binds all verified producer inputs automatically; NEVER copy producer session IDs into the consumer brief. Tell the consumer to read only its assigned file and verified prerequisite files and use only verified producer values passed in the assignment. Stop and report if required read access is unavailable; never widen permissions. On coordinated code-and-test assignments: When paths are not explicit, discover only relevant source and test paths with glob/grep/read. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each, one worker owning source only and another owning tests only; never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only with description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, and no sessionID input. Put assignment details in the prompt; list each required outcome on its own line beginning Criterion: describing observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history and cross-file checks outside Criterion lines and report unverified requirements separately. After each worker reports DELIVERED, call agent general with description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry. Runner rules above still apply to producer/consumer for REVIEW, RESUME, BLOCKED, withheld results, missing authority and missing evidence."
 
 function normalizedWritePath(input: unknown) {
   if (!input || typeof input !== "object") return undefined
@@ -419,7 +429,8 @@ export default Plugin.define({
       sessionID: string; agent: string; tool: string; id: unknown; input: unknown
     }) => {
       if (event.tool !== "subagent") return undefined
-      if (event.agent !== "stack-auto" && event.agent !== "stack-orchestrator") return undefined
+      if (event.agent !== "stack-auto" && event.agent !== "stack-orchestrator"
+          && event.agent !== "orchestrator") return undefined
       const input = event.input
       if (!input || typeof input !== "object") return undefined
       const fields = input as Record<string, unknown>
@@ -575,10 +586,14 @@ export default Plugin.define({
       for (const receipt of receipts ?? []) await saveCompactionReceipt(receipt)
     })
     const subscription = new AbortController()
+    const orchestratorTurnGuard = createOrchestratorTurnGuard({ agents: ["orchestrator"] })
+    await ctx.session.hook("context", (event) => {
+      orchestratorTurnGuard.context(event)
+    })
 
     if (routingSignals) {
       await ctx.session.hook("context", (event) => {
-        if (event.agent !== "build" && event.agent !== "general") return
+        if (event.agent !== "build" && event.agent !== "general" && event.agent !== "orchestrator") return
         freshWorkerContexts.delete(event.sessionID)
         freshWorkerContexts.add(event.sessionID)
         if (freshWorkerContexts.size > 4096) {
@@ -639,7 +654,8 @@ export default Plugin.define({
             item?.role === "user" && !/^\s*<background-result\b/.test(textOf(item)))
           return textOf(message)
         }
-        if ((event.agent === "stack-auto" || event.agent === "stack-orchestrator")
+        if ((event.agent === "stack-auto" || event.agent === "stack-orchestrator"
+            || event.agent === "orchestrator")
             && event.tools && typeof event.tools === "object" && "subagent" in event.tools) {
           const turn = parentTurns.get(event.sessionID) ?? ""
           try {
@@ -662,7 +678,9 @@ export default Plugin.define({
             delete event.tools.write
           }
         }
-        const ordinaryAuto = event.agent === "build" && event.model.id === "auto"
+        const ordinaryOrchestrator = event.agent === "orchestrator"
+        const ordinaryAuto = (event.agent === "build" && event.model.id === "auto"
+            || ordinaryOrchestrator)
           && options.adaptiveDelivery !== false
         const adaptiveCandidate = ordinaryAuto && !nativeAutoSelected
         const missingAdaptiveTools = adaptiveCandidate
@@ -672,35 +690,69 @@ export default Plugin.define({
             ].filter(Boolean))
           : []
         if (missingAdaptiveTools.length > 0) {
+          if (ordinaryOrchestrator && event.tools && typeof event.tools === "object") {
+            delete event.tools.subagent
+          }
           event.system.push({
             type: "text",
-            text: `Auto delivery unavailable: delegation disabled (${missingAdaptiveTools.join("; ")}); direct delivery remains active. Respect existing permissions.`,
+            text: ordinaryOrchestrator
+              ? `Auto delivery unavailable for orchestrator: delegation disabled (${missingAdaptiveTools.join("; ")}); respect existing permissions.`
+              : `Auto delivery unavailable: delegation disabled (${missingAdaptiveTools.join("; ")}); direct delivery remains active. Respect existing permissions.`,
           })
         }
         if (adaptiveCandidate && missingAdaptiveTools.length === 0) {
-          // Native build and general share permissions except question; skip if they diverge or lookup fails.
-          try {
-            const [buildAgent, generalAgent] = await Promise.all([
-              ctx.agent.get({ agentID: "build" }),
-              ctx.agent.get({ agentID: "general" }),
-            ])
-            const comparablePermissions = (agent: typeof buildAgent) => agent.data.permissions
-              .filter((permission) => permission.action !== "question")
-              .map((permission) => [permission.action, permission.resource, permission.effect])
-            if (JSON.stringify(comparablePermissions(buildAgent))
-                !== JSON.stringify(comparablePermissions(generalAgent))) {
+          if (ordinaryOrchestrator) {
+            // Effective permissions must match general before delegation; fail closed on mismatch or denial.
+            try {
+              const [orchestratorAgent, generalAgent] = await Promise.all([
+                ctx.agent.get({ agentID: "orchestrator" }),
+                ctx.agent.get({ agentID: "general" }),
+              ])
+              const comparablePermissions = (agent: typeof orchestratorAgent) => agent.data.permissions
+                .filter((permission) => permission.action !== "question")
+                .map((permission) => [permission.action, permission.resource, permission.effect])
+              if (JSON.stringify(comparablePermissions(orchestratorAgent))
+                  !== JSON.stringify(comparablePermissions(generalAgent))) {
+                delete event.tools.subagent
+                event.system.push({
+                  type: "text",
+                  text: "Auto delivery unavailable for orchestrator: delegation disabled because effective orchestrator and general permissions differ (not equal); respect existing permissions.",
+                })
+                return
+              }
+            } catch {
+              delete event.tools.subagent
               event.system.push({
                 type: "text",
-                text: "Auto delivery unavailable: delegation disabled because native build and general permissions differ (not equal); direct delivery remains active. Respect existing permissions.",
+                text: "Auto delivery unavailable for orchestrator: delegation disabled because effective orchestrator and general permission comparison failed or was denied; respect existing permissions.",
               })
               return
             }
-          } catch {
-            event.system.push({
-              type: "text",
-              text: "Auto delivery unavailable: delegation disabled because native build and general permission comparison failed; direct delivery remains active. Respect existing permissions.",
-            })
-            return
+          } else {
+            // Native build and general share permissions except question; skip if they diverge or lookup fails.
+            try {
+              const [buildAgent, generalAgent] = await Promise.all([
+                ctx.agent.get({ agentID: "build" }),
+                ctx.agent.get({ agentID: "general" }),
+              ])
+              const comparablePermissions = (agent: typeof buildAgent) => agent.data.permissions
+                .filter((permission) => permission.action !== "question")
+                .map((permission) => [permission.action, permission.resource, permission.effect])
+              if (JSON.stringify(comparablePermissions(buildAgent))
+                  !== JSON.stringify(comparablePermissions(generalAgent))) {
+                event.system.push({
+                  type: "text",
+                  text: "Auto delivery unavailable: delegation disabled because native build and general permissions differ (not equal); direct delivery remains active. Respect existing permissions.",
+                })
+                return
+              }
+            } catch {
+              event.system.push({
+                type: "text",
+                text: "Auto delivery unavailable: delegation disabled because native build and general permission comparison failed; direct delivery remains active. Respect existing permissions.",
+              })
+              return
+            }
           }
           const promptText = latestUserText()
           const testChanges = !nativeAutoSelected && requestsTestChanges(promptText)
@@ -757,11 +809,18 @@ export default Plugin.define({
             }
           }
           // Keep coordinator guidance in the shared prefix; only runtime tool scoping depends on this turn.
-          if (!nativeAutoSelected) event.system.push({
-            type: "text",
-            text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
+          if (!nativeAutoSelected) {
+            if (ordinaryOrchestrator) {
+              event.system.push({
+                type: "text",
+                text: orchestratorAutoDeliveryGuidance,
+              })
+            } else event.system.push({
+              type: "text",
+              text: "Auto delivery: Discover only relevant source and test paths. Keep direct single edits for ordinary requests; delegate disjoint independent deliverables to fresh native general workers (agent `general`) in parallel with compact exact-path assignments. Respect existing permissions. Ask for missing scope. Stop on denial, never retry via another tool or agent."
               + " Read-only coordinator. Coordinator-only rules below apply ONLY to read-only delegated assignments (producer/consumer or code-and-test file assignments); for ordinary editable requests keep direct single edits and ignore them. Never call edit, write, execute or shell yourself. For explicitly named files DO NOT discover or list directories with glob, grep or read; read only those named paths as exact workspace-relative paths, never '.' or absolute paths. Never pass sessionID input for EDIT or REVIEW. On read-only producer/consumer file assignments with explicitly named files: read only the named files and their constraints. For independent producers send one fresh general worker call per producer in the SAME response with description EXACTLY 'EDIT <producer path>' and no sessionID input, each owning only its assigned file; never combine producers or a producer with the consumer. Give each producer its exact path, objective, observable Criterion lines for that file only, and schema or unchanged-file restrictions outside Criterion lines. Wait for every producer's DELIVERED result and fresh REVIEW with evidence before any dependent work. After each producer reports DELIVERED, call agent general with description exactly 'REVIEW <that producer sessionID>' and no sessionID input. Never make a producer depend on the consumer. Never dispatch the consumer before every producer's fresh REVIEW returns VERIFIED: the runner enforces ordering and rejects a consumer reserved early, a missing producer, or partial, unrelated, unknown or stale dependencies. For the dependent consumer send one fresh general worker call with description EXACTLY 'EDIT <consumer path>' and no sessionID input. OMIT Depends-on entirely: in detected producer/consumer mode the trusted graph binds all verified producer inputs automatically; NEVER copy producer session IDs into the consumer brief. Tell the consumer to read only its assigned file and verified prerequisite files and use only verified producer values passed in the assignment. Stop and report if required read access is unavailable; never widen permissions. On read-only code-and-test assignments: When paths are not explicit, discover only relevant source and test paths with glob/grep/read. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each, one worker owning source only and another owning tests only; never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only with description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, and no sessionID input. Put assignment details in the prompt; list each required outcome on its own line beginning Criterion: describing observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history and cross-file checks outside Criterion lines and report unverified requirements separately. After each worker reports DELIVERED, call agent general with description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry. Runner rules above still apply to producer/consumer for REVIEW, RESUME, BLOCKED, withheld results, missing authority and missing evidence.",
-          })
+            })
+          }
         }
         const record = workers.lookup(event.sessionID)
         if (record) {
@@ -806,6 +865,7 @@ export default Plugin.define({
             continue
           }
           if (event.type === "session.deleted") {
+            orchestratorTurnGuard.cleanup(event.data.sessionID)
             freshWorkerContexts.delete(event.data.sessionID)
             forgetDeniedWrites(event.data.sessionID)
             forgetVerifierReads(event.data.sessionID)
@@ -857,11 +917,15 @@ export default Plugin.define({
       })
     }
     await ctx.tool.hook("execute.before", async (event) => {
+      const scopedSubagentCall = event.tool === "subagent"
+        && typeof event.sessionID === "string"
+        && workers.isParent(event.sessionID)
+      if (!scopedSubagentCall) orchestratorTurnGuard.beforeTool(event)
       if (routingSignals && typeof event.sessionID === "string") {
         // Native plugin reload can drop worker guards between context and tool execution.
         if (options.adaptiveDelivery !== false && !trustedDispatch
             && !nativeAutoSelected
-            && (event.agent === "build" || event.agent === "general")
+            && (event.agent === "build" || event.agent === "general" || event.agent === "orchestrator")
             && !["read", "glob", "grep", "question"].includes(event.tool) && !freshWorkerContexts.has(event.sessionID)) {
           throw new Error("Worker scope missing after reload; request fresh classification before dispatch or edits")
         }
@@ -974,6 +1038,7 @@ export default Plugin.define({
     })
     await ctx.tool.hook("execute.after", async (event) => {
       if (!("sessionID" in event) || typeof event.sessionID !== "string") return
+      orchestratorTurnGuard.afterTool(event)
       if (routingSignals && event.status === "completed"
           && (event.tool === "write" || event.tool === "edit")
           && (event.agent === "stack-developer" || event.agent === "stack-tester")) {
@@ -1196,6 +1261,14 @@ export default Plugin.define({
     })
     await ctx.session.hook("experimental.idle", (event) => {
       compactionReceipts.idle(event)
+    })
+    const observeOrchestratorGuardCleanup = async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: subscription.signal })) {
+        if (typeof event.data.sessionID === "string") orchestratorTurnGuard.cleanup(event.data.sessionID)
+      }
+    }
+    void observeOrchestratorGuardCleanup().catch(() => {
+      if (!subscription.signal.aborted) console.warn("The orchestrator guard cleanup subscription ended unexpectedly.")
     })
     const observeCompactionReceipts = async () => {
       for await (const event of ctx.event.subscribe({ types: ["session.compaction.ended"], signal: subscription.signal })) {

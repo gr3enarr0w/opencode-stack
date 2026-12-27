@@ -394,6 +394,71 @@ test("typed actor roles attribute children on first request and parents only aft
       })
       await expectRole(retryParent, "planning", "completed retry marks parent planning")
       await expectRole(retryChild, "worker", "retry child remains worker after completion")
+
+      // Ordinary orchestrator participates in typed assignment checks and completion suppression.
+      rolePermissions = {
+        "stack-developer": [{ action: "edit", resource: "src/orch.py", effect: "allow" }],
+        "stack-tester": [{ action: "edit", resource: "tests/test_orch.py", effect: "allow" }],
+        "stack-reviewer": [],
+      }
+      const orchestratorParent = "ses_AttributionOrchestratorParent1"
+      const orchestratorDeveloper = "ses_AttributionOrchestratorDeveloper1"
+      const orchestratorTester = "ses_AttributionOrchestratorTester1"
+      const orchestratorPrompt = "Fix src/orch.py and tests/test_orch.py. No commands or other edits."
+      await beginTurn(orchestratorParent, "orchestrator", orchestratorPrompt, "msg_orch_1")
+      const orchestratorContext = async () => {
+        const context = {
+          sessionID: orchestratorParent,
+          agent: "orchestrator",
+          model: { id: "auto" },
+          system: [] as Array<{ type: "text"; text: string }>,
+          messages: [{
+            role: "user",
+            content: [{ type: "text", text: orchestratorPrompt }],
+            metadata: {},
+          }],
+          tools: { read: {}, write: {}, edit: {}, subagent: {} },
+        }
+        await run(sessionHooks, "context", context)
+        return context
+      }
+      const initialOrchestrator = await orchestratorContext()
+      assert.ok("subagent" in initialOrchestrator.tools)
+      const orchestratorGuidance = initialOrchestrator.system
+        .map((part) => part.text).join("\n")
+      assert.ok(orchestratorGuidance.includes("Orchestrate the outcome"))
+      assert.ok(!orchestratorGuidance.includes("Read-only coordinator"))
+      const orchDeveloperInput = typedInput("stack-developer", ["src/orch.py"])
+      await run(toolHooks, "execute.before", {
+        sessionID: orchestratorParent, agent: "orchestrator", tool: "subagent",
+        id: "call_orch_developer", input: orchDeveloperInput,
+      })
+      await beginTurn(orchestratorDeveloper, "stack-developer", "Apply typed assignment.", "msg_orch_dev")
+      await expectRole(orchestratorDeveloper, "worker", "orchestrator typed developer attribution")
+      await run(toolHooks, "execute.after", {
+        sessionID: orchestratorParent, agent: "orchestrator", tool: "subagent",
+        id: "call_orch_developer", status: "completed", input: orchDeveloperInput,
+        result: { metadata: { sessionID: orchestratorDeveloper } },
+      })
+      const orchTesterInput = typedInput("stack-tester", ["tests/test_orch.py"])
+      await run(toolHooks, "execute.before", {
+        sessionID: orchestratorParent, agent: "orchestrator", tool: "subagent",
+        id: "call_orch_tester", input: orchTesterInput,
+      })
+      await beginTurn(orchestratorTester, "stack-tester", "Apply typed assignment.", "msg_orch_test")
+      await expectRole(orchestratorTester, "worker", "orchestrator typed tester attribution")
+      await run(toolHooks, "execute.after", {
+        sessionID: orchestratorParent, agent: "orchestrator", tool: "subagent",
+        id: "call_orch_tester", status: "completed", input: orchTesterInput,
+        result: { metadata: { sessionID: orchestratorTester } },
+      })
+      await childEdit(orchestratorDeveloper, "stack-developer", "src/orch.py")
+      assert.ok("subagent" in (await orchestratorContext()).tools,
+        "partial orchestrator completion keeps delegation available")
+      await childEdit(orchestratorTester, "stack-tester", "tests/test_orch.py")
+      const completedOrchestrator = await orchestratorContext()
+      assert.equal("subagent" in completedOrchestrator.tools, false,
+        "completed orchestrator edits hide duplicate delegation for the turn")
     } finally {
       dispose?.()
       finishEvents?.()

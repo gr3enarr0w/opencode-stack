@@ -242,6 +242,49 @@ class AutoScopeFeedbackTests(unittest.TestCase):
         self.assertEqual(report["routing_signals"], "disabled")
         self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
 
+    def test_orchestrator_default_matches_and_uses_orchestrator_permissions(self):
+        config = self.ordinary_config()
+        config["default_agent"] = "orchestrator"
+        config["agents"] = {
+            "orchestrator": {
+                "permissions": [
+                    {"action": "edit", "resource": "orchestrator-approved-secret.txt", "effect": "allow"},
+                    {"action": "subagent", "resource": "orchestrator-subagent-secret.txt", "effect": "allow"},
+                ],
+            },
+            "build": {
+                "permissions": [
+                    {"action": "read", "resource": "build-denied-secret.txt", "effect": "deny"},
+                ],
+            },
+        }
+        self.write_global(config)
+        report = self.inspect()
+        self.assertEqual(report["agent"], "orchestrator")
+        self.assertEqual(report["configured_default_agent"], "orchestrator")
+        self.assertEqual(report["ordinary_auto"]["agent"], "orchestrator")
+        self.assertEqual(report["ordinary_auto"]["status"], "verified")
+        self.assertEqual(report["ordinary_auto"]["conditions"]["default_agent"], "matches")
+        self.assertEqual(
+            [(rule["scope"], rule["action"], rule["effect"])
+             for rule in report["configured_permissions"]],
+            [
+                ("all-agents", "edit", "allow"),
+                ("all-agents", "edit", "deny"),
+                ("all-agents", "bash", "ask"),
+                ("all-agents", "edit", "allow"),
+                ("agent:orchestrator", "edit", "allow"),
+                ("agent:orchestrator", "subagent", "allow"),
+            ],
+        )
+        self.assertTrue(report["configured_permissions_complete"])
+        serialized = json.dumps(report)
+        for private_value in (
+            "orchestrator-approved-secret.txt", "orchestrator-subagent-secret.txt",
+            "build-denied-secret.txt",
+        ):
+            self.assertNotIn(private_value, serialized)
+
     def test_unsupported_plugin_and_model_values_become_unknown(self):
         config = self.ordinary_config()
         config["plugins"] = [{

@@ -279,6 +279,45 @@ class OpenCodeStackFeedbackTests(unittest.TestCase):
         self.assertNotIn("PROMPT_SECRET_CONTENT", output.getvalue())
         self.assertNotIn("approved-secret.txt", output.getvalue())
 
+    def test_scope_offer_accepts_orchestrator_and_displays_reported_agent(self):
+        def report_for(agent):
+            return {
+                "mode": "auto-scope-preflight",
+                "read_only": True,
+                "prompts": False,
+                "permissions_changed": False,
+                "project_configuration": "enabled",
+                "configured_permissions_complete": True,
+                "ordinary_auto": {
+                    "agent": agent,
+                    "model": "local-gateway/auto",
+                    "status": "verified",
+                },
+                "configured_permissions": [{
+                    "source": "global:dir-json",
+                    "scope": "all-agents",
+                    "action": "edit",
+                    "resource": "<redacted resource>",
+                    "effect": "allow",
+                    "meaning": "configured allow",
+                }],
+                "unknown": [],
+            }
+
+        self.assertTrue(opencode_stack._valid_scope_report(report_for("build")))
+        orchestrator = report_for("orchestrator")
+        self.assertTrue(opencode_stack._valid_scope_report(orchestrator))
+        offer = opencode_stack.format_scope_offer(orchestrator)
+        self.assertIn("Agent: orchestrator; model: local-gateway/auto", offer)
+        self.assertNotIn("Agent: build", offer)
+        self.assertIn("does not grant, change, or widen permissions", offer)
+        build_offer = opencode_stack.format_scope_offer(report_for("build"))
+        self.assertIn("Agent: build; model: local-gateway/auto", build_offer)
+        for agent in ("plan", "stack-orchestrator", "orchestrator-other", None):
+            with self.subTest(agent=agent):
+                self.assertFalse(
+                    opencode_stack._valid_scope_report(report_for(agent)))
+
     def test_main_terminal_choices_headless_and_unknown(self):
         def run_main(args, *, input_text, env_updates=None, attached=True):
             entries = {}

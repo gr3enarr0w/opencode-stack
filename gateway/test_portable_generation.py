@@ -44,6 +44,11 @@ class PortableGenerationTest(unittest.TestCase):
         for identity in identities:
             self.assertNotIn(identity, combined)
         self.assertEqual(output['client']['model'], 'local-gateway/auto')
+        self.assertEqual(output['client']['default_agent'], 'orchestrator')
+        orchestrator = output['client']['agents']['orchestrator']
+        self.assertEqual(orchestrator['mode'], 'primary')
+        self.assertNotIn('model', orchestrator)
+        self.assertNotIn('permissions', orchestrator)
         self.assertEqual(set(output['client']['providers']), {'local-gateway'})
         settings = output['client']['providers']['local-gateway']['settings']
         self.assertEqual(settings, {'baseURL': 'http://127.0.0.1:4412/v1',

@@ -458,23 +458,6 @@ def inspect(project, environ=None):
             else:
                 agent_tables.append((source, agents))
 
-    for source, agents in agent_tables:
-        entry = agents.get(_TARGET_AGENT)
-        if entry is None:
-            continue
-        if not isinstance(entry, dict):
-            rules_complete = False
-            _add_unknown(unknown, seen, f"{source}: agent {_TARGET_AGENT} configuration is not an object")
-            continue
-        if "permissions" in entry:
-            if not _collect_rules(
-                source, f"agent:{_TARGET_AGENT}", entry["permissions"], rules, unknown, seen,
-            ):
-                rules_complete = False
-        if "model" in entry:
-            if not _collect_model(source, entry["model"], model_values, unknown, seen):
-                model_unverifiable = True
-
     configured_default_agent = None
     default_condition = "unknown"
     if default_unverifiable or aggregate_unknown:
@@ -487,7 +470,11 @@ def inspect(project, environ=None):
             default_condition = "matches"
         elif len(defaults) == 1:
             configured_default_agent = defaults[0]
-            default_condition = "matches" if configured_default_agent == _TARGET_AGENT else "different"
+            default_condition = (
+                "matches"
+                if configured_default_agent in (_TARGET_AGENT, "orchestrator")
+                else "different"
+            )
         else:
             configured_default_agent = "unknown"
             default_condition = "unknown"
@@ -495,6 +482,24 @@ def inspect(project, environ=None):
                 unknown, seen,
                 "multiple configured default agents; native precedence is not evaluated",
             )
+
+    target_agent = "orchestrator" if configured_default_agent == "orchestrator" else _TARGET_AGENT
+    for source, agents in agent_tables:
+        entry = agents.get(target_agent)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            rules_complete = False
+            _add_unknown(unknown, seen, f"{source}: agent {target_agent} configuration is not an object")
+            continue
+        if "permissions" in entry:
+            if not _collect_rules(
+                source, f"agent:{target_agent}", entry["permissions"], rules, unknown, seen,
+            ):
+                rules_complete = False
+        if "model" in entry:
+            if not _collect_model(source, entry["model"], model_values, unknown, seen):
+                model_unverifiable = True
 
     model = "unknown"
     if aggregate_unknown:
@@ -540,14 +545,14 @@ def inspect(project, environ=None):
     return {
         "mode": "auto-scope-preflight",
         "read_only": True,
-        "agent": _TARGET_AGENT,
+        "agent": target_agent,
         "target_model": _TARGET_MODEL,
         "configured_default_agent": configured_default_agent,
         "model": model,
         "routing_signals": routing_signals,
         "adaptive_delivery": adaptive_delivery,
         "ordinary_auto": {
-            "agent": _TARGET_AGENT,
+            "agent": target_agent,
             "model": _TARGET_MODEL,
             "status": _ordinary_auto_status(conditions),
             "conditions": conditions,

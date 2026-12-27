@@ -22,6 +22,33 @@ def is_subscription_model(model):
     return isinstance(model, str) and model.startswith(CLAUDE_SUBSCRIPTION_PREFIX)
 
 
+DEFAULT_AGENT = 'orchestrator'
+ORCHESTRATOR_AGENT = {
+    'mode': 'primary',
+    'description': (
+        'Single concise conversational entry point for planning, execution, and review; delegates '
+        'implementation and testing by default.'
+    ),
+    'system': (
+        'Answer questions directly and briefly; for planning-only requests, deliver the plan and stop; '
+        'for clear build requests, proceed without a separate planning step. Scope work, define acceptance criteria, '
+        'and delegate implementation and tests to general, using explore for read-only investigation. For every '
+        'implementation request, even tiny edits, make the first implementation action one general subagent call; '
+        'only perform implementation directly when the user explicitly requests direct work, or intervene yourself '
+        'after a verified blocker and only with permission. Run independent tasks in parallel and respect dependencies. '
+        'Use tools directly for research, coordination, verification, and permitted intervention when needed. Keep one '
+        'concise final answer, avoid duplicate assignments, do not duplicate or bypass a denial, and track pending work, '
+        'decisions, and blockers; on resume, reconcile finished and pending work before dispatching more. When a subagent '
+        'starts in the background, wait silently for its final result before giving the final response. Review worker '
+        'results, request scoped corrections, and coordinate unit, regression, and applicable live checks; verify failures '
+        'are corrected and report what passed, what remains unverified, and blockers before sign-off. Follow existing '
+        'permission and approval rules for direct and delegated work; ask only about material ambiguities or missing '
+        'approvals, include explicit approvals for destructive actions, publication, or spending, and never bypass a denial '
+        'through another worker, retry, fallback, or direct action. Never reveal secrets. Preserve explicit project choices, '
+        'honor Auto routing and configured models without pinning models, and never add grants.'
+    ),
+}
+
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
 REASONING_MODES = ('fixed', 'unknown', 'toggle', 'effort')
 DEEPSEEK_PREFIXES = ('opencode_go/deepseek-v4.1-', 'deepseek/deepseek-v4.1-')
@@ -355,7 +382,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
         visited.add(alias)
     for alias in active:
         visit(alias)
-    agents = {}
+    agents = {DEFAULT_AGENT: dict(ORCHESTRATOR_AGENT)}
     if set(helpers) - {'text', 'image'}:
         raise ValueError('unknown helper type')
     for kind, targets in helpers.items():
@@ -444,6 +471,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
     opencode = {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'local-gateway/auto',
+        'default_agent': DEFAULT_AGENT,
         'providers': {'local-gateway': {
             'name': 'Local Gateway',
             'env': ['OPENCODE_GATEWAY_KEY'],
@@ -469,8 +497,7 @@ def generate(profiles, routes, helpers=None, environ=None, *, allow_paid=True, r
             alias: [declared.get(name) for name in names]
             for alias, names in destinations.items()
         })
-    if agents:
-        opencode['agents'] = agents
+    opencode['agents'] = agents
     gateway['general_settings'] = {
         'master_key': 'os.environ/LITELLM_MASTER_KEY',
         'database_url': 'os.environ/DATABASE_URL',
