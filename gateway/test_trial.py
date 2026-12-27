@@ -1,4 +1,5 @@
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from unittest import mock
 import unittest
@@ -15,6 +17,64 @@ import unittest
 SCRIPT = Path(__file__).with_name("trial.py")
 sys.path.insert(0, str(SCRIPT.parent))
 import trial as trial_module
+
+
+class OllamaFixtureHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, response):
+        status = response.get("status", 200)
+        headers = response.get("headers", {})
+        body = response.get("body", b"{}")
+        delay = response.get("delay", 0)
+        if delay:
+            time.sleep(delay)
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        self.server.requests.append(("GET", self.path, headers, None))
+        if self.path != "/api/tags":
+            self.respond({"status": 404, "body": b"{}"})
+            return
+        if self.server.tags_response is not None:
+            self.respond(self.server.tags_response)
+            return
+        body = json.dumps({"models": self.server.tags}).encode()
+        self.respond({"headers": {"Content-Type": "application/json"}, "body": body})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        self.server.requests.append(("POST", self.path, headers, raw))
+        if self.path != "/api/show":
+            self.respond({"status": 404, "body": b"{}"})
+            return
+        try:
+            data = json.loads(raw)
+            name = data.get("model") if isinstance(data, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            name = None
+        self.server.show_requests.append(name)
+        spec = self.server.shows.get(name)
+        if spec is None:
+            self.respond({"status": 404, "body": b"{}"})
+            return
+        if isinstance(spec, list):
+            body = json.dumps({"capabilities": spec}).encode()
+            self.respond({"headers": {"Content-Type": "application/json"}, "body": body})
+            return
+        self.respond(spec)
 
 
 class TrialTest(unittest.TestCase):
@@ -64,6 +124,20 @@ class TrialTest(unittest.TestCase):
         target.write_bytes(b'{"model":"old/model","custom":"ordinary-secret","providers":{"old":{}}}\n')
         target.chmod(0o640)
         return target
+
+    def start_ollama(self, tags=(), shows=None, tags_response=None):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OllamaFixtureHandler)
+        server.requests = []
+        server.show_requests = []
+        server.tags = list(tags)
+        server.shows = dict(shows or {})
+        server.tags_response = tags_response
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        return server
 
     def test_adoption_requires_trial_consent_and_separate_endpoint(self):
         target = self.ordinary_profile()
@@ -932,6 +1006,300 @@ class TrialTest(unittest.TestCase):
             mock.patch.object(trial_module, "generate_gateway_config", return_value=gateway_raw),
             mock.patch.object(trial_module, "allocate_gateway_url", return_value=url),
         )
+
+    def local_ollama_fixture(self):
+        tags = [
+            {"name": "remote-chat:latest", "remote_host": "https://ollama.com"},
+            {"name": "remote-model:latest", "remote_model": "remote-model"},
+            {"name": "cloud-chat:latest"},
+            {"name": "embed:latest"},
+            {"name": "strands-decider:2b-nvfp4"},
+            {"name": "plain-chat:latest"},
+            {"name": "fixture-chat:latest"},
+        ]
+        shows = {
+            "embed:latest": ["embedding"],
+            "strands-decider:2b-nvfp4": ["completion", "tools"],
+            "plain-chat:latest": ["completion"],
+            "fixture-chat:latest": ["completion", "tools", "thinking"],
+        }
+        return self.start_ollama(tags, shows), shows
+
+    def test_managed_default_profile_prepare_and_no_personal_import(self):
+        ordinary = self.ordinary_profile()
+        before_ordinary = ordinary.read_bytes()
+        history = self.home / ".local/state/opencode/session"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"ordinary session")
+        url = "http://127.0.0.1:4522/v1"
+        server, _ = self.local_ollama_fixture()
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+        with mock.patch.dict(os.environ, {
+            "OPENAI_API_KEY": "ambient-secret",
+            "ENMAAS_API_KEY": "personal-credential",
+            "OLLAMA_HOST": "192.0.2.1:11434",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+        }), mock.patch.object(
+            trial_module, "OLLAMA_PORT", server.server_port
+        ), mock.patch.object(
+            trial_module, "allocate_gateway_url", return_value=url
+        ):
+            os.environ.pop("OPENCODE_TRIAL_PROFILE", None)
+            details = trial_module.prepare_managed_trial(self.home, "")
+            self.assertTrue(details["created"])
+            self.assertEqual(details["url"], url)
+            gateway = json.loads(details["config_raw"])
+            rows = {row["model_name"]: row for row in gateway["model_list"]}
+            self.assertEqual(set(rows), {"local", "work", "auto"})
+            for name in ("local", "work", "auto"):
+                self.assertEqual(rows[name]["litellm_params"], {
+                    "model": "openai/fixture-chat:latest",
+                    "api_base": endpoint,
+                    "api_key": "local-no-auth",
+                })
+            client = json.loads((self.path / "config/opencode/opencode.json").read_text())
+            self.assertEqual(client["providers"]["local-gateway"]["models"]["auto"]
+                             ["capabilities"]["tools"], True)
+            raw_text = details["config_raw"].decode()
+            for secret in ("ambient-secret", "personal-credential", "ordinary-secret"):
+                self.assertNotIn(secret, raw_text)
+                self.assertNotIn(secret, (self.path / "config/opencode/opencode.json").read_text())
+            env = trial_module.gateway_environment(details["config_raw"], "trial-master", "/runtime")
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("ENMAAS_API_KEY", env)
+            self.assertNotIn("ambient-secret", env.values())
+            self.assertEqual(server.show_requests,
+                             ["embed:latest", "plain-chat:latest", "fixture-chat:latest"])
+            for method, path, headers, body in server.requests:
+                self.assertIn(path, ("/api/tags", "/api/show"))
+                self.assertNotIn("authorization", headers)
+                self.assertNotIn("cookie", headers)
+                if path == "/api/tags":
+                    self.assertEqual(method, "GET")
+                    self.assertIsNone(body)
+                else:
+                    self.assertEqual(method, "POST")
+                    self.assertIn(json.loads(body)["model"], server.show_requests)
+            self.assertEqual(trial_module.preflight_report(self.home, None)["gateway_profile"],
+                             "default")
+            requests_before = len(server.requests)
+            renewed = trial_module.prepare_managed_trial(self.home, "")
+            self.assertFalse(renewed["created"])
+            self.assertEqual(renewed["url"], url)
+            self.assertEqual(renewed["config_raw"], details["config_raw"])
+            self.assertEqual(len(server.requests), requests_before)
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+        self.assertEqual(history.read_bytes(), b"ordinary session")
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+
+    def test_explicit_profile_skips_ollama_discovery(self):
+        profile, _ = self.managed_fixture()
+        with mock.patch.object(trial_module, "discover_local_ollama_model",
+                               side_effect=AssertionError("discovery must be skipped")):
+            self.assertEqual(trial_module.managed_profile(str(profile)),
+                             {"profiles": [], "routes": []})
+
+    def test_implicit_profile_fails_before_writes_without_suitable_ollama_model(self):
+        server = self.start_ollama(
+            [
+                {"name": "remote-chat:latest", "remote_host": "https://ollama.com"},
+                {"name": "embed:latest"},
+                {"name": "classifier:latest"},
+                {"name": "plain-chat:latest"},
+            ],
+            {
+                "embed:latest": ["embedding"],
+                "classifier:latest": ["completion", "tools"],
+                "plain-chat:latest": ["completion"],
+            },
+        )
+        def snapshot():
+            return {
+                str(path.relative_to(self.home)): path.read_bytes() if path.is_file() else None
+                for path in [self.home, *self.home.rglob("*")]
+            }
+
+        before = snapshot()
+        ambient = {
+            "OPENCODE_TRIAL_GATEWAY_URL": "http://127.0.0.1:4001/v1",
+            "OPENCODE_TRIAL_GATEWAY_KEY": "ambient-secret",
+            "OPENAI_API_KEY": "ambient-secret",
+            "ENMAAS_API_KEY": "personal-credential",
+        }
+        with mock.patch.dict(os.environ, ambient, clear=True), \
+                mock.patch.object(trial_module, "OLLAMA_PORT", server.server_port), \
+                mock.patch.object(trial_module, "allocate_gateway_url") as allocate:
+            with self.assertRaisesRegex(ValueError, "no suitable local Ollama"):
+                trial_module.prepare_managed_trial(self.home, "")
+        allocate.assert_not_called()
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(server.show_requests, ["embed:latest", "plain-chat:latest"])
+
+    def test_ollama_discovery_bounds_redirect_time_and_body(self):
+        redirect = self.start_ollama(tags_response={
+            "status": 302,
+            "headers": {"Location": "http://192.0.2.1/tags"},
+            "body": b"{}",
+        })
+        with mock.patch.object(trial_module, "OLLAMA_PORT", redirect.server_port):
+            with self.assertRaisesRegex(ValueError, "no suitable local Ollama"):
+                trial_module.discover_local_ollama_model()
+        self.assertEqual([(method, path) for method, path, _, _ in redirect.requests],
+                         [("GET", "/api/tags")])
+
+        oversized = self.start_ollama(tags_response={
+            "headers": {"Content-Type": "application/json"},
+            "body": b'{"models":[' + b" " * 200 + b"]}",
+        })
+        with mock.patch.object(trial_module, "OLLAMA_PORT", oversized.server_port), \
+                mock.patch.object(trial_module, "OLLAMA_BODY_LIMIT", 64):
+            with self.assertRaisesRegex(ValueError, "no suitable local Ollama"):
+                trial_module.discover_local_ollama_model()
+        self.assertEqual(len(oversized.requests), 1)
+
+        slow = self.start_ollama(tags_response={"body": b'{"models":[]}', "delay": 1.0})
+        with mock.patch.object(trial_module, "OLLAMA_PORT", slow.server_port), \
+                mock.patch.object(trial_module, "OLLAMA_TIMEOUT", 0.1), \
+                mock.patch.object(trial_module, "OLLAMA_DISCOVERY_TIMEOUT", 0.2):
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "no suitable local Ollama"):
+                trial_module.discover_local_ollama_model()
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_cli_discovers_local_default_profile_and_binary(self):
+        ordinary = self.ordinary_profile()
+        before_ordinary = ordinary.read_bytes()
+        server, _ = self.local_ollama_fixture()
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+        discoverable = self.home / ".local/bin/opencode"
+        discoverable.parent.mkdir(parents=True, mode=0o700)
+        self.home.joinpath(".local").chmod(0o700)
+        discoverable.write_bytes(self.binary.read_bytes())
+        discoverable.chmod(0o700)
+        litellm = self.home / "fake-litellm"
+        expected = {
+            "model": "openai/fixture-chat:latest",
+            "api_base": endpoint,
+            "api_key": "local-no-auth",
+        }
+        litellm.write_text(
+            f"#!{sys.executable}\n"
+            "import json\nimport os\nimport sys\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "args = sys.argv[1:]\n"
+            "config_path = args[args.index('--config') + 1]\n"
+            "port = int(args[args.index('--port') + 1])\n"
+            "for name in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ENMAAS_API_KEY'):\n"
+            "    if name in os.environ:\n"
+            "        raise SystemExit('ambient credential leaked')\n"
+            "with open(config_path, encoding='utf-8') as stream:\n"
+            "    config = json.load(stream)\n"
+            "rows = {row['model_name']: row for row in config['model_list']}\n"
+            f"expected = {expected!r}\n"
+            "if set(rows) != {'local', 'work', 'auto'} or any(\n"
+            "        rows[name]['litellm_params'] != expected for name in rows):\n"
+            "    raise SystemExit('unexpected default trial profile')\n"
+            "key = os.environ['LITELLM_MASTER_KEY']\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if (self.path != '/v1/models' or\n"
+            "                self.headers.get('Authorization') != 'Bearer ' + key):\n"
+            "            self.send_response(401)\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        self.send_response(200)\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(json.dumps({'data': [{'id': 'auto'}]}).encode())\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "HTTPServer(('127.0.0.1', port), Handler).serve_forever()\n"
+        )
+        litellm.chmod(0o700)
+        env = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin:/bin",
+            "OPENCODE_TRIAL_LITELLM": str(litellm),
+            "OPENAI_API_KEY": "ambient-secret",
+            "ANTHROPIC_API_KEY": "ambient-secret",
+            "OLLAMA_HOST": "192.0.2.1:11434",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "LANG": "en_US.UTF-8",
+        }
+        launch = [
+            "--home", str(self.home), "--prompt", "hello",
+        ]
+        wrapper = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+            "import trial\n"
+            f"trial.OLLAMA_PORT = {server.server_port}\n"
+            f"sys.exit(trial.main({launch!r}))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", wrapper],
+            cwd=self.home, env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Delegation preflight:", result.stdout)
+        self.assertIn("ARGS:run --standalone hello", result.stdout)
+        self.assertNotIn("ambient-secret", result.stdout + result.stderr)
+        self.assertFalse((self.path / "state/gateway/gateway.pid").exists())
+        gateway = json.loads((self.path / "state/gateway/config.json").read_text())
+        rows = {row["model_name"]: row for row in gateway["model_list"]}
+        self.assertEqual(set(rows), {"local", "work", "auto"})
+        for name in ("local", "work", "auto"):
+            self.assertEqual(rows[name]["litellm_params"], expected)
+        self.assertEqual(server.show_requests,
+                         ["embed:latest", "plain-chat:latest", "fixture-chat:latest"])
+        for _, path, headers, _ in server.requests:
+            self.assertIn(path, ("/api/tags", "/api/show"))
+            self.assertNotIn("authorization", headers)
+        self.assertEqual(ordinary.read_bytes(), before_ordinary)
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+
+    def test_managed_default_refuses_missing_binary_and_unsafe_explicit_profile(self):
+        empty = self.home / "empty-home"
+        empty.mkdir(mode=0o700)
+        empty_bin = self.home / "empty-bin"
+        empty_bin.mkdir(mode=0o700)
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--home", str(empty),
+             "--prompt", "hello"],
+            env={"HOME": str(empty), "PATH": str(empty_bin)},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("binary must be an absolute executable file", result.stderr)
+        self.assertEqual(list(empty.iterdir()), [])
+
+        unsafe = self.home / "unsafe-profile.json"
+        unsafe.write_text('{"profiles": [], "routes": []}')
+        unsafe.chmod(0o644)
+        binary = self.home / "opencode-binary"
+        binary.write_bytes(self.binary.read_bytes())
+        binary.chmod(0o700)
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(empty_bin),
+            "OPENCODE_TRIAL_PROFILE": str(unsafe),
+            "OPENCODE_TRIAL_LITELLM": str(binary),
+        }
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--home", str(self.home),
+             "--binary", str(binary), "--prompt", "hello"],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("owner-only regular file", result.stderr)
+        self.assertFalse(self.path.exists())
 
     def test_managed_prepare_resume_collision_and_discard(self):
         profile, gateway_raw = self.managed_fixture()

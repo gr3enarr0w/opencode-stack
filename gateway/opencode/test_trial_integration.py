@@ -1,10 +1,11 @@
 """Exercise trial sessions without disturbing an existing OpenCode installation."""
 
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from fixture_proxy import generate_inputs
-from test_cli_ux import KEY, Provider, gateway_session, terminal
+from test_cli_ux import KEY, Provider, gateway_session, terminal, user_text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from trial import config_bytes
@@ -283,6 +284,258 @@ def exercise(home, binary, original, trial, ordinary):
         sent = (Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests").read_text().splitlines()
         assert [p for p in sent if p != "background"] == expected
     print("The ordinary binary used the adopted endpoint after discard, then resumed its original session after rollback.")
+
+
+class OllamaTrialFixture(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path, self.headers.get("Authorization")))
+        if self.path != "/api/tags":
+            self.send_json({}, 404)
+            return
+        self.send_json({"models": [
+            {"name": "embed:latest"},
+            {"name": "strands-decider:2b-nvfp4"},
+            {"name": "remote-chat:latest", "remote_host": "https://ollama.com"},
+            {"name": "fixture-chat:latest"},
+        ]})
+
+    def do_POST(self):
+        self.server.requests.append(("POST", self.path, self.headers.get("Authorization")))
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == "/api/show":
+            data = json.loads(raw)
+            name = data.get("model") if isinstance(data, dict) else None
+            self.server.show_requests.append(name)
+            capabilities = {
+                "embed:latest": ["embedding"],
+                "fixture-chat:latest": ["completion", "tools", "thinking"],
+            }.get(name)
+            if capabilities is None:
+                self.send_json({}, 404)
+            else:
+                self.send_json({"capabilities": capabilities})
+            return
+        if self.path != "/v1/chat/completions":
+            self.send_json({}, 404)
+            return
+        data = json.loads(raw)
+        model = data.get("model")
+        authorization = self.headers.get("Authorization")
+        self.server.chat_requests.append((model, authorization))
+        if authorization != "Bearer local-no-auth" or model != "fixture-chat:latest":
+            self.send_json({"error": "unexpected implicit route"}, 403)
+            return
+        users = [
+            user_text(message["content"])
+            for message in data["messages"] if message["role"] == "user"
+        ]
+        prompt = next(
+            (text for text in reversed(users)
+             if not re.match(r"\s*<background-result\b", text)),
+            "",
+        )
+        descriptor = self.server.directory / prompt
+        answer = "Fixture title"
+        if descriptor.is_file():
+            answer = json.loads(descriptor.read_text())[0]
+            self.server.prompt_requests.append(prompt)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        completion_id = "chatcmpl-" + secrets.token_hex(10)
+        for delta, finish in (
+            ({"role": "assistant", "content": answer}, None),
+            ({}, "stop"),
+        ):
+            chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "model": model,
+                "created": 1,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            if finish is None:
+                self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def exercise_implicit_managed(home, binary):
+    prompts = ["alpha-" + secrets.token_hex(4), "beta-" + secrets.token_hex(4)]
+    replies = ["ORCHID" + secrets.token_hex(4), "COBALT" + secrets.token_hex(4)]
+    with ThreadingHTTPServer(("127.0.0.1", 0), OllamaTrialFixture) as server:
+        fixture = home / "upstream"
+        fixture.mkdir()
+        server.directory = fixture
+        server.requests = []
+        server.show_requests = []
+        server.chat_requests = []
+        server.prompt_requests = []
+        for prompt, reply in zip(prompts, replies):
+            (fixture / prompt).write_text(json.dumps([reply, "unused", prompt, "unused", False]))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            litellm = Path(sys.executable).with_name("litellm")
+            if not litellm.is_file():
+                litellm = Path.home() / ".config/rex/gateway/runtime/litellm-venv/bin/litellm"
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "TERM": "xterm-256color",
+                "LANG": "en_US.UTF-8",
+                "OPENCODE_TRIAL_LITELLM": str(litellm),
+                "OLLAMA_HOST": "192.0.2.1:11434",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+            }
+            wrapper = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(TRIAL.parent)!r})\n"
+                "import trial\n"
+                f"trial.OLLAMA_PORT = {server.server_port}\n"
+                "sys.exit(trial.main(sys.argv[1:]))\n"
+            )
+            prefix = [sys.executable, "-B", "-c", wrapper, "--binary", binary]
+            trial_root = home / ".local/share/opencode-stack/trial"
+            gateway_dir = trial_root / "state/gateway"
+
+            def run(*args):
+                result = subprocess.run(
+                    prefix + list(args), cwd=fixture, env=env,
+                    capture_output=True, text=True, timeout=90,
+                )
+                assert result.returncode == 0, (
+                    result.returncode, result.stdout, result.stderr
+                )
+                return result.stdout + result.stderr
+
+            def discovery_requests():
+                return [
+                    (method, path, authorization)
+                    for method, path, authorization in server.requests
+                    if path in ("/api/tags", "/api/show")
+                ]
+
+            def assert_gateway_stopped():
+                assert not (gateway_dir / "gateway.pid").exists(), (
+                    "managed gateway PID was not cleared"
+                )
+                config = json.loads(
+                    (trial_root / "config/opencode/opencode.json").read_text()
+                )
+                url = config["providers"]["local-gateway"]["settings"]["baseURL"]
+                try:
+                    build_opener(ProxyHandler({})).open(
+                        Request(url + "/models", headers={"Authorization": "Bearer invalid"}),
+                        timeout=1,
+                    ).close()
+                except HTTPError:
+                    raise AssertionError(
+                        "managed trial gateway is still listening after client exit"
+                    ) from None
+                except (URLError, OSError):
+                    pass
+                else:
+                    raise AssertionError(
+                        "managed trial gateway is still listening after client exit"
+                    )
+
+            forbidden = [str(home), str(litellm), KEY, "local-no-auth"]
+            setup = setup_handoff(
+                home,
+                env,
+                {
+                    "state": "fresh",
+                    "gateway_mode": "managed",
+                    "gateway_key": "managed",
+                    "gateway_profile": "default",
+                    "required_environment": [],
+                },
+                forbidden,
+            )
+            assert "Ollama" in setup["message"]
+            assert "no models are downloaded" in setup["message"]
+            assert discovery_requests() == [], "Setup handoff performed Ollama discovery"
+            assert not trial_root.exists(), "Setup handoff modified trial state"
+
+            assert replies[0] in run("--prompt", prompts[0])
+            gateway = json.loads((gateway_dir / "config.json").read_text())
+            rows = {row["model_name"]: row for row in gateway["model_list"]}
+            assert set(rows) == {"local", "work", "auto"}
+            expected = {
+                "model": "openai/fixture-chat:latest",
+                "api_base": endpoint,
+                "api_key": "local-no-auth",
+            }
+            for name in ("local", "work", "auto"):
+                assert rows[name]["litellm_params"] == expected, rows[name]
+            assert server.show_requests == ["embed:latest", "fixture-chat:latest"]
+            discovered = discovery_requests()
+            assert discovered
+            assert all(authorization is None for _, _, authorization in discovered)
+            assert all(
+                method == ("GET" if path == "/api/tags" else "POST")
+                for method, path, _ in discovered
+            )
+            assert_gateway_stopped()
+
+            manifest = json.loads((trial_root / "trial.json").read_text())
+            setup_handoff(
+                home,
+                env,
+                {
+                    "state": "existing",
+                    "gateway_mode": "managed",
+                    "gateway_key": "managed",
+                    "gateway_profile": "default",
+                    "required_environment": [],
+                },
+                [*forbidden, manifest["gateway"]["url"]],
+            )
+            assert replies[1] in run("--continue", "--prompt", prompts[1])
+            assert discovery_requests() == discovered, (
+                "Existing trial repeated Ollama discovery"
+            )
+            assert server.chat_requests and all(
+                model == "fixture-chat:latest"
+                and authorization == "Bearer local-no-auth"
+                for model, authorization in server.chat_requests
+            )
+            assert server.prompt_requests == prompts, server.prompt_requests
+            assert_gateway_stopped()
+
+            discard = subprocess.run(
+                [sys.executable, "-B", str(TRIAL), "--discard"],
+                env={"HOME": str(home)}, input="discard\n",
+                capture_output=True, text=True, timeout=30,
+            )
+            assert discard.returncode == 0, (discard.stdout, discard.stderr)
+            assert "Trial quarantined" in discard.stdout
+            assert not trial_root.exists()
+            quarantine = trial_root.with_name("trial.discarded")
+            assert (quarantine / "trial/state/gateway/config.json").is_file()
+            assert not (quarantine / "trial/state/gateway/gateway.pid").exists()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    print(
+        "The implicit managed trial discovered the fixture Ollama model, routed real "
+        "LiteLLM requests to it without vendor credentials, skipped discovery on resume, "
+        "and quarantined the trial."
+    )
 
 
 def exercise_managed(home, binary):
@@ -575,9 +828,11 @@ def exercise_engram(home, binary, gateway):
 
 if __name__ == "__main__":
     with (tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as managed,
+          tempfile.TemporaryDirectory() as implicit,
           tempfile.TemporaryDirectory() as engram_home,
           gateway_session() as first, gateway_session() as second, gateway_session() as third):
         binary = str(Path(os.environ["OPENCODE_TEST_BINARY"]).resolve())
         exercise(Path(tmp), binary, first, second, third)
         exercise_managed(Path(managed), binary)
+        exercise_implicit_managed(Path(implicit), binary)
         exercise_engram(Path(engram_home), binary, third)

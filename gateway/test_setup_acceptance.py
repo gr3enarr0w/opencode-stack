@@ -135,6 +135,10 @@ class SetupAcceptanceTest(unittest.TestCase):
         self.assertEqual(preview['mode'], 'preview')
         self.assertEqual(preview['installation'], 'fresh')
         self.assertNotIn('options', preview)
+        trial = preview['handoff']['trial']
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'default')
+        self.assertEqual(trial['required_environment'], [])
         self.assertEqual(self.snapshot(self.home), before)
 
         prepared = json.loads(
@@ -273,6 +277,9 @@ class SetupAcceptanceTest(unittest.TestCase):
         self.assertEqual(preview['installation'], 'existing')
         self.assertEqual(set(preview['options']), {'upgrade', 'cleanup', 'trial'})
         self.assertEqual(preview['preflight']['profile_status'], 'untracked')
+        trial = preview['handoff']['trial']
+        self.assertEqual(trial['gateway_profile'], 'default')
+        self.assertEqual(trial['required_environment'], [])
         self.assertEqual(self.snapshot(self.home), home_before)
         self.assertEqual(user_state(), baseline)
 

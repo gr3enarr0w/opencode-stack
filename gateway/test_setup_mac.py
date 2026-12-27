@@ -499,9 +499,12 @@ class SetupMacTest(unittest.TestCase):
         self.assertEqual(trial['state'], 'fresh')
         self.assertEqual(trial['gateway_mode'], 'managed')
         self.assertEqual(trial['gateway_key'], 'managed')
-        self.assertEqual(trial['gateway_profile'], 'missing')
-        self.assertEqual(trial['required_environment'], ['OPENCODE_TRIAL_PROFILE'])
+        self.assertEqual(trial['gateway_profile'], 'default')
+        self.assertEqual(trial['required_environment'], [])
         self.assertIn('disposable', trial['message'])
+        self.assertIn('default provider profile', trial['message'])
+        self.assertIn('Ollama', trial['message'])
+        self.assertIn('no models are downloaded', trial['message'])
         self.assertIn('OPENCODE_TRIAL_PROFILE', trial['message'])
         self.assertEqual(trial['commands']['preflight'], 'python3 gateway/trial.py --preflight')
         self.assertEqual((set(self.root.iterdir()), list(self.home.iterdir())), before)
@@ -670,9 +673,12 @@ class SetupMacTest(unittest.TestCase):
         self.assertEqual(trial['state'], 'fresh')
         self.assertEqual(trial['gateway_mode'], 'managed')
         self.assertEqual(trial['gateway_key'], 'managed')
-        self.assertEqual(trial['gateway_profile'], 'missing')
-        self.assertEqual(trial['required_environment'], ['OPENCODE_TRIAL_PROFILE'])
+        self.assertEqual(trial['gateway_profile'], 'default')
+        self.assertEqual(trial['required_environment'], [])
         self.assertIn('disposable', trial['message'])
+        self.assertIn('default provider profile', trial['message'])
+        self.assertIn('Ollama', trial['message'])
+        self.assertIn('no models are downloaded', trial['message'])
         self.assertEqual(self.snapshot_home(), before)
 
         profile = self.root / 'trial-profile.json'
@@ -714,7 +720,8 @@ class SetupMacTest(unittest.TestCase):
         trial = report['handoff']['trial']
         self.assertEqual(trial['state'], 'existing')
         self.assertEqual(trial['gateway_mode'], 'managed')
-        self.assertEqual(trial['gateway_profile'], 'missing')
+        self.assertEqual(trial['gateway_profile'], 'default')
+        self.assertEqual(trial['required_environment'], [])
         self.assertEqual(self.snapshot_home(), before)
 
         config = self.home / '.local/share/opencode-stack/trial/config/opencode/opencode.json'

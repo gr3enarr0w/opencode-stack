@@ -6,6 +6,7 @@ import base64
 from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,12 @@ GATEWAY_CONFIG_LIMIT = 10_000_000
 GATEWAY_PROFILE_LIMIT = 10_000_000
 GATEWAY_PROFILE_ENV = "OPENCODE_TRIAL_PROFILE"
 GATEWAY_EXECUTABLE_ENV = "OPENCODE_TRIAL_LITELLM"
+OLLAMA_HOST = "127.0.0.1"
+OLLAMA_PORT = 11434
+OLLAMA_TIMEOUT = 2.0
+OLLAMA_DISCOVERY_TIMEOUT = 5.0
+OLLAMA_BODY_LIMIT = 1_000_000
+OLLAMA_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,254}")
 GATEWAY_TIMEOUT = 50
 ENV_REFERENCE = re.compile(r"os\.environ/([A-Za-z_][A-Za-z0-9_]*)")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -694,12 +701,16 @@ def preflight_report(home, url):
             ),
             "not_imported": (
                 "Existing OpenCode configuration, accounts, sessions, grants, plugins, and memory "
-                "are not imported."
+                "are not imported. Without OPENCODE_TRIAL_PROFILE, a fresh managed trial discovers "
+                "an installed local Ollama tool-capable chat model through fixed loopback "
+                "/api/tags and /api/show only and generates a local loopback-only default "
+                "provider profile without credentials; no model is downloaded and missing "
+                "suitable models fail launch before trial state is written."
             ),
         },
     }
     if managed:
-        report["gateway_profile"] = "present" if profile.strip() else "missing"
+        report["gateway_profile"] = "present" if profile.strip() else "default"
     return report
 
 
@@ -795,6 +806,133 @@ def load_private_profile(path_text):
         raise ValueError("trial provider profile is not valid JSON") from None
 
 
+def ollama_json(path, payload, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("local Ollama discovery timed out")
+    timeout = min(OLLAMA_TIMEOUT, remaining)
+    connection = HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=timeout)
+    try:
+        if payload is None:
+            connection.request("GET", path)
+        else:
+            connection.request(
+                "POST", path, json.dumps(payload).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"local Ollama {path} returned HTTP {response.status}")
+        length = response.getheader("Content-Length")
+        if length is not None:
+            if (re.fullmatch(r"[0-9]+", length) is None
+                    or int(length) > OLLAMA_BODY_LIMIT):
+                raise ValueError("local Ollama response is too large")
+        raw = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("local Ollama discovery timed out")
+            if connection.sock is not None:
+                connection.sock.settimeout(min(OLLAMA_TIMEOUT, remaining))
+            chunk = response.read1(min(65536, OLLAMA_BODY_LIMIT + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > OLLAMA_BODY_LIMIT:
+                raise ValueError("local Ollama response is too large")
+        return json.loads(raw)
+    finally:
+        connection.close()
+
+
+def ollama_model_supported(show):
+    if not isinstance(show, dict) or show.get("remote_host") or show.get("remote_model"):
+        return False
+    capabilities = show.get("capabilities")
+    if not isinstance(capabilities, list) or not all(
+        isinstance(name, str) for name in capabilities
+    ):
+        return False
+    return (
+        "completion" in capabilities
+        and "tools" in capabilities
+        and "embedding" not in capabilities
+    )
+
+
+def ollama_candidate(name, entry):
+    if not isinstance(name, str) or not OLLAMA_MODEL_NAME.fullmatch(name):
+        return False
+    if entry.get("remote_host") or entry.get("remote_model") or entry.get("remote") is True:
+        return False
+    lower = name.lower()
+    if any(part in ("cloud", "remote") for part in re.split(r"[-:/_]", lower)):
+        return False
+    base = lower.rsplit("/", 1)[-1].split(":", 1)[0]
+    if "decider" in base or "classifier" in base:
+        return False
+    return True
+
+
+def discover_local_ollama_model():
+    deadline = time.monotonic() + OLLAMA_DISCOVERY_TIMEOUT
+    try:
+        inventory = ollama_json("/api/tags", None, deadline)
+    except (OSError, HTTPException, TimeoutError, ValueError, TypeError,
+            json.JSONDecodeError):
+        inventory = None
+    models = inventory.get("models") if isinstance(inventory, dict) else None
+    if isinstance(models, list):
+        for entry in models:
+            if time.monotonic() >= deadline:
+                break
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str):
+                name = entry.get("model")
+            if not ollama_candidate(name, entry):
+                continue
+            try:
+                show = ollama_json("/api/show", {"model": name}, deadline)
+            except (OSError, HTTPException, TimeoutError, ValueError, TypeError,
+                    json.JSONDecodeError):
+                continue
+            if ollama_model_supported(show):
+                return name
+    raise ValueError(
+        "no suitable local Ollama tool-capable chat model was found on "
+        f"{OLLAMA_HOST}:{OLLAMA_PORT}; start Ollama with an installed local chat model "
+        "that supports tools (models are never downloaded), or set "
+        f"{GATEWAY_PROFILE_ENV} to a private provider profile"
+    )
+
+
+def default_profile(model):
+    return {
+        "profiles": [{
+            "id": "local",
+            "connected": True,
+            "operator": "local",
+            "account": "local-trial",
+            "endpoint": f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1",
+        }],
+        "routes": [{
+            "alias": "local",
+            "profile": "local",
+            "model": f"openai/{model}",
+            "capabilities": {"tools": True},
+        }],
+    }
+
+
+def managed_profile(profile_text):
+    if profile_text is None or not profile_text.strip():
+        return default_profile(discover_local_ollama_model())
+    return load_private_profile(profile_text)
+
+
 def generate_gateway_config(profile):
     if not isinstance(profile, dict):
         raise ValueError("trial provider profile must be a JSON object")
@@ -861,6 +999,24 @@ def allocate_gateway_url():
             return f"http://127.0.0.1:{port}/v1"
 
 
+def find_opencode(binary=None):
+    if binary is not None:
+        candidates = [Path(binary)]
+    else:
+        candidates = [
+            Path.home() / ".local/bin/opencode",
+            Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode",
+        ]
+        found = shutil.which("opencode")
+        if found:
+            candidates.append(Path(found))
+    for candidate in candidates:
+        if (candidate.is_absolute() and candidate.is_file()
+                and os.access(candidate, os.X_OK)):
+            return candidate
+    raise ValueError("binary must be an absolute executable file")
+
+
 def find_litellm():
     override = os.environ.get(GATEWAY_EXECUTABLE_ENV)
     if override is not None:
@@ -903,7 +1059,7 @@ def prepare_managed_trial(home, profile_text, engram_binary=None):
     generated = None
     url = None
     if preflight["state"] != "existing":
-        gateway_raw = generate_gateway_config(load_private_profile(profile_text))
+        gateway_raw = generate_gateway_config(managed_profile(profile_text))
         url = allocate_gateway_url()
         generated = (url, gateway_raw)
     base = home.joinpath(*TRIAL_PARENT)
@@ -922,7 +1078,7 @@ def prepare_managed_trial(home, profile_text, engram_binary=None):
                 "created": False,
             }
         if generated is None:
-            gateway_raw = generate_gateway_config(load_private_profile(profile_text))
+            gateway_raw = generate_gateway_config(managed_profile(profile_text))
             url = allocate_gateway_url()
         else:
             url, gateway_raw = generated
@@ -1961,9 +2117,7 @@ def main(argv=None):
         else:
             url = None
             key = None
-        binary = Path((shutil.which("opencode") if args.binary is None else args.binary) or "")
-        if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-            raise ValueError("binary must be an absolute executable file")
+        binary = find_opencode(args.binary)
         extra = ["--standalone"]
         if args.resume:
             extra.append("--continue")
