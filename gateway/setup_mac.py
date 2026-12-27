@@ -308,15 +308,18 @@ def trial_handoff(home):
         'gateway_mode': 'external' if external else 'managed',
         'required_environment': (
             ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY']
-            if external else ['OPENCODE_TRIAL_PROFILE']
+            if external else []
         ),
         'commands': TRIAL_COMMANDS,
         'note': ('The trial keeps separate client paths and uses either a disposable managed '
                  'gateway or a dedicated, already-running loopback gateway. Setup does not start '
                  'a gateway, launch a trial, import ordinary configuration, credentials, '
                  'sessions, grants, plugins, or memory, or print credential values. Managed '
-                 'trials reuse the private profile named by OPENCODE_TRIAL_PROFILE and the '
-                 "launcher's existing LiteLLM and OpenCode binary discovery."),
+                 'trials use a private profile from OPENCODE_TRIAL_PROFILE when set, or a '
+                 'default loopback-only profile discovered from an installed local Ollama '
+                 'chat model that supports tools through fixed loopback /api/tags and '
+                 '/api/show only; no models are downloaded. Managed trials reuse the '
+                 "launcher's automatic LiteLLM and OpenCode binary discovery."),
     }
     try:
         completed = subprocess.run(
@@ -353,7 +356,7 @@ def trial_handoff(home):
                 mode == 'external' and key not in ('present', 'missing')):
             raise ValueError('unexpected trial gateway key state')
         profile = report.get('gateway_profile')
-        if mode == 'managed' and profile not in ('present', 'missing'):
+        if mode == 'managed' and profile not in ('present', 'default'):
             raise ValueError('unexpected trial profile state')
     except (KeyError, TypeError, ValueError, json.JSONDecodeError):
         result.update(
@@ -367,7 +370,9 @@ def trial_handoff(home):
     result['gateway_key'] = key
     if mode == 'managed':
         result['gateway_profile'] = profile
-        result['required_environment'] = ['OPENCODE_TRIAL_PROFILE']
+        result['required_environment'] = (
+            ['OPENCODE_TRIAL_PROFILE'] if profile == 'present' else []
+        )
     else:
         result['required_environment'] = ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY']
     staging = report.get('verified_interrupted_staging')
@@ -376,18 +381,23 @@ def trial_handoff(home):
     if isinstance(report.get('isolation'), dict):
         result['isolation'] = report['isolation']
     if state == 'fresh':
-        if mode == 'managed' and profile == 'missing':
+        if mode == 'managed' and profile == 'default':
             result['message'] = (
-                'No trial exists yet. Managed trials start a disposable local gateway and need '
-                'OPENCODE_TRIAL_PROFILE set privately to an owner-only provider profile; setup '
-                'does not import ordinary settings or credentials.')
+                'No trial exists yet. Managed trials start a disposable local gateway with a '
+                'default provider profile discovered from an installed local Ollama chat model '
+                'that supports tools through fixed loopback /api/tags and /api/show only; no '
+                'models are downloaded and launch fails before writing trial state if none is '
+                'suitable. No explicit profile, personal credentials, or manual binary discovery '
+                'is required when the launcher finds LiteLLM and OpenCode. Set '
+                'OPENCODE_TRIAL_PROFILE privately to use your own provider profile instead; '
+                'setup does not import ordinary settings or credentials.')
         elif mode == 'managed':
             result['message'] = (
                 'A private managed trial profile is configured and no trial exists yet. Launch '
                 'from a fresh process with referenced provider credentials in the environment; '
                 'the launcher creates a disposable local gateway and reuses existing LiteLLM and '
-                'OpenCode binary discovery. Setup does not import ordinary settings or '
-                'credentials.')
+                'OpenCode binary discovery. Discovery is skipped for an explicit profile. Setup '
+                'does not import ordinary settings or credentials.')
         elif key == 'missing':
             result['message'] = (
                 'The configured trial endpoint is valid and no trial exists yet. Set '
