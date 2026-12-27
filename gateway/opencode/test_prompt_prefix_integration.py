@@ -25,6 +25,7 @@ PLUGIN_SECOND_PROMPT = (
     "Add a regression test for the coordinator."
 )
 PLUGIN_OTHER_PROMPT = "Fixture separate session for shipped plugin shared system blocks."
+SCOPED_PLUGIN_PROMPT = "Fixture scoped stack role for shipped plugin system blocks."
 REPLY = "Fixture complete."
 
 
@@ -328,6 +329,11 @@ def run_shipped_plugins_scenario():
                 "The fixture must keep the shipped routingSignals option enabled")
             config["plugins"] = shipped_plugins
             config["instructions"] = []
+            config.setdefault("agents", {})["stack-orchestrator"] = {
+                "mode": "primary",
+                "description": "Scoped fixture orchestrator.",
+                "system": "Role: stack-orchestrator. Scoped fixture role.",
+            }
             config["permissions"] = [{"action": "*", "resource": "*", "effect": "allow"}]
             config["providers"]["local-gateway"]["settings"] = {
                 "baseURL": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "fixture-only"}
@@ -463,6 +469,23 @@ def run_shipped_plugins_scenario():
                     assert first_text.replace(str(handoff), placeholder) == other_text.replace(
                         str(other_handoff), placeholder), (
                         "Cross-session system instructions may differ only by the exact handoff path")
+                    process.terminate()
+                    process.wait(timeout=5)
+                    scoped = subprocess.run(
+                        [str(opencode), "run", "--standalone", "--format", "json",
+                         "--agent", "stack-orchestrator", "--title", "Scoped shipped plugin fixture",
+                         SCOPED_PLUGIN_PROMPT],
+                        cwd=root / "project", env=env, capture_output=True, text=True,
+                        timeout=60, stdin=subprocess.DEVNULL)
+                    assert scoped.returncode == 0, (scoped.stderr[-2000:], scoped.stdout[-2000:])
+                    assert poll(lambda: bool(captured(provider.requests, SCOPED_PLUGIN_PROMPT)), 20), (
+                        "No scoped stack-role provider request", len(provider.requests))
+                    scoped_request = captured(provider.requests, SCOPED_PLUGIN_PROMPT)[0]
+                    scoped_text = combined(scoped_request)
+                    assert "Role: stack-orchestrator." in scoped_text, (
+                        "The scoped stack role did not receive its configured system guidance")
+                    assert marker not in scoped_text and "sprint-handoffs" not in json.dumps(scoped_request), (
+                        "Scoped stack roles must not receive the session sprint handoff path")
                     print("Shipped local plugins kept system blocks and the resumed message prefix stable.")
                 except BaseException:
                     log.seek(0)

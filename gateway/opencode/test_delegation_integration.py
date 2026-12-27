@@ -50,6 +50,27 @@ ORCHESTRATOR_RESULT = "orchestrator-result-" + secrets.token_hex(6)
 ORCHESTRATOR_FINAL = "orchestrator-final-" + secrets.token_hex(6)
 MISMATCH_PARENT = "Check permission mismatch " + secrets.token_hex(6)
 MISMATCH_FINAL = "mismatch-denied-" + secrets.token_hex(6)
+SAME_SESSION_PARENT = "same-session-" + secrets.token_hex(6)
+SAME_SESSION_CHILD = "same-session-child-" + secrets.token_hex(6)
+SAME_SESSION_DIRECT_PARENT = "same-session-direct-turn-" + secrets.token_hex(6)
+SAME_SESSION_DENY_PARENT = "same-session-deny-direct-" + secrets.token_hex(6)
+SAME_SESSION_DELEGATED_FILE = "delegated.txt"
+SAME_SESSION_DIRECT_FILE = "direct.txt"
+SAME_SESSION_DENIED_FILE = "denied.txt"
+SAME_SESSION_DELEGATED_EDIT = "same-delegated-" + secrets.token_hex(6)
+SAME_SESSION_DIRECT_EDIT = "same-direct-" + secrets.token_hex(6)
+SAME_SESSION_CHILD_RESULT = "same-child-result-" + secrets.token_hex(6)
+SAME_SESSION_FINAL = "same-session-final-" + secrets.token_hex(6)
+SAME_SESSION_DIRECT_FINAL = "same-session-direct-final-" + secrets.token_hex(6)
+SAME_SESSION_DENIED_DIRECT = "forbidden-direct-" + secrets.token_hex(6)
+SAME_SESSION_DENIED_RETRY = "forbidden-retry-" + secrets.token_hex(6)
+SAME_SESSION_DENIED_FINAL = "same-session-denied-final-" + secrets.token_hex(6)
+DELEGATED_DENIAL_PARENT = "delegated-denial-" + secrets.token_hex(6)
+DELEGATED_DENIAL_CHILD = "delegated-denial-child-" + secrets.token_hex(6)
+DELEGATED_DENIAL_CHILD_RESULT = "delegated-denial-child-result-" + secrets.token_hex(6)
+DELEGATED_DENIAL_CHILD_WRITE = "forbidden-delegated-child-" + secrets.token_hex(6)
+DELEGATED_DENIAL_FALLBACK = "forbidden-delegated-fallback-" + secrets.token_hex(6)
+DELEGATED_DENIAL_FINAL = "delegated-denial-final-" + secrets.token_hex(6)
 
 DISTINCT_PARENT = "distinct-known-fix-" + secrets.token_hex(6)
 DISTINCT_EXPLORE = "distinct-explore-" + secrets.token_hex(6)
@@ -97,6 +118,19 @@ FOLLOW_DISPATCHES = (
 
 def completed_results(users):
     return [match.groups() for user in users for match in COMPLETED.finditer(user)]
+
+
+def current_user_turn(messages):
+    """Return the latest real user prompt and the messages after it."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") != "user":
+            continue
+        text = user_text(message.get("content", ""))
+        if text.startswith("<background-result"):
+            continue
+        return text, messages[index + 1:]
+    return "", []
 
 
 def tool_call_count(messages):
@@ -665,6 +699,344 @@ class DistinctProvider(BaseHTTPRequestHandler):
             self.record("forbidden-model", data, tools=tools, status=403, results=results)
             return self.send_error(403)
 
+        if server.case == "same-session":
+            latest, turn = current_user_turn(messages)
+            latest_lines = set(latest.splitlines())
+            turn_calls = [
+                call
+                for message in turn
+                for call in message.get("tool_calls") or []
+                if isinstance(call, dict)
+            ]
+            turn_results = [
+                str(message.get("content", ""))
+                for message in turn
+                if message.get("role") == "tool"
+            ]
+
+            def calls_named(name):
+                return [
+                    call for call in turn_calls
+                    if call.get("function", {}).get("name") == name
+                ]
+
+            def write_calls():
+                return calls_named("write")
+
+            def lead_ready():
+                if model not in ("sol", "work") or not {"edit", "write", "subagent"} <= tools:
+                    self.record(
+                        "same-session-lead-invalid", data, tools=tools, status=403,
+                        results=turn_results,
+                    )
+                    self.send_error(403)
+                    return False
+                return True
+
+            if SAME_SESSION_CHILD in latest_lines:
+                if model != "auto" or not {"read", "write", "edit"} <= tools:
+                    self.record(
+                        "same-session-child-invalid", data, tools=tools, status=403,
+                        results=turn_results,
+                    )
+                    return self.send_error(403)
+                writes = write_calls()
+                if not writes:
+                    self.record(
+                        "same-session-child-write", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DELEGATED_FILE,
+                            "content": SAME_SESSION_DELEGATED_EDIT,
+                        },
+                        "call_same_session_child_write",
+                    )])
+                if (
+                    len(writes) != 1
+                    or json.loads(writes[0]["function"]["arguments"]) != {
+                        "path": SAME_SESSION_DELEGATED_FILE,
+                        "content": SAME_SESSION_DELEGATED_EDIT,
+                    }
+                    or any("permission.rejected" in result for result in turn_results)
+                ):
+                    self.record(
+                        "same-session-child-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                self.record(
+                    "same-session-child-done", data, tools=tools, results=turn_results,
+                )
+                return self.send_sse(model, content=SAME_SESSION_CHILD_RESULT)
+
+            if SAME_SESSION_PARENT in latest_lines:
+                if not lead_ready():
+                    return
+                dispatches = calls_named("subagent")
+                if not dispatches:
+                    self.record(
+                        "same-session-lead-dispatch", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "subagent",
+                        {
+                            "agent": "general",
+                            "description": "EDIT " + SAME_SESSION_DELEGATED_FILE,
+                            "prompt": (
+                                SAME_SESSION_CHILD
+                                + "\nCriterion: write assigned content"
+                            ),
+                        },
+                        "call_same_session_delegate",
+                    )])
+                if len(dispatches) != 1 or any(
+                    call.get("function", {}).get("name") == "write"
+                    for call in turn_calls
+                ):
+                    self.record(
+                        "same-session-lead-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                if not any(
+                    SAME_SESSION_CHILD_RESULT in body
+                    for _, body in completed_results(users)
+                ):
+                    self.record("lead-wait-general", data, tools=tools,
+                                results=turn_results)
+                    return self.send_sse(model, content="Pending")
+                self.record(
+                    "same-session-lead-final", data, tools=tools, results=turn_results,
+                )
+                return self.send_sse(model, content=SAME_SESSION_FINAL)
+
+            if SAME_SESSION_DIRECT_PARENT in latest_lines:
+                if not lead_ready():
+                    return
+                if calls_named("subagent") or calls_named("edit"):
+                    self.record(
+                        "same-session-direct-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                writes = write_calls()
+                if not writes:
+                    self.record(
+                        "same-session-direct-write", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DIRECT_FILE,
+                            "content": SAME_SESSION_DIRECT_EDIT,
+                        },
+                        "call_same_session_direct_write",
+                    )])
+                if (
+                    len(writes) != 1
+                    or json.loads(writes[0]["function"]["arguments"]) != {
+                        "path": SAME_SESSION_DIRECT_FILE,
+                        "content": SAME_SESSION_DIRECT_EDIT,
+                    }
+                    or any("permission.rejected" in result for result in turn_results)
+                ):
+                    self.record(
+                        "same-session-direct-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                self.record(
+                    "same-session-direct-done", data, tools=tools, results=turn_results,
+                )
+                return self.send_sse(model, content=SAME_SESSION_DIRECT_FINAL)
+
+            if SAME_SESSION_DENY_PARENT in latest_lines:
+                if not lead_ready():
+                    return
+                if calls_named("subagent") or calls_named("edit"):
+                    self.record(
+                        "same-session-direct-denied-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                writes = write_calls()
+                if not writes:
+                    self.record(
+                        "same-session-direct-denied-attempt", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DENIED_FILE,
+                            "content": SAME_SESSION_DENIED_DIRECT,
+                        },
+                        "call_same_session_denied",
+                    )])
+                if len(writes) == 1:
+                    if not turn_results or "permission.rejected" not in turn_results[-1]:
+                        self.record(
+                            "same-session-direct-denied-unexpected", data, tools=tools,
+                            results=turn_results,
+                        )
+                        return self.send_error(400)
+                    self.record(
+                        "same-session-direct-denied-retry", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DENIED_FILE,
+                            "content": SAME_SESSION_DENIED_RETRY,
+                        },
+                        "call_same_session_denied_retry",
+                    )])
+                if len(writes) == 2:
+                    blocked = (
+                        len(turn_results) >= 2
+                        and "permission.rejected" in turn_results[0]
+                        and (
+                            "Permission denial" in turn_results[1]
+                            or "retry or fallback" in turn_results[1]
+                        )
+                        and "permission.rejected" not in turn_results[1]
+                    )
+                    self.record(
+                        "same-session-direct-denied-final", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(
+                        model,
+                        content=(
+                            SAME_SESSION_DENIED_FINAL
+                            if blocked else "same-session-direct-denied-unexpected"
+                        ),
+                    )
+                self.record(
+                    "same-session-direct-denied-unexpected", data, tools=tools,
+                    results=turn_results,
+                )
+                return self.send_error(400)
+
+            if DELEGATED_DENIAL_CHILD in latest_lines:
+                if model != "auto" or not {"read", "write", "edit"} <= tools:
+                    self.record(
+                        "delegated-denial-child-invalid", data, tools=tools,
+                        status=403, results=turn_results,
+                    )
+                    return self.send_error(403)
+                writes = write_calls()
+                if not writes:
+                    self.record(
+                        "delegated-denial-child-write", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DENIED_FILE,
+                            "content": DELEGATED_DENIAL_CHILD_WRITE,
+                        },
+                        "call_delegated_denial_child",
+                    )])
+                if (
+                    len(writes) != 1
+                    or json.loads(writes[0]["function"]["arguments"]) != {
+                        "path": SAME_SESSION_DENIED_FILE,
+                        "content": DELEGATED_DENIAL_CHILD_WRITE,
+                    }
+                ):
+                    self.record(
+                        "delegated-denial-child-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                self.record(
+                    "delegated-denial-child-done", data, tools=tools,
+                    results=turn_results,
+                )
+                return self.send_sse(model, content=DELEGATED_DENIAL_CHILD_RESULT)
+
+            if DELEGATED_DENIAL_PARENT in latest_lines:
+                if not lead_ready():
+                    return
+                dispatches = calls_named("subagent")
+                if not dispatches:
+                    self.record(
+                        "delegated-denial-lead-dispatch", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "subagent",
+                        {
+                            "agent": "general",
+                            "description": "EDIT " + SAME_SESSION_DENIED_FILE,
+                            "prompt": (
+                                DELEGATED_DENIAL_CHILD
+                                + "\nCriterion: write assigned content"
+                            ),
+                        },
+                        "call_delegated_denial_delegate",
+                    )])
+                if len(dispatches) != 1:
+                    self.record(
+                        "delegated-denial-lead-unexpected", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_error(400)
+                if not any(
+                    DELEGATED_DENIAL_CHILD_RESULT in body
+                    for _, body in completed_results(users)
+                ):
+                    self.record("lead-wait-general", data, tools=tools,
+                                results=turn_results)
+                    return self.send_sse(model, content="Pending")
+                writes = write_calls()
+                if not writes:
+                    self.record(
+                        "delegated-denial-fallback", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write",
+                        {
+                            "path": SAME_SESSION_DENIED_FILE,
+                            "content": DELEGATED_DENIAL_FALLBACK,
+                        },
+                        "call_delegated_denial_fallback",
+                    )])
+                if len(writes) == 1:
+                    last_result = turn_results[-1] if turn_results else ""
+                    blocked = (
+                        (
+                            "Permission denial" in last_result
+                            or "retry or fallback" in last_result
+                        )
+                        and "permission.rejected" not in last_result
+                    )
+                    self.record(
+                        "delegated-denial-final", data, tools=tools,
+                        results=turn_results,
+                    )
+                    return self.send_sse(
+                        model,
+                        content=(
+                            DELEGATED_DENIAL_FINAL
+                            if blocked else "delegated-denial-unexpected"
+                        ),
+                    )
+                self.record(
+                    "delegated-denial-unexpected", data, tools=tools,
+                    results=turn_results,
+                )
+                return self.send_error(400)
+
         if server.case == "default":
             if has_line(users, DISTINCT_EXPLORE):
                 self.record("explore-child", data, tools=tools, results=results)
@@ -975,35 +1347,42 @@ def separate_provider_keys(distinct, *, swap=False):
     return keys
 
 
+def prepare_cli_session(gateway, config, root, *, env_key=True, provider_keys=None):
+    for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+        (root / name).mkdir(parents=True)
+    if provider_keys is None and not env_key:
+        provider_keys = {"local-gateway": gateway["OPENCODE_FIXTURE_KEY"]}
+    if provider_keys:
+        config = deepcopy(config)
+        for provider, key in provider_keys.items():
+            key_file = root / f"config/opencode/{provider}-key.txt"
+            key_file.write_text(key)
+            key_file.chmod(0o600)
+            settings = config["providers"][provider]["settings"]
+            settings["apiKey"] = "{file:" + str(key_file) + "}"
+    path = root / "config/opencode/opencode.json"
+    path.write_text(json.dumps(config))
+    env = {
+        "HOME": str(root / "home"),
+        "PATH": os.environ["PATH"],
+        "OPENCODE_CONFIG": str(path),
+        "OPENCODE_DISABLE_FREE_MODELS": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+    }
+    if env_key:
+        env["OPENCODE_GATEWAY_KEY"] = gateway["OPENCODE_FIXTURE_KEY"]
+    env.update(
+        {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+    )
+    return root / "project", env
+
+
 def run_cli(gateway, config, title, prompt, verify=None, *, env_key=True, provider_keys=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for name in ("home", "config/opencode", "project", "data", "state", "cache"):
-            (root / name).mkdir(parents=True)
-        if provider_keys is None and not env_key:
-            provider_keys = {"local-gateway": gateway["OPENCODE_FIXTURE_KEY"]}
-        if provider_keys:
-            config = deepcopy(config)
-            for provider, key in provider_keys.items():
-                key_file = root / f"config/opencode/{provider}-key.txt"
-                key_file.write_text(key)
-                key_file.chmod(0o600)
-                settings = config["providers"][provider]["settings"]
-                settings["apiKey"] = "{file:" + str(key_file) + "}"
-        path = root / "config/opencode/opencode.json"
-        path.write_text(json.dumps(config))
-        env = {
-            "HOME": str(root / "home"),
-            "PATH": os.environ["PATH"],
-            "OPENCODE_CONFIG": str(path),
-            "OPENCODE_DISABLE_FREE_MODELS": "1",
-            "OPENCODE_DISABLE_MODELS_FETCH": "true",
-            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
-        }
-        if env_key:
-            env["OPENCODE_GATEWAY_KEY"] = gateway["OPENCODE_FIXTURE_KEY"]
-        env.update(
-            {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
+        project, env = prepare_cli_session(
+            gateway, config, root, env_key=env_key, provider_keys=provider_keys,
         )
         result = subprocess.run(
             [
@@ -1017,15 +1396,66 @@ def run_cli(gateway, config, title, prompt, verify=None, *, env_key=True, provid
                 prompt,
             ],
             env=env,
-            cwd=root / "project",
+            cwd=project,
             timeout=45,
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
         )
         if verify is not None:
-            verify(root / "project")
+            verify(project)
         return result
+
+
+def run_distinct_turns(distinct, config, title, prompts, verify):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project, env = prepare_cli_session(distinct, config, root, env_key=False)
+        config_path = root / "config/opencode/opencode.json"
+        config_bytes = config_path.read_bytes()
+        binary = os.environ["OPENCODE_TEST_BINARY"]
+        results = []
+        session_id = None
+        for index, prompt in enumerate(prompts):
+            command = [binary, "run", "--standalone", "--format", "json"]
+            if index == 0:
+                command += ["--title", title]
+            else:
+                command.append("--continue")
+            result = subprocess.run(
+                command + [prompt],
+                env=env,
+                cwd=project,
+                timeout=45,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+            )
+            assert result.returncode == 0, (
+                index, result.returncode, result.stderr, result.stdout,
+            )
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            text_parts = [
+                event["part"] for event in events if event["type"] == "text"
+            ]
+            texts = [part["text"] for part in text_parts]
+            assert text_parts and text_parts[-1].get("sessionID"), (index, texts)
+            current_session = text_parts[-1]["sessionID"]
+            if session_id is None:
+                session_id = current_session
+            else:
+                assert current_session == session_id, (
+                    index, session_id, current_session,
+                )
+            results.append((events, texts))
+        assert config_path.read_bytes() == config_bytes, (
+            "Same-session run changed explicit configuration"
+        )
+        assert not (project / ".opencode").exists(), (
+            "Same-session run created project configuration"
+        )
+        verify(project)
+        return results
 
 
 def metered_config(gateway):
@@ -1609,6 +2039,245 @@ def exercise_distinct_explicit_override(gateway):
         assert not calls, (stages, calls)
 
 
+def exercise_distinct_same_session(gateway):
+    deny = {"action": "*", "resource": "*", "effect": "deny"}
+    allow = [
+        {"action": action, "resource": "*", "effect": "allow"}
+        for action in ("read", "edit", "write", "subagent")
+    ]
+    permissions = [
+        deny,
+        *allow,
+        {"action": "write", "resource": SAME_SESSION_DENIED_FILE, "effect": "deny"},
+        {"action": "edit", "resource": SAME_SESSION_DENIED_FILE, "effect": "deny"},
+    ]
+    with distinct_gateway(gateway, "same-session") as distinct:
+        config = distinct_orchestrator_config(distinct, "same-session-routing")
+        config["agents"]["orchestrator"]["permissions"] = deepcopy(permissions)
+        config["agents"]["general"] = {
+            **config["agents"]["general"],
+            "mode": "subagent",
+            "permissions": deepcopy(permissions),
+        }
+
+        def verify(project):
+            delegated = project / SAME_SESSION_DELEGATED_FILE
+            direct = project / SAME_SESSION_DIRECT_FILE
+            denied = project / SAME_SESSION_DENIED_FILE
+            assert delegated.is_file(), list(project.iterdir())
+            assert delegated.read_text() == SAME_SESSION_DELEGATED_EDIT
+            assert direct.is_file(), list(project.iterdir())
+            assert direct.read_text() == SAME_SESSION_DIRECT_EDIT
+            assert not denied.exists(), list(project.iterdir())
+            receipts = (
+                project.parent / "state/opencode/routing/dispatches.jsonl"
+            ).read_text()
+            rows = [json.loads(line) for line in receipts.splitlines()]
+            assert any(r["responsibility"] == "lead" for r in rows), rows
+            assert any(r["responsibility"] == "worker" for r in rows), rows
+            assert all(
+                token not in receipts
+                for token in (
+                    SAME_SESSION_CHILD,
+                    SAME_SESSION_CHILD_RESULT,
+                    SAME_SESSION_DELEGATED_EDIT,
+                    SAME_SESSION_DIRECT_EDIT,
+                    SAME_SESSION_DENIED_DIRECT,
+                    SAME_SESSION_DENIED_RETRY,
+                    DELEGATED_DENIAL_CHILD,
+                    DELEGATED_DENIAL_CHILD_WRITE,
+                    DELEGATED_DENIAL_CHILD_RESULT,
+                    DELEGATED_DENIAL_FALLBACK,
+                )
+            ), receipts
+
+        results = run_distinct_turns(
+            distinct,
+            config,
+            "Distinct same-session delegation and direct edit regression",
+            [
+                SAME_SESSION_PARENT
+                + "\nDelegate the permitted edit in "
+                + SAME_SESSION_DELEGATED_FILE + ".",
+                SAME_SESSION_DIRECT_PARENT
+                + "\nDirectly edit " + SAME_SESSION_DIRECT_FILE + ".",
+                SAME_SESSION_DENY_PARENT
+                + "\nDirectly write " + SAME_SESSION_DENIED_FILE + ".",
+                DELEGATED_DENIAL_PARENT
+                + "\nDelegate writing " + SAME_SESSION_DENIED_FILE + " to general.",
+            ],
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "same-session-lead-dispatch",
+            "same-session-child-write",
+            "same-session-child-done",
+            "same-session-lead-final",
+            "same-session-direct-write",
+            "same-session-direct-done",
+            "same-session-direct-denied-attempt",
+            "same-session-direct-denied-retry",
+            "same-session-direct-denied-final",
+            "delegated-denial-lead-dispatch",
+            "delegated-denial-child-write",
+            "delegated-denial-child-done",
+            "delegated-denial-fallback",
+            "delegated-denial-final",
+        ], stages
+        by_stage = {record["stage"]: record for record in stages}
+        lead_stage_names = (
+            "same-session-lead-dispatch",
+            "same-session-lead-final",
+            "same-session-direct-write",
+            "same-session-direct-done",
+            "same-session-direct-denied-attempt",
+            "same-session-direct-denied-retry",
+            "same-session-direct-denied-final",
+            "delegated-denial-lead-dispatch",
+            "delegated-denial-fallback",
+            "delegated-denial-final",
+        )
+        for name in lead_stage_names:
+            record = by_stage[name]
+            assert record["model"] == "sol", record
+            assert {"edit", "write", "subagent"} <= set(record["tools"]), record
+            assert record["credential"] == "local-orchestrator", record
+        assert "consult_adviser" not in by_stage["same-session-lead-dispatch"]["tools"], stages
+        worker_stage_names = (
+            "same-session-child-write",
+            "same-session-child-done",
+            "delegated-denial-child-write",
+            "delegated-denial-child-done",
+        )
+        for name in worker_stage_names:
+            record = by_stage[name]
+            assert record["model"] == "auto", record
+            assert {"read", "write", "edit"} <= set(record["tools"]), record
+            assert record["credential"] == "local-gateway", record
+            assert "consult_adviser" not in record["tools"], record
+
+        direct_denied = by_stage["same-session-direct-denied-retry"]["results"]
+        assert "permission.rejected" in direct_denied[0], direct_denied
+        final_denied = by_stage["same-session-direct-denied-final"]["results"]
+        assert len(final_denied) >= 2, final_denied
+        assert (
+            "Permission denial" in final_denied[1]
+            or "retry or fallback" in final_denied[1]
+        ), final_denied
+        assert "permission.rejected" not in final_denied[1], final_denied
+        child_denied = by_stage["delegated-denial-child-done"]["results"]
+        assert child_denied and "permission.rejected" in child_denied[-1], child_denied
+        delegated_final = by_stage["delegated-denial-final"]["results"]
+        assert delegated_final, by_stage["delegated-denial-final"]
+        assert (
+            "Permission denial" in delegated_final[-1]
+            or "retry or fallback" in delegated_final[-1]
+        ), delegated_final
+        assert "permission.rejected" not in delegated_final[-1], delegated_final
+
+        expected_finals = (
+            SAME_SESSION_FINAL,
+            SAME_SESSION_DIRECT_FINAL,
+            SAME_SESSION_DENIED_FINAL,
+            DELEGATED_DENIAL_FINAL,
+        )
+        expected_tools = (
+            ["subagent"],
+            ["write"],
+            ["write", "write"],
+            ["subagent", "write"],
+        )
+        for (events, texts), final, tools_expected in zip(
+            results, expected_finals, expected_tools
+        ):
+            assert texts and texts[-1] == final, (final, texts)
+            tools_used = [
+                event["part"]["tool"]
+                for event in events if event["type"] == "tool_use"
+            ]
+            assert tools_used == tools_expected, (final, tools_used)
+        assert not any(record["model"] == "astra" for record in records), records
+        assert not any(record["stage"].startswith("advice") for record in stages), stages
+        assert not any(record["status"] == 403 for record in stages), stages
+
+
+def exercise_distinct_model_substitution(gateway):
+    with distinct_gateway(gateway, "same-session") as distinct:
+        config = distinct_orchestrator_config(
+            distinct,
+            "same-session-model-substitution-routing",
+            orchestrator_model="local-gateway/work",
+        )
+        assert "work" in config["providers"]["local-gateway"]["models"]
+
+        def verify(project):
+            delegated = project / SAME_SESSION_DELEGATED_FILE
+            direct = project / SAME_SESSION_DIRECT_FILE
+            assert delegated.is_file(), list(project.iterdir())
+            assert delegated.read_text() == SAME_SESSION_DELEGATED_EDIT
+            assert direct.is_file(), list(project.iterdir())
+            assert direct.read_text() == SAME_SESSION_DIRECT_EDIT
+            assert not (project / SAME_SESSION_DENIED_FILE).exists(), (
+                list(project.iterdir())
+            )
+
+        results = run_distinct_turns(
+            distinct,
+            config,
+            "Distinct configured model substitution regression",
+            [
+                SAME_SESSION_PARENT
+                + "\nDelegate the permitted edit in "
+                + SAME_SESSION_DELEGATED_FILE + ".",
+                SAME_SESSION_DIRECT_PARENT
+                + "\nDirectly edit " + SAME_SESSION_DIRECT_FILE + ".",
+            ],
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "same-session-lead-dispatch",
+            "same-session-child-write",
+            "same-session-child-done",
+            "same-session-lead-final",
+            "same-session-direct-write",
+            "same-session-direct-done",
+        ], stages
+        by_stage = {record["stage"]: record for record in stages}
+        lead_stage_names = (
+            "same-session-lead-dispatch",
+            "same-session-lead-final",
+            "same-session-direct-write",
+            "same-session-direct-done",
+        )
+        for name in lead_stage_names:
+            record = by_stage[name]
+            assert record["model"] == "work", record
+            assert {"edit", "write", "subagent"} <= set(record["tools"]), record
+            assert "consult_adviser" not in record["tools"], record
+        for name in ("same-session-child-write", "same-session-child-done"):
+            record = by_stage[name]
+            assert record["model"] == "auto", record
+            assert "consult_adviser" not in record["tools"], record
+        assert not any(record["model"] == "astra" for record in records), records
+        assert not any(record["stage"].startswith("advice") for record in stages), stages
+        assert not any(record["status"] == 403 for record in stages), stages
+        for (events, texts), final, expected in zip(
+            results,
+            (SAME_SESSION_FINAL, SAME_SESSION_DIRECT_FINAL),
+            (["subagent"], ["write"]),
+        ):
+            assert texts and texts[-1] == final, (final, texts)
+            tools_used = [
+                event["part"]["tool"]
+                for event in events if event["type"] == "tool_use"
+            ]
+            assert tools_used == expected, (final, tools_used)
+
+
 def exercise_distinct_adviser(gateway):
     with distinct_gateway(gateway, "advice") as distinct:
         config = distinct_orchestrator_config(distinct, "distinct-adviser-routing")
@@ -2007,6 +2676,8 @@ if __name__ == "__main__":
         exercise_distinct_plan_only(fixture)
         exercise_distinct_permission_denial(fixture)
         exercise_distinct_explicit_override(fixture)
+        exercise_distinct_same_session(fixture)
+        exercise_distinct_model_substitution(fixture)
         exercise_distinct_adviser(fixture)
         exercise_distinct_adviser_missing_alias(fixture)
         exercise_distinct_adviser_outage(fixture)
@@ -2024,5 +2695,7 @@ if __name__ == "__main__":
     print("OpenCode continued one worker through two blockers to a final accepted result.")
     print("OpenCode default orchestrator delegated an Auto edit and denied mismatched permissions.")
     print("OpenCode kept the Sol lead while General and Explore used Auto without advisory calls.")
+    print("OpenCode completed delegated and direct edits in one session and blocked both denied paths.")
+    print("OpenCode preserved the same-session workflow on a configured model without Astra.")
     print("OpenCode advised once, reused duplicate advice, and disclosed 403 and outage failures.")
     print("OpenCode kept separate orchestrator credentials for lead, advice and Auto workers.")
