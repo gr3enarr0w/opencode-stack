@@ -49,7 +49,10 @@ if key == "GET issues/91" and previous.count("GET git/ref/heads/main") >= 2 and 
     print(edit.read_text())
 else:
     responses = json.loads((root / "routes.json").read_text())[key]
-    print(json.dumps(responses[min(count, len(responses) - 1)]))
+    response = responses[min(count, len(responses) - 1)]
+    if isinstance(response, dict) and "fixture_error" in response:
+        sys.exit(response["fixture_error"])
+    print(json.dumps(response))
 '''
 
 
@@ -204,7 +207,7 @@ class ReconcileTrackerTests(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=self.checkout, env=self.env, capture_output=True,
                               check=True, text=True, timeout=30).stdout.strip()
 
-    def invoke(self, *args, reviewed=True, ok=True):
+    def invoke(self, *args, reviewed=True, ok=True, expect_failed_patch=False):
         routes = self.root / "routes.json"
         routes.write_text(json.dumps(self.routes), encoding="utf-8")
         log = self.root / "requests.jsonl"
@@ -224,7 +227,8 @@ class ReconcileTrackerTests(unittest.TestCase):
             return json.loads(result.stdout)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout, "")
-        self.assert_no_write()
+        if not expect_failed_patch:
+            self.assert_no_write()
         return result.stderr
 
     def assert_no_write(self):
@@ -289,6 +293,32 @@ class ReconcileTrackerTests(unittest.TestCase):
     def test_check_api_failure_blocks_apply(self):
         del self.routes[f"GET {self.check_path}"]
         self.assertIn("gh exited", self.invoke("--apply", "91", ok=False))
+
+    def test_rate_limited_evidence_read_refuses_apply_and_allows_retry_preview(self):
+        checks = f"GET {self.check_path}"
+        available = self.routes[checks]
+        self.routes[checks] = [{"fixture_error": "HTTP 429: Too Many Requests"}]
+        self.assertIn("HTTP 429", self.invoke("--apply", "91", ok=False))
+        self.assertEqual([row["key"] for row in self.requests], [f"GET {REF}", "GET issues/91", checks])
+
+        self.routes[checks] = available
+        self.assertEqual(self.invoke()["roadmap"]["ready_for_authorized_close"], [91])
+        self.assert_no_write()
+
+    def test_denied_closure_reports_error_without_retrying_or_touching_other_issues(self):
+        other = self.issue_row(92, "Unrelated work")
+        self.routes[f"GET {ISSUES}"] = [[[self.issue], [other]]]
+        self.routes["GET issues/92/timeline?per_page=100"] = [[[]]]
+        self.routes["PATCH issues/91"] = [{"fixture_error": "HTTP 403: Resource not accessible"}]
+        self.assertIn("HTTP 403", self.invoke("--apply", "91", ok=False, expect_failed_patch=True))
+        self.assertEqual([row for row in self.requests if row["key"].startswith("PATCH ")], [
+            {"key": "PATCH issues/91", "data": {"state": "closed", "state_reason": "completed"}},
+        ])
+
+        preview = self.invoke()
+        self.assertEqual([row["number"] for row in preview["open_issues"]], [91, 92])
+        self.assertEqual(preview["roadmap"]["needs_review"], [92])
+        self.assert_no_write()
 
     def test_unfinished_criterion_prevents_partial_close(self):
         self.entry["criteria"].append(dict(id="second", description="Support another case",

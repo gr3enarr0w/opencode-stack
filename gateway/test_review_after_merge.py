@@ -310,6 +310,28 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.sync()
         self.assertIn("default branch", self.run_cli("catch-up", code=1)["error"])
 
+    def test_late_older_merge_gets_its_own_report_without_replaying_newer_merge(self):
+        older, newer = self.merge(11), self.merge(12)
+        late = self.data["prs"][1].pop(0)
+        self.sync()
+        first = self.run_cli("catch-up")
+        self.assertEqual([12], [row["pr"] for row in first["audited"]])
+        path = self.output / "pr-12.json"
+        saved = path.stat().st_ino, path.read_bytes()
+
+        self.data["prs"][1].append(late)
+        self.sync()
+        second = self.run_cli("catch-up")
+        self.assertEqual([11], [row["pr"] for row in second["audited"]])
+        report = self.read("pr-11.json")
+        self.assertEqual(older, report["main_sha"])
+        self.assertEqual(newer, report["observed_main_sha"])
+        issue, = report["open_issues"]
+        self.assertEqual([11], [pr["number"] for pr in issue["related_merged_prs"] if pr["on_verified_main"]])
+        self.assertEqual([], report["roadmap"]["ready_for_authorized_close"])
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+        self.assertEqual([], self.run_cli("catch-up")["audited"])
+
     def test_automatic_tracker_refuses_patch_before_invoking_transport(self):
         tracker = audit_cli.MergeTracker(REPO, self.root)
         with patch.object(tracker, "run") as run:
