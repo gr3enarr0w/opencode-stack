@@ -999,6 +999,41 @@ class HostedAdapterCheckSafetyTests(unittest.TestCase):
                 },
             ),
             (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        parts = entry.split('=')\n"
+                        "        if len(parts) != 2 or parts[0] == '':\n"
+                        "            raise ValueError(f'invalid entry: {entry!r}')\n"
+                        "        parsed[parts[0]] = parts[1]\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        name, sep, value = entry.partition('=')\n"
+                        "        if not sep or not name or '=' in value:\n"
+                        "            raise ValueError("
+                        "f'invalid prefixed entry: {entry!r}')\n"
+                        "        parsed[name] = value\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
                 "hosted-changed-scope",
                 {
                     "pricing.py": (
@@ -1146,6 +1181,94 @@ class HostedAdapterCheckSafetyTests(unittest.TestCase):
                         "        if not key:\n"
                         "            raise ValueError('empty')\n"
                         "        parsed[key] = val\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        parts = entry.split('=')\n"
+                        "        if parts[0] == '':\n"
+                        "            raise ValueError(f'invalid entry: {entry!r}')\n"
+                        "        parsed[parts[0]] = parts[1]\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        parts = entry.split('=')\n"
+                        "        if len(parts) != 2:\n"
+                        "            raise ValueError(f'invalid entry: {entry!r}')\n"
+                        "        parsed[parts[0]] = parts[1]\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        name, sep, value = entry.partition('=')\n"
+                        "        if not name or '=' in value:\n"
+                        "            raise ValueError("
+                        "f'invalid prefixed entry: {entry!r}')\n"
+                        "        parsed[name] = value\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        name, sep, value = entry.partition('=')\n"
+                        "        if not sep or '=' in value:\n"
+                        "            raise ValueError("
+                        "f'invalid prefixed entry: {entry!r}')\n"
+                        "        parsed[name] = value\n"
+                        "    return parsed\n"
+                    ),
+                },
+            ),
+            (
+                "hosted-escalation-prefixed",
+                {
+                    "flags.py": (
+                        "def parse_prefixed(raw):\n"
+                        "    if raw == '':\n"
+                        "        return {}\n"
+                        "    parsed = {}\n"
+                        "    for entry in raw.split(','):\n"
+                        "        name, sep, value = entry.partition('=')\n"
+                        "        if not sep or not name:\n"
+                        "            raise ValueError("
+                        "f'invalid prefixed entry: {entry!r}')\n"
+                        "        parsed[name] = value\n"
                         "    return parsed\n"
                     ),
                 },

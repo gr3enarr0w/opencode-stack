@@ -1191,6 +1191,54 @@ def is_empty_cond(node, name):
     return False
 
 
+def is_index(node, var, index):
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == var
+        and isinstance(node.slice, ast.Constant)
+        and type(node.slice.value) is int
+        and node.slice.value == index
+    )
+
+
+def is_empty_index_cond(node, var, index):
+    if (isinstance(node, ast.Compare) and len(node.ops) == 1
+            and len(node.comparators) == 1
+            and isinstance(node.ops[0], ast.Eq)):
+        left, right = node.left, node.comparators[0]
+        if is_index(left, var, index) and is_str(right, ''):
+            return True
+        if is_str(left, '') and is_index(right, var, index):
+            return True
+    return False
+
+
+def is_partition_call(node, var):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == 'partition'
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == var
+        and not node.keywords
+        and len(node.args) == 1
+        and is_str(node.args[0], '=')
+    )
+
+
+def is_equals_in_value_cond(node, var):
+    return (
+        isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and len(node.comparators) == 1
+        and isinstance(node.ops[0], ast.In)
+        and is_str(node.left, '=')
+        and isinstance(node.comparators[0], ast.Name)
+        and node.comparators[0].id == var
+    )
+
+
 def split_call_limit(node, var, sep):
     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr == 'split'):
@@ -1277,68 +1325,133 @@ def is_value_error_raise(stmt):
     return False
 
 
+def check_conditions(test, loop_var, parts_var, name_var, sep_var, value_var, state):
+    if isinstance(test, ast.BoolOp):
+        assert isinstance(test.op, ast.Or) and len(test.values) >= 2
+        terms = test.values
+    else:
+        terms = [test]
+    for term in terms:
+        assert not isinstance(term, ast.BoolOp)
+        if is_bad_count_cond(term, loop_var):
+            assert not state['count_checked']
+            state['count_checked'] = True
+        elif parts_var is not None and is_bad_parts_cond(term, parts_var):
+            assert not state['parts_checked']
+            state['parts_checked'] = True
+        elif name_var is not None and is_empty_cond(term, name_var):
+            assert not state['name_checked']
+            state['name_checked'] = True
+        elif parts_var is not None and is_empty_index_cond(term, parts_var, 0):
+            assert state['parts_checked']
+            assert not state['name_checked']
+            state['name_checked'] = True
+        elif sep_var is not None and is_empty_cond(term, sep_var):
+            assert not state['sep_checked']
+            state['sep_checked'] = True
+        elif value_var is not None and is_equals_in_value_cond(term, value_var):
+            assert not state['extra_checked']
+            state['extra_checked'] = True
+        else:
+            assert False
+
+
 def check_loop(loop_body, loop_var, result_var):
-    count_checked = False
+    state = {
+        'count_checked': False,
+        'parts_checked': False,
+        'name_checked': False,
+        'sep_checked': False,
+        'extra_checked': False,
+    }
     parts_var = None
-    parts_checked = False
     split_done = False
     split_limit = None
-    name_var = value_var = None
-    name_checked = False
+    mode = None
+    indexed_store = False
+    name_var = sep_var = value_var = None
     stored = False
     for stmt in loop_body:
         if isinstance(stmt, ast.If):
             assert not stmt.orelse and len(stmt.body) == 1
             assert is_value_error_raise(stmt.body[0])
-            if is_bad_count_cond(stmt.test, loop_var):
-                assert not count_checked
-                count_checked = True
-            elif parts_var is not None and is_bad_parts_cond(stmt.test, parts_var):
-                assert not parts_checked
-                parts_checked = True
-            elif name_var is not None and is_empty_cond(stmt.test, name_var):
-                assert not name_checked
-                name_checked = True
-            else:
-                assert False
+            check_conditions(stmt.test, loop_var, parts_var,
+                             name_var, sep_var, value_var, state)
         elif isinstance(stmt, ast.Assign):
             assert len(stmt.targets) == 1
             target = stmt.targets[0]
             if (isinstance(target, ast.Subscript)
                     and isinstance(target.value, ast.Name)
                     and target.value.id == result_var
-                    and isinstance(target.slice, ast.Name)
-                    and name_var is not None and target.slice.id == name_var
-                    and isinstance(stmt.value, ast.Name)
-                    and value_var is not None and stmt.value.id == value_var):
-                assert split_done and not stored
-                stored = True
-            elif isinstance(target, ast.Name) and parts_var is None and not split_done:
+                    and not stored):
+                if (isinstance(target.slice, ast.Name)
+                        and name_var is not None
+                        and target.slice.id == name_var
+                        and isinstance(stmt.value, ast.Name)
+                        and value_var is not None
+                        and stmt.value.id == value_var):
+                    assert split_done
+                    stored = True
+                elif (is_index(target.slice, parts_var, 0)
+                        and is_index(stmt.value, parts_var, 1)
+                        and mode != 'partition'):
+                    assert parts_var is not None and not split_done
+                    indexed_store = True
+                    stored = True
+                else:
+                    assert False
+            elif (isinstance(target, ast.Name) and parts_var is None
+                    and not split_done and not stored):
                 limit = split_call_limit(stmt.value, loop_var, '=')
                 assert limit in (None, 1)
                 parts_var = target.id
                 split_limit = limit
-            elif (isinstance(target, ast.Tuple) and len(target.elts) == 2
-                    and all(isinstance(elt, ast.Name) for elt in target.elts)
-                    and not split_done):
+                mode = 'split'
+            elif (isinstance(target, ast.Tuple)
+                    and not split_done and not stored):
+                assert all(isinstance(elt, ast.Name)
+                           for elt in target.elts)
                 names = [elt.id for elt in target.elts]
-                assert names[0] != names[1]
+                assert len(set(names)) == len(names)
                 rhs = stmt.value
-                if isinstance(rhs, ast.Name) and parts_var is not None and rhs.id == parts_var:
-                    pass
+                if len(names) == 2:
+                    if (isinstance(rhs, ast.Name)
+                            and parts_var is not None and rhs.id == parts_var):
+                        pass
+                    else:
+                        limit = split_call_limit(rhs, loop_var, '=')
+                        assert limit in (None, 1)
+                        assert parts_var is None
+                        split_limit = limit
+                        mode = 'split'
+                    split_done = True
+                    name_var, value_var = names
+                elif len(names) == 3:
+                    assert parts_var is None
+                    assert is_partition_call(rhs, loop_var)
+                    split_done = True
+                    mode = 'partition'
+                    name_var, sep_var, value_var = names
                 else:
-                    limit = split_call_limit(rhs, loop_var, '=')
-                    assert limit in (None, 1)
-                    split_limit = limit
-                split_done = True
-                name_var, value_var = names
+                    assert False
             else:
                 assert False
         else:
             assert False
-    assert split_done and stored and name_checked
-    if split_limit == 1:
-        assert count_checked or parts_checked
+    assert stored
+    if mode == 'partition':
+        assert split_done and not indexed_store
+        assert (state['sep_checked'] and state['name_checked']
+                and state['extra_checked'])
+        assert not state['parts_checked'] and not state['count_checked']
+    elif indexed_store:
+        assert parts_var is not None and split_limit is None
+        assert state['parts_checked'] and state['name_checked']
+        assert not state['sep_checked'] and not state['extra_checked']
+    else:
+        assert split_done and state['name_checked']
+        if split_limit == 1:
+            assert state['count_checked'] or state['parts_checked']
     return True
 
 
