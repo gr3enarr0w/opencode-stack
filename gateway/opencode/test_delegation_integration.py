@@ -1621,9 +1621,12 @@ def exercise_distinct_adviser(gateway):
             advisers = [r for r in rows if r["responsibility"] == "adviser"]
             assert lead_rows and len(advisers) == 2, rows
             assert all(r["parent"] == lead_rows[0]["parent"] for r in advisers), rows
+            assert all(r["reason"] == "conflicting_evidence" for r in advisers), rows
             assert all(
                 token not in receipts
                 for token in (
+                    ADVICE_DECISION,
+                    ADVICE_DECISION_TWO,
                     ADVICE_RECOMMENDATION,
                     ADVICE_RECOMMENDATION_TWO,
                     ADVICE_FACT_A,
