@@ -99,6 +99,32 @@ test("sprint handoff context keeps the shared system prefix stable", async () =>
       assert.equal(lastBlock(otherSession).replace(otherHandoff, handoff), lastBlock(missing),
         "cross-session system prompts may differ only by the path in the final block")
       assertRealUserOnly(otherSession, "other session")
+
+      for (const [index, agent] of [
+        "stack-orchestrator", "stack-auto", "stack-delivery",
+        "stack-developer", "stack-reviewer", "stack-tester", "stack-verifier",
+      ].entries()) {
+        const scoped = event(`ses_ScopedPrefix${index}`)
+        scoped.agent = agent
+        await applyContext(scoped)
+        assert.deepEqual(scoped.system, [{ type: "text", text: "shared instructions" }],
+          `${agent} must not receive sprint handoff path guidance`)
+        assert.ok(!JSON.stringify(scoped).includes("sprint-handoffs"),
+          `${agent} must not receive the session handoff path`)
+        assertRealUserOnly(scoped, agent)
+      }
+
+      const nativeOrchestratorSession = "ses_NativeOrchestrator1"
+      const nativeOrchestratorHandoff = join(
+        root, "state", "opencode", "sprint-handoffs", `${nativeOrchestratorSession}.md`)
+      const nativeOrchestrator = event(nativeOrchestratorSession)
+      nativeOrchestrator.agent = "orchestrator"
+      await applyContext(nativeOrchestrator)
+      assert.deepEqual(nativeOrchestrator.system.slice(0, -1), [{ type: "text", text: "shared instructions" }],
+        "native orchestrator handoff guidance must stay in the final system block")
+      assert.ok(lastBlock(nativeOrchestrator).includes(nativeOrchestratorHandoff),
+        "native orchestrator must keep its session sprint handoff path")
+      assertRealUserOnly(nativeOrchestrator, "native orchestrator")
     } finally {
       dispose?.()
     }

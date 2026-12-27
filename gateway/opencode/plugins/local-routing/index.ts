@@ -1483,6 +1483,8 @@ export default Plugin.define({
       })
     })
     await registerForRoutingProviders("context", (event) => {
+      // Scoped stack-* roles have explicit file permissions outside this state directory.
+      if (typeof event.agent === "string" && event.agent.startsWith("stack-")) return
       const path = sprintCheckpointPath(event.sessionID)
       if (!path) return
       // Keep per-session guidance in the final system block, after the shared prefix.
