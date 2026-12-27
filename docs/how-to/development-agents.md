@@ -179,6 +179,29 @@ snapshot, even when the path is still eligible. If a checked launch or
 removal refuses changed offers, review the settings and snapshot before
 manually removing and reinstalling them.
 
+## Check installed scope in an existing project
+
+To verify the installed project roles without writing settings or starting a
+session, run the read-only check against the project directory:
+
+```sh
+python3 gateway/install_development_agents.py check --project "$project"
+```
+
+It reads `.opencode/opencode.json` and, when present,
+`.opencode/development-source-offers.json`, and prints a JSON report. Exit status
+0 means the settings are regular files, each role has the leading wildcard deny
+with only its allowed exact paths, commands and delegated roles, reviewer and
+orchestrator edits, shell workarounds, unapproved child launches and MCP grants
+are denied, assigned path components are still single regular non-linked files,
+and any source-offer snapshot still matches the current offered file identities.
+Exit status 1 reports scope failures in the JSON report; exit status 2 reports
+an invalid project argument or unsupported invocation. The check does not
+change permissions, inspect global or ancestor configuration, run commands,
+prompt for approval, or establish hosted model behavior. A changed assigned
+developer file can be a legitimate edit; the check verifies its path identity
+rather than comparing its content.
+
 ## Choose a project gateway alias
 
 All four roles default to `local-gateway/auto`. To use another existing

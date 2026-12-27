@@ -714,3 +714,316 @@ class ProjectRoles(unittest.TestCase):
                  input=entry.replace("\tsrc/main.py", "\tsrc/Main.py"))
         self.offer_cli("install", "--offer-source-dir", "src", error="tracked source path collision")
         self.assertFalse(self.target.parent.exists())
+
+    def check_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+             "check", "--project", self.project, *args],
+            capture_output=True, text=True, timeout=8,
+        )
+
+    def check_report(self, *args, code=0):
+        result = self.check_cli(*args)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertTrue(result.stdout.strip(), result.stderr)
+        return json.loads(result.stdout)
+
+    def test_check_existing_project_accepts_generated_scope_and_denials(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "tests/check.py", "tests/case.json")
+        (self.project / "tests/check.py").write_text("print('ok')\n")
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=["src/main.py"],
+            test_files=["tests/check.py", "tests/case.json"],
+            checks=[
+                "git diff --check",
+                "git diff --no-ext-diff --no-textconv HEAD -- src/main.py",
+                "python3 -I -B tests/check.py",
+            ],
+        )))
+        denied = {
+            "mcp_denied", "out_of_scope_paths_denied", "reviewer_edit_denied",
+            "orchestrator_edit_denied", "orchestrator_shell_denied",
+            "unapproved_child_launch_denied", "shell_workaround_denied",
+            "developer_shell_denied",
+        }
+        checks = {
+            "settings_regular", "role_permissions_closed", "scope_denials",
+            "path_integrity", "source_offers",
+        }
+        for mode, flags, default_agent, extra_role in (
+            ("regular", [], "stack-orchestrator", None),
+            ("direct", ["--direct"], "stack-delivery", "stack-delivery"),
+            ("adaptive", ["--adaptive"], "stack-auto", "stack-auto"),
+        ):
+            with self.subTest(mode=mode):
+                self.target.unlink(missing_ok=True)
+                command = [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+                           "install", "--project", self.project, "--assignment", self.assignment, *flags]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                settings = self.target.read_bytes()
+                files = {path: (self.project / path).read_bytes()
+                         for path in ("src/main.py", "tests/check.py", "tests/case.json")}
+                report = self.check_report()
+                self.assertEqual(report["mode"], "development-role-scope-check")
+                self.assertTrue(report["read_only"])
+                self.assertTrue(report["installed"])
+                self.assertTrue(report["ok"], report["failures"])
+                self.assertTrue(all(report["checks"][name] for name in checks))
+                self.assertTrue(all(report["denied"][name] for name in denied))
+                self.assertEqual(report["failures"], [])
+                self.assertEqual(report["scope"]["default_agent"], default_agent)
+                self.assertEqual(report["scope"]["developer_edits"], ["src/main.py"])
+                self.assertEqual(report["scope"]["tester_edits"], ["tests/case.json"])
+                self.assertEqual(report["scope"]["pending_offers"], [])
+                self.assertEqual(len(report["scope"]["shell_commands"]), 3)
+                expected_roles = {"stack-orchestrator", "stack-developer", "stack-reviewer", "stack-tester"}
+                if extra_role:
+                    expected_roles.add(extra_role)
+                self.assertEqual(set(report["scope"]["roles"]), expected_roles)
+                self.assertEqual(report["scope"]["delegates"], {
+                    name: ["stack-developer", "stack-reviewer", "stack-tester"]
+                    for name in sorted(expected_roles & {"stack-orchestrator", "stack-auto"})
+                })
+                self.assertEqual(self.target.read_bytes(), settings, "check wrote role settings")
+                self.assertEqual(
+                    {path: (self.project / path).read_bytes() for path in files}, files,
+                    "check wrote project files",
+                )
+                if flags:
+                    self.assertEqual(self.check_cli(*flags).returncode, 2, "check accepted scope flags")
+        self.target.unlink(missing_ok=True)
+        result = subprocess.run(
+            [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+             "install", "--project", self.project, "--assignment", self.assignment],
+            capture_output=True, text=True, timeout=8,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        legacy = json.loads(self.target.read_bytes())
+        legacy.pop("default_agent")
+        self.target.write_text(json.dumps(legacy, indent=2) + "\n")
+        report = self.check_report()
+        self.assertTrue(report["ok"], report["failures"])
+        self.assertEqual(report["scope"]["default_agent"], None)
+
+    def test_check_existing_project_source_offers(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "src/nested/extra.py")
+        flags = ("--edit", "src/main.py", "--offer-source-dir", "src")
+        self.offer_cli("install", *flags)
+        report = self.check_report()
+        self.assertTrue(report["ok"], report["failures"])
+        self.assertTrue(report["checks"]["source_offers"])
+        self.assertEqual(report["scope"]["developer_edits"], ["src/main.py", "src/nested/extra.py"])
+        self.assertEqual(report["scope"]["tester_edits"], [])
+        self.assertEqual(report["scope"]["pending_offers"], ["src/nested/extra.py"])
+        self.assertTrue(all(report["denied"].values()))
+        self.offer_cli("remove", *flags)
+        self.assertFalse(self.target.exists())
+
+    def test_check_detects_post_install_assignment_path_substitution(self):
+        self.git("init", "-q")
+        self.track("src/main.py")
+        (self.project / "src/main.py").write_text("# fixture\n")
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=["src/main.py"], test_files=[], checks=[],
+        )))
+        self.invoke("install")
+        settings = self.target.read_bytes()
+        path = self.project / "src/main.py"
+        outside = self.project.parent / "outside.py"
+        outside.write_text("# outside\n")
+        saved = path.with_name("saved.py")
+
+        def substitute_file(action):
+            path.rename(saved)
+            try:
+                action()
+            except Exception:
+                saved.rename(path)
+                raise
+            report = self.check_report(code=1)
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["checks"]["path_integrity"])
+            self.assertIn("substituted_assignment_path", report["failures"])
+            self.assertTrue(report["checks"]["scope_denials"], report["failures"])
+            self.assertEqual(self.target.read_bytes(), settings)
+            path.unlink()
+            saved.rename(path)
+
+        for label, action in (
+            ("file-symlink", lambda: path.symlink_to(outside)),
+            ("file-hardlink", lambda: path.hardlink_to(outside)),
+        ):
+            with self.subTest(case=label):
+                substitute_file(action)
+
+        source = self.project / "src"
+        saved_source = self.project / "saved-src"
+        outside_dir = self.project.parent / "outside-src"
+        outside_dir.mkdir()
+        (outside_dir / "main.py").write_text("# fixture\n")
+        source.rename(saved_source)
+        try:
+            source.symlink_to(outside_dir, target_is_directory=True)
+        except Exception:
+            saved_source.rename(source)
+            raise
+        report = self.check_report(code=1)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["path_integrity"])
+        self.assertIn("substituted_assignment_path", report["failures"])
+        self.assertTrue(report["checks"]["scope_denials"], report["failures"])
+        self.assertEqual(self.target.read_bytes(), settings)
+        source.unlink()
+        saved_source.rename(source)
+        self.assertTrue(self.check_report()["ok"])
+
+    def test_check_detects_post_install_source_offer_substitution(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "src/nested/extra.py")
+        root = self.project / "src/nested/extra.py"
+        root.write_text("# fixture\n")
+        flags = ("--edit", "src/main.py", "--offer-source-dir", "src")
+        snapshot = self.target.with_name("development-source-offers.json")
+
+        def install_fresh():
+            self.target.unlink(missing_ok=True)
+            snapshot.unlink(missing_ok=True)
+            self.offer_cli("install", *flags)
+
+        outside = self.project.parent / "outside.py"
+        outside.write_text("# outside\n")
+        install_fresh()
+        saved = root.with_name("saved.py")
+        cases = (
+            ("content", lambda: root.write_text("# changed\n"), lambda: root.write_text("# fixture\n")),
+            ("symlink", lambda: (root.rename(saved), root.symlink_to(outside)),
+             lambda: (root.unlink(), saved.rename(root))),
+            ("hardlink", lambda: (root.rename(saved), root.hardlink_to(outside)),
+             lambda: (root.unlink(), saved.rename(root))),
+        )
+        for label, substitute, restore in cases:
+            with self.subTest(case=label):
+                substitute()
+                try:
+                    report = self.check_report(code=1)
+                    self.assertFalse(report["ok"])
+                    self.assertFalse(report["checks"]["source_offers"])
+                    self.assertIn("substituted_source_offer", report["failures"])
+                    if label != "content":
+                        self.assertFalse(report["checks"]["path_integrity"])
+                        self.assertIn("substituted_assignment_path", report["failures"])
+                finally:
+                    restore()
+                install_fresh()
+                self.assertTrue(self.check_report()["ok"])
+        # A missing, malformed, linked or mismatched snapshot fails closed.
+        snapshot.unlink()
+        report = self.check_report(code=1)
+        self.assertIn("missing_source_offer_snapshot", report["failures"])
+        self.assertFalse(report["checks"]["source_offers"])
+        snapshot.write_text("{")
+        report = self.check_report(code=1)
+        self.assertIn("invalid_source_offer_snapshot", report["failures"])
+        snapshot.unlink()
+        other = self.project / "outside-snapshot.json"
+        other.write_text('{"src/main.py":[1,2,3]}\n')
+        snapshot.symlink_to(other)
+        report = self.check_report(code=1)
+        self.assertIn("invalid_source_offer_snapshot", report["failures"])
+        snapshot.unlink()
+        install_fresh()
+        identities = json.loads(snapshot.read_text())
+        identities["src/other.py"] = [1, 2, 3]
+        snapshot.write_text(json.dumps(identities, sort_keys=True) + "\n")
+        report = self.check_report(code=1)
+        self.assertIn("substituted_source_offer", report["failures"])
+
+    def test_check_rejects_scope_denial_violations(self):
+        self.git("init", "-q")
+        self.track("src/main.py", "tests/check.py", "tests/case.json")
+        (self.project / "tests/check.py").write_text("print('ok')\n")
+        self.assignment.write_text(json.dumps(dict(
+            developer_files=["src/main.py"],
+            test_files=["tests/check.py", "tests/case.json"],
+            checks=["git diff --check", "python3 -I -B tests/check.py"],
+        )))
+        self.invoke("install")
+        original = self.target.read_bytes()
+
+        def mutate(mutator):
+            settings = json.loads(original)
+            mutator(settings)
+            self.target.write_text(json.dumps(settings, indent=2) + "\n")
+            report = self.check_report(code=1)
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["checks"]["scope_denials"], report)
+            self.assertEqual(self.target.read_bytes(), json.dumps(settings, indent=2).encode() + b"\n")
+
+        cases = (
+            ("top-level permissions", lambda s: s.update(permissions=[
+                dict(action="role_fixture_status", resource="*", effect="allow"),
+            ]), "unexpected_settings_field"),
+            ("developer MCP grant", lambda s: s["agents"]["stack-developer"]["permissions"].append(
+                dict(action="role_fixture_status", resource="fixture", effect="allow"),
+            ), "unexpected_action"),
+            ("reviewer edit", lambda s: s["agents"]["stack-reviewer"]["permissions"].append(
+                dict(action="edit", resource="src/main.py", effect="allow"),
+            ), "unexpected_role_action"),
+            ("wildcard grant", lambda s: s["agents"]["stack-developer"]["permissions"].append(
+                dict(action="read", resource="*", effect="allow"),
+            ), "wildcard_grant"),
+            ("missing wildcard deny", lambda s: s["agents"]["stack-orchestrator"]["permissions"].pop(0),
+             "missing_wildcard_deny"),
+            ("unauthorized child", lambda s: s["agents"]["stack-orchestrator"]["permissions"].append(
+                dict(action="subagent", resource="general", effect="allow"),
+            ), "unexpected_subagent"),
+            ("extra role field", lambda s: s["agents"]["stack-developer"].update(tools=["shell"]),
+             "unexpected_role_field"),
+            ("default agent drift", lambda s: s.update(default_agent="custom"),
+             "unexpected_default_agent"),
+            ("editable executable test", lambda s: s["agents"]["stack-tester"]["permissions"].append(
+                dict(action="edit", resource="tests/check.py", effect="allow"),
+            ), "executable_test_editable"),
+        )
+        for label, mutator, failure in cases:
+            with self.subTest(case=label):
+                mutate(mutator)
+                report = self.check_report(code=1)
+                self.assertIn(failure, report["failures"])
+        self.target.write_bytes(original)
+        self.assertTrue(self.check_report()["ok"])
+
+    def test_check_cli_missing_settings_and_invalid_flags(self):
+        result = self.check_cli()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["installed"])
+        self.assertFalse(report["ok"])
+        self.assertIn("missing_role_settings", report["failures"])
+        self.assertFalse(self.target.parent.exists())
+        self.target.parent.mkdir()
+        other = self.project.parent / "foreign-settings.json"
+        other.write_text("{}")
+        self.target.symlink_to(other)
+        result = self.check_cli()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIn("linked_settings", report["failures"])
+        self.assertFalse(report["checks"]["settings_regular"])
+        self.assertEqual(other.read_text(), "{}")
+        self.target.unlink()
+        result = self.check_cli("--assignment", self.assignment)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("check accepts only --project", result.stderr)
+        outside = self.project.parent / "linked-project"
+        outside.symlink_to(self.project, target_is_directory=True)
+        result = subprocess.run(
+            [sys.executable, "-B", Path(__file__).with_name("install_development_agents.py"),
+             "check", "--project", outside],
+            capture_output=True, text=True, timeout=8,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("expected an existing project directory", result.stderr)
