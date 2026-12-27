@@ -574,7 +574,7 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
           assert.ok(guidance.includes("delegate implementation and testing by default"))
           assert.ok(guidance.includes("explicit direct authorized edits remain allowed"))
           assert.ok(guidance.includes("use one general worker and verify by direct read after completion"))
-          assert.ok(!guidance.includes("Never pass sessionID input for EDIT or REVIEW"))
+          assert.ok(guidance.includes("Apply the following scoped protocol ONLY when edit tools are unavailable and the assignment is coordinated. For ordinary edits never start REVIEW, wait for the worker, read the result yourself and report once."))
           assert.ok(!guidance.includes("Keep direct single edits for ordinary requests"))
           assert.ok(!guidance.includes("Read-only coordinator"))
           assert.ok(!guidance.includes("Never call edit, write, execute or shell yourself"))
@@ -582,6 +582,17 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
             "ordinary orchestrator keeps authorized direct tools and delegation")
           assert.deepEqual(harness.agentCalls, ["orchestrator", "general"])
           assert.deepEqual(harness.forms(), { create: 0, get: 0, cancel: 0 })
+          const coordinated = contextEvent("ses_OrchestratorOrdinary1", {
+            agent: "orchestrator",
+            messages: [{
+              role: "user", content: "Fix add and add a regression.",
+              metadata: { localRoutingTask: "task-orchestrator-scoped" },
+            }],
+          })
+          await harness.applyContext(coordinated)
+          assert.deepEqual(coordinated.system.map((part) => part.text),
+            event.system.map((part) => part.text),
+            "ordinary and coordinated turns share the exact same stable system text")
         })
 
       await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
