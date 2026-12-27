@@ -47,6 +47,11 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_keychain_changes_select_cli_regressions(self):
+        for path in ("gateway/keychain_provision.py", "gateway/keychain_live_acceptance.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_evidence_and_accounting_changes_select_cli_regressions(self):
         for path in ("gateway/audit_task_evidence.py", "gateway/delivery_accounting.py",
                      "gateway/account_usage.py", "gateway/delivery_recovery.py"):

@@ -1,6 +1,6 @@
 # Set up the stack on a new Mac
 
-Use this guide with providers you are authorized to use. The repository supplies templates and local tests, not credentials, a PostgreSQL database, hosted access, Ollama weights, or OAuth grants. Fresh-device activation and live plugin and roster sign-off remain manual ([installer follow-up #13](https://github.com/gr3enarr0w/opencode-stack/issues/13)). The [isolated fresh acceptance rehearsal](setup-mac.md#isolated-fresh-acceptance-rehearsal) covers the reversible setup path without touching user jobs, Keychain, profiles, or ports.
+Use this guide with providers you are authorized to use. The repository supplies templates and local tests, not credentials, a PostgreSQL database, hosted access, Ollama weights, or OAuth grants. Fresh-device activation and live plugin and roster sign-off remain manual ([installer follow-up #13](https://github.com/gr3enarr0w/opencode-stack/issues/13)). The [isolated fresh acceptance rehearsal](setup-mac.md#isolated-fresh-acceptance-rehearsal) covers the reversible setup path without touching user jobs, Keychain, profiles, or ports. The [isolated ephemeral Keychain acceptance](setup-mac.md#isolated-ephemeral-keychain-acceptance) exercises fixture Keychain provisioning only inside a disposable home; the generated production wrapper is checked by references and shell syntax, not executed.
 
 | Goal | Start here |
 | --- | --- |
