@@ -36,8 +36,10 @@ class PortableGenerationTest(unittest.TestCase):
                 'gateway_text': gateway_text, 'client_text': client_text,
                 'gateway': json.loads(gateway_text), 'client': json.loads(client_text)}
 
-    def assert_portable(self, output, secrets=(), identities=()):
+    def assert_portable(self, output, secrets=(), identities=(), lead_policy=False):
         combined = output['gateway_text'] + output['client_text']
+        if lead_policy:
+            combined = combined.replace('work_routing.task_meter', '')
         for text in (*secrets, *TRACKED_MARKERS):
             self.assertNotIn(text, combined)
         self.assertNotRegex(combined, r'(?<![\w.])285(?:\.0+)?(?![\w.])')
@@ -47,7 +49,10 @@ class PortableGenerationTest(unittest.TestCase):
         self.assertEqual(output['client']['default_agent'], 'orchestrator')
         orchestrator = output['client']['agents']['orchestrator']
         self.assertEqual(orchestrator['mode'], 'primary')
-        self.assertNotIn('model', orchestrator)
+        callbacks = output['gateway'].get('litellm_settings', {}).get('callbacks', [])
+        if not lead_policy:
+            self.assertNotIn('model', orchestrator)
+            self.assertNotIn('work_routing.task_meter', callbacks)
         self.assertNotIn('permissions', orchestrator)
         self.assertEqual(set(output['client']['providers']), {'local-gateway'})
         settings = output['client']['providers']['local-gateway']['settings']
@@ -158,6 +163,54 @@ class PortableGenerationTest(unittest.TestCase):
                     self.assertEqual(client['agents']['image-helper']['model'], 'local-gateway/image-helper')
                     self.assertTrue(chat['model_info']['supports_vision'])
                     self.assertTrue(vision['model_info']['supports_vision'])
+
+    def test_cli_lead_policy_uses_real_aliases_and_managed_agents(self):
+        limit = {'context': 256000, 'input': 256000, 'output': 32000}
+        data = {
+            'profiles': [{'id': 'local', 'connected': True, 'operator': 'operator-local',
+                          'account': 'account-local',
+                          'endpoint': 'http://127.0.0.1:11434/v1'}],
+            'routes': [
+                {'alias': 'sol', 'profile': 'local', 'model': 'openai/gpt-6.2-sol',
+                 'effort': 'medium',
+                 'capabilities': {'tools': True, 'reasoning': 'effort',
+                                  'efforts': ['low', 'medium', 'high'], 'limit': dict(limit)}},
+                {'alias': 'astra', 'profile': 'local', 'model': 'openai/gpt-6.3-astra',
+                 'capabilities': {'tools': True,
+                                  'limit': dict(limit)}},
+            ],
+            'lead_policy': {'scoped_models': ['auto', 'work', 'sol', 'astra']},
+        }
+        env = {'OPENAI_API_KEY': 'fixture-ambient-secret'}
+        result, written, output = self.generate_cli(data, env, '--no-paid')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(written, ['litellm.json', 'opencode.json'])
+        self.assert_portable(output, tuple(env.values()), ('operator-local', 'account-local'),
+                             lead_policy=True)
+        self.assert_client_boundary(output, data)
+        gateway, client = output['gateway'], output['client']
+        self.assertEqual(client['agents']['orchestrator']['model'], 'local-gateway/sol')
+        self.assertIn('work_routing.task_meter',
+                      gateway['litellm_settings']['callbacks'])
+        self.assertEqual(client['plugins'], [{
+            'package': './plugins/local-routing',
+            'options': {'routingSignals': True, 'leadModel': 'local-gateway/sol',
+                        'adviserModel': 'local-gateway/astra'},
+        }])
+        self.assertEqual(client['agents']['general'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['explore'], {'model': 'local-gateway/auto'})
+        self.assertEqual([row['model_name'] for row in gateway['model_list']],
+                         ['sol', 'astra', 'work', 'auto'])
+        self.assertEqual(set(client['providers']['local-gateway']['models']),
+                         {'sol', 'astra', 'work', 'auto'})
+
+        bad = copy.deepcopy(data)
+        bad['lead_policy'] = {'scoped_models': ['auto', '*']}
+        result, written, output = self.generate_cli(bad, env, '--no-paid')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('wildcard', result.stderr)
+        self.assertEqual(written, [])
+        self.assertIsNone(output)
 
     def test_cli_account_removal_rejects_stale_references(self):
         base_profiles = [

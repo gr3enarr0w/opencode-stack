@@ -39,6 +39,7 @@ class ToolingChangeTests(unittest.TestCase):
 
     def test_operational_tool_changes_select_cli_regressions(self):
         for path in ("gateway/service_lifecycle.py", "gateway/setup_mac.py",
+                     "gateway/setup_service.py",
                      "gateway/managed_jobs.py", "gateway/refresh_tiers.py",
                      "gateway/refresh_routing.py", "gateway/replay_tiers.py",
                      "gateway/review_after_merge.py", "gateway/verification_record.py",
@@ -49,6 +50,12 @@ class ToolingChangeTests(unittest.TestCase):
     def test_evidence_and_accounting_changes_select_cli_regressions(self):
         for path in ("gateway/audit_task_evidence.py", "gateway/delivery_accounting.py",
                      "gateway/account_usage.py", "gateway/delivery_recovery.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
+    def test_accounting_and_admission_tests_select_cli_regressions(self):
+        for path in ("gateway/test_allowance_admission.py", "gateway/test_work_routing.py",
+                     "gateway/test_delivery_accounting.py"):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 

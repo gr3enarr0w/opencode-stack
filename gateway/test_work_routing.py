@@ -700,6 +700,111 @@ class WorkRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", text)
         self.assertNotIn("fixture-key", text)
 
+    async def test_meter_records_lead_adviser_fixed_primaries_and_worker_auto_delivery(self):
+        path = self.path / "roles.jsonl"
+        deployments = {
+            "lead-deploy": {"model_name": "sol",
+                            "litellm_params": {"model": "openai/gpt-6.2-sol",
+                                               "reasoning_effort": "medium"}},
+            "adviser-deploy": {"model_name": "astra",
+                               "litellm_params": {"model": "openai/gpt-6.3-astra"}},
+            "worker-deploy": {"model_name": "light",
+                              "litellm_params": {"model": "openai/fixture-light",
+                                                 "reasoning_effort": "low"}},
+        }
+        meter = TaskMeter(path, deployments.get)
+        response = {"usage": {"prompt_tokens": 12, "completion_tokens": 4,
+                              "prompt_tokens_details": {"cached_tokens": 2},
+                              "completion_tokens_details": {"reasoning_tokens": 1}},
+                    "choices": ["private answer"]}
+        for index, (role, alias, deployment) in enumerate((
+            ("lead", "sol", "lead-deploy"), ("adviser", "astra", "adviser-deploy"),
+        ), 1):
+            task = f"{index:032x}"
+            meta = context([alias], task=task).metadata
+            meta["headers"].update({"x-local-dispatch": task, "x-local-assignment": task,
+                                    "x-local-parent": "f" * 32,
+                                    "x-local-responsibility": role,
+                                    "authorization": "Bearer private-credential"})
+            standard = {"model_group": alias, "model_id": deployment,
+                        "response_cost": 0.05, "response_time": 0.2,
+                        "messages": "private prompt"}
+            if role == "lead":
+                standard["model_parameters"] = {"reasoning_effort": "medium"}
+            kwargs = {"litellm_params": {"metadata": meta}, "litellm_call_id": task,
+                      "standard_logging_object": standard}
+            await meter.async_log_success_event(kwargs, response, None, None)
+        task = f"{3:032x}"
+        meta = context(["auto"], task=task).metadata
+        meta["headers"].update({"x-local-dispatch": task, "x-local-assignment": task,
+                                "x-local-parent": "f" * 32,
+                                "x-local-responsibility": "worker",
+                                "authorization": "Bearer private-credential"})
+        standard = {"model_group": "auto", "model_id": "worker-deploy",
+                    "model_parameters": {"reasoning_effort": "high"},
+                    "response_cost": 0.5, "response_time": 1.25,
+                    "metadata": {"routing_decision": {
+                        "router_type": "complexity", "tier": "MEDIUM",
+                        "routed_model": "light", "conversation_continuing": False}},
+                    "messages": "private prompt"}
+        kwargs = {"litellm_params": {"metadata": meta}, "litellm_call_id": task,
+                  "standard_logging_object": standard}
+        native = {"usage": {"opencode": {
+                    "billing_source": "go", "allowance": 0.12, "list_cost": 0.4,
+                    "tokens": {"input": 10, "cache_read": 5, "cache_write_5m": 1,
+                               "cache_write_1h": 0, "output": 6, "reasoning": 2}},
+                    "cost": 0},
+                  "reasoning_effort": "high", "choices": ["private answer"]}
+        await meter.async_log_success_event(kwargs, native, None, None)
+        await meter.async_post_call_failure_deployment_hook(
+            kwargs, Exception("private failure"), "acompletion", 1)
+        text = path.read_text()
+        lead, adviser, worker, failed = map(json.loads, text.splitlines())
+        self.assertEqual((lead["responsibility"], lead["kind"], lead["model"]),
+                         ("lead", "primary", "sol"))
+        self.assertEqual((lead["deployment"], lead["deployment_id"], lead["backend"]),
+                         ("sol", "lead-deploy", "openai/gpt-6.2-sol"))
+        self.assertEqual(lead["reasoning_effort"], "medium")
+        self.assertIsNone(lead["classified_tier"])
+        self.assertIsNone(lead["decision_reason"])
+        self.assertEqual((adviser["responsibility"], adviser["kind"], adviser["model"]),
+                         ("adviser", "primary", "astra"))
+        self.assertEqual((adviser["deployment"], adviser["deployment_id"], adviser["backend"]),
+                         ("astra", "adviser-deploy", "openai/gpt-6.3-astra"))
+        self.assertIsNone(adviser["reasoning_effort"])
+        self.assertIsNone(adviser["classified_tier"])
+        self.assertIsNone(adviser["decision_reason"])
+        self.assertEqual((worker["responsibility"], worker["kind"], worker["model"]),
+                         ("worker", "primary", "auto"))
+        self.assertEqual((worker["deployment"], worker["deployment_id"], worker["backend"]),
+                         ("light", "worker-deploy", "openai/fixture-light"))
+        self.assertEqual(worker["reasoning_effort"], "high")
+        self.assertEqual((worker["classified_tier"], worker["decision_reason"]),
+                         ("MEDIUM", "complexity"))
+        self.assertEqual((worker["prompt_tokens"], worker["fresh_input_tokens"],
+                          worker["cache_read_input_tokens"], worker["cache_write_input_tokens"]),
+                         (16, 10, 5, 1))
+        self.assertEqual((worker["output_tokens"], worker["reasoning_tokens"]), (6, 2))
+        self.assertEqual((worker["recorded_cost_usd"], worker["allowance_usd"],
+                          worker["billed_usd"], worker["list_cost_usd"]),
+                         (0.5, 0.12, 0, 0.4))
+        self.assertEqual((failed["status"], failed["fallback_depth"]), ("attempt_failed", 1))
+        self.assertNotEqual(worker["attempt_id"], failed["attempt_id"])
+        for private in ("private prompt", "private answer", "private failure",
+                        "private-credential", "fixture-key"):
+            self.assertNotIn(private, text)
+
+    async def test_responsibility_label_never_grants_routing_authority(self):
+        router = WorkRouting(self.ledger, lambda _model, _alias: False)
+        for role in ("lead", "adviser", "worker", "private-role"):
+            with self.subTest(role=role):
+                meta = context([COMPLEX_GLM, SOL], outcome="check_failed_after_repair").metadata
+                meta["headers"]["x-local-responsibility"] = role
+                route = await router.run(RoutingContext(
+                    raw_messages=[], structured_messages=[],
+                    candidate_models=[COMPLEX_GLM, SOL], metadata=meta))
+                self.assertEqual(route.candidate_models, [COMPLEX_GLM])
+
     async def test_meter_records_only_validated_endpoint_path(self):
         path = self.path / "events.jsonl"
         meter = TaskMeter(path)

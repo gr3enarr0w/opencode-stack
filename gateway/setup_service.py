@@ -140,6 +140,7 @@ def _profile_input(profile):
             connectors=data.get('connectors'),
             subscription_only=data.get('subscription_only', False),
             effort_routing=data.get('effort_routing', False),
+            lead_policy=data.get('lead_policy'),
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
             RecursionError):

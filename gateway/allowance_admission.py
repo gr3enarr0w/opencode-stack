@@ -191,8 +191,15 @@ class AllowanceAdmission(CustomLogger):
                 await asyncio.to_thread(self.ledger.reserve_many, self._meters[ident],
                                         attempt_id=uuid4().hex, included=peers)
             elif p['terms'] == 'metered':
-                peers = [(q['account'], q['units'], q['max_age_seconds']) for peer in candidates
-                         if size <= (q := self.policies[peer])['max_bytes'] and tokens <= q['max_tokens']]
+                peers = []
+                for peer in candidates:
+                    q = self.policies[peer]
+                    if size > q['max_bytes'] or tokens > q['max_tokens']:
+                        continue
+                    row = self.lookup(peer)
+                    if not isinstance(row, Mapping) or row.get('model_name') != q['alias']:
+                        _deny()
+                    peers.append((q['account'], q['units'], q['max_age_seconds']))
                 await asyncio.to_thread(self.ledger.reserve_after_included, p['account'], p['units'], peers, max_age=p['max_age_seconds'])
             else:
                 await asyncio.to_thread(self.ledger.reserve, p['account'], p['units'], expected_terms=p['terms'], max_age=p['max_age_seconds'])

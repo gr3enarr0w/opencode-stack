@@ -155,6 +155,49 @@ class SetupMacTest(unittest.TestCase):
                                        '--profile', self.profile).stdout)
         self.assertEqual(plan['staged_configs'], 'match generated profile')
 
+    def test_profile_lead_policy_configures_plugin_and_service_validation(self):
+        limit = {'context': 256000, 'input': 256000, 'output': 32000}
+        data = {
+            'profiles': [{
+                'id': 'local', 'connected': True, 'operator': 'local operator',
+                'account': 'test account', 'endpoint': 'http://127.0.0.1:12345/v1',
+            }],
+            'routes': [
+                {'alias': 'sol', 'profile': 'local', 'model': 'openai/gpt-6.2-sol',
+                 'effort': 'medium',
+                 'capabilities': {'tools': True, 'reasoning': 'effort',
+                                  'efforts': ['low', 'medium', 'high'], 'limit': dict(limit)}},
+                {'alias': 'astra', 'profile': 'local', 'model': 'openai/gpt-6.3-astra',
+                 'capabilities': {'tools': True, 'limit': dict(limit)}},
+            ],
+            'lead_policy': {'scoped_models': ['auto', 'work', 'sol', 'astra']},
+        }
+        self.profile.write_text(json.dumps(data), encoding='utf-8')
+        self.run_cli('--profile', self.profile, '--prepare', self.destination)
+        client = json.loads((self.destination / 'opencode.json').read_bytes())
+        self.assertEqual(client['plugins'], [{
+            'package': './plugins/local-routing',
+            'options': {'routingSignals': True, 'leadModel': 'local-gateway/sol',
+                        'adviserModel': 'local-gateway/astra'},
+        }])
+        self.assertEqual(client['agents']['general'], {'model': 'local-gateway/auto'})
+        self.assertEqual(client['agents']['explore'], {'model': 'local-gateway/auto'})
+        litellm = json.loads((self.destination / 'litellm.json').read_bytes())
+        self.assertEqual([row['model_name'] for row in litellm['model_list']],
+                         ['sol', 'astra', 'work', 'auto'])
+
+        import setup_service
+        self.assertEqual(setup_service._profile_input(self.profile)[0],
+                         self.profile.read_bytes())
+        invalid = dict(data, lead_policy={'scoped_models': ['auto', '*']})
+        self.profile.write_text(json.dumps(invalid), encoding='utf-8')
+        failed = self.root / 'invalid-stage'
+        result = self.run_cli('--profile', self.profile, '--prepare', failed, status=1)
+        self.assertIn('Cannot generate provider configs', result.stderr)
+        self.assertFalse(failed.exists())
+        with self.assertRaises(setup_service.ServiceError):
+            setup_service._profile_input(self.profile)
+
     def test_existing_install_requires_explicit_trial_and_is_preserved(self):
         # Existing installation detection must not rely on finding an OpenCode profile.
         private = self.home / '.config/rex/gateway-private'

@@ -63,6 +63,7 @@ def generate_configs(args):
             allow_paid=not args.no_paid, recovery=args.recovery,
             routing=data.get('routing'), connectors=data.get('connectors'),
             subscription_only=data.get('subscription_only', False),
+            lead_policy=data.get('lead_policy'),
         )
         outputs = {
             name: (json.dumps(config, indent=2, allow_nan=False) + '\n').encode('utf-8')

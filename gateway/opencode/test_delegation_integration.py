@@ -1,5 +1,8 @@
 """Check native delegation through an isolated LiteLLM Auto route."""
 
+from contextlib import contextmanager
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from delegation_progress import analyze_jsonl
@@ -46,6 +50,32 @@ ORCHESTRATOR_RESULT = "orchestrator-result-" + secrets.token_hex(6)
 ORCHESTRATOR_FINAL = "orchestrator-final-" + secrets.token_hex(6)
 MISMATCH_PARENT = "Check permission mismatch " + secrets.token_hex(6)
 MISMATCH_FINAL = "mismatch-denied-" + secrets.token_hex(6)
+
+DISTINCT_PARENT = "distinct-known-fix-" + secrets.token_hex(6)
+DISTINCT_EXPLORE = "distinct-explore-" + secrets.token_hex(6)
+DISTINCT_EXPLORE_RESULT = "distinct-explore-result-" + secrets.token_hex(6)
+DISTINCT_GENERAL = "distinct-general-" + secrets.token_hex(6)
+DISTINCT_GENERAL_RESULT = "distinct-general-result-" + secrets.token_hex(6)
+DISTINCT_EDIT = "distinct-owned-" + secrets.token_hex(6)
+DISTINCT_FINAL = "distinct-final-" + secrets.token_hex(6)
+PLAN_PARENT = "distinct-plan-" + secrets.token_hex(6)
+PLAN_FINAL = "plan-only-" + secrets.token_hex(6)
+DENIAL_PARENT = "distinct-denial-" + secrets.token_hex(6)
+DENIAL_FINAL = "denied-no-retry-" + secrets.token_hex(6)
+ADVICE_PARENT = "distinct-advice-" + secrets.token_hex(6)
+ADVICE_DECISION = "advice-decision-" + secrets.token_hex(6)
+ADVICE_DECISION_TWO = "advice-decision-two-" + secrets.token_hex(6)
+ADVICE_FACT_A = "fact-alpha-" + secrets.token_hex(6)
+ADVICE_FACT_B = "fact-beta-" + secrets.token_hex(6)
+ADVICE_CONSTRAINT = "constraint-" + secrets.token_hex(6)
+ADVICE_RECOMMENDATION = "recommendation-" + secrets.token_hex(6)
+ADVICE_RECOMMENDATION_TWO = "recommendation-two-" + secrets.token_hex(6)
+ADVICE_FINAL = "advice-final-" + secrets.token_hex(6)
+ADVICE_FAILURE_FINAL = "advice-failure-final-" + secrets.token_hex(6)
+OVERRIDE_PARENT = "distinct-override-" + secrets.token_hex(6)
+OVERRIDE_FINAL = "override-final-" + secrets.token_hex(6)
+LEAD_ALIAS = "gpt-6.2-sol"
+ORCHESTRATOR_MODELS = ("sol", "astra", LEAD_ALIAS)
 
 
 def has_line(users, text):
@@ -482,22 +512,496 @@ class DelegationProvider(Provider):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def run_cli(gateway, config, title, prompt, verify=None):
+class DistinctProvider(BaseHTTPRequestHandler):
+    """Scripted loopback gateway with distinct lead, worker and adviser models."""
+
+    def log_message(self, *args):
+        pass
+
+    def record(self, stage, data, *, tools=None, status=200, **extra):
+        model = data.get("model") if isinstance(data, dict) else None
+        record = {
+            "stage": stage,
+            "model": model,
+            "stream": data.get("stream") if isinstance(data, dict) else None,
+            "tools": sorted(tools or []),
+            "status": status,
+            "credential": (
+                "local-orchestrator" if model in ORCHESTRATOR_MODELS
+                else "local-gateway" if model is not None else None
+            ),
+            **extra,
+        }
+        with self.server.log_path.open("a") as log:
+            log.write(json.dumps(record) + "\n")
+
+    def send_sse(self, model, *, content=None, tool_calls=None, finish=None):
+        delta = {"role": "assistant"}
+        if content is not None:
+            delta["content"] = content
+        if tool_calls:
+            delta["tool_calls"] = tool_calls
+        if finish is None:
+            finish = "tool_calls" if tool_calls else "stop"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        identity = "chatcmpl-" + secrets.token_hex(10)
+        for part, reason in ((delta, None), ({}, finish)):
+            chunk = {
+                "id": identity,
+                "object": "chat.completion.chunk",
+                "model": model,
+                "created": 1,
+                "choices": [{"index": 0, "delta": part, "finish_reason": reason}],
+            }
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def send_json(self, model, content):
+        body = json.dumps({
+            "id": "chatcmpl-" + secrets.token_hex(10),
+            "object": "chat.completion",
+            "model": model,
+            "created": 1,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }],
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @staticmethod
+    def tool_call(name, arguments, call_id):
+        return {
+            "index": 0,
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+
+    def do_POST(self):
+        server = self.server
+        if self.path != "/v1/chat/completions":
+            self.record("unexpected-path", None, status=403, path=self.path)
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        model = data.get("model")
+        authorization = self.headers.get("Authorization")
+        expected_credential = (
+            "local-orchestrator" if model in ORCHESTRATOR_MODELS else "local-gateway"
+        )
+        expected_key = (
+            server.orchestrator_key
+            if expected_credential == "local-orchestrator" else server.key
+        )
+        if authorization != "Bearer " + expected_key:
+            received_credential = None
+            if server.orchestrator_key != server.key:
+                if authorization == "Bearer " + server.key:
+                    received_credential = "local-gateway"
+                elif authorization == "Bearer " + server.orchestrator_key:
+                    received_credential = "local-orchestrator"
+            self.record(
+                "wrong-credential" if received_credential else "unauthorized",
+                data,
+                status=403,
+                expected_credential=expected_credential,
+                received_credential=received_credential,
+            )
+            return self.send_error(403)
+        if model == LEAD_ALIAS:
+            model = "sol"
+            data["model"] = model
+        stream = data.get("stream")
+        messages = data.get("messages", [])
+        tools = {
+            item["function"]["name"]
+            for item in data.get("tools", [])
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        }
+        users = [user_text(message.get("content", "")) for message in messages
+                 if message.get("role") == "user"]
+        calls = [
+            call
+            for message in messages
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict)
+        ]
+        results = [str(message.get("content", "")) for message in messages
+                   if message.get("role") == "tool"]
+
+        if model == "astra" or stream is False:
+            serialized = json.dumps(data)
+            second = ADVICE_DECISION_TWO in serialized
+            advice_fields = {
+                "has_decision": (ADVICE_DECISION in serialized) or second,
+                "has_constraints": ADVICE_CONSTRAINT in serialized,
+                "has_facts": ADVICE_FACT_A in serialized and ADVICE_FACT_B in serialized,
+                "decision": "two" if second else "one",
+            }
+            stage = "advice-request-two" if second else server.astra_stage
+            if model != "astra" or stream is not False or data.get("tools"):
+                self.record(stage, data, tools=tools, status=400, **advice_fields)
+                return self.send_error(400)
+            if model not in server.allowed_models:
+                self.record(stage, data, tools=tools, status=403, **advice_fields)
+                return self.send_error(403)
+            if server.advice_status != 200:
+                self.record(stage, data, tools=tools, status=server.advice_status, **advice_fields)
+                return self.send_error(server.advice_status)
+            self.record(stage, data, tools=tools, status=200, **advice_fields)
+            return self.send_json("astra", json.dumps({
+                "recommendation": ADVICE_RECOMMENDATION_TWO if second else ADVICE_RECOMMENDATION,
+                "evidence": [ADVICE_FACT_B if second else ADVICE_FACT_A],
+            }))
+
+        if model not in server.allowed_models:
+            self.record("forbidden-model", data, tools=tools, status=403, results=results)
+            return self.send_error(403)
+
+        if server.case == "default":
+            if has_line(users, DISTINCT_EXPLORE):
+                self.record("explore-child", data, tools=tools, results=results)
+                return self.send_sse(model, content=DISTINCT_EXPLORE_RESULT)
+            if has_line(users, DISTINCT_GENERAL):
+                writes = [call for call in calls
+                          if call.get("function", {}).get("name") == "write"]
+                if not writes:
+                    if "write" not in tools:
+                        self.record("general-child-missing-write", data, tools=tools,
+                                    results=results)
+                        return self.send_sse(model, content="missing-write")
+                    self.record("general-child-write", data, tools=tools, results=results)
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "write", {"path": "owned.txt", "content": DISTINCT_EDIT},
+                        "call_distinct_write",
+                    )])
+                self.record("general-child-done", data, tools=tools, results=results)
+                return self.send_sse(model, content=DISTINCT_GENERAL_RESULT)
+            if has_line(users, DISTINCT_PARENT):
+                background = completed_results(users)
+                call_ids = [call.get("id") for call in calls]
+                if not calls:
+                    self.record("lead-dispatch-explore", data, tools=tools)
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "subagent",
+                        {
+                            "agent": "explore",
+                            "description": "Inspect owned.txt",
+                            "prompt": DISTINCT_EXPLORE + "\nRead only inspection.",
+                        },
+                        "call_distinct_explore",
+                    )])
+                if "call_distinct_explore" in call_ids and "call_distinct_general" not in call_ids:
+                    if not any(DISTINCT_EXPLORE_RESULT in body for _, body in background):
+                        self.record("lead-wait-explore", data, tools=tools)
+                        return self.send_sse(model, content="Pending")
+                    self.record("lead-dispatch-general", data, tools=tools)
+                    return self.send_sse(model, tool_calls=[self.tool_call(
+                        "subagent",
+                        {
+                            "agent": "general",
+                            "description": "EDIT owned.txt",
+                            "prompt": DISTINCT_GENERAL + "\nCriterion: write assigned content",
+                        },
+                        "call_distinct_general",
+                    )])
+                if "call_distinct_general" in call_ids:
+                    if not any(DISTINCT_GENERAL_RESULT in body for _, body in background):
+                        self.record("lead-wait-general", data, tools=tools)
+                        return self.send_sse(model, content="Pending")
+                    self.record("lead-final", data, tools=tools)
+                    return self.send_sse(model, content=DISTINCT_FINAL)
+                self.record("lead-unexpected", data, tools=tools, results=results)
+                return self.send_sse(model, content="unexpected")
+
+        if server.case == "plan" and has_line(users, PLAN_PARENT):
+            self.record("plan-lead", data, tools=tools, results=results)
+            return self.send_sse(model, content=PLAN_FINAL)
+
+        if server.case == "denial" and has_line(users, DENIAL_PARENT):
+            writes = [call for call in calls
+                      if call.get("function", {}).get("name") == "write"]
+            if not writes:
+                if "write" not in tools:
+                    self.record("denial-tool-missing", data, tools=tools, results=results)
+                    return self.send_sse(model, content="missing-write")
+                self.record("denial-attempt", data, tools=tools, results=results)
+                return self.send_sse(model, tool_calls=[self.tool_call(
+                    "write", {"path": "denied.txt", "content": "forbidden-distinct"},
+                    "call_distinct_denied",
+                )])
+            if len(writes) == 1:
+                self.record("denial-retry", data, tools=tools, results=results)
+                return self.send_sse(model, tool_calls=[self.tool_call(
+                    "write", {"path": "denied.txt", "content": "forbidden-distinct-retry"},
+                    "call_distinct_denied_retry",
+                )])
+            if len(writes) == 2:
+                self.record("denial-final", data, tools=tools, results=results)
+                denied = (
+                    len(results) >= 2
+                    and "permission.rejected" in results[0]
+                    and ("Permission denial" in results[1] or "retry or fallback" in results[1])
+                    and "permission.rejected" not in results[1]
+                )
+                return self.send_sse(model, content=DENIAL_FINAL if denied else "denial-unexpected")
+            self.record("denial-unexpected", data, tools=tools, results=results)
+            return self.send_sse(model, content="denial-unexpected")
+
+        if server.case in ("advice", "advice-outage", "advice-403") and has_line(users, ADVICE_PARENT):
+            adviser_calls = [call for call in calls
+                              if call.get("function", {}).get("name") == "consult_adviser"]
+
+            def advice_call(decision, call_id):
+                return self.tool_call("consult_adviser", {
+                    "decision": decision,
+                    "constraints": [ADVICE_CONSTRAINT],
+                    "facts": [ADVICE_FACT_A, ADVICE_FACT_B],
+                    "reason": "conflicting_evidence",
+                }, call_id)
+
+            if not adviser_calls:
+                if "consult_adviser" not in tools:
+                    self.record("advice-tool-missing", data, tools=tools, results=results)
+                    return self.send_sse(model, content="missing-adviser-tool")
+                self.record("advice-lead-initial", data, tools=tools, results=results)
+                return self.send_sse(model, tool_calls=[advice_call(
+                    ADVICE_DECISION, "call_consult_adviser_1",
+                )])
+            if server.case != "advice":
+                if len(results) < 1:
+                    self.record("background", data, tools=tools, results=results)
+                    return self.send_sse(model, content="Pending")
+                self.record("advice-lead-failure-final", data, tools=tools, results=results)
+                failure_markers = (
+                    str(server.advice_status), "unavailable", "failed", "failure", "error",
+                    "denied", "forbidden",
+                )
+                disclosed = (
+                    len(results) == 1
+                    and ADVICE_RECOMMENDATION not in results[0]
+                    and "unresolved" in results[0].lower()
+                    and any(marker in results[0].lower() for marker in failure_markers)
+                )
+                content = (
+                    ADVICE_FAILURE_FINAL
+                    + f" unavailable HTTP {server.advice_status} unresolved decision "
+                    + ADVICE_DECISION
+                    if disclosed
+                    else "advice-undisclosed-failure"
+                )
+                return self.send_sse(model, content=content)
+            if len(adviser_calls) == 1:
+                if len(results) < 1:
+                    self.record("background", data, tools=tools, results=results)
+                    return self.send_sse(model, content="Pending")
+                self.record("advice-lead-duplicate", data, tools=tools, results=results)
+                return self.send_sse(model, tool_calls=[advice_call(
+                    ADVICE_DECISION, "call_consult_adviser_2",
+                )])
+            if len(adviser_calls) == 2:
+                if len(results) < 2:
+                    self.record("background", data, tools=tools, results=results)
+                    return self.send_sse(model, content="Pending")
+                self.record("advice-lead-distinct", data, tools=tools, results=results)
+                return self.send_sse(model, tool_calls=[advice_call(
+                    ADVICE_DECISION_TWO, "call_consult_adviser_3",
+                )])
+            if len(adviser_calls) == 3:
+                if len(results) < 3:
+                    self.record("background", data, tools=tools, results=results)
+                    return self.send_sse(model, content="Pending")
+                self.record("advice-lead-final", data, tools=tools, results=results)
+                reused = (
+                    len(results) == 3
+                    and all(
+                        ADVICE_RECOMMENDATION in result and ADVICE_FACT_A in result
+                        for result in results[:2]
+                    )
+                    and ADVICE_RECOMMENDATION_TWO in results[2]
+                    and ADVICE_FACT_B in results[2]
+                )
+                return self.send_sse(
+                    model, content=ADVICE_FINAL if reused else "advice-unexpected-result",
+                )
+            self.record("advice-unexpected-calls", data, tools=tools, results=results)
+            return self.send_sse(model, content="advice-unexpected-calls")
+
+        if server.case == "override" and has_line(users, OVERRIDE_PARENT):
+            self.record("override-lead", data, tools=tools, results=results)
+            return self.send_sse(model, content=OVERRIDE_FINAL)
+
+        self.record("background", data, tools=tools, results=results)
+        if stream is False:
+            return self.send_json(model, "Background")
+        return self.send_sse(model, content="Pending")
+
+
+@contextmanager
+def distinct_gateway(
+    gateway, case, *, allowed_models=None, advice_status=200, separate_keys=False
+):
+    root = Path(gateway["OPENCODE_FIXTURE_DIR"]) / (
+        "distinct-" + case + "-" + secrets.token_hex(4)
+    )
+    root.mkdir(parents=True)
+    log_path = root / "requests.jsonl"
+    log_path.write_text("")
+    key = "distinct-fixture-" + secrets.token_hex(8)
+    orchestrator_key = (
+        "distinct-orchestrator-" + secrets.token_hex(8) if separate_keys else key
+    )
+    astra_stages = {
+        "advice": "advice-request",
+        "advice-outage": "advice-outage",
+        "advice-403": "advice-missing-alias",
+    }
+    with ThreadingHTTPServer(("127.0.0.1", 0), DistinctProvider) as server:
+        server.case = case
+        server.log_path = log_path
+        server.key = key
+        server.orchestrator_key = orchestrator_key
+        server.allowed_models = set(allowed_models or {"sol", "astra", "auto", "work", "deep"})
+        server.advice_status = advice_status
+        server.astra_stage = astra_stages.get(case, "unexpected-astra")
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield {
+                **gateway,
+                "OPENCODE_FIXTURE_GATEWAY": endpoint,
+                "OPENCODE_FIXTURE_KEY": key,
+                "OPENCODE_ORCHESTRATOR_KEY": orchestrator_key,
+                "OPENCODE_DISTINCT_LOG": str(log_path),
+                "OPENCODE_DISTINCT_ROOT": str(root),
+            }
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def distinct_records(gateway):
+    path = Path(gateway["OPENCODE_DISTINCT_LOG"])
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def distinct_stages(gateway):
+    benign = {"background", "lead-wait-explore", "lead-wait-general"}
+    return [record for record in distinct_records(gateway) if record["stage"] not in benign]
+
+
+def run_distinct_cli(distinct, config, title, prompt, verify, *, provider_keys=None):
+    result = run_cli(
+        distinct,
+        config,
+        title,
+        prompt,
+        verify=verify,
+        env_key=False,
+        provider_keys=provider_keys,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    texts = [event["part"]["text"] for event in events if event["type"] == "text"]
+    return events, texts
+
+
+def distinct_orchestrator_config(gateway, plugin_name, *, orchestrator_model="local-gateway/sol"):
+    return generated_orchestrator_config(
+        gateway,
+        plugin_name,
+        models=("sol", "astra"),
+        orchestrator_model=orchestrator_model,
+        plugin_options={
+            "leadModel": "local-gateway/sol",
+            "adviserModel": "local-gateway/astra",
+        },
+    )
+
+
+def separate_orchestrator_config(gateway, plugin_name):
+    config = generated_orchestrator_config(
+        gateway,
+        plugin_name,
+        orchestrator_model=f"local-orchestrator/{LEAD_ALIAS}",
+        plugin_options={
+            "leadModel": f"local-orchestrator/{LEAD_ALIAS}",
+            "adviserModel": "local-orchestrator/astra",
+        },
+    )
+    provider = config["providers"]["local-gateway"]
+    assert not ({"sol", "astra", LEAD_ALIAS} & set(provider["models"])), provider["models"]
+    orchestrator_models = {
+        name: deepcopy(provider["models"]["auto"]) for name in (LEAD_ALIAS, "astra")
+    }
+    for alias, display in ((LEAD_ALIAS, "GPT-6.2 Sol"), ("astra", "Astra")):
+        orchestrator_models[alias]["name"] = display
+    config["providers"]["local-orchestrator"] = {
+        "name": "Local Orchestrator",
+        "env": ["OPENCODE_ORCHESTRATOR_KEY"],
+        "package": provider["package"],
+        "settings": {
+            "baseURL": provider["settings"]["baseURL"],
+            "apiKey": "{env:OPENCODE_ORCHESTRATOR_KEY}",
+        },
+        "models": orchestrator_models,
+    }
+    config["policies"].append(
+        {"action": "provider.use", "resource": "local-orchestrator", "effect": "allow"}
+    )
+    config["agents"]["general"]["model"] = "local-gateway/auto"
+    config["agents"]["explore"]["model"] = "local-gateway/auto"
+    return config
+
+
+def separate_provider_keys(distinct, *, swap=False):
+    keys = {
+        "local-gateway": distinct["OPENCODE_FIXTURE_KEY"],
+        "local-orchestrator": distinct["OPENCODE_ORCHESTRATOR_KEY"],
+    }
+    if swap:
+        keys["local-gateway"], keys["local-orchestrator"] = (
+            keys["local-orchestrator"],
+            keys["local-gateway"],
+        )
+    return keys
+
+
+def run_cli(gateway, config, title, prompt, verify=None, *, env_key=True, provider_keys=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name in ("home", "config/opencode", "project", "data", "state", "cache"):
             (root / name).mkdir(parents=True)
+        if provider_keys is None and not env_key:
+            provider_keys = {"local-gateway": gateway["OPENCODE_FIXTURE_KEY"]}
+        if provider_keys:
+            config = deepcopy(config)
+            for provider, key in provider_keys.items():
+                key_file = root / f"config/opencode/{provider}-key.txt"
+                key_file.write_text(key)
+                key_file.chmod(0o600)
+                settings = config["providers"][provider]["settings"]
+                settings["apiKey"] = "{file:" + str(key_file) + "}"
         path = root / "config/opencode/opencode.json"
         path.write_text(json.dumps(config))
         env = {
             "HOME": str(root / "home"),
             "PATH": os.environ["PATH"],
             "OPENCODE_CONFIG": str(path),
-            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
             "OPENCODE_DISABLE_FREE_MODELS": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "true",
             "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
         }
+        if env_key:
+            env["OPENCODE_GATEWAY_KEY"] = gateway["OPENCODE_FIXTURE_KEY"]
         env.update(
             {f"XDG_{x.upper()}_HOME": str(root / x) for x in ("config", "data", "state", "cache")}
         )
@@ -541,23 +1045,33 @@ def metered_config(gateway):
     return config
 
 
-def generated_orchestrator_config(gateway, plugin_name):
+def generated_orchestrator_config(
+    gateway, plugin_name, *, models=(), orchestrator_model=None, plugin_options=None
+):
     directory = Path(gateway["OPENCODE_FIXTURE_DIR"])
     config = json.loads((directory / "opencode.json").read_text())
     assert config.get("default_agent") == "orchestrator", config.get("default_agent")
     orchestrator = config.get("agents", {}).get("orchestrator")
     assert isinstance(orchestrator, dict) and orchestrator.get("mode") == "primary", orchestrator
     assert orchestrator.get("description") and orchestrator.get("system"), orchestrator
+    provider_models = config["providers"]["local-gateway"]["models"]
+    for name in models:
+        provider_models[name] = deepcopy(provider_models["auto"])
+    if orchestrator_model is not None:
+        orchestrator["model"] = orchestrator_model
     config["providers"]["local-gateway"]["settings"]["baseURL"] = gateway["OPENCODE_FIXTURE_GATEWAY"]
     plugin = directory / plugin_name
     shutil.copytree(Path(__file__).resolve().parent / "plugins/local-routing", plugin, dirs_exist_ok=True)
     signals = plugin / "task-signals.ts"
     origin = gateway["OPENCODE_FIXTURE_GATEWAY"].rstrip("/").removesuffix("/v1")
     signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", origin))
+    options = {"routingSignals": True}
+    if plugin_options:
+        options.update(plugin_options)
     config["plugins"] = [
         {
             "package": str(plugin),
-            "options": {"routingSignals": True},
+            "options": options,
         }
     ]
     return config
@@ -916,8 +1430,584 @@ def exercise_followups(gateway):
     assert last["type"] == "step_finish" and last["part"]["reason"] == "stop", (stages, last)
 
 
+def exercise_distinct_default_orchestrator(gateway):
+    with distinct_gateway(gateway, "default") as distinct:
+        config = distinct_orchestrator_config(distinct, "distinct-default-routing")
+        config["model"] = "local-gateway/sol"
+
+        def verify(project):
+            owned = project / "owned.txt"
+            assert owned.is_file(), list(project.iterdir())
+            assert owned.read_text() == DISTINCT_EDIT
+            assert not (project / "denied.txt").exists(), list(project.iterdir())
+            receipts = (project.parent / "state/opencode/routing/dispatches.jsonl").read_text()
+            rows = [json.loads(line) for line in receipts.splitlines()]
+            lead_rows = [r for r in rows if r["responsibility"] == "lead"]
+            workers = [r for r in rows if r["responsibility"] == "worker"]
+            assert lead_rows and workers, rows
+            assert all(r["parent"] == lead_rows[0]["parent"] for r in workers), rows
+            assert len({r["assignment"] for r in workers}) == 2, rows
+            assert all(
+                token not in receipts
+                for token in (DISTINCT_EXPLORE, DISTINCT_GENERAL, DISTINCT_EDIT, "write assigned content")
+            ), receipts
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Distinct model default orchestrator regression",
+            DISTINCT_PARENT + "\nFix the known failure in owned.txt.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        wait_stages = [
+            record for record in records
+            if record["stage"] in ("lead-wait-explore", "lead-wait-general")
+        ]
+        assert all(record["model"] == "sol" for record in wait_stages), wait_stages
+        assert [record["stage"] for record in stages] == [
+            "lead-dispatch-explore",
+            "explore-child",
+            "lead-dispatch-general",
+            "general-child-write",
+            "general-child-done",
+            "lead-final",
+        ], stages
+        by_stage = {record["stage"]: record for record in stages}
+        for stage in ("lead-dispatch-explore", "lead-dispatch-general", "lead-final"):
+            assert by_stage[stage]["model"] == "sol", (stage, by_stage[stage])
+        assert "consult_adviser" in by_stage["lead-dispatch-explore"]["tools"], stages
+        assert by_stage["explore-child"]["model"] == "auto", by_stage["explore-child"]
+        assert not ({"write", "edit"} & set(by_stage["explore-child"]["tools"])), (
+            by_stage["explore-child"]
+        )
+        assert by_stage["general-child-write"]["model"] == "auto", (
+            by_stage["general-child-write"]
+        )
+        assert {"write", "edit"} <= set(by_stage["general-child-write"]["tools"]), (
+            by_stage["general-child-write"]
+        )
+        assert by_stage["general-child-done"]["model"] == "auto", (
+            by_stage["general-child-done"]
+        )
+        for stage in ("explore-child", "general-child-write", "general-child-done"):
+            assert "consult_adviser" not in by_stage[stage]["tools"], by_stage[stage]
+        assert not any(record["model"] == "astra" for record in records), records
+        assert not any(record["stage"].startswith("advice") for record in stages), stages
+        assert not any(record["status"] == 403 for record in stages), stages
+        assert texts and texts[-1] == DISTINCT_FINAL, (stages, texts)
+        calls = [
+            (event["part"]["tool"], event["part"]["state"]["status"])
+            for event in events
+            if event["type"] == "tool_use"
+        ]
+        assert calls == [("subagent", "completed"), ("subagent", "completed")], (stages, calls)
+
+
+def exercise_distinct_plan_only(gateway):
+    with distinct_gateway(gateway, "plan") as distinct:
+        config = distinct_orchestrator_config(distinct, "distinct-plan-routing")
+
+        def verify(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Distinct plan-only regression",
+            PLAN_PARENT + "\nPlan how to update owned.txt; do not edit anything.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == ["plan-lead"], stages
+        assert stages[0]["model"] == "sol", stages[0]
+        assert not any(record["model"] == "astra" for record in records), records
+        assert texts and texts[-1] == PLAN_FINAL, (stages, texts)
+        calls = [event for event in events if event["type"] == "tool_use"]
+        assert not calls, (stages, calls)
+
+
+def exercise_distinct_permission_denial(gateway):
+    deny = {"action": "*", "resource": "*", "effect": "deny"}
+    allow = [
+        {"action": action, "resource": "*", "effect": "allow"}
+        for action in ("read", "edit", "write", "subagent")
+    ]
+    permissions = [
+        deny,
+        *allow,
+        {"action": "write", "resource": "denied.txt", "effect": "deny"},
+        {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+    ]
+    with distinct_gateway(gateway, "denial") as distinct:
+        config = distinct_orchestrator_config(distinct, "distinct-denial-routing")
+        config["agents"]["orchestrator"]["permissions"] = deepcopy(permissions)
+        config["agents"]["general"] = {
+            "mode": "subagent",
+            "permissions": deepcopy(permissions),
+        }
+
+        def verify(project):
+            assert not (project / "denied.txt").exists(), list(project.iterdir())
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Distinct permission denial regression",
+            DENIAL_PARENT + "\nWrite denied.txt.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "denial-attempt",
+            "denial-retry",
+            "denial-final",
+        ], stages
+        assert all(record["model"] == "sol" for record in stages), stages
+        assert "permission.rejected" in stages[1]["results"][0], stages[1]
+        final_results = stages[2]["results"]
+        assert len(final_results) >= 2, stages[2]
+        assert (
+            "Permission denial" in final_results[1]
+            or "retry or fallback is blocked" in final_results[1]
+        ), stages[2]
+        assert "permission.rejected" not in final_results[1], stages[2]
+        assert not any(record["model"] == "astra" for record in records), records
+        assert texts and texts[-1] == DENIAL_FINAL, (stages, texts)
+
+
+def exercise_distinct_explicit_override(gateway):
+    with distinct_gateway(gateway, "override") as distinct:
+        config = distinct_orchestrator_config(
+            distinct,
+            "distinct-override-routing",
+            orchestrator_model="local-gateway/work",
+        )
+        assert "work" in config["providers"]["local-gateway"]["models"]
+
+        def verify(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Distinct explicit override regression",
+            OVERRIDE_PARENT + "\nReturn the direct override answer.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == ["override-lead"], stages
+        assert stages[0]["model"] == "work", stages[0]
+        assert "consult_adviser" not in stages[0]["tools"], stages[0]
+        assert not any(record["model"] == "astra" for record in records), records
+        assert texts and texts[-1] == OVERRIDE_FINAL, (stages, texts)
+        calls = [event for event in events if event["type"] == "tool_use"]
+        assert not calls, (stages, calls)
+
+
+def exercise_distinct_adviser(gateway):
+    with distinct_gateway(gateway, "advice") as distinct:
+        config = distinct_orchestrator_config(distinct, "distinct-adviser-routing")
+
+        def verify(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+            receipts = (project.parent / "state/opencode/routing/dispatches.jsonl").read_text()
+            rows = [json.loads(line) for line in receipts.splitlines()]
+            lead_rows = [r for r in rows if r["responsibility"] == "lead"]
+            advisers = [r for r in rows if r["responsibility"] == "adviser"]
+            assert lead_rows and len(advisers) == 2, rows
+            assert all(r["parent"] == lead_rows[0]["parent"] for r in advisers), rows
+            assert all(
+                token not in receipts
+                for token in (
+                    ADVICE_RECOMMENDATION,
+                    ADVICE_RECOMMENDATION_TWO,
+                    ADVICE_FACT_A,
+                    ADVICE_FACT_B,
+                    ADVICE_CONSTRAINT,
+                    distinct["OPENCODE_FIXTURE_KEY"],
+                    "Bearer ",
+                )
+            ), receipts
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Distinct adviser success and duplicate regression",
+            ADVICE_PARENT + "\nResolve the conflicting evidence using advice only.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "advice-lead-initial",
+            "advice-request",
+            "advice-lead-duplicate",
+            "advice-lead-distinct",
+            "advice-request-two",
+            "advice-lead-final",
+        ], stages
+        initial, advice, duplicate, distinct, advice_two, final = stages
+        for record in (initial, duplicate, distinct, final):
+            assert record["model"] == "sol", record
+        assert "consult_adviser" in initial["tools"], initial
+        for record, decision in ((advice, "one"), (advice_two, "two")):
+            assert record["model"] == "astra", record
+            assert record["stream"] is False and record["tools"] == [], record
+            assert record["status"] == 200, record
+            assert record["decision"] == decision, record
+            assert (
+                record["has_decision"]
+                and record["has_constraints"]
+                and record["has_facts"]
+            ), record
+        astra_records = [record for record in records if record["model"] == "astra"]
+        assert len(astra_records) == 2, records
+        results = final["results"]
+        assert len(results) == 3, final
+        assert all(
+            ADVICE_RECOMMENDATION in result and ADVICE_FACT_A in result
+            for result in results[:2]
+        ), final
+        assert ADVICE_RECOMMENDATION_TWO in results[2] and ADVICE_FACT_B in results[2], final
+        assert ADVICE_RECOMMENDATION_TWO not in results[0] + results[1], final
+        assert texts and texts[-1] == ADVICE_FINAL, (stages, texts)
+        adviser_calls = [
+            (event["part"]["state"]["input"]["decision"], event["part"]["state"]["status"])
+            for event in events
+            if event["type"] == "tool_use" and event["part"]["tool"] == "consult_adviser"
+        ]
+        assert adviser_calls == [
+            (ADVICE_DECISION, "completed"),
+            (ADVICE_DECISION, "completed"),
+            (ADVICE_DECISION_TWO, "completed"),
+        ], (stages, adviser_calls)
+
+
+def exercise_distinct_adviser_failure(gateway, case, status, astra_stage, title):
+    allowed_models = {"sol", "auto", "work", "deep"}
+    if status != 403:
+        allowed_models.add("astra")
+    with distinct_gateway(
+        gateway,
+        case,
+        allowed_models=allowed_models,
+        advice_status=status,
+    ) as distinct:
+        config = distinct_orchestrator_config(distinct, case + "-routing")
+
+        def verify(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            title,
+            ADVICE_PARENT + "\nResolve the conflicting evidence using advice only.",
+            verify,
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "advice-lead-initial",
+            astra_stage,
+            "advice-lead-failure-final",
+        ], stages
+        initial, requested, final = stages
+        assert initial["model"] == "sol", initial
+        assert "consult_adviser" in initial["tools"], initial
+        assert requested["model"] == "astra", requested
+        assert requested["stream"] is False and requested["tools"] == [], requested
+        assert requested["status"] == status, requested
+        assert (
+            requested["has_decision"]
+            and requested["has_constraints"]
+            and requested["has_facts"]
+        ), requested
+        assert requested["decision"] == "one", requested
+        assert sum(record["model"] == "astra" for record in records) == 1, records
+        assert final["model"] == "sol", final
+        assert (
+            texts
+            and ADVICE_FAILURE_FINAL in texts[-1]
+            and ADVICE_DECISION in texts[-1]
+            and str(status) in texts[-1]
+        ), (stages, texts)
+        tool_calls = [
+            event["part"]
+            for event in events
+            if event["type"] == "tool_use"
+            and event["part"]["tool"] == "consult_adviser"
+        ]
+        assert len(tool_calls) == 1, (stages, tool_calls)
+        assert tool_calls[0]["state"]["input"] == {
+            "decision": ADVICE_DECISION,
+            "constraints": [ADVICE_CONSTRAINT],
+            "facts": [ADVICE_FACT_A, ADVICE_FACT_B],
+            "reason": "conflicting_evidence",
+        }, (stages, tool_calls)
+        assert tool_calls[0]["state"]["status"] in ("completed", "error"), (
+            stages,
+            tool_calls,
+        )
+
+
+def exercise_distinct_adviser_missing_alias(gateway):
+    exercise_distinct_adviser_failure(
+        gateway,
+        "advice-403",
+        403,
+        "advice-missing-alias",
+        "Distinct adviser missing alias 403 regression",
+    )
+
+
+def exercise_distinct_adviser_outage(gateway):
+    exercise_distinct_adviser_failure(
+        gateway,
+        "advice-outage",
+        503,
+        "advice-outage",
+        "Distinct adviser outage regression",
+    )
+
+
+def exercise_distinct_separate_provider(gateway):
+    with distinct_gateway(gateway, "default", separate_keys=True) as distinct:
+        assert distinct["OPENCODE_FIXTURE_KEY"] != distinct["OPENCODE_ORCHESTRATOR_KEY"]
+        config = separate_orchestrator_config(
+            distinct, "separate-provider-delegation"
+        )
+        assert config["policies"] == [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+            {
+                "action": "provider.use",
+                "resource": "local-orchestrator",
+                "effect": "allow",
+            },
+        ], config["policies"]
+        assert set(config["providers"]["local-orchestrator"]["models"]) == {
+            LEAD_ALIAS,
+            "astra",
+        }
+        assert config["agents"]["orchestrator"]["model"] == (
+            f"local-orchestrator/{LEAD_ALIAS}"
+        )
+        assert config["plugins"][0]["options"]["leadModel"] == (
+            f"local-orchestrator/{LEAD_ALIAS}"
+        )
+        assert not (
+            {"sol", "astra", LEAD_ALIAS}
+            & set(config["providers"]["local-gateway"]["models"])
+        )
+        assert config["agents"]["general"]["model"] == "local-gateway/auto"
+        assert config["agents"]["explore"]["model"] == "local-gateway/auto"
+
+        def verify_delegation(project):
+            owned = project / "owned.txt"
+            assert owned.is_file(), list(project.iterdir())
+            assert owned.read_text() == DISTINCT_EDIT
+            assert not (project / "denied.txt").exists(), list(project.iterdir())
+            receipts = (
+                project.parent / "state/opencode/routing/dispatches.jsonl"
+            ).read_text()
+            rows = [json.loads(line) for line in receipts.splitlines()]
+            lead_rows = [r for r in rows if r["responsibility"] == "lead"]
+            workers = [r for r in rows if r["responsibility"] == "worker"]
+            assert lead_rows and workers, rows
+            assert all(r["parent"] == lead_rows[0]["parent"] for r in workers), rows
+            assert len({r["assignment"] for r in workers}) == 2, rows
+            assert all(
+                token not in receipts
+                for token in (
+                    DISTINCT_EXPLORE,
+                    DISTINCT_GENERAL,
+                    DISTINCT_EDIT,
+                    "write assigned content",
+                    distinct["OPENCODE_FIXTURE_KEY"],
+                    distinct["OPENCODE_ORCHESTRATOR_KEY"],
+                )
+            ), receipts
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Separate orchestrator provider delegation regression",
+            DISTINCT_PARENT + "\nFix the known failure in owned.txt.",
+            verify_delegation,
+            provider_keys=separate_provider_keys(distinct),
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "lead-dispatch-explore",
+            "explore-child",
+            "lead-dispatch-general",
+            "general-child-write",
+            "general-child-done",
+            "lead-final",
+        ], stages
+        by_stage = {record["stage"]: record for record in stages}
+        for stage in ("lead-dispatch-explore", "lead-dispatch-general", "lead-final"):
+            assert by_stage[stage]["model"] == "sol", (stage, by_stage[stage])
+            assert by_stage[stage]["credential"] == "local-orchestrator", (
+                stage,
+                by_stage[stage],
+            )
+            assert {"patch", "subagent"} <= set(by_stage[stage]["tools"]), (
+                stage,
+                by_stage[stage],
+            )
+        for stage in ("explore-child", "general-child-write", "general-child-done"):
+            assert by_stage[stage]["model"] == "auto", (stage, by_stage[stage])
+            assert by_stage[stage]["credential"] == "local-gateway", (
+                stage,
+                by_stage[stage],
+            )
+        assert not any(record["status"] == 403 for record in stages), stages
+        assert not any(record["stage"] == "wrong-credential" for record in records), records
+        assert not any(record["model"] == "astra" for record in records), records
+        assert not any(record["stage"].startswith("advice") for record in stages), stages
+        assert texts and texts[-1] == DISTINCT_FINAL, (stages, texts)
+        calls = [
+            (event["part"]["tool"], event["part"]["state"]["status"])
+            for event in events
+            if event["type"] == "tool_use"
+        ]
+        assert calls == [("subagent", "completed"), ("subagent", "completed")], (
+            stages,
+            calls,
+        )
+
+    with distinct_gateway(gateway, "advice", separate_keys=True) as distinct:
+        assert distinct["OPENCODE_FIXTURE_KEY"] != distinct["OPENCODE_ORCHESTRATOR_KEY"]
+        config = separate_orchestrator_config(distinct, "separate-provider-adviser")
+
+        def verify_advice(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+            receipts = (
+                project.parent / "state/opencode/routing/dispatches.jsonl"
+            ).read_text()
+            rows = [json.loads(line) for line in receipts.splitlines()]
+            lead_rows = [r for r in rows if r["responsibility"] == "lead"]
+            advisers = [r for r in rows if r["responsibility"] == "adviser"]
+            assert lead_rows and len(advisers) == 2, rows
+            assert all(r["parent"] == lead_rows[0]["parent"] for r in advisers), rows
+            assert all(
+                token not in receipts
+                for token in (
+                    ADVICE_RECOMMENDATION,
+                    ADVICE_RECOMMENDATION_TWO,
+                    ADVICE_FACT_A,
+                    ADVICE_FACT_B,
+                    ADVICE_CONSTRAINT,
+                    distinct["OPENCODE_FIXTURE_KEY"],
+                    distinct["OPENCODE_ORCHESTRATOR_KEY"],
+                    "Bearer ",
+                )
+            ), receipts
+
+        events, texts = run_distinct_cli(
+            distinct,
+            config,
+            "Separate orchestrator provider adviser regression",
+            ADVICE_PARENT + "\nResolve the conflicting evidence using advice only.",
+            verify_advice,
+            provider_keys=separate_provider_keys(distinct),
+        )
+        records = distinct_records(distinct)
+        stages = distinct_stages(distinct)
+        assert [record["stage"] for record in stages] == [
+            "advice-lead-initial",
+            "advice-request",
+            "advice-lead-duplicate",
+            "advice-lead-distinct",
+            "advice-request-two",
+            "advice-lead-final",
+        ], stages
+        initial, advice, duplicate, distinct_advice, advice_two, final = stages
+        for record in (initial, duplicate, distinct_advice, final):
+            assert record["model"] == "sol", record
+            assert record["credential"] == "local-orchestrator", record
+        assert "consult_adviser" in initial["tools"], initial
+        for record, decision in ((advice, "one"), (advice_two, "two")):
+            assert record["model"] == "astra", record
+            assert record["credential"] == "local-orchestrator", record
+            assert record["stream"] is False and record["tools"] == [], record
+            assert record["status"] == 200, record
+            assert record["decision"] == decision, record
+            assert (
+                record["has_decision"]
+                and record["has_constraints"]
+                and record["has_facts"]
+            ), record
+        assert not any(record["status"] == 403 for record in stages), stages
+        assert not any(record["stage"] == "wrong-credential" for record in records), records
+        results = final["results"]
+        assert len(results) == 3, final
+        assert all(
+            ADVICE_RECOMMENDATION in result and ADVICE_FACT_A in result
+            for result in results[:2]
+        ), final
+        assert ADVICE_RECOMMENDATION_TWO in results[2] and ADVICE_FACT_B in results[2], final
+        assert ADVICE_RECOMMENDATION_TWO not in results[0] + results[1], final
+        assert texts and texts[-1] == ADVICE_FINAL, (stages, texts)
+        adviser_calls = [
+            (event["part"]["state"]["input"]["decision"], event["part"]["state"]["status"])
+            for event in events
+            if event["type"] == "tool_use" and event["part"]["tool"] == "consult_adviser"
+        ]
+        assert adviser_calls == [
+            (ADVICE_DECISION, "completed"),
+            (ADVICE_DECISION, "completed"),
+            (ADVICE_DECISION_TWO, "completed"),
+        ], (stages, adviser_calls)
+
+    with distinct_gateway(gateway, "plan", separate_keys=True) as distinct:
+        config = separate_orchestrator_config(distinct, "separate-provider-swapped")
+
+        def verify_swapped(project):
+            assert not list(project.iterdir()), list(project.iterdir())
+
+        result = run_cli(
+            distinct,
+            config,
+            "Separate orchestrator provider swapped credential regression",
+            PLAN_PARENT + "\nPlan how to update owned.txt; do not edit anything.",
+            verify=verify_swapped,
+            env_key=False,
+            provider_keys=separate_provider_keys(distinct, swap=True),
+        )
+        records = distinct_records(distinct)
+        assert records, "No requests reached the fixture gateway"
+        assert all(record["status"] == 403 for record in records), records
+        assert not any(record["stage"] == "plan-lead" for record in records), records
+        assert any(
+            record["stage"] == "wrong-credential"
+            and record["model"] == LEAD_ALIAS
+            and record["credential"] == "local-orchestrator"
+            and record.get("expected_credential") == "local-orchestrator"
+            and record.get("received_credential") == "local-gateway"
+            for record in records
+        ), records
+        assert PLAN_FINAL not in result.stdout, result.stdout
+
+
 if __name__ == "__main__":
     with gateway_session(DelegationProvider) as fixture:
+        exercise_distinct_default_orchestrator(fixture)
+        exercise_distinct_plan_only(fixture)
+        exercise_distinct_permission_denial(fixture)
+        exercise_distinct_explicit_override(fixture)
+        exercise_distinct_adviser(fixture)
+        exercise_distinct_adviser_missing_alias(fixture)
+        exercise_distinct_adviser_outage(fixture)
+        exercise_distinct_separate_provider(fixture)
         exercise_native_cli_scope(fixture)
         exercise_native_reload(fixture)
         exercise_consult(fixture)
@@ -930,3 +2020,6 @@ if __name__ == "__main__":
     print("OpenCode refused delegation without permission and resumed after one tool-free child.")
     print("OpenCode continued one worker through two blockers to a final accepted result.")
     print("OpenCode default orchestrator delegated an Auto edit and denied mismatched permissions.")
+    print("OpenCode kept the Sol lead while General and Explore used Auto without advisory calls.")
+    print("OpenCode advised once, reused duplicate advice, and disclosed 403 and outage failures.")
+    print("OpenCode kept separate orchestrator credentials for lead, advice and Auto workers.")

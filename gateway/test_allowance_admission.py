@@ -87,9 +87,9 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
         self.base = 'http://127.0.0.1:1/v1'
         self.enterContext(patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '0'}))
 
-    def configure(self, account, terms='included'):
-        self.ledger.configure(account, terms, limit_units=10, source='fixture', observed_at=time.time(),
-                              reset_at=self.end, remaining_kind='observed')
+    def configure(self, account, terms='included', *, used=0):
+        self.ledger.configure(account, terms, limit_units=10, used=used, source='fixture',
+                              observed_at=time.time(), reset_at=self.end, remaining_kind='observed')
 
     def snapshot(self, account, used=0, kind='observed'):
         observed = time.time()
@@ -108,10 +108,25 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
             return row
         return AllowanceAdmission(self.ledger, policies, lookup)
 
-    async def attempt(self, guard, ident, models, *, tokens=10, api_base=None):
-        kwargs = dict(model_info={'id': ident}, model=ident, api_base=api_base or self.base,
+    def scoped_guard(self, policies, *, bindings=None):
+        def lookup(ident):
+            if ident not in policies:
+                return None
+            alias = policies[ident]['alias']
+            row = dict(model_name=alias,
+                       litellm_params=dict(model='openai/' + alias, api_base=self.base))
+            if bindings is not None and ident in bindings:
+                row['model_info'] = {'id': ident, 'stack_allowance': bindings[ident]}
+            return row
+        return AllowanceAdmission(self.ledger, policies, lookup)
+
+    async def attempt(self, guard, ident, models, *, tokens=10, api_base=None, model=None, headers=None):
+        metadata = {'user_api_key_auth': UserAPIKeyAuth(token='fixture', models=models)}
+        if headers is not None:
+            metadata['headers'] = headers
+        kwargs = dict(model_info={'id': ident}, model=model or ident, api_base=api_base or self.base,
                       messages=[{'role': 'user', 'content': 'hello'}], max_tokens=tokens,
-                      metadata={'user_api_key_auth': UserAPIKeyAuth(token='fixture', models=models)})
+                      metadata=metadata)
         return await guard.async_pre_call_deployment_hook(kwargs, SimpleNamespace(value='acompletion'))
 
     def rows(self):
@@ -219,6 +234,105 @@ class MultiMeterTests(unittest.IsolatedAsyncioTestCase):
         rows = self.rows()
         self.assertTrue(rows[0][0])
         self.assertEqual(rows, [(rows[0][0], 'a', 2), (rows[0][0], 'b', 3), (rows[0][0], 'c', 4)])
+
+    async def test_scoped_key_requires_only_authorized_nonpaid_deployment(self):
+        self.configure('sol')
+        policies = {'Sol': route('Sol', 'sol', included=['Astra']),
+                    'Astra': route('Astra', 'astra')}
+        guard = self.guard(policies)
+        for ident, models in (('Astra', ['Sol']), ('Sol', ['auto'])):
+            with self.subTest(ident=ident, models=models), self.assertRaises(litellm.BudgetExceededError):
+                await self.attempt(guard, ident, models)
+            self.assertEqual(self.rows(), [])
+        await self.attempt(guard, 'Sol', ['Sol'])
+        rows = self.rows()
+        self.assertEqual([(account, amount) for _, account, amount in rows], [('sol', 2)])
+        self.assertIsNone(rows[0][0])
+
+    async def test_actual_alias_scope_covers_lead_adviser_and_auto_only_key(self):
+        for account in ('lead', 'adviser', 'auto', 'work'):
+            self.configure(account)
+        policies = {
+            'lead-id': route('sol', 'lead'),
+            'adviser-id': route('astra', 'adviser'),
+            'auto-id': route('auto', 'auto'),
+            'work-id': route('work', 'work'),
+        }
+        guard = self.scoped_guard(policies)
+        # An auto-only key cannot reach a distinct lead or adviser actual alias,
+        # even when the request claims a lead or adviser responsibility label.
+        for ident, alias, models, label in (
+            ('lead-id', 'sol', ['auto'], 'lead'),
+            ('lead-id', 'sol', ['auto', 'work'], 'adviser'),
+            ('lead-id', 'sol', ['astra'], 'lead'),
+            ('adviser-id', 'astra', ['auto', 'work', 'sol'], 'adviser'),
+            ('adviser-id', 'astra', ['sol'], 'adviser'),
+            ('auto-id', 'auto', ['sol'], 'lead'),
+            ('work-id', 'work', ['auto'], 'worker'),
+        ):
+            with self.subTest(ident=ident, models=models):
+                with self.assertRaises(litellm.BudgetExceededError):
+                    await self.attempt(guard, ident, models, model=alias,
+                                       headers={'x-local-responsibility': label})
+                self.assertEqual(self.rows(), [])
+        reserved = []
+        for ident, alias, account in (('auto-id', 'auto', 'auto'),
+                                      ('lead-id', 'sol', 'lead'),
+                                      ('adviser-id', 'astra', 'adviser')):
+            with self.subTest(allowed=ident):
+                result = await self.attempt(guard, ident, [alias], model=alias)
+                self.assertEqual(result['max_retries'], 0)
+                reserved.append(account)
+                self.assertEqual(sorted(row[1:] for row in self.rows()),
+                                 sorted((name, 2) for name in reserved))
+
+    async def test_unauthorized_peer_or_fallback_and_actual_binding_denied_without_reservation(self):
+        self.enterContext(patch.dict(os.environ, {'OPENCODE_PAID_FALLBACK': '1'}))
+        for account, terms, used in (('lead', 'included', 10), ('adviser', 'included', 10),
+                                     ('auto', 'included', 10), ('work', 'included', 10),
+                                     ('cash', 'metered', 0)):
+            self.configure(account, terms, used=used)
+        peers = ['lead-id', 'adviser-id', 'auto-id', 'work-id']
+        policies = {
+            'lead-id': route('sol', 'lead'),
+            'adviser-id': route('astra', 'adviser'),
+            'auto-id': route('auto', 'auto'),
+            'work-id': route('work', 'work'),
+            'paid-id': route('cash', 'cash', terms='metered', units=2,
+                             included=peers, evidence='synthetic whole-request ceiling'),
+        }
+        bindings = {'paid-id': policy_binding(policies['paid-id'])}
+        guard = self.scoped_guard(policies, bindings=bindings)
+        all_models = ['auto', 'work', 'sol', 'astra', 'cash']
+        # Missing scoped actual paid alias, including an auto-only key.
+        for models in (['auto', 'work', 'sol', 'astra'], ['auto', 'work']):
+            with self.subTest(models=models):
+                with self.assertRaises(litellm.BudgetExceededError):
+                    await self.attempt(guard, 'paid-id', models, model='cash',
+                                       headers={'x-local-responsibility': 'lead'})
+                self.assertEqual(self.rows(), [])
+        # Missing scoped included peer (adviser) must deny the paid fallback.
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(guard, 'paid-id', ['auto', 'work', 'sol', 'cash'], model='cash',
+                               headers={'x-local-responsibility': 'adviser'})
+        self.assertEqual(self.rows(), [])
+        # A peer whose actual deployment alias is not the authorized policy alias denies.
+        mismatched = {}
+        for ident, policy in policies.items():
+            alias = 'wrong' if ident == 'adviser-id' else policy['alias']
+            mismatched[ident] = dict(model_name=alias,
+                                     litellm_params=dict(model='openai/' + policy['alias'],
+                                                         api_base=self.base))
+        mismatched['paid-id']['model_info'] = {'id': 'paid-id',
+                                               'stack_allowance': bindings['paid-id']}
+        with self.assertRaises(litellm.BudgetExceededError):
+            await self.attempt(AllowanceAdmission(self.ledger, policies, mismatched.get),
+                               'paid-id', all_models, model='cash')
+        self.assertEqual(self.rows(), [])
+        # Every authorized peer is exhausted, so the metered fallback reserves once.
+        result = await self.attempt(guard, 'paid-id', all_models, model='cash')
+        self.assertEqual(result['max_retries'], 0)
+        self.assertEqual(self.rows(), [(None, 'cash', 2)])
 
     async def test_policy_alone_does_not_authorize_metered_attempt(self):
         self.configure('included')

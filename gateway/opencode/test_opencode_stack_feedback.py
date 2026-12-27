@@ -227,6 +227,48 @@ class OpenCodeStackFeedbackTests(unittest.TestCase):
         self.assertIsNone(opencode_stack.scope_report_for_offer(
             [], self.base_env, attached=True, base=self.project))
 
+    def test_fixed_lead_and_non_auto_workers_suppress_scope_offer(self):
+        fixed = self.ordinary_config()
+        fixed["default_agent"] = "orchestrator"
+        fixed["plugins"][0]["options"].update({
+            "routingSignals": True,
+            "leadModel": "local-gateway/sol",
+            "adviserModel": "local-gateway/adviser",
+        })
+        fixed["agents"] = {
+            "orchestrator": {
+                "model": "local-gateway/sol",
+                "permissions": [
+                    {"action": "edit", "resource": "lead-secret.txt", "effect": "allow"},
+                ],
+            },
+            "general": {"mode": "subagent", "model": "local-gateway/auto"},
+            "explore": {"mode": "subagent", "model": "local-gateway/auto"},
+        }
+        self.write_global(fixed)
+        report = opencode_stack.auto_scope.inspect(self.project, self.base_env)
+        self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
+        self.assertEqual(report["model"], "local-gateway/sol")
+        self.assertIsNone(opencode_stack.scope_report_for_offer(
+            [], self.base_env, attached=True, base=self.project))
+
+        worker = self.ordinary_config()
+        worker["agents"] = {
+            "build": {
+                "permissions": [
+                    {"action": "read", "resource": "build-secret.txt", "effect": "allow"},
+                ],
+            },
+            "general": {"mode": "subagent", "model": "local-gateway/work"},
+            "explore": {"mode": "subagent", "model": "local-gateway/auto"},
+        }
+        self.write_global(worker)
+        report = opencode_stack.auto_scope.inspect(self.project, self.base_env)
+        self.assertEqual(report["workers"]["general"]["model"], "local-gateway/work")
+        self.assertEqual(report["ordinary_auto"]["status"], "not_configured")
+        self.assertIsNone(opencode_stack.scope_report_for_offer(
+            [], self.base_env, attached=True, base=self.project))
+
     def test_present_scope_choice_both_tty_choices_and_invalid_input(self):
         self.write_global(self.ordinary_config())
         report = opencode_stack.scope_report_for_offer(
@@ -317,6 +359,27 @@ class OpenCodeStackFeedbackTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 self.assertFalse(
                     opencode_stack._valid_scope_report(report_for(agent)))
+
+        fixed_model = report_for("orchestrator")
+        fixed_model["model"] = "local-gateway/sol"
+        self.assertFalse(opencode_stack._valid_scope_report(fixed_model))
+        fixed_lead = report_for("orchestrator")
+        fixed_lead["lead_model"] = "local-gateway/sol"
+        self.assertFalse(opencode_stack._valid_scope_report(fixed_lead))
+        non_auto_worker = report_for("orchestrator")
+        non_auto_worker["workers"] = {
+            "general": {"model": "local-gateway/work", "status": "different"},
+            "explore": {"model": "local-gateway/auto", "status": "matches"},
+        }
+        self.assertFalse(opencode_stack._valid_scope_report(non_auto_worker))
+        auto_scope_report = report_for("orchestrator")
+        auto_scope_report["model"] = "local-gateway/auto"
+        auto_scope_report["lead_model"] = "local-gateway/auto"
+        auto_scope_report["workers"] = {
+            "general": {"model": "local-gateway/auto", "status": "matches"},
+            "explore": {"model": "local-gateway/auto", "status": "matches"},
+        }
+        self.assertTrue(opencode_stack._valid_scope_report(auto_scope_report))
 
     def test_main_terminal_choices_headless_and_unknown(self):
         def run_main(args, *, input_text, env_updates=None, attached=True):
