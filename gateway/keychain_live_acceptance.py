@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolated fresh-home macOS acceptance with a real ephemeral Keychain.
 
-The rehearsal creates a disposable home and a private Keychain named
+By default the rehearsal creates a disposable home and a private Keychain named
 `opencode-acceptance.keychain-db` inside that home. It never opens, unlocks,
 edits or deletes the caller's real login Keychain, never changes the keychain
 search list, and never uses real provider credentials. Setup runs with copied
@@ -9,13 +9,22 @@ repository templates and a stub service launcher; no LaunchAgent is loaded and
 no service is started. The generated production wrapper remains unchanged and
 is checked by its references to `login.keychain-db`, not executed against the
 isolated Keychain.
+
+With the explicit `--vm-login-keychain` opt-in, intended only for a clean
+disposable macOS VM GUI account, it additionally verifies the generated wrapper
+against that account's real login Keychain using fixture-only services. It
+refuses missing or unsafe Keychains and any existing fixture service, runs no
+network service or inference, removes only the items it created, and never
+prints secrets.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import shlex
 import shutil
 import stat
@@ -52,13 +61,28 @@ class AcceptanceFailure(ValueError):
     """A safe diagnostic containing no fixture secrets or absolute paths."""
 
 
+def default_login_home():
+    try:
+        home = pwd.getpwuid(os.geteuid()).pw_dir
+    except KeyError:
+        raise AcceptanceFailure(
+            'Cannot resolve the disposable account home for login Keychain acceptance.'
+        ) from None
+    if not isinstance(home, str) or not home:
+        raise AcceptanceFailure(
+            'Cannot resolve the disposable account home for login Keychain acceptance.'
+        )
+    return Path(home)
+
+
 def safe_tail(transcript, limit=400):
     cleaned = ' '.join(transcript.split())
     return cleaned[-limit:]
 
 
 class Rehearsal:
-    def __init__(self, root, security_command):
+    def __init__(self, root, security_command, *, vm_login_keychain=False,
+                 login_home=None, login_security_command=None, wrapper_runner=None):
         self.root = root
         self.home = root / 'home'
         self.home.mkdir(mode=0o700)
@@ -66,6 +90,17 @@ class Rehearsal:
         self.gateway.mkdir(mode=0o700)
         self.stage = root / 'stage'
         self.security_command = tuple(security_command)
+        self.vm_login_keychain = bool(vm_login_keychain)
+        self.login_home = (
+            default_login_home() if self.vm_login_keychain and login_home is None
+            else Path(login_home) if login_home is not None else None
+        )
+        self.login_security_command = (
+            self.security_command if login_security_command is None
+            else tuple(login_security_command)
+        )
+        self.wrapper_runner = wrapper_runner
+        self.receipt = root / 'run-service-receipt.json'
         self.checks = []
         self.template_names = sorted(
             path.name for path in SOURCE_GATEWAY.glob('local.opencodestack.*.plist')
@@ -115,8 +150,11 @@ class Rehearsal:
     def safe(self, text):
         for secret in SECRET_VALUES:
             text = text.replace(secret, '<fixture-secret>')
-        return (text.replace(str(self.home), '<isolated-home>')
+        text = (text.replace(str(self.home), '<isolated-home>')
                 .replace(str(self.root), '<isolated-root>'))
+        if self.login_home is not None:
+            text = text.replace(str(self.login_home), '<account-home>')
+        return text
 
     def snapshot_tree(self, base):
         result = {}
@@ -144,13 +182,30 @@ class Rehearsal:
             plistlib.loads(data)
             (self.gateway / name).write_bytes(data)
             (self.gateway / name).chmod(0o600)
+        helper = self.gateway / 'acceptance_receipt.py'
+        helper.write_text(
+            'import hashlib, json, os, sys\n'
+            'receipt = sys.argv[1]\n'
+            'values = {}\n'
+            'for name in sys.argv[2:]:\n'
+            '    value = os.environ.get(name)\n'
+            '    values[name] = (None if value is None else\n'
+            '                    hashlib.sha256(value.encode("utf-8")).hexdigest())\n'
+            'with open(receipt, "w", encoding="ascii") as stream:\n'
+            '    json.dump(values, stream, sort_keys=True)\n',
+            encoding='ascii',
+        )
+        helper.chmod(0o600)
+        credential_names = ' '.join(
+            shlex.quote(name) for name in sorted(self.credentials)
+        )
         launcher = self.gateway / 'run-service.sh'
         launcher.write_text(
             '#!/bin/sh\n'
             'set -eu\n'
             '[ "${1:-}" = litellm ] || exit 64\n'
-            'printf \'%s\\n\' "$DATABASE_URL" "$LITELLM_MASTER_KEY" '
-            f'"${FIXTURE_ENV}" "${{LITELLM_SALT_KEY-}}"\n',
+            f'exec {shlex.quote(sys.executable)} -B {shlex.quote(str(helper))} '
+            f'{shlex.quote(str(self.receipt))} {credential_names}\n',
             encoding='ascii',
         )
         launcher.chmod(0o700)
@@ -244,8 +299,293 @@ class Rehearsal:
         except KeychainError as exc:
             raise KeychainError(f'{label}: {exc}') from None
 
+    def login_keychain_file(self):
+        if self.login_home is None:
+            raise AcceptanceFailure(
+                'Login Keychain acceptance requires a disposable account home.'
+            )
+        try:
+            home_info = self.login_home.lstat()
+        except OSError:
+            raise AcceptanceFailure(
+                'Login Keychain acceptance requires an existing disposable account home.'
+            ) from None
+        if stat.S_ISLNK(home_info.st_mode) or not stat.S_ISDIR(home_info.st_mode):
+            raise AcceptanceFailure(
+                'Login Keychain acceptance requires an existing disposable account home.'
+            )
+        parent = self.login_home
+        for name in ('Library', 'Keychains'):
+            parent = parent / name
+            try:
+                info = parent.lstat()
+            except OSError:
+                raise AcceptanceFailure(
+                    'The account login Keychain directory is missing or unsafe.'
+                ) from None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise AcceptanceFailure(
+                    'The account login Keychain directory is missing or unsafe.'
+                )
+        keychain = parent / 'login.keychain-db'
+        try:
+            info = keychain.lstat()
+        except OSError:
+            raise AcceptanceFailure(
+                'The account login Keychain is missing or not a regular file.'
+            ) from None
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise AcceptanceFailure(
+                'The account login Keychain is missing or not a private regular file.'
+            )
+        return keychain
+
+    def run_login_security(self, *args):
+        env = {
+            'HOME': str(self.login_home),
+            'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+            'LC_ALL': 'C',
+        }
+        try:
+            return subprocess.run(
+                [*self.login_security_command, *map(str, args)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=env,
+                timeout=keychain_provision.TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise AcceptanceFailure(
+                f'Login Keychain command timed out: {args[0]}.'
+            ) from None
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+            raise AcceptanceFailure(
+                f'Login Keychain command could not run: {args[0]}.'
+            ) from None
+
+    def login_security_failure(self, operation, result):
+        detail = f'{operation} (status {result.returncode}'
+        stderr = result.stderr
+        if isinstance(stderr, (bytes, bytearray)):
+            stderr = stderr.decode('utf-8', 'replace').lower()
+        else:
+            stderr = ''
+        for needle, label in keychain_provision.SAFE_REASONS:
+            if needle in stderr:
+                detail += f', reason {label}'
+                break
+        return detail + ')'
+
+    def login_item_missing(self, result):
+        if result.returncode == 44:
+            return True
+        stderr = result.stderr
+        if isinstance(stderr, (bytes, bytearray)):
+            stderr = stderr.decode('utf-8', 'replace').lower()
+        else:
+            stderr = ''
+        return keychain_provision.MISSING_ITEM in stderr
+
+    def login_service_present(self, service, keychain):
+        args = ('find-generic-password', '-s', service, keychain)
+        result = self.run_login_security(*args)
+        if result.returncode == 0:
+            return True
+        if self.login_item_missing(result):
+            return False
+        raise AcceptanceFailure(
+            'Cannot check existing login Keychain credentials: '
+            + self.login_security_failure(args[0], result) + '.'
+        )
+
+    def login_preflight(self, expected_services):
+        keychain = self.login_keychain_file()
+        for service in expected_services:
+            if self.login_service_present(service, keychain):
+                raise AcceptanceFailure(
+                    'Refusing login Keychain acceptance because a fixture service '
+                    f'already exists ({service}); use a clean disposable VM account.'
+                )
+        self.checks.append({'name': 'login-keychain-preflight-absent', 'status': 'passed'})
+        return keychain
+
+    def add_login_item(self, service, value, keychain):
+        args = ('add-generic-password', '-a', self.account, '-s', service,
+                '-w', value, '-A', keychain)
+        result = self.run_login_security(*args)
+        if result.returncode != 0:
+            raise AcceptanceFailure(
+                'Cannot add fixture login Keychain item: '
+                + self.login_security_failure(args[0], result) + '.'
+            )
+
+    def delete_login_item(self, service, keychain):
+        args = ('delete-generic-password', '-a', self.account, '-s', service,
+                keychain)
+        result = self.run_login_security(*args)
+        if result.returncode != 0 and not self.login_item_missing(result):
+            raise AcceptanceFailure(
+                'Cannot remove fixture login Keychain item: '
+                + self.login_security_failure(args[0], result) + '.'
+            )
+        if self.login_service_present(service, keychain):
+            raise AcceptanceFailure(
+                'Fixture login Keychain item remains after cleanup.'
+            )
+
+    def execute_wrapper(self, wrapper, login_home, receipt):
+        env = {
+            'HOME': str(login_home),
+            'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+            'LC_ALL': 'C',
+        }
+        try:
+            return subprocess.run(
+                ['/bin/sh', str(wrapper)],
+                cwd=str(self.root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=keychain_provision.TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise AcceptanceFailure(
+                'Generated wrapper timed out during fixture login Keychain lookup.'
+            ) from None
+        except (OSError, subprocess.SubprocessError):
+            raise AcceptanceFailure(
+                'Generated wrapper could not run during fixture login Keychain lookup.'
+            ) from None
+
+    def verify_wrapper_receipt(self):
+        try:
+            info = self.receipt.lstat()
+        except OSError:
+            raise AcceptanceFailure(
+                'Generated wrapper did not run the fixture service launcher.'
+            ) from None
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise AcceptanceFailure(
+                'Fixture wrapper receipt is not a private regular file.'
+            )
+        try:
+            raw = self.receipt.read_bytes()
+            data = json.loads(raw.decode('ascii'))
+        except (OSError, UnicodeDecodeError, ValueError):
+            raise AcceptanceFailure('Fixture wrapper receipt was invalid.') from None
+        expected = {
+            name: hashlib.sha256(value.encode('utf-8')).hexdigest()
+            for name, value in self.credentials.items()
+        }
+        if (not isinstance(data, dict) or set(data) != set(expected)
+                or any(data.get(name) != digest for name, digest in expected.items())):
+            raise AcceptanceFailure(
+                'Generated wrapper did not resolve the fixture login Keychain items.'
+            )
+        if any(secret.encode('utf-8') in raw for secret in SECRET_VALUES):
+            raise AcceptanceFailure(
+                'Fixture wrapper receipt contained fixture secret data.'
+            )
+
+    def run_login_keychain_wrapper(self, wrapper, expected_items):
+        keychain = self.login_keychain_file()
+        for service in sorted(expected_items):
+            if self.login_service_present(service, keychain):
+                raise AcceptanceFailure(
+                    'Refusing login Keychain acceptance: a fixture service appeared '
+                    f'before provisioning ({service}).'
+                )
+        created = []
+        failure = None
+        cleanup_errors = []
+        try:
+            for service, value in sorted(expected_items.items()):
+                if self.login_service_present(service, keychain):
+                    raise AcceptanceFailure(
+                        'Refusing login Keychain acceptance: a fixture service appeared '
+                        f'before provisioning ({service}).'
+                    )
+                self.add_login_item(service, value, keychain)
+                created.append(service)
+            if not all(self.login_service_present(service, keychain)
+                       for service in sorted(expected_items)):
+                raise AcceptanceFailure(
+                    'Fixture login Keychain items could not be verified after creation.'
+                )
+            self.checks.append({
+                'name': 'login-keychain-fixture-items', 'status': 'passed',
+            })
+            try:
+                self.receipt.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise AcceptanceFailure(
+                    'Cannot prepare the fixture wrapper receipt.'
+                ) from None
+            runner = self.wrapper_runner or self.execute_wrapper
+            result = runner(wrapper, self.login_home, self.receipt)
+            output = (result.stdout or b'') + (result.stderr or b'')
+            if isinstance(output, str):
+                output = output.encode('utf-8', 'replace')
+            if any(secret.encode('utf-8') in output for secret in SECRET_VALUES):
+                raise AcceptanceFailure(
+                    'Generated wrapper printed fixture secret data during login '
+                    'Keychain lookup.'
+                )
+            if result.returncode != 0:
+                text = self.safe(output.decode('utf-8', 'replace'))
+                raise AcceptanceFailure(
+                    f'Generated wrapper exited {result.returncode} during fixture '
+                    'login Keychain lookup: ' + safe_tail(text)
+                )
+            self.checks.append({
+                'name': 'login-keychain-wrapper-no-secret-output', 'status': 'passed',
+            })
+            self.verify_wrapper_receipt()
+            self.checks.append({
+                'name': 'login-keychain-wrapper-lookup', 'status': 'passed',
+            })
+        except BaseException as exc:
+            failure = exc
+        finally:
+            for service in reversed(created):
+                try:
+                    self.delete_login_item(service, keychain)
+                except AcceptanceFailure as exc:
+                    cleanup_errors.append(str(exc))
+                except BaseException:
+                    cleanup_errors.append(
+                        'login Keychain cleanup command could not complete safely'
+                    )
+        if cleanup_errors:
+            reason = (
+                str(failure) if isinstance(failure, AcceptanceFailure)
+                else 'login Keychain acceptance failed'
+            )
+            raise AcceptanceFailure(
+                f'{reason}; login Keychain cleanup failed: '
+                + '; '.join(cleanup_errors)
+            ) from None
+        if failure is not None:
+            raise failure
+        for service in sorted(expected_items):
+            if self.login_service_present(service, keychain):
+                raise AcceptanceFailure(
+                    'Fixture login Keychain item remains after cleanup.'
+                )
+        self.checks.append({'name': 'login-keychain-cleanup', 'status': 'passed'})
+
     def run(self):
         baseline = self.seed_unrelated_state()
+        if self.vm_login_keychain:
+            self.login_preflight(sorted(keychain_provision.items_for_profile(
+                self.profile, self.credentials
+            )))
         home_before = self.snapshot_tree(self.home)
 
         preview = json.loads(self.run_setup().stdout)
@@ -312,9 +652,10 @@ class Rehearsal:
         wrapper = Path(self.home / '.config/rex/gateway-private/start-litellm.sh')
         provider = Path(self.home / '.config/rex/gateway-private/providers.json')
         wrapper_text = wrapper.read_text(encoding='utf-8')
-        expected_services = sorted(
-            keychain_provision.items_for_profile(self.profile, self.credentials)
+        expected_items = keychain_provision.items_for_profile(
+            self.profile, self.credentials
         )
+        expected_services = sorted(expected_items)
         self.check(
             'setup-provision-service',
             service.get('mode') == 'provision-service'
@@ -492,6 +833,10 @@ class Rehearsal:
         )
         self.assert_preserved(baseline)
 
+        if self.vm_login_keychain:
+            self.run_login_keychain_wrapper(wrapper, expected_items)
+        self.assert_preserved(baseline)
+
         rolled_back = json.loads(self.run_setup('--rollback').stdout)
         service_rollback = json.loads(self.run_setup(
             '--rollback-service', '--apply',
@@ -511,28 +856,52 @@ class Rehearsal:
             'setup invoked a launchctl or security shim on PATH',
         )
         real_security = self.security_command == keychain_provision.DEFAULT_SECURITY
+        real_login_security = (
+            self.login_security_command == keychain_provision.DEFAULT_SECURITY
+        )
+        if self.vm_login_keychain:
+            wrapper_execution = 'login-keychain-fixture-only'
+            wrapper_verification = 'real-login-keychain-lookup'
+            note = ('Isolated fresh-home acceptance plus explicit VM-only fixture login '
+                    'Keychain wrapper lookup. Fixture-only services were added to the '
+                    'disposable account login Keychain only after confirming they were '
+                    'absent, the unchanged generated wrapper was executed with a '
+                    'fixture-only hashing service launcher (no network service or '
+                    'inference), and only created items were removed. The login Keychain '
+                    'file itself was not opened, unlocked, replaced or deleted.')
+        else:
+            wrapper_execution = 'not-performed'
+            wrapper_verification = 'references-and-syntax-only'
+            note = ('Isolated fresh-home acceptance only. The ephemeral Keychain '
+                    '(opencode-acceptance.keychain-db), fixture credential values and '
+                    'copied templates live only inside a disposable temporary directory; '
+                    'no real login Keychain, user state, launchd registration, live service '
+                    'or inference was touched. The unchanged production wrapper targets '
+                    'login.keychain-db and was checked by references and shell syntax, not '
+                    'executed against the isolated Keychain.')
         return {
             'status': 'passed',
             'home_isolated': True,
             'ephemeral_keychain': True,
             'isolated_keychain': keychain_provision.KEYCHAIN_NAME,
             'security_command': 'system' if real_security else 'injected',
-            'wrapper_execution': 'not-performed',
-            'wrapper_verification': 'references-and-syntax-only',
+            'vm_login_keychain': self.vm_login_keychain,
+            'login_security_command': (
+                ('system' if real_login_security else 'injected')
+                if self.vm_login_keychain else 'not-requested'
+            ),
+            'wrapper_execution': wrapper_execution,
+            'wrapper_verification': wrapper_verification,
             'launchagents': len(self.template_names),
             'services': expected_services,
             'checks': self.checks,
-            'note': ('Isolated fresh-home acceptance only. The ephemeral Keychain '
-                     '(opencode-acceptance.keychain-db), fixture credential values and '
-                     'copied templates live only inside a disposable temporary directory; '
-                     'no real login Keychain, user state, launchd registration, live service '
-                     'or inference was touched. The unchanged production wrapper targets '
-                     'login.keychain-db and was checked by references and shell syntax, not '
-                     'executed against the isolated Keychain.'),
+            'note': note,
         }
 
 
-def run_acceptance(security_command=None, *, work_parent=None):
+def run_acceptance(security_command=None, *, work_parent=None,
+                   vm_login_keychain=False, login_home=None,
+                   login_security_command=None, wrapper_runner=None):
     """Run fresh-home setup and real ephemeral Keychain checks, then clean up."""
     command = keychain_provision.DEFAULT_SECURITY if security_command is None else security_command
     command = tuple(command)
@@ -543,7 +912,13 @@ def run_acceptance(security_command=None, *, work_parent=None):
     failure = None
     cleanup_errors = []
     try:
-        report = Rehearsal(root, command).run()
+        report = Rehearsal(
+            root, command,
+            vm_login_keychain=vm_login_keychain,
+            login_home=login_home,
+            login_security_command=login_security_command,
+            wrapper_runner=wrapper_runner,
+        ).run()
     except BaseException as exc:
         failure = exc
     finally:
@@ -577,15 +952,28 @@ def run_acceptance(security_command=None, *, work_parent=None):
 
 
 def main(argv=None, *, platform=sys.platform, uid=os.getuid(), euid=os.geteuid(),
-         security_command=None, work_parent=None):
+         security_command=None, work_parent=None, login_home=None,
+         login_security_command=None, wrapper_runner=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args(argv)
+    parser.add_argument(
+        '--vm-login-keychain',
+        action='store_true',
+        help=('VM-only opt-in: also verify the generated wrapper against this clean '
+              'disposable GUI account\'s real login Keychain using fixture-only '
+              'services; refuses existing fixture services and removes only created '
+              'items'),
+    )
+    args = parser.parse_args(argv)
     if platform != 'darwin' or uid != euid or uid == 0:
         parser.error('requires macOS and the unprivileged account that owns the GUI session')
     try:
         report = run_acceptance(
             security_command=security_command,
             work_parent=work_parent,
+            vm_login_keychain=args.vm_login_keychain,
+            login_home=login_home,
+            login_security_command=login_security_command,
+            wrapper_runner=wrapper_runner,
         )
     except AcceptanceFailure as exc:
         print(f'Keychain acceptance failed: {exc}', file=sys.stderr)

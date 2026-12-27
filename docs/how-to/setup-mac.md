@@ -72,11 +72,23 @@ python3 -B gateway/keychain_live_acceptance.py
 
 It creates a disposable private home and an ephemeral Keychain at `Library/Keychains/opencode-acceptance.keychain-db` inside that home using the real `/usr/bin/security` CLI and fixture-only credential values. This fixed non-login name keeps isolated unlock working; macOS refused `unlock-keychain` with status 51 when the isolated file used the login filename. It drives the setup CLI through fresh preview, prepare, managed LaunchAgent apply, private service-input provisioning and wrapper syntax validation. It then previews, creates, verifies, repeats and cleans up only the isolated Keychain items with the real `/usr/bin/security` CLI, and verifies that seeded unrelated home files and a sibling Keychains entry remain unchanged while the isolated home's production `login.keychain-db` path stays absent. The generated production wrapper is left unchanged and checked separately for its `$HOME/Library/Keychains/login.keychain-db` and service references and with shell syntax validation; it is not executed against the ephemeral Keychain, and real login-path lookup remains a separate verification. A failed run attempts to remove the managed Keychain and disposable temporary root before reporting a safe diagnostic. Failure diagnostics identify the failing acceptance stage, `security` operation, exit status, and a small set of recognized error categories such as item-not-found or user-interaction-not-allowed; they do not print fixture values, passwords, or absolute paths. This keeps host failures diagnosable without reading or modifying real credentials.
 
-It never opens or modifies the caller's real login Keychain, keychain search list, LaunchAgents, services or provider credentials, and it does not load jobs or prove a fresh-device installation. Offline regressions inject a fake `security` command:
+By default it never opens or modifies the caller's real login Keychain, keychain search list, LaunchAgents, services or provider credentials, and it does not load jobs or prove a fresh-device installation. Offline regressions inject a fake `security` command:
 
 ```sh
 python3 -B -m unittest discover -s gateway -p 'test_keychain*.py'
 ```
+
+### Explicit VM-only login Keychain lookup
+
+Only in a clean, disposable macOS VM GUI account (never a personal or shared account), opt in to checking the real generated wrapper against that account's real login Keychain:
+
+```sh
+python3 -B gateway/keychain_live_acceptance.py --vm-login-keychain
+```
+
+This keeps the default isolated behavior unchanged and adds fixture-only checks against `$HOME/Library/Keychains/login.keychain-db`. On a fresh Tahoe 26.6.2 VM, a login Keychain file with mode `0644` was refused. Before changing any login Keychain items, verify the file is owned by the account, is a regular file, and is not a symlink; in a disposable VM only, restrict its mode to `0600` if needed. Never change or use personal Keychains. The harness refuses if any target fixture service already exists; it does not delete or overwrite existing credentials. It then adds only the fixture services for the disposable account, executes the unchanged generated wrapper with a fixture-only dummy service launcher that records SHA-256 hashes rather than values, and confirms the wrapper resolved every fixture credential from the real login Keychain. The launcher starts no gateway, opens no network listener, sends no inference request, and writes no secret to stdout, stderr, the report, or diagnostics. Cleanup removes only the exact fixture service items created by that run and verifies they are gone; it never deletes, unlocks, or replaces the login Keychain file or unrelated items. A failed run also removes created fixture items before reporting a safe diagnostic.
+
+This opt-in still does not test real provider credentials, service launch, launchd registration, or effective OpenCode configuration. If a run is interrupted before cleanup or reports incomplete login Keychain cleanup, remove only the named fixture services from the disposable VM account, for example with `/usr/bin/security delete-generic-password -a "$(id -un)" -s SERVICE "$HOME/Library/Keychains/login.keychain-db"`, then repeat the preflight; do not run it in an account whose credentials you need to keep.
 
 ## Regression suite
 
