@@ -941,6 +941,34 @@ class ProjectRoles(unittest.TestCase):
         report = self.check_report(code=1)
         self.assertIn("substituted_source_offer", report["failures"])
 
+    def test_check_rejects_mcp_grants_on_direct_and_adaptive_roles(self):
+        assignment = json.loads(self.assignment.read_text())
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            from install_development_agents import check_installed, install
+
+        for label, flags, role in (
+            ("direct", {"direct": True}, "stack-delivery"),
+            ("adaptive", {"adaptive": True}, "stack-auto"),
+        ):
+            with self.subTest(mode=label):
+                self.target.unlink(missing_ok=True)
+                install(self.project, assignment, "install", **flags)
+                report = check_installed(self.project)
+                self.assertTrue(report["ok"], report["failures"])
+                settings = json.loads(self.target.read_text())
+                settings["agents"][role]["permissions"].append(
+                    dict(action="role_fixture_status", resource="fixture", effect="allow")
+                )
+                mutated = (json.dumps(settings, indent=2) + "\n").encode()
+                self.target.write_bytes(mutated)
+                report = check_installed(self.project)
+                self.assertFalse(report["ok"])
+                self.assertFalse(report["checks"]["role_permissions_closed"])
+                self.assertFalse(report["checks"]["scope_denials"])
+                self.assertFalse(report["denied"]["mcp_denied"])
+                self.assertIn("unexpected_action", report["failures"])
+                self.assertEqual(self.target.read_bytes(), mutated)
+
     def test_check_rejects_scope_denial_violations(self):
         self.git("init", "-q")
         self.track("src/main.py", "tests/check.py", "tests/case.json")

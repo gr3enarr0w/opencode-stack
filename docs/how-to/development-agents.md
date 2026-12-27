@@ -202,6 +202,32 @@ prompt for approval, or establish hosted model behavior. A changed assigned
 developer file can be a legitimate edit; the check verifies its path identity
 rather than comparing its content.
 
+### Acceptance evidence and limits
+
+Local fixtures verify per-role MCP denial with an enabled loopback MCP server
+and a merged configuration that allows the MCP tool, broad permissions and
+actions outside the project roles. A separate control session using the same
+merged configuration reaches that tool, while the scoped roles and their native
+children do not expose or call it. Native fixtures also cover reviewer and
+orchestrator write denial, developer shell and delegation denial, tester command
+restrictions, sibling and external path denial, and denied child launches.
+Installation and the read-only check detect post-install symlink and hard-link
+substitution of assigned files, their parent directories and pending source
+offer files; the source-offer snapshot also detects content changes.
+
+The check is a declaration and filesystem preflight. It does not inspect global
+or ancestor settings, merge order, plugins or MCP server definitions, and it
+cannot predict arbitrary future runtime behavior. New paths outside the
+installed scope still require updated settings and a new session.
+
+Hosted Auto controls completed four checks twice on disposable copies of the
+main branch with an added calculator fixture. A final read-only check on a copy
+of an existing checkout accepted the installed roles, rejected a substituted
+symlink, and allowed clean removal after the original path was restored. This
+used disposable copies, not a live user checkout. Scripted checks and a zero CLI
+exit status do not establish hosted task completion; inspect the actual files
+and Git diff, including untracked files.
+
 ## Choose a project gateway alias
 
 All four roles default to `local-gateway/auto`. To use another existing
