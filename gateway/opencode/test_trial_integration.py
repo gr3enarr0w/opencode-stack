@@ -20,6 +20,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from trial import config_bytes
 
 TRIAL = Path(__file__).resolve().parents[1] / "trial.py"
+SETUP = Path(__file__).resolve().parents[1] / "setup_mac.py"
+
+
+def setup_handoff(home, variables, expected, forbidden):
+    result = subprocess.run(
+        [sys.executable, "-B", str(SETUP), "--home", str(home)],
+        cwd=home,
+        env=variables,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    transcript = result.stdout + result.stderr
+    for value in forbidden:
+        assert value not in transcript, "Setup handoff leaked a private value"
+    trial = json.loads(result.stdout)["handoff"]["trial"]
+    for key, value in expected.items():
+        assert trial.get(key) == value, (key, trial.get(key), value)
+    return trial
 
 
 def exercise(home, binary, original, trial, ordinary):
@@ -126,6 +146,18 @@ def exercise(home, binary, original, trial, ordinary):
     assert not interrupted.exists(), "Trial launch did not clear verified interrupted staging"
     assert replies[1][1] in run(prefix + ["--continue", "--prompt", prompts[1][1]], trial_env)
     assert snapshot() == before, "Trial modified existing configuration or session state"
+    setup_handoff(
+        home,
+        trial_env,
+        {
+            "state": "existing",
+            "gateway_mode": "external",
+            "gateway_key": "present",
+            "required_environment": ["OPENCODE_TRIAL_GATEWAY_URL", "OPENCODE_TRIAL_GATEWAY_KEY"],
+        },
+        [trial["OPENCODE_FIXTURE_KEY"], trial["OPENCODE_FIXTURE_GATEWAY"], str(home)],
+    )
+    assert snapshot() == before
     missing = dict(trial_env)
     del missing["OPENCODE_TRIAL_GATEWAY_KEY"]
     assert "missing trial gateway key" in run(
@@ -313,12 +345,46 @@ def exercise_managed(home, binary):
                 else:
                     raise AssertionError("managed trial gateway is still listening after client exit")
 
+            forbidden = [str(home), str(profile_path), str(litellm), KEY]
+            setup_handoff(
+                home,
+                env,
+                {
+                    "state": "fresh",
+                    "gateway_mode": "managed",
+                    "gateway_key": "managed",
+                    "gateway_profile": "present",
+                    "required_environment": ["OPENCODE_TRIAL_PROFILE"],
+                },
+                forbidden,
+            )
+            assert not trial_root.exists(), "Setup handoff modified trial state"
             assert replies[0] in run("--prompt", prompts[0])
             manifest = json.loads((trial_root / "trial.json").read_text())
             assert "gateway" in manifest
             assert_gateway_stopped()
             assert replies[1] in run("--continue", "--prompt", prompts[1])
             assert_gateway_stopped()
+            managed_before = (
+                (trial_root / "trial.json").read_bytes(),
+                (trial_root / "config/opencode/opencode.json").read_bytes(),
+            )
+            setup_handoff(
+                home,
+                env,
+                {
+                    "state": "existing",
+                    "gateway_mode": "managed",
+                    "gateway_key": "managed",
+                    "gateway_profile": "present",
+                    "required_environment": ["OPENCODE_TRIAL_PROFILE"],
+                },
+                [*forbidden, manifest["gateway"]["url"]],
+            )
+            assert managed_before == (
+                (trial_root / "trial.json").read_bytes(),
+                (trial_root / "config/opencode/opencode.json").read_bytes(),
+            )
             sent = [p for p in (fixture / "requests").read_text().splitlines() if p != "background"]
             assert sent == prompts, sent
             discard = subprocess.run(

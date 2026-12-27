@@ -303,23 +303,21 @@ def rollback_refusal(preflight):
 
 
 def trial_handoff(home):
+    external = bool(os.environ.get('OPENCODE_TRIAL_GATEWAY_URL'))
     result = {
-        'required_environment': ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'],
+        'gateway_mode': 'external' if external else 'managed',
+        'required_environment': (
+            ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY']
+            if external else ['OPENCODE_TRIAL_PROFILE']
+        ),
         'commands': TRIAL_COMMANDS,
-        'note': ('The trial keeps separate client paths and needs a dedicated, already-running '
-                 'loopback gateway. Setup does not start a gateway, launch a trial, transfer '
-                 'ordinary state, or print credential values.'),
+        'note': ('The trial keeps separate client paths and uses either a disposable managed '
+                 'gateway or a dedicated, already-running loopback gateway. Setup does not start '
+                 'a gateway, launch a trial, import ordinary configuration, credentials, '
+                 'sessions, grants, plugins, or memory, or print credential values. Managed '
+                 'trials reuse the private profile named by OPENCODE_TRIAL_PROFILE and the '
+                 "launcher's existing LiteLLM and OpenCode binary discovery."),
     }
-    key = os.environ.get('OPENCODE_TRIAL_GATEWAY_KEY', '')
-    if not os.environ.get('OPENCODE_TRIAL_GATEWAY_URL'):
-        result.update(
-            state='not-configured',
-            gateway_key='present' if key.strip() else 'missing',
-            message=('Set OPENCODE_TRIAL_GATEWAY_URL to a dedicated loopback endpoint other than '
-                     'port 4412 and OPENCODE_TRIAL_GATEWAY_KEY privately, then preview with '
-                     'gateway/trial.py --preflight.'),
-        )
-        return result
     try:
         completed = subprocess.run(
             [sys.executable, '-B', str(TRIAL_SCRIPT), '--home', str(home), '--preflight'],
@@ -342,9 +340,21 @@ def trial_handoff(home):
         return result
     try:
         report = json.loads(completed.stdout)
+        if not isinstance(report, dict) or report.get('mode') != 'preflight':
+            raise ValueError('unexpected trial report')
         state = report['trial_state']
         if state not in ('fresh', 'existing', 'staging'):
             raise ValueError('unexpected trial state')
+        mode = report.get('gateway_mode', 'external' if external else 'managed')
+        if mode not in ('managed', 'external'):
+            raise ValueError('unexpected trial gateway mode')
+        key = report.get('gateway_key')
+        if (mode == 'managed' and key != 'managed') or (
+                mode == 'external' and key not in ('present', 'missing')):
+            raise ValueError('unexpected trial gateway key state')
+        profile = report.get('gateway_profile')
+        if mode == 'managed' and profile not in ('present', 'missing'):
+            raise ValueError('unexpected trial profile state')
     except (KeyError, TypeError, ValueError, json.JSONDecodeError):
         result.update(
             state='unavailable',
@@ -353,20 +363,53 @@ def trial_handoff(home):
         )
         return result
     result['state'] = state
-    if report.get('gateway_key') in ('present', 'missing'):
-        result['gateway_key'] = report['gateway_key']
+    result['gateway_mode'] = mode
+    result['gateway_key'] = key
+    if mode == 'managed':
+        result['gateway_profile'] = profile
+        result['required_environment'] = ['OPENCODE_TRIAL_PROFILE']
+    else:
+        result['required_environment'] = ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY']
     staging = report.get('verified_interrupted_staging')
     if (isinstance(staging, list) and all(isinstance(name, str) for name in staging)):
         result['verified_interrupted_staging'] = sorted(staging)
-    result['message'] = {
-        'fresh': ('The configured trial endpoint is valid and no trial exists yet. Launch from a '
-                  'fresh process with the required environment; setup does not import ordinary '
-                  'settings or credentials.'),
-        'existing': ('A verified trial exists for this endpoint. Continue, discard, adopt, or roll '
-                     'back adoption with the explicit trial commands; none were run.'),
-        'staging': ('Verified interrupted trial staging exists and the next launcher or discard '
-                    'will clear it. Review the trial preflight before continuing.'),
-    }[state]
+    if isinstance(report.get('isolation'), dict):
+        result['isolation'] = report['isolation']
+    if state == 'fresh':
+        if mode == 'managed' and profile == 'missing':
+            result['message'] = (
+                'No trial exists yet. Managed trials start a disposable local gateway and need '
+                'OPENCODE_TRIAL_PROFILE set privately to an owner-only provider profile; setup '
+                'does not import ordinary settings or credentials.')
+        elif mode == 'managed':
+            result['message'] = (
+                'A private managed trial profile is configured and no trial exists yet. Launch '
+                'from a fresh process with referenced provider credentials in the environment; '
+                'the launcher creates a disposable local gateway and reuses existing LiteLLM and '
+                'OpenCode binary discovery. Setup does not import ordinary settings or '
+                'credentials.')
+        elif key == 'missing':
+            result['message'] = (
+                'The configured trial endpoint is valid and no trial exists yet. Set '
+                'OPENCODE_TRIAL_GATEWAY_KEY privately before launching; setup does not import '
+                'ordinary settings or credentials.')
+        else:
+            result['message'] = (
+                'The configured trial endpoint is valid and no trial exists yet. Launch from a '
+                'fresh process with the required environment; setup does not import ordinary '
+                'settings or credentials.')
+    elif state == 'existing':
+        result['message'] = (
+            ('A verified managed trial exists.' if mode == 'managed'
+             else 'A verified trial exists for this endpoint.')
+            + ' Continue, discard, adopt, or roll back adoption with the explicit trial '
+            'commands; none were run.'
+        )
+    else:
+        result['message'] = (
+            'Verified interrupted trial staging exists and the next launcher or discard '
+            'will clear it. Review the trial preflight before continuing.'
+        )
     return result
 
 
