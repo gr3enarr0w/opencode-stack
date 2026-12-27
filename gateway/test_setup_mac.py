@@ -15,7 +15,9 @@ import unittest
 
 from managed_jobs import BACKUP
 import service_lifecycle
+import trial as trial_module
 from trial import prepare_trial
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().with_name('setup_mac.py')
@@ -68,7 +70,8 @@ class SetupMacTest(unittest.TestCase):
     def run_cli(self, *args, status=0, overrides=None):
         env = dict(os.environ, HOME=str(self.home), SETUP_TEST_PROVIDER_KEY=SECRET)
         for name in ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME',
-                     'OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'):
+                     'OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY',
+                     'OPENCODE_TRIAL_PROFILE', 'OPENCODE_TRIAL_LITELLM'):
             env.pop(name, None)
         env.update(overrides or {})
         result = subprocess.run(
@@ -493,10 +496,13 @@ class SetupMacTest(unittest.TestCase):
         self.assertFalse(lifecycle['manual_review'])
         self.assertEqual(lifecycle['next'], [])
         trial = handoff['trial']
-        self.assertEqual(trial['state'], 'not-configured')
-        self.assertEqual(trial['gateway_key'], 'missing')
-        self.assertEqual(trial['required_environment'],
-                         ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'])
+        self.assertEqual(trial['state'], 'fresh')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_key'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'missing')
+        self.assertEqual(trial['required_environment'], ['OPENCODE_TRIAL_PROFILE'])
+        self.assertIn('disposable', trial['message'])
+        self.assertIn('OPENCODE_TRIAL_PROFILE', trial['message'])
         self.assertEqual(trial['commands']['preflight'], 'python3 gateway/trial.py --preflight')
         self.assertEqual((set(self.root.iterdir()), list(self.home.iterdir())), before)
 
@@ -504,7 +510,8 @@ class SetupMacTest(unittest.TestCase):
                                          '--prepare', self.destination).stdout)
         self.assertEqual(report['mode'], 'prepared')
         self.assertEqual(report['handoff']['lifecycle']['managed_jobs'], 'absent')
-        self.assertEqual(report['handoff']['trial']['state'], 'not-configured')
+        self.assertEqual(report['handoff']['trial']['state'], 'fresh')
+        self.assertEqual(report['handoff']['trial']['gateway_mode'], 'managed')
 
         report = json.loads(self.run_cli('--stage', self.destination,
                                          '--profile', self.profile).stdout)
@@ -614,7 +621,10 @@ class SetupMacTest(unittest.TestCase):
         report = json.loads(self.run_cli(overrides=overrides).stdout)
         trial = report['handoff']['trial']
         self.assertEqual(trial['state'], 'existing')
+        self.assertEqual(trial['gateway_mode'], 'external')
         self.assertEqual(trial['gateway_key'], 'present')
+        self.assertEqual(trial['required_environment'],
+                         ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'])
         self.assertEqual(trial['commands']['launch'], 'python3 gateway/trial.py')
         self.assertEqual(trial['commands']['continue'], 'python3 gateway/trial.py --continue')
         self.assertEqual(trial['commands']['discard'], 'python3 gateway/trial.py --discard')
@@ -627,7 +637,16 @@ class SetupMacTest(unittest.TestCase):
         }).stdout)
         trial = report['handoff']['trial']
         self.assertEqual(trial['state'], 'unverified')
+        self.assertEqual(trial['gateway_mode'], 'external')
         self.assertIn('preflight refused', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        report = json.loads(self.run_cli(overrides={
+            'OPENCODE_TRIAL_GATEWAY_URL': 'http://127.0.0.1:4513/v1',
+            'OPENCODE_TRIAL_GATEWAY_KEY': SECRET,
+        }).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'unverified')
         self.assertEqual(self.snapshot_home(), before)
 
         report = json.loads(self.run_cli(overrides={
@@ -636,6 +655,76 @@ class SetupMacTest(unittest.TestCase):
         trial = report['handoff']['trial']
         self.assertEqual(trial['state'], 'existing')
         self.assertEqual(trial['gateway_key'], 'missing')
+        self.assertEqual(self.snapshot_home(), before)
+
+    def test_managed_trial_handoff_without_gateway_or_ordinary_import(self):
+        ordinary = self.home / '.config/opencode/opencode.json'
+        ordinary.parent.mkdir(parents=True)
+        ordinary.write_text(json.dumps({'model': 'existing/model', 'token': SECRET}), encoding='utf-8')
+        gateway_env = self.home / '.config/rex/gateway-private/gateway.env'
+        gateway_env.parent.mkdir(parents=True)
+        gateway_env.write_text(SECRET, encoding='utf-8')
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli(overrides={'OPENAI_API_KEY': SECRET}).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'fresh')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_key'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'missing')
+        self.assertEqual(trial['required_environment'], ['OPENCODE_TRIAL_PROFILE'])
+        self.assertIn('disposable', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        profile = self.root / 'trial-profile.json'
+        profile.write_text(json.dumps({'profiles': [], 'routes': []}), encoding='utf-8')
+        profile.chmod(0o600)
+        report = json.loads(self.run_cli(overrides={'OPENCODE_TRIAL_PROFILE': str(profile)}).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'fresh')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'present')
+        self.assertIn('LiteLLM', trial['message'])
+        self.assertIn('OpenCode binary discovery', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        raw = (json.dumps({
+            'model_list': [{
+                'model_name': 'auto',
+                'litellm_params': {'model': 'openai/fixture',
+                                   'api_base': 'http://127.0.0.1:4999/v1'},
+                'model_info': {},
+            }],
+            'general_settings': {'master_key': 'os.environ/LITELLM_MASTER_KEY'},
+        }, indent=2) + '\n').encode()
+        with mock.patch.object(trial_module, 'generate_gateway_config', return_value=raw), \
+                mock.patch.object(trial_module, 'allocate_gateway_url',
+                                  return_value='http://127.0.0.1:4519/v1'):
+            trial_module.prepare_managed_trial(self.home, str(profile))
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli(overrides={'OPENCODE_TRIAL_PROFILE': str(profile)}).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'existing')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_key'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'present')
+        self.assertIn('Continue, discard, adopt', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        report = json.loads(self.run_cli().stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'existing')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertEqual(trial['gateway_profile'], 'missing')
+        self.assertEqual(self.snapshot_home(), before)
+
+        config = self.home / '.local/share/opencode-stack/trial/config/opencode/opencode.json'
+        config.write_bytes(b'{}')
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'unverified')
+        self.assertEqual(trial['gateway_mode'], 'managed')
+        self.assertIn('preflight refused', trial['message'])
         self.assertEqual(self.snapshot_home(), before)
 
     def test_rejects_linked_destination_and_unsafe_parent(self):
