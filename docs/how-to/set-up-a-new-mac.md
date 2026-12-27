@@ -1,6 +1,6 @@
 # Set up the stack on a new Mac
 
-Use this guide with providers you are authorized to use. The repository supplies templates and local tests, not credentials, a PostgreSQL database, hosted access, Ollama weights, or OAuth grants. Fresh-device activation is still manual and has not been verified end to end ([installer follow-up #13](https://github.com/gr3enarr0w/opencode-stack/issues/13)).
+Use this guide with providers you are authorized to use. The repository supplies templates and local tests, not credentials, a PostgreSQL database, hosted access, Ollama weights, or OAuth grants. Fresh-device activation and live plugin and roster sign-off remain manual ([installer follow-up #13](https://github.com/gr3enarr0w/opencode-stack/issues/13)). The [isolated fresh acceptance rehearsal](setup-mac.md#isolated-fresh-acceptance-rehearsal) covers the reversible setup path without touching user jobs, Keychain, profiles, or ports.
 
 | Goal | Start here |
 | --- | --- |
