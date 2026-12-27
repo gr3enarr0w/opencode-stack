@@ -4,10 +4,18 @@ Use the trial to evaluate the client before deciding whether to replace your exi
 
 ## Start the trial
 
-This preview requires OpenCode V2 (`@opencode/cli` with `--standalone`, tested on 2.6.4) on PATH and a separate, already running LiteLLM gateway with an `auto` route. Automatic service setup is tracked in [#13](https://github.com/gr3enarr0w/opencode-stack/issues/13). The trial launcher expects two values from the installer or a private environment.
+This preview requires OpenCode V2 (`@opencode/cli` with `--standalone`, tested on 2.6.4) on PATH. Automatic service setup is tracked in [#13](https://github.com/gr3enarr0w/opencode-stack/issues/13). A trial uses either a separate, already running LiteLLM gateway or a disposable managed gateway started by the launcher.
+
+For an external gateway, supply two values from the installer or a private environment.
 
 - `OPENCODE_TRIAL_GATEWAY_URL` points to the dedicated loopback gateway, for example `http://127.0.0.1:4512/v1`. Port 4412 is reserved for the existing stack. Verify which service owns the endpoint before using it. Keep this URL stable. The trial refuses to resume against a changed endpoint.
 - `OPENCODE_TRIAL_GATEWAY_KEY` is an inference key scoped to the trial. Keep it out of the command line and shell history.
+
+To run a managed trial, leave `OPENCODE_TRIAL_GATEWAY_URL` unset. The launcher generates a private gateway configuration, starts a disposable LiteLLM process on an allocated loopback port other than 4412, and stops it when the client exits.
+
+- `OPENCODE_TRIAL_PROFILE` must name an absolute path to an owner-only regular JSON provider profile. The profile must provide an `auto` route and cannot configure MCP connectors or grants or paid admission. Keep referenced provider credentials in the environment, not in the profile; missing credential variables fail at launch.
+- The LiteLLM executable is taken from `OPENCODE_TRIAL_LITELLM` when set; otherwise the launcher looks next to the invoking Python, on PATH, and at `~/.config/rex/gateway/runtime/litellm-venv/bin/litellm`.
+- Managed gateway files are stored under `~/.local/share/opencode-stack/trial/state/gateway`: `config.json` holds the generated configuration, `url` holds the persisted endpoint, `gateway.pid` records the running process, and `gateway.log` holds process output. A per-launch master key is generated and is not stored there. The running gateway is a disposable client-side process, not a provisioned service. Switching an existing trial between external and managed modes is refused until it is discarded.
 
 From the checkout, run the following command.
 
@@ -17,7 +25,7 @@ python3 gateway/trial.py
 
 Exit normally and run `opencode` to return to your existing setup. To resume the last trial conversation, run `python3 gateway/trial.py --continue`. Neither action migrates the original installation.
 
-To inspect conflicts and isolation without writing anything, run `python3 gateway/trial.py --preflight`. It reports fresh, existing-trial or interrupted-staging state, verified staging that launch would clear, whether a gateway key is present, the ignored client override names, and the separate trial paths and limits below. It never prints key values, configuration contents or ordinary file data. Launch refuses conflicting trial configuration, ownership or staging before changing any trial state. The preflight endpoint must still be the dedicated loopback URL, and it does not test whether the gateway is reachable or whether the port belongs to the intended service.
+To inspect conflicts and isolation without writing anything, run `python3 gateway/trial.py --preflight`. It reports fresh, existing-trial or interrupted-staging state, verified staging that launch would clear, the gateway mode, whether a gateway key or managed profile is present, the ignored client override names, and the separate trial paths and limits below. It never prints key values, configuration contents or ordinary file data. Launch refuses conflicting trial configuration, ownership or staging before changing any trial state. For an external trial, the preflight endpoint must still be the dedicated loopback URL; for a managed trial, preflight reports only whether `OPENCODE_TRIAL_PROFILE` is present and does not validate the profile, executable, credentials or live health. Preflight never tests whether the gateway is reachable or whether the port belongs to the intended service.
 
 ## What stays separate
 
@@ -27,7 +35,7 @@ This is client isolation under your current OS account. Tools can still affect f
 
 ## Discard the trial
 
-Close all trial clients, then run the launcher with the same `OPENCODE_TRIAL_GATEWAY_URL` used to start the trial. You do not need a gateway key, a running gateway, or an OpenCode binary to discard.
+Close all trial clients, then run the launcher with the same `OPENCODE_TRIAL_GATEWAY_URL` used to start an external trial. A managed trial needs no gateway URL. You do not need a gateway key, managed profile, running gateway, or OpenCode binary to discard.
 
 ```sh
 python3 gateway/trial.py --discard
@@ -35,7 +43,7 @@ python3 gateway/trial.py --discard
 
 Review the source and destination in the preview. Type `discard` to confirm, or press Enter to cancel. The launcher moves the trial directory to `~/.local/share/opencode-stack/trial.discarded/trial`; it does not delete its settings or sessions. It refuses to proceed if the trial is missing, the destination already exists, or ownership checks detect changes, links, or unrecognized state. The ordinary `opencode` command and its sessions are unaffected.
 
-An interrupted first launch can leave a private `.trial-<suffix>` staging directory beside the trial. `--discard` also previews and removes only staging directories whose launcher name, ownership and partial content verify against the trial gateway URL. With no completed trial it removes verified staging and exits successfully; starting the trial again also clears verified stale staging before creating a trial. Unrecognized or linked staging entries are refused and left untouched.
+An interrupted first launch can leave a private `.trial-<suffix>` staging directory beside the trial. `--discard` also previews and removes only staging directories whose launcher name, ownership and partial content verify against the trial gateway URL. Managed staging must have a complete, valid generated gateway configuration, and a persisted `url` requires that gateway configuration to exist because it is written first. Incomplete or corrupt managed gateway configuration, unexpected files, and links are treated as unverified and left untouched. With no completed trial it removes verified staging and exits successfully; starting the trial again also clears verified stale staging before creating a trial.
 
 Starting the trial again creates a fresh trial. To restore the retained trial manually, close all trial clients and move the retained `trial` directory back to its original location only if that location is absent. After restoring, you can remove the empty `trial.discarded` directory to make room for a future discard.
 
@@ -43,7 +51,7 @@ Discard does not replace the ordinary installation, start or stop services, or i
 
 ## Adopt or roll back the ordinary profile
 
-Close the trial and ordinary clients before changing configuration. With the verified trial still present and its original `OPENCODE_TRIAL_GATEWAY_URL` set, run:
+Close the trial and ordinary clients before changing configuration. With the verified trial still present, set its original `OPENCODE_TRIAL_GATEWAY_URL` for an external trial (managed trials infer their endpoint), and run:
 
 ```sh
 python3 gateway/trial.py --adopt

@@ -1,5 +1,6 @@
 """Exercise trial sessions without disturbing an existing OpenCode installation."""
 
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -7,8 +8,12 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
 
-from test_cli_ux import gateway_session, terminal
+from fixture_proxy import generate_inputs
+from test_cli_ux import KEY, Provider, gateway_session, terminal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from trial import config_bytes
@@ -247,8 +252,93 @@ def exercise(home, binary, original, trial, ordinary):
     print("The ordinary binary used the adopted endpoint after discard, then resumed its original session after rollback.")
 
 
+def exercise_managed(home, binary):
+    prompts = ["alpha-" + secrets.token_hex(4), "alpha-" + secrets.token_hex(4)]
+    replies = ["ORCHID" + secrets.token_hex(4), "COBALT" + secrets.token_hex(4)]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        fixture = home / "upstream"
+        fixture.mkdir()
+        server.directory = fixture
+        server.calls = []
+        server.assignment_routing = False
+        server.votes = []
+        (fixture / "requests").touch()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            upstream_url = f"http://127.0.0.1:{server.server_port}/v1"
+            profile, fixture_env = generate_inputs(upstream_url, KEY)
+            for prompt, reply in zip(prompts, replies):
+                (fixture / prompt).write_text(json.dumps([reply, "unused", prompt, "unused", False]))
+            profile_path = home / "managed-profile.json"
+            profile_path.write_text(json.dumps(profile))
+            profile_path.chmod(0o600)
+            litellm = Path(sys.executable).with_name("litellm")
+            if not litellm.is_file():
+                litellm = Path.home() / ".config/rex/gateway/runtime/litellm-venv/bin/litellm"
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "TERM": "xterm-256color",
+                "LANG": "en_US.UTF-8",
+                "OPENCODE_TRIAL_PROFILE": str(profile_path),
+                "OPENCODE_TRIAL_LITELLM": str(litellm),
+                **{name: value for name, value in fixture_env.items() if value},
+            }
+            prefix = [sys.executable, "-B", str(TRIAL), "--binary", binary]
+            trial_root = home / ".local/share/opencode-stack/trial"
+            gateway_dir = trial_root / "state/gateway"
+
+            def run(*args):
+                result = subprocess.run(
+                    prefix + list(args), cwd=fixture, env=env,
+                    capture_output=True, text=True, timeout=90,
+                )
+                assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+                return result.stdout + result.stderr
+
+            def assert_gateway_stopped():
+                assert not (gateway_dir / "gateway.pid").exists(), "managed gateway PID was not cleared"
+                config = json.loads((trial_root / "config/opencode/opencode.json").read_text())
+                url = config["providers"]["local-gateway"]["settings"]["baseURL"]
+                try:
+                    build_opener(ProxyHandler({})).open(
+                        Request(url + "/models", headers={"Authorization": "Bearer invalid"}), timeout=1
+                    ).close()
+                except HTTPError:
+                    raise AssertionError("managed trial gateway is still listening after client exit") from None
+                except (URLError, OSError):
+                    pass
+                else:
+                    raise AssertionError("managed trial gateway is still listening after client exit")
+
+            assert replies[0] in run("--prompt", prompts[0])
+            manifest = json.loads((trial_root / "trial.json").read_text())
+            assert "gateway" in manifest
+            assert_gateway_stopped()
+            assert replies[1] in run("--continue", "--prompt", prompts[1])
+            assert_gateway_stopped()
+            sent = [p for p in (fixture / "requests").read_text().splitlines() if p != "background"]
+            assert sent == prompts, sent
+            discard = subprocess.run(
+                [sys.executable, "-B", str(TRIAL), "--discard"],
+                env={"HOME": str(home)}, input="discard\n", capture_output=True, text=True, timeout=30,
+            )
+            assert discard.returncode == 0, (discard.stdout, discard.stderr)
+            assert "Trial quarantined" in discard.stdout
+            assert not trial_root.exists()
+            quarantine = trial_root.with_name("trial.discarded")
+            assert (quarantine / "trial/trial.json").is_file()
+            assert not (quarantine / "trial/state/gateway/gateway.pid").exists()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    print("The managed trial launched disposable LiteLLM gateways, persisted a managed session, and stopped them on exit.")
+
+
 if __name__ == "__main__":
-    with (tempfile.TemporaryDirectory() as tmp, gateway_session() as first,
-          gateway_session() as second, gateway_session() as third):
+    with (tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as managed,
+          gateway_session() as first, gateway_session() as second, gateway_session() as third):
         binary = str(Path(os.environ["OPENCODE_TEST_BINARY"]).resolve())
         exercise(Path(tmp), binary, first, second, third)
+        exercise_managed(Path(managed), binary)
