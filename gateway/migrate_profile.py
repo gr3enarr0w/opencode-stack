@@ -12,7 +12,11 @@ import hashlib
 import stat
 
 from install_inventory import validate_backup
-from provider_profiles import EFFORTS, VARIANT_ORDER
+from provider_profiles import EFFORTS, ORCHESTRATOR_AGENT, VARIANT_ORDER
+
+PRIOR_ORCHESTRATOR_SYSTEM_SHA256 = (
+    "c7bbfbc7548035ea066615963aaf126758430f2febd60519ef628122d6159e36"
+)
 
 
 def supported_variant_body(variant_id, body):
@@ -58,6 +62,22 @@ def merge(existing, defaults):
     for key, value in defaults.items():
         result[key] = merge(result[key], value) if key in result else value
     return result
+
+
+def upgrade_orchestrator_system(defaults, result):
+    """Replace only the previous managed Orchestrator prompt with the current default."""
+    match defaults, result:
+        case (
+            {"agents": {"orchestrator": {"system": default}}},
+            {"agents": {"orchestrator": orchestrator}},
+        ) if (
+            default == ORCHESTRATOR_AGENT["system"]
+            and isinstance(orchestrator, dict)
+            and isinstance(orchestrator.get("system"), str)
+            and hashlib.sha256(orchestrator["system"].encode("utf-8")).hexdigest()
+            == PRIOR_ORCHESTRATOR_SYSTEM_SHA256
+        ):
+            orchestrator["system"] = default
 
 
 def validate_access(config):
@@ -244,6 +264,7 @@ def migrate(args, directory):
     if "model" in existing and existing["model"] != defaults["model"]:
         print("Conflict retained: model")
     result = merge(existing, defaults)
+    upgrade_orchestrator_system(defaults, result)
     # Only add connector access when the generated approval policy survives.
     if defaults.get("mcp", {}).get("servers"):
         if not defaults.get("permissions") or result.get("permissions") != defaults["permissions"]:

@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 
-from provider_profiles import EFFORT_CALLBACK, ORCHESTRATOR_AGENT, generate, configure_auto
+from provider_profiles import (
+    EFFORT_CALLBACK, ORCHESTRATOR_AGENT, configure_auto, generate,
+)
 
 
 class ProviderProfilesTest(unittest.TestCase):
@@ -614,6 +616,15 @@ class ProviderProfilesTest(unittest.TestCase):
     def test_orchestrator_agent_matches_template(self):
         template = json.loads(Path(__file__).with_name('opencode').joinpath('opencode.json').read_text())
         self.assertEqual(ORCHESTRATOR_AGENT, template['agents']['orchestrator'])
+
+    def test_orchestrator_guidance(self):
+        _, generated = generate(self.profiles, self.routes, {'text': ['work']}, self.env)
+        system = generated['agents']['orchestrator']['system']
+        for phrase in ('native question tool', 'short distinct options plus free entry',
+                       'ask once and remember answers across resume',
+                       'leave dependent actions pending after dismissal or denial',
+                       'Do not convert arbitrary text into choice cards'):
+            self.assertIn(phrase, system)
 
     def test_default_orchestrator_keeps_model_choice_open(self):
         gateway, client = generate(self.profiles, self.routes, {'text': ['work']}, self.env)

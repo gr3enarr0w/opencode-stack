@@ -15,6 +15,19 @@ if it cannot confirm that Orchestrator and the native `general` worker have matc
 permissions apart from questions. For file-level restrictions, use the optional
 `stack-orchestrator` project roles below.
 
+### Present material choices as native questions
+
+The generated default Orchestrator uses the native `question` tool for unresolved material
+choices with short distinct options plus free entry. It asks once, remembers answers across
+resume, skips answers available from context and keeps routine choices direct without
+converting arbitrary text into cards. Invocation depends on the model and this is system
+guidance. Privileged operations keep native authorization. If the client cannot show a form,
+ask briefly in plain text. Dismissal or denial leaves dependent actions pending. Native
+questions pause the requesting turn and independent workers can continue. In verified OpenCode
+TUI v2.6.7, use the down arrow then Enter for a listed option, or navigate to Type your own
+answer, Enter, type, Enter. Generated profiles include this guidance, and upgrades preserve
+explicit Orchestrator or project overrides.
+
 ## Native Build workflow
 
 In a trusted checkout, choose `local-gateway/auto` and use OpenCode's built-in

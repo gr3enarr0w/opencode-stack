@@ -521,6 +521,39 @@ class ProfileMigrationTest(unittest.TestCase):
                                      client["agents"]["orchestrator"])
                 self.run_tool("rollback")
                 self.assertEqual(self.target.read_bytes(), original)
+        current = client["agents"]["orchestrator"]["system"]
+        old = current.split(" Use the native question tool", 1)[0]
+        deny = [{"action": "question", "resource": "*", "effect": "deny"}]
+        existing = {"agents": {"orchestrator": {"system": old, "permissions": deny}}}
+        original = json.dumps(existing).encode()
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["agents"]["orchestrator"]["system"], current)
+        self.assertEqual(migrated["agents"]["orchestrator"]["permissions"], deny)
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+        custom = current.replace("never silently choose a default", "never choose defaults")
+        self.assertNotEqual(custom, current)
+        defaults = json.loads(self.profile.read_text())
+        for profile_system, existing_system, expected in (
+            (current, custom, custom),
+            (current, old, current),
+            ("different generated default", old, old),
+        ):
+            defaults["agents"]["orchestrator"]["system"] = profile_system
+            self.profile.write_text(json.dumps(defaults))
+            existing = {"agents": {"orchestrator": {"system": existing_system}}}
+            original = json.dumps(existing).encode()
+            self.target.write_bytes(original)
+            with self.subTest(profile_system=profile_system, existing_system=existing_system):
+                self.run_tool("apply")
+                self.assertEqual(
+                    json.loads(self.target.read_text())["agents"]["orchestrator"]["system"],
+                    expected,
+                )
+                self.run_tool("rollback")
+                self.assertEqual(self.target.read_bytes(), original)
 
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)
