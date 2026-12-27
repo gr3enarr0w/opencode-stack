@@ -626,6 +626,18 @@ class ProviderProfilesTest(unittest.TestCase):
                        'Do not convert arbitrary text into choice cards'):
             self.assertIn(phrase, system)
 
+    def test_orchestrator_waiting_progress_guidance(self):
+        expected = ('one brief visible progress update rather than an empty reply',
+                    'never poll, repeat assignments, or report completion until the worker returns')
+        template = json.loads(Path(__file__).with_name('opencode').joinpath('opencode.json').read_text())
+        generated = ORCHESTRATOR_AGENT['system']
+        static = template['agents']['orchestrator']['system']
+        for phrase in expected:
+            self.assertIn(phrase, generated)
+            self.assertIn(phrase, static)
+        self.assertNotIn('wait silently', generated)
+        self.assertNotIn('wait silently', static)
+
     def test_default_orchestrator_keeps_model_choice_open(self):
         gateway, client = generate(self.profiles, self.routes, {'text': ['work']}, self.env)
         self.assertEqual(client['model'], 'local-gateway/auto')

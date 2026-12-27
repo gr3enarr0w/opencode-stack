@@ -553,24 +553,38 @@ class ProfileMigrationTest(unittest.TestCase):
                 self.run_tool("rollback")
                 self.assertEqual(self.target.read_bytes(), original)
         current = client["agents"]["orchestrator"]["system"]
-        old = current.split(" Use the native question tool", 1)[0]
+        previous = current.replace(
+            "if a response is required while waiting for the worker, "
+            "give one brief visible progress update rather than an empty reply; "
+            "never poll, repeat assignments, or report completion until the worker returns.",
+            "wait silently for its final result before giving the final response.",
+        )
+        self.assertNotEqual(previous, current)
+        old = previous.split(" Use the native question tool", 1)[0]
         deny = [{"action": "question", "resource": "*", "effect": "deny"}]
-        existing = {"agents": {"orchestrator": {"system": old, "permissions": deny}}}
-        original = json.dumps(existing).encode()
-        self.target.write_bytes(original)
-        self.run_tool("apply")
-        migrated = json.loads(self.target.read_text())
-        self.assertEqual(migrated["agents"]["orchestrator"]["system"], current)
-        self.assertEqual(migrated["agents"]["orchestrator"]["permissions"], deny)
-        self.run_tool("rollback")
-        self.assertEqual(self.target.read_bytes(), original)
+        for prior in (old, previous):
+            with self.subTest(prior=prior):
+                existing = {"agents": {"orchestrator": {"system": prior, "permissions": deny}}}
+                original = json.dumps(existing).encode()
+                self.target.write_bytes(original)
+                self.run_tool("apply")
+                migrated = json.loads(self.target.read_text())
+                self.assertEqual(migrated["agents"]["orchestrator"]["system"], current)
+                self.assertEqual(migrated["agents"]["orchestrator"]["permissions"], deny)
+                self.run_tool("rollback")
+                self.assertEqual(self.target.read_bytes(), original)
         custom = current.replace("never silently choose a default", "never choose defaults")
+        custom_prior = previous.replace("never silently choose a default", "never choose defaults")
         self.assertNotEqual(custom, current)
+        self.assertNotEqual(custom_prior, previous)
         defaults = json.loads(self.profile.read_text())
         for profile_system, existing_system, expected in (
             (current, custom, custom),
+            (current, custom_prior, custom_prior),
             (current, old, current),
+            (current, previous, current),
             ("different generated default", old, old),
+            ("different generated default", previous, previous),
         ):
             defaults["agents"]["orchestrator"]["system"] = profile_system
             self.profile.write_text(json.dumps(defaults))
