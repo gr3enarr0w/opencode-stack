@@ -34,6 +34,11 @@ RECEIPT_DISPATCH = "a" * 32
 RECEIPT_PARENT = "b" * 32
 RECEIPT_TASK = "c" * 32
 RECEIPT_ASSIGNMENT = "d" * 32
+UUID_PARENT = "11111111-2222-4333-8444-555555555555"
+UUID_TASK = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+UUID_ASSIGNMENT = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+UUID_DIRECT_DISPATCH = "12121212-3434-4565-8787-909090909090"
+UUID_ORCHESTRATED_DISPATCH = "23232323-4545-4676-8989-010101010101"
 
 
 def text_event(value, session=PARENT_RAW):
@@ -907,6 +912,539 @@ class HostedAdapterEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(malformed["execution"]["outcomes"]["missing"], 2)
         self.assertNotIn(TOOL_SECRET, json.dumps(malformed, sort_keys=True))
+
+
+class HostedAdapterScopedUsageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.binary = self.root / "fake-opencode"
+        self.binary.write_text("#!/bin/sh\nexit 99\n")
+        self.binary.chmod(0o755)
+        self.task = adapter.HOSTED_TASKS[1]
+
+    def run_one(self, runner):
+        return adapter.run_hosted_comparison(
+            str(self.binary), ENDPOINT, MODEL, KEY, opt_in=True,
+            timeout=17, check_timeout=5, runner=runner, tasks=(self.task,),
+        )
+
+    def write_fixed(self, project):
+        (project / "calculator.py").write_text(
+            adapter._HOSTED_CALC_FIXED, encoding="utf-8",
+        )
+
+    def usage_row(self, arm, dispatch=RECEIPT_DISPATCH):
+        return {
+            "dispatch": dispatch,
+            "attempt_id": ("e" if arm == "direct" else "f") * 64,
+            "parent": RECEIPT_PARENT,
+            "task": RECEIPT_TASK,
+            "assignment": RECEIPT_ASSIGNMENT,
+            "responsibility": "direct" if arm == "direct" else "worker",
+            "backend": "fixture-backend",
+            "decision_reason": "tier_selection",
+            "classified_tier": "SIMPLE",
+            "status": "succeeded",
+            "retry_index": 0,
+            "fallback_depth": 0,
+            "prompt_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "reasoning_tokens": 0,
+            "recorded_cost_usd": 0.01,
+            "allowance_usd": 0.0,
+            "billed_usd": 0.01,
+            "list_cost_usd": 0.02,
+            "response_time_seconds": 1.5,
+        }
+
+    def real_receipt(self, arm, dispatch):
+        return {
+            "dispatch": dispatch,
+            "assignment": UUID_ASSIGNMENT,
+            "parent": UUID_PARENT,
+            "responsibility": "direct" if arm == "direct" else "worker",
+            "task": UUID_TASK,
+        }
+
+    def real_usage_row(self, arm, dispatch):
+        return {
+            "at": "2026-12-27T00:00:00+00:00",
+            "task": UUID_TASK,
+            "task_hash": "9" * 64,
+            "kind": "primary",
+            "outcome_signal": None,
+            "status": "succeeded",
+            "endpoint": "/v1/chat/completions",
+            "model": "auto",
+            "deployment_id": "fixture-deployment",
+            "deployment": "fixture-model",
+            "selected_model": "fixture-model",
+            "backend": "openai/fixture",
+            "classified_tier": "SIMPLE",
+            "reasoning_effort": "high",
+            "fallback_depth": 0,
+            "prompt_tokens": 12,
+            "fresh_input_tokens": 12,
+            "cache_read_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 4,
+            "reasoning_tokens": 0,
+            "recorded_cost_usd": 0.01,
+            "allowance_usd": 0.0,
+            "billed_usd": 0.01,
+            "list_cost_usd": 0.02,
+            "response_time_seconds": 1.5,
+            "dispatch": dispatch,
+            "attempt_id": ("e" if arm == "direct" else "f") * 64,
+            "retry_index": 0,
+            "assignment": UUID_ASSIGNMENT,
+            "parent": UUID_PARENT,
+            "responsibility": "direct" if arm == "direct" else "worker",
+            "decision_reason": "complexity",
+            "trace_id": "1" * 32,
+            "request_id": "2" * 32,
+        }
+
+    def write_real_usage(self, env, arm, dispatch, rows):
+        usage_dir = Path(env[adapter.USAGE_DIR_ENV])
+        (usage_dir / (dispatch + ".jsonl")).write_text(
+            jsonl(*rows), encoding="utf-8",
+        )
+
+    def write_real_receipt(self, env, receipt):
+        state = Path(env["XDG_STATE_HOME"]) / "opencode" / "routing"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "dispatches.jsonl").write_text(
+            json.dumps(receipt, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_scoped_usage_snapshot_is_exported_and_reconciled(self):
+        seen_dirs, rows = {}, {}
+
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            dispatch = ("1" if arm == "direct" else "2") * 32
+            receipt = receipt_for(arm)
+            receipt["dispatch"] = dispatch
+            state = Path(kwargs["env"]["XDG_STATE_HOME"]) / "opencode" / "routing"
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "dispatches.jsonl").write_text(
+                json.dumps(receipt, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            usage_dir = Path(kwargs["env"][adapter.USAGE_DIR_ENV])
+            self.assertTrue(usage_dir.is_dir())
+            self.assertEqual(stat.S_IMODE(usage_dir.stat().st_mode), 0o700)
+            seen_dirs[arm] = usage_dir
+            row = self.usage_row(arm, dispatch)
+            rows[arm] = row
+            (usage_dir / (dispatch + ".jsonl")).write_text(
+                json.dumps(row, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        self.assertEqual(
+            report["execution"]["outcomes"],
+            {"present": 2, "missing": 0, "blocked": 0},
+        )
+        task = report["evidence"]["tasks"][0]
+        for arm in harness.ARMS:
+            self.assertEqual(task["arms"][arm]["usage"], [rows[arm]])
+            arm_report = next(
+                item for item in report["validation"]["tasks"]
+                if item["task_id"] == self.task.task_id
+            )["arms"][arm]
+            self.assertTrue(arm_report["accounting"]["complete"])
+            self.assertEqual(arm_report["accounting"]["by_tier"], {"SIMPLE": 4})
+            observation = next(
+                item for item in report["hosted_adapter"]["trace_outcomes"]
+                if item["arm"] == arm
+            )
+            self.assertEqual(observation["usage_count"], 1)
+            self.assertTrue(observation["usage_accounting"]["complete"])
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "delivery_accounting_reconciled",
+        )
+        self.assertEqual(len(set(map(str, seen_dirs.values()))), 2)
+        self.assertNotIn(str(self.root), json.dumps(report, sort_keys=True))
+
+    def test_missing_scoped_usage_stays_unknown_and_shared_log_is_ignored(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            state = Path(kwargs["env"]["XDG_STATE_HOME"]) / "opencode" / "routing"
+            state.mkdir(parents=True, exist_ok=True)
+            receipt = receipt_for(arm)
+            (state / "dispatches.jsonl").write_text(
+                json.dumps(receipt, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            row = self.usage_row(arm)
+            shared = (
+                Path(kwargs["env"]["XDG_STATE_HOME"])
+                / "opencode" / "runtime" / "work-task-usage.jsonl"
+            )
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            shared.write_text(
+                json.dumps(row, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            home_log = (
+                Path(kwargs["env"]["HOME"])
+                / ".local/state/opencode/runtime/work-task-usage.jsonl"
+            )
+            home_log.parent.mkdir(parents=True, exist_ok=True)
+            home_log.write_text(
+                json.dumps(row, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        task = report["evidence"]["tasks"][0]
+        for arm in harness.ARMS:
+            self.assertEqual(task["arms"][arm]["usage"], [])
+            arm_report = next(
+                item for item in report["validation"]["tasks"]
+                if item["task_id"] == self.task.task_id
+            )["arms"][arm]
+            self.assertFalse(arm_report["accounting"]["complete"])
+            self.assertEqual(arm_report["accounting"]["by_tier"], {})
+        for observation in report["hosted_adapter"]["trace_outcomes"]:
+            self.assertEqual(observation["usage_count"], 0)
+            self.assertFalse(observation["usage_accounting"]["complete"])
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "unknown_without_isolated_gateway_usage",
+        )
+
+    def test_real_receipt_format_and_installed_usage_report_tiers(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            dispatch = (
+                UUID_DIRECT_DISPATCH if arm == "direct"
+                else UUID_ORCHESTRATED_DISPATCH
+            )
+            receipt = self.real_receipt(arm, dispatch)
+            self.write_real_receipt(kwargs["env"], receipt)
+            row = self.real_usage_row(arm, dispatch)
+            classifier = {
+                **row,
+                "attempt_id": ("3" if arm == "direct" else "4") * 64,
+                "kind": "classifier",
+                "responsibility": "classifier",
+                "decision_reason": "tier_selection",
+                "classified_tier": None,
+                "prompt_tokens": 3,
+                "output_tokens": 1,
+            }
+            self.write_real_usage(kwargs["env"], arm, dispatch, [row, classifier])
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        self.assertEqual(
+            report["execution"]["outcomes"],
+            {"present": 2, "missing": 0, "blocked": 0},
+        )
+        task = report["evidence"]["tasks"][0]
+        for arm in harness.ARMS:
+            dispatch = (
+                UUID_DIRECT_DISPATCH if arm == "direct"
+                else UUID_ORCHESTRATED_DISPATCH
+            )
+            self.assertEqual(
+                task["arms"][arm]["receipts"],
+                [self.real_receipt(arm, dispatch)],
+            )
+            arm_report = next(
+                item for item in report["validation"]["tasks"]
+                if item["task_id"] == self.task.task_id
+            )["arms"][arm]
+            accounting = arm_report["accounting"]
+            self.assertTrue(accounting["complete"])
+            self.assertEqual(accounting["by_tier"], {"SIMPLE": 4})
+            self.assertEqual(accounting["uncategorized_output"], 1)
+            self.assertEqual(accounting["output_tokens"], 5)
+            observation = next(
+                item for item in report["hosted_adapter"]["trace_outcomes"]
+                if item["arm"] == arm
+            )
+            summary = observation["usage_accounting"]
+            self.assertTrue(summary["complete"])
+            self.assertEqual(summary["by_tier"], {"SIMPLE": 4})
+            self.assertEqual(summary["duplicates"], 0)
+            self.assertEqual(summary["output_tokens"], 5)
+            group = report["validation"]["summaries"][
+                "hosted_coding_observation"
+            ]["routine_coding"]["arms"][arm]
+            self.assertEqual(
+                group["tier_distribution"],
+                {"SIMPLE": 4, "MEDIUM": 0, "COMPLEX": 0, "REASONING": 0},
+            )
+            self.assertEqual(group["total_output"]["known_sum"], 5)
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "delivery_accounting_reconciled",
+        )
+
+    def test_missing_scoped_usage_export_stays_unknown(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            dispatch = (
+                UUID_DIRECT_DISPATCH if arm == "direct"
+                else UUID_ORCHESTRATED_DISPATCH
+            )
+            self.write_real_receipt(
+                kwargs["env"], self.real_receipt(arm, dispatch),
+            )
+            usage_dir = Path(kwargs["env"][adapter.USAGE_DIR_ENV])
+            if arm == "direct":
+                self.write_real_usage(
+                    kwargs["env"], arm, dispatch,
+                    [self.real_usage_row(arm, dispatch)],
+                )
+            else:
+                usage_dir.rmdir()
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        self.assertEqual(
+            report["execution"]["outcomes"],
+            {"present": 2, "missing": 0, "blocked": 0},
+        )
+        task_report = next(
+            item for item in report["validation"]["tasks"]
+            if item["task_id"] == self.task.task_id
+        )
+        direct = task_report["arms"]["direct"]["accounting"]
+        self.assertTrue(direct["complete"])
+        self.assertEqual(direct["by_tier"], {"SIMPLE": 4})
+        orchestrated = task_report["arms"]["orchestrated"]["accounting"]
+        self.assertFalse(orchestrated["complete"])
+        self.assertEqual(orchestrated["by_tier"], {})
+        self.assertEqual(
+            orchestrated["missing_dispatches"], [UUID_ORCHESTRATED_DISPATCH],
+        )
+        orchestrated_observation = next(
+            item for item in report["hosted_adapter"]["trace_outcomes"]
+            if item["arm"] == "orchestrated"
+        )
+        self.assertFalse(orchestrated_observation["usage_accounting"]["complete"])
+        self.assertEqual(orchestrated_observation["usage_count"], 0)
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "unknown_incomplete_isolated_gateway_usage",
+        )
+        task_summary = report["validation"]["summaries"][
+            "hosted_coding_observation"
+        ]["routine_coding"]
+        self.assertEqual(
+            task_summary["arms"]["direct"]["tier_distribution"],
+            {"SIMPLE": 4, "MEDIUM": 0, "COMPLEX": 0, "REASONING": 0},
+        )
+        self.assertEqual(
+            task_summary["arms"]["orchestrated"]["tier_distribution"],
+            {"SIMPLE": 0, "MEDIUM": 0, "COMPLEX": 0, "REASONING": 0},
+        )
+        self.assertIn("tier_distribution", task_summary["unsupported_conclusions"])
+
+    def test_duplicate_usage_snapshot_counts_once_for_tier_reporting(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            dispatch = (
+                UUID_DIRECT_DISPATCH if arm == "direct"
+                else UUID_ORCHESTRATED_DISPATCH
+            )
+            self.write_real_receipt(
+                kwargs["env"], self.real_receipt(arm, dispatch),
+            )
+            row = self.real_usage_row(arm, dispatch)
+            duplicate = {**row, "at": "2026-12-27T00:01:00+00:00"}
+            self.write_real_usage(
+                kwargs["env"], arm, dispatch, [row, duplicate],
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        task_report = next(
+            item for item in report["validation"]["tasks"]
+            if item["task_id"] == self.task.task_id
+        )
+        for arm in harness.ARMS:
+            accounting = task_report["arms"][arm]["accounting"]
+            self.assertTrue(accounting["complete"])
+            self.assertEqual(accounting["duplicates"], 1)
+            self.assertEqual(accounting["by_tier"], {"SIMPLE": 4})
+            self.assertEqual(accounting["output_tokens"], 4)
+            observation = next(
+                item for item in report["hosted_adapter"]["trace_outcomes"]
+                if item["arm"] == arm
+            )
+            self.assertEqual(observation["usage_count"], 2)
+            self.assertTrue(observation["usage_accounting"]["complete"])
+            self.assertEqual(observation["usage_accounting"]["duplicates"], 1)
+            self.assertEqual(
+                observation["usage_accounting"]["by_tier"], {"SIMPLE": 4},
+            )
+            group = report["validation"]["summaries"][
+                "hosted_coding_observation"
+            ]["routine_coding"]["arms"][arm]
+            self.assertEqual(
+                group["tier_distribution"],
+                {"SIMPLE": 4, "MEDIUM": 0, "COMPLEX": 0, "REASONING": 0},
+            )
+            self.assertEqual(group["total_output"]["known_sum"], 4)
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "delivery_accounting_reconciled",
+        )
+
+    def test_conflicting_duplicate_usage_stays_unknown(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            dispatch = (
+                UUID_DIRECT_DISPATCH if arm == "direct"
+                else UUID_ORCHESTRATED_DISPATCH
+            )
+            self.write_real_receipt(
+                kwargs["env"], self.real_receipt(arm, dispatch),
+            )
+            row = self.real_usage_row(arm, dispatch)
+            conflict = {**row, "output_tokens": 9}
+            self.write_real_usage(
+                kwargs["env"], arm, dispatch, [row, conflict],
+            )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        task_report = next(
+            item for item in report["validation"]["tasks"]
+            if item["task_id"] == self.task.task_id
+        )
+        for arm in harness.ARMS:
+            accounting = task_report["arms"][arm]["accounting"]
+            self.assertFalse(accounting["complete"])
+            self.assertEqual(accounting["problems"], {"conflicting_attempt": 1})
+            self.assertIn(
+                "tier_distribution",
+                task_report["arms"][arm]["unsupported_conclusions"],
+            )
+            observation = next(
+                item for item in report["hosted_adapter"]["trace_outcomes"]
+                if item["arm"] == arm
+            )
+            self.assertFalse(observation["usage_accounting"]["complete"])
+            self.assertEqual(
+                observation["usage_accounting"]["problems"],
+                {"conflicting_attempt": 1},
+            )
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "unknown_incomplete_isolated_gateway_usage",
+        )
+
+    def test_miskeyed_or_malformed_scoped_usage_fails_closed(self):
+        cases = (
+            lambda dispatch: (
+                "not-json " + TOOL_SECRET + "\n",
+                dispatch,
+            ),
+            lambda dispatch: (
+                json.dumps({**self.usage_row("direct", "9" * 32)}) + "\n",
+                dispatch,
+            ),
+            lambda dispatch: (
+                json.dumps(self.usage_row("direct", "9" * 32)) + "\n",
+                "9" * 32,
+            ),
+        )
+        for case in cases:
+
+            def runner(command, **kwargs):
+                project = Path(kwargs["cwd"])
+                self.write_fixed(project)
+                arm = arm_from_command(command)
+                state = Path(kwargs["env"]["XDG_STATE_HOME"]) / "opencode" / "routing"
+                state.mkdir(parents=True, exist_ok=True)
+                receipt = receipt_for(arm)
+                (state / "dispatches.jsonl").write_text(
+                    json.dumps(receipt, separators=(",", ":")) + "\n",
+                    encoding="utf-8",
+                )
+                content, name = case(RECEIPT_DISPATCH)
+                usage_dir = Path(kwargs["env"][adapter.USAGE_DIR_ENV])
+                (usage_dir / (name + ".jsonl")).write_text(
+                    content, encoding="utf-8",
+                )
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=trace_for_arm(arm),
+                    stderr=STDERR_SECRET,
+                )
+
+            with self.subTest(case=case):
+                report = self.run_one(runner)
+                self.assertTrue(report["validation"]["valid"])
+                self.assertEqual(
+                    [item["error"] for item in report["executions"]],
+                    ["invalid_usage", "invalid_usage"],
+                )
+                self.assertEqual(
+                    report["execution"]["outcomes"],
+                    {"present": 0, "missing": 2, "blocked": 0},
+                )
+                self.assertNotIn(
+                    TOOL_SECRET, json.dumps(report, sort_keys=True),
+                )
 
 
 class HostedAdapterCheckSafetyTests(unittest.TestCase):
