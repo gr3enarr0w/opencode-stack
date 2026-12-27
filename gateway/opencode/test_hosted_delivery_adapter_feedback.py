@@ -1446,6 +1446,272 @@ class HostedAdapterScopedUsageTests(unittest.TestCase):
                     TOOL_SECRET, json.dumps(report, sort_keys=True),
                 )
 
+    def test_latency_by_responsibility_preserves_partial_and_missing_samples(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            if arm == "direct":
+                dispatch = "1" * 32
+                receipt = receipt_for(arm)
+                receipt["dispatch"] = dispatch
+                self.write_real_receipt(kwargs["env"], receipt)
+                row = self.usage_row(arm, dispatch)
+                row["attempt_id"] = "1" * 64
+                row["response_time_seconds"] = 0.25
+                self.write_real_usage(kwargs["env"], arm, dispatch, [row])
+            else:
+                planning_dispatch, worker_dispatch = "2" * 32, "3" * 32
+                receipts = []
+                for dispatch, role in (
+                    (planning_dispatch, "planning"),
+                    (worker_dispatch, "worker"),
+                ):
+                    receipt = receipt_for(arm)
+                    receipt.update(dispatch=dispatch, responsibility=role)
+                    receipts.append(receipt)
+                state = (
+                    Path(kwargs["env"]["XDG_STATE_HOME"])
+                    / "opencode" / "routing"
+                )
+                state.mkdir(parents=True, exist_ok=True)
+                (state / "dispatches.jsonl").write_text(
+                    "".join(
+                        json.dumps(row, separators=(",", ":")) + "\n"
+                        for row in receipts
+                    ),
+                    encoding="utf-8",
+                )
+                planning = self.usage_row(arm, planning_dispatch)
+                planning.update(
+                    responsibility="planning",
+                    attempt_id="2" * 64,
+                    response_time_seconds=2.0,
+                )
+                self.write_real_usage(
+                    kwargs["env"], arm, planning_dispatch, [planning],
+                )
+                worker = self.usage_row(arm, worker_dispatch)
+                worker["attempt_id"] = "3" * 64
+                del worker["response_time_seconds"]
+                self.write_real_usage(
+                    kwargs["env"], arm, worker_dispatch, [worker],
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        self.assertEqual(
+            report["execution"]["outcomes"],
+            {"present": 2, "missing": 0, "blocked": 0},
+        )
+        task_report = next(
+            item for item in report["validation"]["tasks"]
+            if item["task_id"] == self.task.task_id
+        )
+        direct = task_report["arms"]["direct"]
+        self.assertTrue(direct["accounting"]["complete"])
+        self.assertEqual(
+            direct["latency_seconds_by_responsibility"],
+            {
+                "direct": {
+                    "sample_count": 1,
+                    "missing_count": 0,
+                    "mean_seconds": 0.25,
+                },
+            },
+        )
+        self.assertEqual(direct["unsupported_conclusions"], [])
+        orchestrated = task_report["arms"]["orchestrated"]
+        self.assertTrue(orchestrated["accounting"]["complete"])
+        self.assertEqual(
+            orchestrated["latency_seconds_by_responsibility"],
+            {
+                "planning": {
+                    "sample_count": 1,
+                    "missing_count": 0,
+                    "mean_seconds": 2.0,
+                },
+                "worker": {
+                    "sample_count": 0,
+                    "missing_count": 1,
+                    "mean_seconds": None,
+                },
+            },
+        )
+        self.assertIn(
+            {
+                "arm": "orchestrated",
+                "code": "incomplete-latency",
+                "missing_count": 1,
+            },
+            task_report["issues"],
+        )
+        self.assertEqual(
+            orchestrated["unsupported_conclusions"],
+            ["latency_by_responsibility"],
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            task_report["unsupported_conclusions"],
+        )
+        retained = next(
+            item for item in report["validation"]["retained_cases"]
+            if item["task_id"] == self.task.task_id
+        )
+        self.assertIn(
+            {
+                "arm": "orchestrated",
+                "code": "incomplete-latency",
+                "missing_count": 1,
+            },
+            retained["issues"],
+        )
+        self.assertEqual(
+            retained["unsupported_conclusions"],
+            ["latency_by_responsibility"],
+        )
+        self.assertEqual(
+            report["execution"]["retained_case_ids"],
+            [self.task.task_id],
+        )
+        summary = report["validation"]["summaries"][
+            "hosted_coding_observation"
+        ]["routine_coding"]
+        self.assertEqual(summary["retained_cases"], [self.task.task_id])
+        self.assertIn(
+            "latency_by_responsibility",
+            summary["unsupported_conclusions"],
+        )
+        self.assertEqual(
+            summary["arms"]["direct"]["latency_seconds_by_responsibility"],
+            direct["latency_seconds_by_responsibility"],
+        )
+        self.assertEqual(
+            summary["arms"]["orchestrated"][
+                "latency_seconds_by_responsibility"
+            ],
+            orchestrated["latency_seconds_by_responsibility"],
+        )
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "delivery_accounting_reconciled",
+        )
+
+    def test_failed_hosted_arm_is_retained_without_fabricating_latency(self):
+        def runner(command, **kwargs):
+            project = Path(kwargs["cwd"])
+            self.write_fixed(project)
+            arm = arm_from_command(command)
+            if arm == "direct":
+                dispatch = "1" * 32
+                receipt = receipt_for(arm)
+                receipt["dispatch"] = dispatch
+                self.write_real_receipt(kwargs["env"], receipt)
+                row = self.usage_row(arm, dispatch)
+                row["attempt_id"] = "1" * 64
+                row["response_time_seconds"] = 0.5
+                self.write_real_usage(kwargs["env"], arm, dispatch, [row])
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=trace_for_arm(arm),
+                    stderr=STDERR_SECRET,
+                )
+            return SimpleNamespace(
+                returncode=1,
+                stdout=trace_for_arm(arm),
+                stderr=STDERR_SECRET,
+            )
+
+        report = self.run_one(runner)
+        self.assertTrue(report["validation"]["valid"])
+        self.assertEqual(
+            report["execution"]["outcomes"],
+            {"present": 1, "missing": 1, "blocked": 0},
+        )
+        self.assertEqual(report["execution"]["runner_errors"], 1)
+        self.assertEqual(
+            report["execution"]["retained_case_ids"],
+            [self.task.task_id],
+        )
+        executions = {item["arm"]: item for item in report["executions"]}
+        self.assertEqual(executions["direct"]["outcome"], "present")
+        self.assertEqual(executions["orchestrated"]["outcome"], "missing")
+        self.assertEqual(
+            executions["orchestrated"]["error"], "process_failed",
+        )
+        self.assertIsNone(executions["orchestrated"]["first_pass"])
+        self.assertIsNone(executions["orchestrated"]["final_acceptance"])
+        self.assertIsNone(executions["orchestrated"]["missed_defects"])
+        task_report = next(
+            item for item in report["validation"]["tasks"]
+            if item["task_id"] == self.task.task_id
+        )
+        self.assertFalse(task_report["paired"])
+        direct = task_report["arms"]["direct"]
+        self.assertEqual(
+            direct["latency_seconds_by_responsibility"],
+            {
+                "direct": {
+                    "sample_count": 1,
+                    "missing_count": 0,
+                    "mean_seconds": 0.5,
+                },
+            },
+        )
+        orchestrated = task_report["arms"]["orchestrated"]
+        self.assertFalse(orchestrated["present"])
+        self.assertIsNone(orchestrated["latency_seconds_by_responsibility"])
+        self.assertEqual(
+            orchestrated["issues"], [{"code": "missing-outcome"}],
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            orchestrated["unsupported_conclusions"],
+        )
+        self.assertIn(
+            {"arm": "orchestrated", "code": "missing-outcome"},
+            task_report["issues"],
+        )
+        summary = report["validation"]["summaries"][
+            "hosted_coding_observation"
+        ]["routine_coding"]
+        self.assertEqual(summary["paired_tasks"], 0)
+        self.assertEqual(summary["retained_cases"], [self.task.task_id])
+        self.assertEqual(
+            summary["arms"]["direct"]["latency_seconds_by_responsibility"],
+            direct["latency_seconds_by_responsibility"],
+        )
+        self.assertEqual(
+            summary["arms"]["orchestrated"]["missing_outcomes"], 1,
+        )
+        self.assertEqual(
+            summary["arms"]["orchestrated"][
+                "latency_seconds_by_responsibility"
+            ],
+            {},
+        )
+        self.assertIn(
+            "latency_by_responsibility",
+            summary["unsupported_conclusions"],
+        )
+        traces = {
+            item["arm"]: item
+            for item in report["hosted_adapter"]["trace_outcomes"]
+        }
+        self.assertEqual(traces["direct"]["outcome"], "present")
+        self.assertEqual(traces["orchestrated"]["outcome"], "failed")
+        self.assertEqual(traces["orchestrated"]["error"], "process_failed")
+        self.assertEqual(traces["orchestrated"]["usage_count"], 0)
+        self.assertEqual(
+            report["hosted_adapter"]["tier_accounting"],
+            "unknown_incomplete_isolated_gateway_usage",
+        )
+
 
 class HostedAdapterCheckSafetyTests(unittest.TestCase):
     def run_primary(self, task_id, files):
