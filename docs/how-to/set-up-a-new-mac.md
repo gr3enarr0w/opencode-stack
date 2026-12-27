@@ -17,7 +17,7 @@ From the checkout, preview known paths without writing or starting services:
 python3 gateway/setup_mac.py
 ```
 
-This inventories the current home. It does not search `PATH`, establish file ownership, or inspect running jobs. See [setup preview](setup-mac.md#preview-and-check-prerequisites) for profile validation and disposable-home options.
+This inventories the current home and reports the read-only lifecycle and trial [handoff commands](setup-mac.md#preview-and-check-prerequisites). It does not search `PATH`, establish file ownership, or inspect running jobs. See [setup preview](setup-mac.md#preview-and-check-prerequisites) for profile validation and disposable-home options.
 
 ## Gather the prerequisites
 

@@ -14,9 +14,28 @@ from threading import Thread
 import unittest
 
 from managed_jobs import BACKUP
+import service_lifecycle
+from trial import prepare_trial
 
 
 SCRIPT = Path(__file__).resolve().with_name('setup_mac.py')
+
+
+class FakeLaunchctl:
+    def __init__(self):
+        self.domain = f'gui/{os.getuid()}'
+        self.loaded_paths = set()
+
+    def loaded(self, path):
+        return str(path) in self.loaded_paths
+
+    def change(self, path, active):
+        if active:
+            self.loaded_paths.add(str(path))
+        else:
+            self.loaded_paths.discard(str(path))
+
+
 SECRET = 'fixture-provider-secret-9'
 LABEL = 'local.opencodestack.litellm'
 
@@ -48,7 +67,8 @@ class SetupMacTest(unittest.TestCase):
 
     def run_cli(self, *args, status=0, overrides=None):
         env = dict(os.environ, HOME=str(self.home), SETUP_TEST_PROVIDER_KEY=SECRET)
-        for name in ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME'):
+        for name in ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME',
+                     'OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'):
             env.pop(name, None)
         env.update(overrides or {})
         result = subprocess.run(
@@ -403,6 +423,174 @@ class SetupMacTest(unittest.TestCase):
                 thread.join()
         self.assertEqual(requests, [('GET', '/v1/models', 'Bearer ' + SECRET)] * 2)
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def snapshot_home(self):
+        return {str(path.relative_to(self.home)): (
+            path.lstat().st_ino, path.lstat().st_mode,
+            path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+            for path in sorted(self.home.rglob('*'))}
+
+    def prepare_and_apply(self, *, trial=False):
+        prepare = ('--profile', self.profile, '--prepare', self.destination)
+        self.run_cli(*prepare, *(['--trial'] if trial else []))
+        self.run_cli('--stage', self.destination, '--profile', self.profile, '--apply')
+
+    def test_single_command_preview_reports_safe_handoff_without_writes(self):
+        before = set(self.root.iterdir()), list(self.home.iterdir())
+        report = json.loads(self.run_cli().stdout)
+        handoff = report['handoff']
+        self.assertIn('no lifecycle registration', handoff['note'])
+        lifecycle = handoff['lifecycle']
+        self.assertEqual(lifecycle['status'], 'absent')
+        self.assertEqual(lifecycle['managed_jobs'], 'absent')
+        self.assertTrue(lifecycle['setup_rollback_allowed'])
+        self.assertFalse(lifecycle['manual_review'])
+        self.assertEqual(lifecycle['next'], [])
+        trial = handoff['trial']
+        self.assertEqual(trial['state'], 'not-configured')
+        self.assertEqual(trial['gateway_key'], 'missing')
+        self.assertEqual(trial['required_environment'],
+                         ['OPENCODE_TRIAL_GATEWAY_URL', 'OPENCODE_TRIAL_GATEWAY_KEY'])
+        self.assertEqual(trial['commands']['preflight'], 'python3 gateway/trial.py --preflight')
+        self.assertEqual((set(self.root.iterdir()), list(self.home.iterdir())), before)
+
+        report = json.loads(self.run_cli('--profile', self.profile,
+                                         '--prepare', self.destination).stdout)
+        self.assertEqual(report['mode'], 'prepared')
+        self.assertEqual(report['handoff']['lifecycle']['managed_jobs'], 'absent')
+        self.assertEqual(report['handoff']['trial']['state'], 'not-configured')
+
+        report = json.loads(self.run_cli('--stage', self.destination,
+                                         '--profile', self.profile).stdout)
+        self.assertEqual(report['mode'], 'preview')
+        self.assertEqual(report['handoff']['lifecycle']['managed_jobs'], 'absent')
+
+        report = json.loads(self.run_cli('--stage', self.destination,
+                                         '--profile', self.profile, '--apply').stdout)
+        self.assertEqual(report['mode'], 'apply')
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['managed_jobs'], 'applied')
+        self.assertEqual([step['apply'] for step in lifecycle['next']],
+                         ['python3 gateway/service_lifecycle.py activate --apply'])
+        self.assertFalse((self.home / 'Library/LaunchAgents' / service_lifecycle.STATE).exists())
+
+    def test_lifecycle_handoff_and_safe_rollback_refusal(self):
+        self.prepare_and_apply()
+        launchctl = FakeLaunchctl()
+        service_lifecycle.manage(self.home, launchctl, apply=True)
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'valid')
+        self.assertTrue(lifecycle['active'])
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertEqual([step['preview'] for step in lifecycle['next']], [
+            'python3 gateway/service_lifecycle.py rollback',
+            'python3 gateway/service_lifecycle.py uninstall',
+        ])
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('gateway/service_lifecycle.py uninstall', result.stderr)
+        self.assertIn('nothing was changed', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
+
+        service_lifecycle.manage(self.home, launchctl, 'rollback', True)
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'valid')
+        self.assertFalse(lifecycle['active'])
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertEqual([step['preview'] for step in lifecycle['next']], [
+            'python3 gateway/service_lifecycle.py activate',
+            'python3 gateway/service_lifecycle.py uninstall',
+        ])
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('gateway/service_lifecycle.py uninstall', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
+
+        service_lifecycle.manage(self.home, launchctl, 'uninstall', True)
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'valid')
+        self.assertFalse(lifecycle['active'])
+        self.assertEqual(lifecycle['managed_jobs'], 'rolled-back')
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertIn('already uninstalled', lifecycle['message'])
+        self.assertIn('archive', lifecycle['message'])
+        self.assertEqual(lifecycle['next'], [])
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('already uninstalled', result.stderr)
+        self.assertIn('Archive', result.stderr)
+        self.assertIn('nothing was changed', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
+        self.assertFalse((self.home / 'Library/LaunchAgents' / self.template.name).exists())
+
+    def test_interrupted_or_drifted_lifecycle_blocks_setup_rollback(self):
+        self.prepare_and_apply()
+        service_lifecycle.manage(self.home, FakeLaunchctl(), apply=True)
+        journal = self.home / 'Library/LaunchAgents' / service_lifecycle.STATE
+        valid = json.loads(journal.read_text())
+        pending = json.loads(json.dumps(valid))
+        pending['pending'] = [self.template.name]
+        journal.write_text(json.dumps(pending))
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'interrupted')
+        self.assertEqual(lifecycle['pending'], [self.template.name])
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertEqual([step['preview'] for step in lifecycle['next']],
+                         ['python3 gateway/service_lifecycle.py recover'])
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('gateway/service_lifecycle.py recover', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
+
+        drift = json.loads(json.dumps(valid))
+        drift['binding'][1] = 'gui/other'
+        journal.write_text(json.dumps(drift))
+        before = self.snapshot_home()
+        report = json.loads(self.run_cli().stdout)
+        lifecycle = report['handoff']['lifecycle']
+        self.assertEqual(lifecycle['status'], 'drift')
+        self.assertTrue(lifecycle['manual_review'])
+        self.assertFalse(lifecycle['setup_rollback_allowed'])
+        self.assertEqual(lifecycle['next'], [])
+        result = self.run_cli('--rollback', status=1)
+        self.assertIn('Cannot verify the managed service lifecycle journal', result.stderr)
+        self.assertEqual(self.snapshot_home(), before)
+
+    def test_trial_handoff_uses_read_only_preflight_and_never_prints_secrets(self):
+        url = 'http://127.0.0.1:4512/v1'
+        prepare_trial(self.home, url)
+        before = self.snapshot_home()
+        overrides = {'OPENCODE_TRIAL_GATEWAY_URL': url, 'OPENCODE_TRIAL_GATEWAY_KEY': SECRET}
+        report = json.loads(self.run_cli(overrides=overrides).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'existing')
+        self.assertEqual(trial['gateway_key'], 'present')
+        self.assertEqual(trial['commands']['launch'], 'python3 gateway/trial.py')
+        self.assertEqual(trial['commands']['continue'], 'python3 gateway/trial.py --continue')
+        self.assertEqual(trial['commands']['discard'], 'python3 gateway/trial.py --discard')
+        self.assertIn('Continue, discard, adopt', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        report = json.loads(self.run_cli(overrides={
+            'OPENCODE_TRIAL_GATEWAY_URL': 'http://127.0.0.1:4412/v1',
+            'OPENCODE_TRIAL_GATEWAY_KEY': SECRET,
+        }).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'unverified')
+        self.assertIn('preflight refused', trial['message'])
+        self.assertEqual(self.snapshot_home(), before)
+
+        report = json.loads(self.run_cli(overrides={
+            'OPENCODE_TRIAL_GATEWAY_URL': url,
+        }).stdout)
+        trial = report['handoff']['trial']
+        self.assertEqual(trial['state'], 'existing')
+        self.assertEqual(trial['gateway_key'], 'missing')
+        self.assertEqual(self.snapshot_home(), before)
 
     def test_rejects_linked_destination_and_unsafe_parent(self):
         target = self.root / 'other'
