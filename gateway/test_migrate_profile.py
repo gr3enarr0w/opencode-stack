@@ -951,6 +951,68 @@ class ProfileMigrationTest(unittest.TestCase):
         self.run_tool("rollback")
         self.assertEqual(self.target.read_bytes(), original)
 
+    def test_separate_provider_migration_preserves_overrides_and_role_visibility(self):
+        defaults = self.write_separate_generated_profile()
+        scoped = {"stack-developer", "stack-tester", "stack-reviewer"}
+        for name in scoped:
+            self.assertNotIn(name, defaults["agents"])
+        native = {
+            "build": {"mode": "primary"},
+            "plan": {"mode": "primary"},
+        }
+        scoped_roles = {
+            "stack-developer": {
+                "mode": "primary",
+                "model": "local-gateway/work",
+                "system": "custom developer",
+                "hidden": False,
+                "disable": False,
+                "permissions": [
+                    {"action": "edit", "resource": "*", "effect": "deny"},
+                ],
+            },
+            "stack-tester": {
+                "mode": "subagent",
+                "model": "local-gateway/work",
+                "hidden": False,
+                "disable": False,
+            },
+            "stack-reviewer": {
+                "mode": "subagent",
+                "model": "local-gateway/work",
+                "hidden": False,
+                "disable": False,
+            },
+        }
+        overrides = {
+            "orchestrator": {
+                "model": "local-gateway/custom",
+                "system": "custom lead",
+            },
+            "general": {"model": "local-gateway/work", "mode": "subagent"},
+            "explore": {"model": "local-gateway/work"},
+            **scoped_roles,
+        }
+        existing = {
+            "model": "local-gateway/auto",
+            "default_agent": "build",
+            "agents": {**native, **overrides},
+        }
+        original = (json.dumps(existing, indent=4) + "\n").encode()
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(original)
+        self.run_tool("apply")
+        migrated = json.loads(self.target.read_text())
+        self.assertEqual(migrated["default_agent"], "build")
+        for name, explicit in {**native, **overrides}.items():
+            for key, value in explicit.items():
+                self.assertEqual(migrated["agents"][name][key], value)
+        for name in set(native) | scoped:
+            self.assertIsNot(migrated["agents"][name].get("disable"), True)
+            self.assertIsNot(migrated["agents"][name].get("hidden"), True)
+        self.run_tool("rollback")
+        self.assertEqual(self.target.read_bytes(), original)
+
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)
         original = b'{ "model": "mine" }\n'
