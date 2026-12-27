@@ -33,6 +33,14 @@ LOCK = ".trial.lock"
 TRIAL_PARENT = (".local", "share", "opencode-stack")
 STORAGE = ("data", "cache", "state")
 TRIAL_ENTRIES = {"trial.json", "config", *STORAGE}
+ENGRAM_BINARY = "engram"
+ENGRAM_PLUGIN = "engram-memory"
+ENGRAM_PLUGIN_SOURCE = Path(__file__).resolve().parent / "opencode" / "plugins" / ENGRAM_PLUGIN
+ENGRAM_PLUGIN_FILES = ("decision_feedback.py", "index.ts", "instructions.md", "memory.py")
+ENGRAM_PLUGIN_LIMIT = 2_000_000
+ENGRAM_BINARY_LIMIT = 256 * 1024 * 1024
+ENGRAM_BINARY_PATH = (".local", "bin", ENGRAM_BINARY)
+ENGRAM_PLUGIN_PATH = ("config", "opencode", "plugins", ENGRAM_PLUGIN)
 STAGE_NAME = re.compile(r"\.trial-[A-Za-z0-9_-]+")
 STAGE_TEMP_NAME = re.compile(r"\.trial-[a-z0-9_]{8}")
 GATEWAY_CONFIG = "config.json"
@@ -42,9 +50,13 @@ GATEWAY_LOG = "gateway.log"
 GATEWAY_FILES = {GATEWAY_CONFIG, GATEWAY_URL, GATEWAY_PID, GATEWAY_LOG}
 GATEWAY_ENTRIES = set(GATEWAY_FILES)
 STAGE_LAYOUT = {
-    (): {"config", "data", "cache", "state", "trial.json"},
+    (): {"config", "data", "cache", "state", "trial.json", ".local"},
     ("config",): {"opencode"},
-    ("config", "opencode"): {"opencode.json"},
+    ("config", "opencode"): {"opencode.json", "plugins"},
+    ("config", "opencode", "plugins"): {ENGRAM_PLUGIN},
+    ("config", "opencode", "plugins", ENGRAM_PLUGIN): set(ENGRAM_PLUGIN_FILES),
+    (".local",): {"bin"},
+    (".local", "bin"): {ENGRAM_BINARY},
     ("data",): set(),
     ("cache",): set(),
     ("state",): {"gateway"},
@@ -53,16 +65,24 @@ STAGE_LAYOUT = {
 STAGE_FILES = {
     (): {"trial.json"},
     ("config", "opencode"): {"opencode.json"},
+    ("config", "opencode", "plugins", ENGRAM_PLUGIN): set(ENGRAM_PLUGIN_FILES),
+    (".local", "bin"): {ENGRAM_BINARY},
     ("state", "gateway"): {GATEWAY_CONFIG, GATEWAY_URL},
 }
 NPM_CACHE = "npm"
+BUN_DIRECTORY = "bun"
+BUN_TEMP = "@t@"
+BUN_PILE = re.compile(r"[0-9a-f]{16}\.pile")
+BUN_PILE_PATH = ("cache", BUN_DIRECTORY, BUN_TEMP)
 DISCARD_LAYOUT = {
     (): TRIAL_ENTRIES,
     ("config",): {"opencode"},
-    ("cache",): {"opencode", NPM_CACHE, "yarn"},
+    ("cache",): {"opencode", NPM_CACHE, "yarn", BUN_DIRECTORY},
     ("data",): {"opencode", "opentui", "yarn"},
     ("state",): {"opencode", "gateway"},
     ("state", "gateway"): GATEWAY_FILES,
+    ("cache", BUN_DIRECTORY): {BUN_TEMP},
+    BUN_PILE_PATH: set(),
     ("cache", "yarn"): {"v6"},
     ("cache", "yarn", "v6"): {".tmp"},
     ("cache", "yarn", "v6", ".tmp"): set(),
@@ -88,8 +108,8 @@ ENV_REFERENCE = re.compile(r"os\.environ/([A-Za-z_][A-Za-z0-9_]*)")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def client_config(url):
-    return {
+def client_config(url, engram=False):
+    config = {
         "model": "local-gateway/auto",
         "enabled_providers": ["local-gateway"],
         "providers": {
@@ -111,6 +131,10 @@ def client_config(url):
             {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
         ],
     }
+    if engram:
+        config["plugins"] = [{"package": f"./plugins/{ENGRAM_PLUGIN}"}]
+        config["instructions"] = [f"./plugins/{ENGRAM_PLUGIN}/instructions.md"]
+    return config
 
 
 def loopback_port(url):
@@ -126,12 +150,12 @@ def validate_url(url):
     return url
 
 
-def config_bytes(url):
-    return (json.dumps(client_config(url), indent=2) + "\n").encode()
+def config_bytes(url, engram=False):
+    return (json.dumps(client_config(url, engram=engram), indent=2) + "\n").encode()
 
 
-def managed_manifest(client_raw, url, gateway_raw):
-    record = ownership_record(client_raw)
+def managed_manifest(client_raw, url, gateway_raw, engram=None):
+    record = ownership_record(client_raw, engram)
     record["gateway"] = {
         "url": url,
         "config": hashlib.sha256(gateway_raw).hexdigest(),
@@ -143,16 +167,147 @@ def manifest_bytes(record):
     return (json.dumps(record) + "\n").encode()
 
 
-def client_gateway_url(raw):
+def parse_client_config(raw):
     try:
         config = json.loads(raw)
         settings = config["providers"]["local-gateway"]["settings"]
         url = settings["baseURL"]
     except (TypeError, KeyError, ValueError, json.JSONDecodeError):
         raise ValueError("trial configuration has changed") from None
-    if not isinstance(url, str) or loopback_port(url) in (None, 4412) or raw != config_bytes(url):
+    if not isinstance(url, str) or loopback_port(url) in (None, 4412):
         raise ValueError("trial configuration has changed")
-    return url
+    if raw == config_bytes(url):
+        return url, False
+    if raw == config_bytes(url, engram=True):
+        return url, True
+    raise ValueError("trial configuration has changed")
+
+
+def client_gateway_url(raw):
+    return parse_client_config(raw)[0]
+
+
+def valid_engram_record(record):
+    return (
+        type(record) is dict
+        and set(record) == {"binary", "plugin"}
+        and isinstance(record.get("binary"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", record["binary"]) is not None
+        and type(record.get("plugin")) is dict
+        and set(record["plugin"]) == set(ENGRAM_PLUGIN_FILES)
+        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+                for value in record["plugin"].values())
+    )
+
+
+def engram_record(binary, plugin):
+    return {
+        "binary": hashlib.sha256(binary).hexdigest(),
+        "plugin": {
+            name: hashlib.sha256(plugin[name]).hexdigest()
+            for name in sorted(ENGRAM_PLUGIN_FILES)
+        },
+    }
+
+
+def read_bounded_stream(stream, limit):
+    digest = hashlib.sha256()
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(1 << 20, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("file is too large")
+        chunks.append(chunk)
+        digest.update(chunk)
+    return b"".join(chunks), digest.hexdigest()
+
+
+def read_engram_binary(path_text):
+    message = (
+        "engram binary must be an absolute executable regular file owned by the "
+        "current user without links"
+    )
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(message)
+    path = Path(path_text)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(message)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise ValueError(message) from None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022
+                or not info.st_mode & stat.S_IXUSR
+            ):
+                raise ValueError(message)
+            try:
+                raw, _ = read_bounded_stream(stream, ENGRAM_BINARY_LIMIT)
+            except ValueError:
+                raise ValueError(message) from None
+            current = entry_info_path(path)
+            if current is None or file_token(info) != file_token(current):
+                raise ValueError("engram binary changed during inspection")
+            return raw
+    except OSError:
+        raise ValueError(message) from None
+
+
+def entry_info_path(path):
+    try:
+        return os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def bundled_plugin_files():
+    message = "bundled Engram plugin is missing or incomplete"
+    try:
+        info = os.lstat(ENGRAM_PLUGIN_SOURCE)
+    except OSError:
+        raise ValueError(message) from None
+    if info.st_uid != os.geteuid() or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(message)
+    plugin = {}
+    for name in ENGRAM_PLUGIN_FILES:
+        path = ENGRAM_PLUGIN_SOURCE / name
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise ValueError(message) from None
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                file_info = os.fstat(stream.fileno())
+                if (file_info.st_uid != os.geteuid() or not stat.S_ISREG(file_info.st_mode)
+                        or file_info.st_nlink != 1):
+                    raise ValueError(message)
+                try:
+                    raw, _ = read_bounded_stream(stream, ENGRAM_PLUGIN_LIMIT)
+                except ValueError:
+                    raise ValueError(message) from None
+                current = entry_info_path(path)
+                if current is None or file_token(file_info) != file_token(current):
+                    raise ValueError(message)
+                plugin[name] = raw
+        except OSError:
+            raise ValueError(message) from None
+    return plugin
+
+
+def load_engram_bundle(path_text):
+    binary = read_engram_binary(path_text)
+    plugin = bundled_plugin_files()
+    return {"binary": binary, "plugin": plugin, "record": engram_record(binary, plugin)}
 
 
 def read_bounded_file(parent, name, limit, message="invalid or linked trial file"):
@@ -252,8 +407,11 @@ def delegation_preflight(url):
     )
 
 
-def ownership_record(raw):
-    return {"version": 1, "digest": hashlib.sha256(raw).hexdigest()}
+def ownership_record(raw, engram=None):
+    record = {"version": 1, "digest": hashlib.sha256(raw).hexdigest()}
+    if engram is not None:
+        record["engram"] = engram
+    return record
 
 
 @contextmanager
@@ -321,6 +479,7 @@ def read_trial_file(parent, name):
 
 
 def validate_trial(root, url=None):
+    changed = "trial configuration has changed"
     with ExitStack() as stack:
         def directory(parent, name, private=False):
             fd = os.open(name, DIR_FLAGS, dir_fd=parent)
@@ -330,6 +489,50 @@ def validate_trial(root, url=None):
             if private:
                 check_private(info, "directory")
             return fd
+
+        def verify_installed_file(parent, name, limit, expected, mode):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except OSError:
+                raise ValueError(changed) from None
+            try:
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    check_owned(info)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != mode
+                    ):
+                        raise ValueError(changed)
+                    try:
+                        _, digest = read_bounded_stream(stream, limit)
+                    except ValueError:
+                        raise ValueError(changed) from None
+                    current = entry_info(parent, name)
+                    if current is None or file_token(info) != file_token(current):
+                        raise ValueError(changed)
+                    if digest != expected:
+                        raise ValueError(changed)
+            except OSError:
+                raise ValueError(changed) from None
+
+        def verify_installed_engram(record):
+            local = directory(root, ".local", private=True)
+            bin_dir = directory(local, "bin", private=True)
+            verify_installed_file(bin_dir, ENGRAM_BINARY, ENGRAM_BINARY_LIMIT,
+                                  record["binary"], 0o700)
+            plugins = directory(config, "plugins", private=True)
+            plugin_dir = directory(plugins, ENGRAM_PLUGIN, private=True)
+            try:
+                names = set(os.listdir(plugin_dir))
+            except OSError:
+                raise ValueError(changed) from None
+            if names != set(ENGRAM_PLUGIN_FILES):
+                raise ValueError(changed)
+            for name in ENGRAM_PLUGIN_FILES:
+                verify_installed_file(plugin_dir, name, ENGRAM_PLUGIN_LIMIT,
+                                      record["plugin"][name], 0o600)
 
         check_owned(os.fstat(root))
         check_private(os.fstat(root), "directory")
@@ -347,33 +550,49 @@ def validate_trial(root, url=None):
         try:
             manifest = json.loads(read_trial_file(root, "trial.json"))
         except (TypeError, ValueError, json.JSONDecodeError):
-            raise ValueError("trial configuration has changed") from None
-        actual_url = client_gateway_url(raw)
+            raise ValueError(changed) from None
+        actual_url, has_engram = parse_client_config(raw)
         if (
             type(manifest) is not dict
             or type(manifest.get("version")) is not int
             or manifest.get("version") != 1
             or manifest.get("digest") != hashlib.sha256(raw).hexdigest()
         ):
-            raise ValueError("trial configuration has changed")
+            raise ValueError(changed)
+        engram = manifest.get("engram")
+        if has_engram:
+            if not valid_engram_record(engram):
+                raise ValueError(changed)
+        expected_keys = {"version", "digest"}
+        if manifest.get("gateway") is not None:
+            expected_keys.add("gateway")
+        if has_engram:
+            expected_keys.add("engram")
+        if set(manifest) != expected_keys:
+            raise ValueError(changed)
         gateway_record = manifest.get("gateway")
         if gateway_record is None:
-            if manifest != ownership_record(raw):
-                raise ValueError("trial configuration has changed")
+            if manifest != ownership_record(raw, engram if has_engram else None):
+                raise ValueError(changed)
             if url is None:
                 raise ValueError(
                     "set OPENCODE_TRIAL_GATEWAY_URL to a dedicated http://127.0.0.1:PORT/v1 (not port 4412)"
                 )
             if actual_url != url:
-                raise ValueError("trial configuration has changed")
+                raise ValueError(changed)
             mode = "external"
         else:
-            if set(manifest) != {"version", "digest", "gateway"}:
-                raise ValueError("trial configuration has changed")
             if url is not None and actual_url != url:
-                raise ValueError("trial configuration has changed")
+                raise ValueError(changed)
             mode = "managed"
         validate_gateway_files(state_fd, manifest, actual_url)
+        if has_engram:
+            try:
+                verify_installed_engram(engram)
+                if entry_info(root, ".engram") is not None:
+                    directory(root, ".engram", private=True)
+            except (OSError, ValueError):
+                raise ValueError(changed) from None
         return mode, actual_url
 
 
@@ -469,7 +688,9 @@ def preflight_report(home, url):
             "separate_services": (
                 "The trial uses a separate, dedicated LiteLLM endpoint (either a disposable "
                 "managed local process or a separate already-running endpoint) and does not share "
-                "LiteLLM data, Engram memory, MCP grants, plugins, or logs."
+                "LiteLLM data, existing Engram memory, MCP grants, personal plugins, or logs. "
+                "With --engram-binary on a fresh trial, only a verified copy of that executable "
+                "and the bundled Engram memory plugin are provisioned."
             ),
             "not_imported": (
                 "Existing OpenCode configuration, accounts, sessions, grants, plugins, and memory "
@@ -482,33 +703,61 @@ def preflight_report(home, url):
     return report
 
 
-def write_private_file(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+def write_private_file(path, data, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     with os.fdopen(fd, "wb") as stream:
+        os.fchmod(stream.fileno(), mode)
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
 
 
-def prepare_trial(home, url):
+def install_engram(root, bundle):
+    for folder in (".local", ".local/bin", "config/opencode/plugins",
+                   "config/opencode/plugins/" + ENGRAM_PLUGIN):
+        (root / folder).mkdir(mode=0o700)
+    write_private_file(root.joinpath(*ENGRAM_BINARY_PATH), bundle["binary"], 0o700)
+    plugin = root.joinpath(*ENGRAM_PLUGIN_PATH)
+    for name in ENGRAM_PLUGIN_FILES:
+        write_private_file(plugin / name, bundle["plugin"][name], 0o600)
+
+
+def existing_engram_record(parent):
+    root = os.open("trial", DIR_FLAGS, dir_fd=parent)
+    try:
+        manifest = json.loads(read_trial_file(root, "trial.json"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise ValueError("trial configuration has changed") from None
+    finally:
+        os.close(root)
+    return manifest.get("engram") if type(manifest) is dict else None
+
+
+def prepare_trial(home, url, engram_binary=None):
     preflight_trial(home, url)
+    bundle = load_engram_bundle(engram_binary) if engram_binary is not None else None
     base = home.joinpath(*TRIAL_PARENT)
     path = base / "trial"
-    raw = config_bytes(url)
     with trial_parent(home, create=True) as parent, trial_lock(parent, create=True):
         if entry_info(parent, "trial") is not None:
             mode, _ = validate_existing_trial(parent, url)
             if mode != "external":
                 raise ValueError("trial configuration has changed")
+            if bundle is not None and existing_engram_record(parent) != bundle["record"]:
+                raise ValueError("trial configuration has changed")
         cleanup_staging(parent, url)
         if entry_info(parent, "trial") is None:
+            raw = config_bytes(url, engram=bundle is not None)
+            record = bundle["record"] if bundle is not None else None
             temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
             try:
                 for folder in ("config", "config/opencode", *STORAGE):
                     (temp / folder).mkdir(mode=0o700)
+                if bundle is not None:
+                    install_engram(temp, bundle)
                 write_private_file(temp / CONFIG, raw)
                 write_private_file(temp / "trial.json",
-                                   (json.dumps(ownership_record(raw)) + "\n").encode())
+                                   (json.dumps(ownership_record(raw, record)) + "\n").encode())
                 os.rename(temp, path)
             finally:
                 if temp.exists():
@@ -648,8 +897,9 @@ def read_managed_gateway_config(parent):
         os.close(root)
 
 
-def prepare_managed_trial(home, profile_text):
+def prepare_managed_trial(home, profile_text, engram_binary=None):
     preflight = preflight_trial(home, None)
+    bundle = load_engram_bundle(engram_binary) if engram_binary is not None else None
     generated = None
     url = None
     if preflight["state"] != "existing":
@@ -663,6 +913,8 @@ def prepare_managed_trial(home, profile_text):
             mode, actual_url = validate_existing_trial(parent, None)
             if mode != "managed":
                 raise ValueError("trial configuration has changed")
+            if bundle is not None and existing_engram_record(parent) != bundle["record"]:
+                raise ValueError("trial configuration has changed")
             return {
                 "path": path,
                 "url": actual_url,
@@ -675,12 +927,15 @@ def prepare_managed_trial(home, profile_text):
         else:
             url, gateway_raw = generated
         cleanup_staging(parent, None)
-        raw = config_bytes(url)
-        record = managed_manifest(raw, url, gateway_raw)
+        raw = config_bytes(url, engram=bundle is not None)
+        engram = bundle["record"] if bundle is not None else None
+        record = managed_manifest(raw, url, gateway_raw, engram)
         temp = Path(tempfile.mkdtemp(prefix=".trial-", dir=base))
         try:
             for folder in ("config", "config/opencode", *STORAGE, "state/gateway"):
                 (temp / folder).mkdir(mode=0o700)
+            if bundle is not None:
+                install_engram(temp, bundle)
             write_private_file(temp / CONFIG, raw)
             write_private_file(temp / "state" / "gateway" / GATEWAY_CONFIG, gateway_raw)
             write_private_file(temp / "state" / "gateway" / GATEWAY_URL,
@@ -718,15 +973,22 @@ def discard_snapshot(parent, url):
     def walk(fd, path):
         snapshot[path] = fingerprint(os.fstat(fd))
         names = set(os.listdir(fd))
-        allowed = DISCARD_LAYOUT.get(path)
-        if allowed is not None:
-            category = "/".join(path) or "trial root"
+        allowed = layout.get(path)
+        category = "/".join(path) or "trial root"
+        if path == BUN_PILE_PATH:
+            if any(BUN_PILE.fullmatch(name) is None for name in names):
+                raise ValueError(f"unknown trial contents (under {category})")
+            allowed = names
+            files[path] = names
+        elif allowed is not None:
             if names - allowed or (not path and TRIAL_ENTRIES - names):
                 raise ValueError(f"unknown trial contents (under {category})")
         for name in names:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             child_path = (*path, name)
-            if (allowed is not None and name not in DISCARD_FILES.get(path, set())
+            if path == BUN_PILE_PATH and not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"unknown trial contents (under {category})")
+            if (allowed is not None and name not in files.get(path, set())
                     and not stat.S_ISDIR(info.st_mode)):
                 raise ValueError(f"unknown trial contents (under {category})")
             snapshot[child_path] = fingerprint(info)
@@ -739,6 +1001,15 @@ def discard_snapshot(parent, url):
 
     try:
         validate_trial(root, url)
+        manifest = json.loads(read_trial_file(root, "trial.json"))
+        engram = type(manifest) is dict and "engram" in manifest
+        layout = {path: set(names) for path, names in DISCARD_LAYOUT.items()}
+        files = {path: set(names) for path, names in DISCARD_FILES.items()}
+        if engram:
+            layout[()].update({".local", ".engram"})
+            layout[(".local",)] = {"bin"}
+            layout[(".local", "bin")] = {ENGRAM_BINARY}
+            files[(".local", "bin")] = {ENGRAM_BINARY}
         walk(root, ())
         if snapshot[()] != fingerprint(os.stat("trial", dir_fd=parent, follow_symlinks=False)):
             raise ValueError("trial changed during inspection")
@@ -797,7 +1068,14 @@ def staging_snapshot(parent, name, url):
             if item in STAGE_FILES.get(path, set()):
                 if not stat.S_ISREG(current.st_mode):
                     raise ValueError("unknown interrupted trial staging")
-                limit = GATEWAY_CONFIG_LIMIT if child == ("state", "gateway", GATEWAY_CONFIG) else 4096
+                if child == ("state", "gateway", GATEWAY_CONFIG):
+                    limit = GATEWAY_CONFIG_LIMIT
+                elif child == ENGRAM_BINARY_PATH:
+                    limit = ENGRAM_BINARY_LIMIT
+                elif child[:4] == ENGRAM_PLUGIN_PATH:
+                    limit = ENGRAM_PLUGIN_LIMIT
+                else:
+                    limit = 4096
                 raw = read_staged_file(fd, item, limit)
                 contents[child] = raw
             elif not stat.S_ISDIR(current.st_mode) or child not in STAGE_LAYOUT:
@@ -809,6 +1087,34 @@ def staging_snapshot(parent, name, url):
                     walk(child_fd, child)
                 finally:
                     os.close(child_fd)
+
+    def staged_engram_record():
+        binary = contents.get(ENGRAM_BINARY_PATH)
+        plugin = {
+            name: contents.get((*ENGRAM_PLUGIN_PATH, name))
+            for name in ENGRAM_PLUGIN_FILES
+        }
+        present = binary is not None or any(value is not None for value in plugin.values())
+        if not present:
+            return None
+        if (not binary or any(not value for value in plugin.values())
+                or any(value is None for value in plugin.values())):
+            raise ValueError("unknown interrupted trial staging")
+        if (ENGRAM_BINARY_PATH not in snapshot
+                or stat.S_IMODE(snapshot[ENGRAM_BINARY_PATH][1]) != 0o700):
+            raise ValueError("unknown interrupted trial staging")
+        for name in ENGRAM_PLUGIN_FILES:
+            path = (*ENGRAM_PLUGIN_PATH, name)
+            if path not in snapshot or stat.S_IMODE(snapshot[path][1]) != 0o600:
+                raise ValueError("unknown interrupted trial staging")
+        return engram_record(binary, plugin)
+
+    def staged_engram_path(path, engram):
+        return engram and (
+            path == ENGRAM_BINARY_PATH
+            or (len(path) == 5 and path[:4] == ENGRAM_PLUGIN_PATH
+                and path[4] in ENGRAM_PLUGIN_FILES)
+        )
 
     def validate_managed_stage():
         client = contents.get(("config", "opencode", "opencode.json"))
@@ -826,15 +1132,16 @@ def staging_snapshot(parent, name, url):
             return candidate if loopback_port(candidate) not in (None, 4412) and \
                 raw == (candidate + "\n").encode() else None
 
+        engram = staged_engram_record()
         candidate = url
         if candidate is None:
             candidate = staged_url(url_raw)
         if candidate is None and client is not None:
             try:
-                full_url = client_gateway_url(client)
+                full_url, _ = parse_client_config(client)
             except ValueError:
                 full_url = None
-            if full_url is not None and config_bytes(full_url) == client:
+            if full_url is not None:
                 candidate = full_url
         if candidate is None and manifest_raw is not None:
             try:
@@ -847,9 +1154,8 @@ def staging_snapshot(parent, name, url):
         if candidate is None:
             if not contents:
                 return
-            raise ValueError("unknown interrupted trial staging")
-        expected_config = config_bytes(candidate)
-        if client is not None and not expected_config.startswith(client):
+            if engram is not None and all(staged_engram_path(path, True) for path in contents):
+                return
             raise ValueError("unknown interrupted trial staging")
         expected_url = (candidate + "\n").encode()
         if url_raw is not None and not expected_url.startswith(url_raw):
@@ -863,12 +1169,22 @@ def staging_snapshot(parent, name, url):
                 raise ValueError("unknown interrupted trial staging") from None
         if (url_raw is not None or manifest_raw is not None) and gateway_raw is None:
             raise ValueError("unknown interrupted trial staging")
-        if manifest_raw is not None:
-            if client != expected_config or url_raw != expected_url or gateway_raw is None:
-                raise ValueError("unknown interrupted trial staging")
-            expected_manifest = manifest_bytes(managed_manifest(client, candidate, gateway_raw))
-            if not expected_manifest.startswith(manifest_raw):
-                raise ValueError("unknown interrupted trial staging")
+        for use_engram in (False, True):
+            if (engram is not None) != use_engram:
+                continue
+            expected_config = config_bytes(candidate, engram=use_engram)
+            if client is not None and not expected_config.startswith(client):
+                continue
+            if manifest_raw is not None:
+                if client != expected_config or url_raw != expected_url or gateway_raw is None:
+                    continue
+                expected_manifest = manifest_bytes(managed_manifest(
+                    client, candidate, gateway_raw, engram if use_engram else None
+                ))
+                if not expected_manifest.startswith(manifest_raw):
+                    continue
+            return
+        raise ValueError("unknown interrupted trial staging")
 
     try:
         walk(root, ())
@@ -881,17 +1197,30 @@ def staging_snapshot(parent, name, url):
             elif url is None:
                 raise ValueError("unknown interrupted trial staging")
             else:
-                config = config_bytes(url)
-                manifest = manifest_bytes(ownership_record(config))
-                for path, raw in contents.items():
-                    expected = manifest if path == ("trial.json",) else config
-                    if path == ("config", "opencode", "opencode.json") or path == ("trial.json",):
-                        if not expected.startswith(raw):
-                            raise ValueError("unknown interrupted trial staging")
-                    else:
-                        raise ValueError("unknown interrupted trial staging")
-                if (("trial.json",) in contents
-                        and contents.get(("config", "opencode", "opencode.json")) != config):
+                engram = staged_engram_record()
+                for use_engram in (False, True):
+                    if (engram is not None) != use_engram:
+                        continue
+                    config = config_bytes(url, engram=use_engram)
+                    manifest = manifest_bytes(ownership_record(
+                        config, engram if use_engram else None
+                    ))
+                    valid = True
+                    for path, raw in contents.items():
+                        if path in (("config", "opencode", "opencode.json"), ("trial.json",)):
+                            expected = manifest if path == ("trial.json",) else config
+                            if not expected.startswith(raw):
+                                valid = False
+                                break
+                        elif not staged_engram_path(path, use_engram):
+                            valid = False
+                            break
+                    if (valid and ("trial.json",) in contents
+                            and contents.get(("config", "opencode", "opencode.json")) != config):
+                        valid = False
+                    if valid:
+                        break
+                else:
                     raise ValueError("unknown interrupted trial staging")
         current = entry_info(parent, name)
         if current is None or snapshot[()] != fingerprint(current):
@@ -1203,6 +1532,7 @@ def client_environment(path, key):
         "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "true",
         "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        "OPENCODE_STACK_MEMORY_PYTHON": str(Path(sys.executable).absolute()),
     }
     for name in ("TERM", "LANG"):
         if name in os.environ:
@@ -1273,7 +1603,10 @@ def cleanup_created_trial(home, path):
 
 def launch_managed(home, args, binary, extra):
     executable = find_litellm()
-    details = prepare_managed_trial(home, os.environ.get(GATEWAY_PROFILE_ENV, ""))
+    engram_binary = getattr(args, "engram_binary", None) if args is not None else None
+    details = prepare_managed_trial(
+        home, os.environ.get(GATEWAY_PROFILE_ENV, ""), engram_binary
+    )
     path = details["path"]
     try:
         with managed_gateway(path, details["config_raw"], details["url"], executable) as key:
@@ -1576,6 +1909,10 @@ def main(argv=None):
     parser.add_argument("--home", default=str(Path.home()))
     parser.add_argument("--binary")
     parser.add_argument(
+        "--engram-binary",
+        help="install a verified copy of this absolute Engram executable and the bundled memory plugin in a fresh trial",
+    )
+    parser.add_argument(
         "--continue", dest="resume", action="store_true", help="resume the latest trial session"
     )
     parser.add_argument("--prompt", help="run a single prompt instead of opening the terminal interface")
@@ -1589,9 +1926,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.discard or args.adopt or args.rollback_adoption or args.preflight) and (
         args.resume or args.prompt is not None or args.binary is not None
+        or args.engram_binary is not None
     ):
         parser.error(
-            "discard, adoption, rollback and preflight cannot be combined with --continue, --prompt or --binary"
+            "discard, adoption, rollback and preflight cannot be combined with "
+            "--continue, --prompt, --binary or --engram-binary"
         )
     if args.ordinary_gateway_url is not None and not args.adopt:
         parser.error("--ordinary-gateway-url requires --adopt")
@@ -1634,7 +1973,7 @@ def main(argv=None):
             extra = ["run", *extra, args.prompt]
         if url is None:
             return launch_managed(home, args, binary, extra)
-        path = prepare_trial(home, url)
+        path = prepare_trial(home, url, args.engram_binary)
         env = client_environment(path, key)
         print(delegation_preflight(url), flush=True)
         os.execve(str(binary), [str(binary), *extra], env)

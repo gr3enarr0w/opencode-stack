@@ -381,6 +381,93 @@ class TrialTest(unittest.TestCase):
             self.assertEqual(marker.read_text(), "preserve")
             marker.unlink()
 
+    def test_discard_quarantines_opencode_bun_cache_pile(self):
+        self.assertEqual(self.call().returncode, 0)
+        bun = self.path / "cache/bun/@t@"
+        bun.mkdir(parents=True)
+        (bun / "d6bd084622fe5ce3.pile").write_bytes(b"opencode bun cache pile")
+
+        result = self.call("--discard", answer="discard\n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Trial quarantined", result.stdout)
+        self.assertFalse(self.path.exists())
+        retained = (
+            self.path.with_name("trial.discarded")
+            / "trial/cache/bun/@t@/d6bd084622fe5ce3.pile"
+        )
+        self.assertEqual(retained.read_bytes(), b"opencode bun cache pile")
+
+    def test_discard_refuses_unexpected_or_linked_bun_cache(self):
+        self.assertEqual(self.call().returncode, 0)
+        bun = self.path / "cache/bun"
+        temp = bun / "@t@"
+        temp.mkdir(parents=True)
+        original = self.home / "ordinary-bun-file"
+        original.write_bytes(b"untouched")
+        quarantine = self.path.with_name("trial.discarded")
+
+        for name in (
+            "d6bd084622fe5ce.pile",
+            "d6bd084622fe5ce33.pile",
+            "D6BD084622FE5CE3.pile",
+            "d6bd084622fe5ce3.PILE",
+            "d6bd084622fe5ce3.pile.tmp",
+            "d6bd084622fe5ce_g.pile",
+        ):
+            with self.subTest(name=name):
+                unexpected = temp / name
+                unexpected.write_bytes(b"preserve")
+                result = self.call("--discard", answer="discard\n")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("unknown trial contents (under cache/bun/@t@)", result.stderr)
+                self.assertNotIn("Discard preview:", result.stdout)
+                self.assertFalse(quarantine.exists())
+                self.assertEqual(unexpected.read_bytes(), b"preserve")
+                unexpected.unlink()
+
+        extra = bun / "unexpected"
+        extra.mkdir()
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("unknown trial contents (under cache/bun)", result.stderr)
+        self.assertNotIn("Discard preview:", result.stdout)
+        self.assertFalse(quarantine.exists())
+        extra.rmdir()
+
+        pile = temp / "d6bd084622fe5ce3.pile"
+        for create in (pile.symlink_to, pile.hardlink_to):
+            with self.subTest(link=create.__name__):
+                create(original)
+                result = self.call("--discard", answer="discard\n")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertNotIn("Discard preview:", result.stdout)
+                self.assertFalse(quarantine.exists())
+                self.assertEqual(original.read_bytes(), b"untouched")
+                pile.unlink()
+
+        temp.rmdir()
+        target = self.home / "ordinary-bun-dir"
+        target.mkdir()
+        (target / "d6bd084622fe5ce3.pile").write_bytes(b"keep")
+        temp.symlink_to(target, target_is_directory=True)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertNotIn("Discard preview:", result.stdout)
+        self.assertFalse(quarantine.exists())
+        self.assertEqual((target / "d6bd084622fe5ce3.pile").read_bytes(), b"keep")
+        temp.unlink()
+
+        bun.rmdir()
+        bun.symlink_to(target, target_is_directory=True)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertNotIn("Discard preview:", result.stdout)
+        self.assertFalse(quarantine.exists())
+        self.assertEqual((target / "d6bd084622fe5ce3.pile").read_bytes(), b"keep")
+        bun.unlink()
+        self.assertFalse(quarantine.exists())
+
     def test_discard_retains_opentui_data(self):
         self.assertEqual(self.call().returncode, 0)
         storage = self.path / "data/opentui"
@@ -408,7 +495,8 @@ class TrialTest(unittest.TestCase):
         self.assertFalse(self.path.with_name("trial.discarded").exists())
 
     def test_discard_missing_and_incompatible_options_do_not_create_paths(self):
-        for options in (("--continue",), ("--prompt", "hello"), ("--binary", str(self.binary))):
+        for options in (("--continue",), ("--prompt", "hello"), ("--binary", str(self.binary)),
+                        ("--engram-binary", str(self.binary))):
             self.assertEqual(self.call("--discard", *options, answer="discard\n").returncode, 2)
         result = self.call("--discard", answer="discard\n")
         self.assertEqual(result.returncode, 2)
@@ -1119,3 +1207,188 @@ class TrialTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertNotIn("ARGS:", result.stdout)
         self.assertEqual(list(original.iterdir()), [])
+
+    def engram_binary(self, name="fixture-engram", body=b"#!/bin/sh\necho 'Memory saved: fixture'\n"):
+        path = self.home / name
+        path.write_bytes(body)
+        path.chmod(0o700)
+        return path
+
+    def test_engram_trial_installs_verified_copy_and_bundled_plugin_only(self):
+        source = self.engram_binary()
+        personal_state = self.home / ".engram/opencode-policy/engram/memory.json"
+        personal_state.parent.mkdir(parents=True, mode=0o700)
+        personal_state.write_bytes(b'{"personal":"keep"}\n')
+        personal_bin = self.home / ".local/bin/engram"
+        personal_bin.parent.mkdir(parents=True, mode=0o700)
+        (self.home / ".local").chmod(0o700)
+        personal_bin.write_text("personal engram")
+        personal_bin.chmod(0o700)
+        result = self.call("--engram-binary", str(source))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installed = self.path / ".local/bin/engram"
+        self.assertEqual(installed.read_bytes(), source.read_bytes())
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o700)
+        plugin = self.path / "config/opencode/plugins/engram-memory"
+        self.assertEqual(sorted(path.name for path in plugin.iterdir()),
+                         sorted(trial_module.ENGRAM_PLUGIN_FILES))
+        for name in trial_module.ENGRAM_PLUGIN_FILES:
+            copied = plugin / name
+            self.assertEqual(copied.read_bytes(),
+                             (trial_module.ENGRAM_PLUGIN_SOURCE / name).read_bytes())
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o600)
+        config = json.loads((self.path / "config/opencode/opencode.json").read_text())
+        self.assertEqual(config["plugins"], [{"package": "./plugins/engram-memory"}])
+        self.assertEqual(config["instructions"], ["./plugins/engram-memory/instructions.md"])
+        self.assertFalse((self.path / ".engram").exists())
+        self.assertEqual(personal_state.read_bytes(), b'{"personal":"keep"}\n')
+        self.assertEqual(personal_bin.read_text(), "personal engram")
+        self.assertEqual(self.call("--continue").returncode, 0)
+        self.assertEqual(self.call("--continue", "--engram-binary", str(source)).returncode, 0)
+        other = self.engram_binary("other-engram", b"#!/bin/sh\necho other\n")
+        result = self.call("--continue", "--engram-binary", str(other))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("trial configuration has changed", result.stderr)
+        preflight = self.call("--preflight", env={
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"],
+        })
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertEqual(json.loads(preflight.stdout)["trial_state"], "existing")
+        runtime = self.path / ".engram/opencode-policy/policy.sqlite3"
+        runtime.parent.mkdir(parents=True, mode=0o700)
+        runtime.parent.chmod(0o700)
+        runtime.parent.parent.chmod(0o700)
+        runtime.write_bytes(b"fresh trial memory")
+        runtime.chmod(0o600)
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quarantine = self.path.with_name("trial.discarded") / "trial"
+        self.assertEqual((quarantine / ".local/bin/engram").read_bytes(), source.read_bytes())
+        self.assertEqual(
+            (quarantine / "config/opencode/plugins/engram-memory/memory.py").read_bytes(),
+            (trial_module.ENGRAM_PLUGIN_SOURCE / "memory.py").read_bytes(),
+        )
+        self.assertEqual((quarantine / ".engram/opencode-policy/policy.sqlite3").read_bytes(),
+                         b"fresh trial memory")
+        self.assertEqual(personal_state.read_bytes(), b'{"personal":"keep"}\n')
+        self.assertEqual(personal_bin.read_text(), "personal engram")
+
+    def test_engram_trial_lifecycle_verification_refuses_tampering(self):
+        source = self.engram_binary()
+        self.assertEqual(self.call("--engram-binary", str(source)).returncode, 0)
+        binary = self.path / ".local/bin/engram"
+        plugin = self.path / "config/opencode/plugins/engram-memory"
+        original_binary = binary.read_bytes()
+        original_plugin = (plugin / "memory.py").read_bytes()
+        original_config = (self.path / "config/opencode/opencode.json").read_bytes()
+        cases = (
+            ("binary-content", lambda: binary.write_bytes(b"tampered"), lambda: binary.write_bytes(original_binary)),
+            ("binary-mode", lambda: binary.chmod(0o600), lambda: binary.chmod(0o700)),
+            ("plugin-content", lambda: (plugin / "memory.py").write_bytes(b"tampered"),
+             lambda: (plugin / "memory.py").write_bytes(original_plugin)),
+            ("plugin-extra", lambda: (plugin / "extra.py").write_text("extra"),
+             lambda: (plugin / "extra.py").unlink()),
+            ("config-plugin", lambda: (self.path / "config/opencode/opencode.json").write_bytes(
+                original_config.replace(b'./plugins/engram-memory', b'./plugins/other')),
+             lambda: (self.path / "config/opencode/opencode.json").write_bytes(original_config)),
+        )
+        for label, mutate, restore in cases:
+            with self.subTest(case=label):
+                mutate()
+                try:
+                    for args, extra_env in (
+                        (("--continue",), None),
+                        (("--preflight",), {"OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"]}),
+                    ):
+                        result = self.call(*args, env=extra_env)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("trial configuration has changed", result.stderr)
+                    result = self.call("--discard", answer="discard\n")
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("trial configuration has changed", result.stderr)
+                    self.assertFalse(self.path.with_name("trial.discarded").exists())
+                finally:
+                    restore()
+        self.assertEqual(self.call("--continue").returncode, 0)
+        self.assertEqual(self.call("--discard", answer="discard\n").returncode, 0)
+
+    def test_engram_binary_validation_and_fresh_trial_requirement(self):
+        source = self.engram_binary()
+        symlink = self.home / "linked-engram"
+        symlink.symlink_to(source)
+        directory = self.home / "engram-directory"
+        directory.mkdir()
+        not_executable = self.home / "engram-no-exec"
+        not_executable.write_text("#!/bin/sh\n")
+        not_executable.chmod(0o600)
+        group_writable = self.engram_binary("engram-writable")
+        group_writable.chmod(0o770)
+        for path in ("relative/engram", str(self.home / "missing-engram"),
+                     str(directory), str(not_executable), str(symlink),
+                     str(group_writable), ""):
+            with self.subTest(path=path):
+                result = self.call("--engram-binary", path)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("engram binary", result.stderr)
+                self.assertFalse(self.path.exists())
+        with mock.patch.object(trial_module, "ENGRAM_PLUGIN_SOURCE",
+                               self.home / "missing-bundled-plugin"):
+            with self.assertRaisesRegex(ValueError, "bundled Engram plugin"):
+                trial_module.prepare_trial(
+                    self.home, self.env["OPENCODE_TRIAL_GATEWAY_URL"], str(source)
+                )
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.call().returncode, 0)
+        result = self.call("--engram-binary", str(source))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("trial configuration has changed", result.stderr)
+        self.assertFalse((self.path / ".local").exists())
+        self.assertEqual(self.call("--continue").returncode, 0)
+        result = self.call("--preflight", "--engram-binary", str(source))
+        self.assertEqual(result.returncode, 2)
+
+    def test_managed_engram_prepare_verify_and_discard(self):
+        profile, gateway_raw = self.managed_fixture()
+        url = "http://127.0.0.1:4521/v1"
+        source = self.engram_binary()
+        generate, allocate = self.managed_mocks(gateway_raw, url)
+        with mock.patch.dict(os.environ, {"OPENCODE_TRIAL_PROFILE": str(profile)}), \
+                generate, allocate:
+            details = trial_module.prepare_managed_trial(self.home, str(profile), str(source))
+            self.assertTrue(details["created"])
+            manifest = json.loads((self.path / "trial.json").read_text())
+            self.assertIn("engram", manifest)
+            self.assertEqual((self.path / ".local/bin/engram").read_bytes(), source.read_bytes())
+            config = json.loads((self.path / "config/opencode/opencode.json").read_text())
+            self.assertEqual(config["plugins"], [{"package": "./plugins/engram-memory"}])
+            renewed = trial_module.prepare_managed_trial(self.home, str(profile))
+            self.assertFalse(renewed["created"])
+            other = self.engram_binary("other-managed-engram", b"#!/bin/sh\necho other\n")
+            with self.assertRaisesRegex(ValueError, "trial configuration has changed"):
+                trial_module.prepare_managed_trial(self.home, str(profile), str(other))
+        result = self.call("--discard", answer="discard\n", env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quarantine = self.path.with_name("trial.discarded") / "trial"
+        self.assertEqual((quarantine / ".local/bin/engram").read_bytes(), source.read_bytes())
+        self.assertTrue(
+            (quarantine / "config/opencode/plugins/engram-memory/index.ts").is_file()
+        )
+
+    def test_engram_trial_interrupted_staging_is_verified_and_discardable(self):
+        source = self.engram_binary()
+        self.assertEqual(self.call("--engram-binary", str(source)).returncode, 0)
+        stage = self.path.with_name(".trial-deadbeef")
+        shutil.move(str(self.path), str(stage))
+        result = self.call("--preflight", env={
+            "OPENCODE_TRIAL_GATEWAY_URL": self.env["OPENCODE_TRIAL_GATEWAY_URL"],
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["trial_state"], "staging")
+        self.assertEqual(report["verified_interrupted_staging"], [".trial-deadbeef"])
+        result = self.call("--discard", answer="discard\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Interrupted trial staging removed.", result.stdout)
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.with_name("trial.discarded").exists())
