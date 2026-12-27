@@ -420,6 +420,80 @@ os.execv(sys.executable, [sys.executable, '-B', {str(saved)!r}, *args[1:]])
         self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(),
                          ["npm-install"])
 
+    def test_launchd_path_postgres_uses_managed_python_without_shell_override(self):
+        root = self.root / "launchd"
+        home = root / "home"
+        gateway = home / "gateway"
+        gateway.mkdir(parents=True, mode=0o700)
+        for name in ("run-service.sh", "resolve-python.sh", "resolve-postgres.sh"):
+            data = (SOURCE / name).read_text(encoding="utf-8")
+            if name == "resolve-python.sh":
+                data = (data.replace(
+                    "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+                    '"$HOME/missing-framework"')
+                    .replace("/opt/homebrew/bin /usr/local/bin",
+                             '"$HOME/missing-brew" "$HOME/missing-intel"'))
+            target = gateway / name
+            target.write_text(data, encoding="utf-8")
+            target.chmod(0o600)
+        self._write(gateway / "versions.json", json.dumps({"postgres_local": "18.3"}))
+        runtime = gateway / "runtime"
+        (runtime / "postgres").mkdir(parents=True, mode=0o700)
+        (runtime / "postgres" / "PG_VERSION").write_text("18\n", encoding="utf-8")
+        python = home / "python" / "bin" / "python3.12"
+        self._write(python, """#!/bin/sh
+case "$*" in
+  *sys.implementation*) printf 'cpython 3 12\\n' ;;
+  *versions.json*) printf '18.3\\n' ;;
+  *) exit 1 ;;
+esac
+""", 0o700)
+        managed = runtime / "litellm-venv" / "bin"
+        managed.mkdir(parents=True, mode=0o700)
+        (managed / "python").symlink_to(python)
+        pg = home / "pg"
+        pg.mkdir(mode=0o700)
+        for name in ("postgres", "psql", "initdb"):
+            self._write(pg / name, f"""#!/bin/sh
+if [ "$1" = --version ]; then
+  printf '%s\\n' '{name} (PostgreSQL) 18.3'
+else
+  printf '%s\\n' 'launched-{name}'
+  printf '%s\\n' "LC_ALL=${{LC_ALL-}}"
+fi
+""", 0o700)
+        launchd = {
+            "HOME": str(home),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "OPENCODE_STACK_POSTGRES_BIN": str(pg),
+        }
+        resolver = subprocess.run(
+            ["/bin/sh", str(gateway / "resolve-python.sh")],
+            env=launchd, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(resolver.returncode, 0)
+        result = subprocess.run(
+            ["/bin/sh", str(gateway / "run-service.sh"), "postgres"],
+            env=launchd, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("launched-postgres", result.stdout)
+        self.assertIn("LC_ALL=C\n", result.stdout)
+        explicit = subprocess.run(
+            ["/bin/sh", str(gateway / "run-service.sh"), "postgres"],
+            env=dict(launchd, LC_ALL="en_US.UTF-8"),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertIn("LC_ALL=en_US.UTF-8\n", explicit.stdout)
+        invalid = dict(launchd, OPENCODE_STACK_PYTHON=str(home / "missing-python"))
+        refused = subprocess.run(
+            ["/bin/sh", str(gateway / "run-service.sh"), "postgres"],
+            env=invalid, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("OPENCODE_STACK_PYTHON", refused.stderr)
+
     def test_unmanaged_runtime_and_linked_runtime_are_refused(self):
         runtime = self.gateway / "runtime"
         runtime.mkdir(mode=0o700)
