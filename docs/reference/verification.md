@@ -107,6 +107,7 @@ python3 -B -m unittest discover -s gateway -p 'test_recovery_binding.py'
 | `python3 -B gateway/opencode/test_routing_integration.py` | Isolated synthetic provider, typed failure replay and acknowledgment, free recovery at the budget cap, and read-only helper |
 | `python3 -B gateway/opencode/test_engram_form_integration.py` | Native preference approval, rejection, deferral, and dismissal against isolated Engram state with local Strands |
 | `python3 -B gateway/opencode/test_decision_review_integration.py` | Native forms over an observed read, isolated route telemetry, and a loaded skill |
+| `python3 -B gateway/lifecycle_live_acceptance.py` | Opt-in isolated macOS live acceptance for actual launchctl preview, activation interruption and recovery, refused active upgrade, rollback, uninstall interruption and resume, and replacement after archiving retained records. Only generated labels and harmless temporary jobs are used; no user stack labels or real configs are touched. |
 
 The default suite covers text and attachment routing, classifier and provider outages, budget denial and concurrency, catalog pagination and fallback, task signals, and preference and decision export. It runs without a company API key. Local integration uses the installed OpenCode binary, with local Engram and Strands for the preference fixture. Paid provider smoke testing is a separate activity. [Test runner](../../test.sh) · [Verification checklist](../../gateway/CHECKLIST.md)
 
