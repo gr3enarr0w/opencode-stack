@@ -114,6 +114,9 @@ class SetupMacTest(unittest.TestCase):
         self.assertEqual(models['auto']['api_key'], 'os.environ/SETUP_TEST_PROVIDER_KEY')
         client = json.loads((self.destination / 'opencode.json').read_bytes())
         self.assertEqual(client['model'], 'local-gateway/auto')
+        self.assertEqual(client['default_agent'], 'orchestrator')
+        self.assertEqual(client['agents']['orchestrator']['mode'], 'primary')
+        self.assertNotIn('model', client['agents']['orchestrator'])
         self.assertEqual(client['providers']['local-gateway']['settings']['apiKey'],
                          '{env:OPENCODE_GATEWAY_KEY}')
         rendered = plistlib.loads((agents / self.template.name).read_bytes())

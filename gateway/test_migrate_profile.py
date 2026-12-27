@@ -469,6 +469,59 @@ class ProfileMigrationTest(unittest.TestCase):
         self.run_tool("rollback")
         self.assertEqual(self.target.read_bytes(), original)
 
+    def test_orchestrator_default_upgrade_preserves_explicit_agent_choices(self):
+        from provider_profiles import generate
+
+        _, client = generate(
+            [dict(id="local", operator="local", account="test", connected=True,
+                  endpoint="http://127.0.0.1:1234/v1")],
+            [dict(alias="chat", profile="local", model="openai/chat")],
+            allow_paid=False,
+        )
+        self.assertEqual(client["default_agent"], "orchestrator")
+        self.profile.write_text(json.dumps(client))
+        self.target.parent.mkdir(parents=True)
+        cases = (
+            ("old profile without default", {
+                "model": "local-gateway/other",
+                "agents": {
+                    "free-repo-reader": {"mode": "subagent", "model": "custom/model"},
+                },
+            }),
+            ("explicit default and orchestrator override", {
+                "default_agent": "build",
+                "model": "local-gateway/other",
+                "agents": {
+                    "orchestrator": {
+                        "model": "local-gateway/other",
+                        "system": "custom system",
+                    },
+                    "free-repo-reader": {"mode": "subagent", "model": "custom/model"},
+                },
+            }),
+        )
+        for label, existing in cases:
+            with self.subTest(case=label):
+                original = json.dumps(existing).encode()
+                self.target.write_bytes(original)
+                self.run_tool("apply")
+                migrated = json.loads(self.target.read_text())
+                self.assertEqual(migrated["model"], "local-gateway/other")
+                self.assertEqual(migrated["agents"]["free-repo-reader"],
+                                 existing["agents"]["free-repo-reader"])
+                self.assertEqual(migrated["agents"]["orchestrator"]["mode"], "primary")
+                if "default_agent" in existing:
+                    self.assertEqual(migrated["default_agent"], "build")
+                    self.assertEqual(migrated["agents"]["orchestrator"]["model"],
+                                     "local-gateway/other")
+                    self.assertEqual(migrated["agents"]["orchestrator"]["system"], "custom system")
+                else:
+                    self.assertEqual(migrated["default_agent"], "orchestrator")
+                    self.assertEqual(migrated["agents"]["orchestrator"],
+                                     client["agents"]["orchestrator"])
+                self.run_tool("rollback")
+                self.assertEqual(self.target.read_bytes(), original)
+
     def test_existing_rollback_restores_exact_bytes(self):
         self.target.parent.mkdir(parents=True, exist_ok=True)
         original = b'{ "model": "mine" }\n'

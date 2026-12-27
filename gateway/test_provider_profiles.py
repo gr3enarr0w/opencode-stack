@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from provider_profiles import EFFORT_CALLBACK, generate, configure_auto
+from provider_profiles import EFFORT_CALLBACK, ORCHESTRATOR_AGENT, generate, configure_auto
 
 
 class ProviderProfilesTest(unittest.TestCase):
@@ -610,6 +610,22 @@ class ProviderProfilesTest(unittest.TestCase):
                                          ['account_recovery.guard'] if stage < 2 else [])
                         if stage == 2:
                             self.assertTrue(all('id' not in row['model_info'] for row in deployments.values()))
+
+    def test_orchestrator_agent_matches_template(self):
+        template = json.loads(Path(__file__).with_name('opencode').joinpath('opencode.json').read_text())
+        self.assertEqual(ORCHESTRATOR_AGENT, template['agents']['orchestrator'])
+
+    def test_default_orchestrator_keeps_model_choice_open(self):
+        gateway, client = generate(self.profiles, self.routes, {'text': ['work']}, self.env)
+        self.assertEqual(client['model'], 'local-gateway/auto')
+        self.assertEqual(client['default_agent'], 'orchestrator')
+        orchestrator = client['agents']['orchestrator']
+        self.assertEqual(orchestrator['mode'], 'primary')
+        self.assertEqual(client['agents']['text-helper'],
+                         {'mode': 'subagent', 'model': 'local-gateway/text-helper'})
+        self.assertNotIn('model', orchestrator)
+        self.assertNotIn('permissions', orchestrator)
+        self.assertNotIn('default_agent', gateway)
 
     def test_stable_work_entry_point(self):
         for routes in (list(reversed(self.routes)), [dict(self.routes[0], alias='fast'), self.routes[1]]):

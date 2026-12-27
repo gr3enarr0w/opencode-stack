@@ -6,8 +6,8 @@ choices to the real OpenCode executable. Only when both standard input and
 standard output are attached terminals and no subcommand is requested does it:
 
 * print the read-only ordinary Auto permission scope and ask for an explicit
-  terminal choice when ``auto_scope.py`` verifies ordinary ``build`` +
-  ``local-gateway/auto`` settings with complete configured rules;
+  terminal choice when ``auto_scope.py`` verifies ordinary ``build`` or
+  ``orchestrator`` + ``local-gateway/auto`` settings with complete configured rules;
 * export a non-secret runtime marker used by the local-routing plugin to honor
   an explicit ``keep-native`` choice in the standalone serve process; and
 * add ``--standalone`` unless the caller already supplied it, keeping the
@@ -155,7 +155,8 @@ def _valid_scope_report(report):
     ordinary = report.get("ordinary_auto")
     if not isinstance(ordinary, dict):
         return False
-    if ordinary.get("agent") != "build" or ordinary.get("model") != "local-gateway/auto":
+    if (ordinary.get("agent") not in ("build", "orchestrator")
+            or ordinary.get("model") != "local-gateway/auto"):
         return False
     if ordinary.get("status") != "verified":
         return False
@@ -196,9 +197,10 @@ def format_scope_offer(report):
     """Render only sanitized, redacted fields from a verified scope report."""
     rules = report["configured_permissions"]
     unknown = report["unknown"]
+    agent = _safe_display(report["ordinary_auto"]["agent"], 80)
     lines = [
         "Auto scoped workflow and configured permissions",
-        "Agent: build; model: local-gateway/auto",
+        f"Agent: {agent}; model: local-gateway/auto",
         "This read-only offer does not grant, change, or widen permissions.",
         "Configured permission rules reported by OpenCode "
         "(pending or saved rules; not a complete effective list):",
