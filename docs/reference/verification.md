@@ -95,6 +95,7 @@ python3 -B -m unittest discover -s gateway -p 'test_recovery_binding.py'
 | --- | --- |
 | `./test.sh` | Gateway Python fixtures, Engram feedback Python regressions, and OpenCode routing signal and budget recovery Node tests |
 | `python3 -B -m unittest discover -s gateway -p test_docs_links.py` | Local Markdown file targets and the documented setup and cleanup previews against disposable homes; no launchd, inference, or live installation checks |
+| `python3 -B gateway/acceptance_mac.py` | Isolated fresh macOS rehearsal with the seven real templates, setup CLI, private input provisioning, in-memory launchctl lifecycle, rollback, refusal paths and preservation checks; no user state, Keychain, ports, launchd, or inference |
 | `./test.sh --cli` | Default suite, immediate and streamed mini replies, four TUI and two mini sessions sharing a temporary LiteLLM proxy, including a generated profile, hosted probe transport over loopback, routing recovery and review forms with fixture services |
 | `./test.sh --integration` | CLI checks with actual local Strands classification and isolated Engram readback in place of simulated preference forms |
 | `./test.sh --live-mini` | Explicitly billable mini turn through a running local LiteLLM gateway and a selected hosted alias |
