@@ -34,6 +34,7 @@ Make source changes in `~/Development/opencode-stack`. The existing installation
 - [Delegate a scoped development task](how-to/development-agents.md) in a disposable checkout.
 - [Record a comprehensive verification run](how-to/verification-record.md) for release evidence and concurrent checks.
 - [Reconcile the GitHub tracker against main](how-to/reconcile-tracker.md) for the user-directed post-merge review workflow.
+- [Development roadmap reconciliation](roadmap.md) for the current open inventory, in-review drafts, remaining gates and closure recommendations.
 - [Build the skill dataset](how-to/skill-dataset.md) for reviewed training and held-out splits.
 - [Review the upstream skills catalog prompt](prompts/review-upstream-skills.md) for catalog curation.
 
