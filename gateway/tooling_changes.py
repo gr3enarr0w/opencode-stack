@@ -25,6 +25,8 @@ GATEWAY_FILES = {
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
     "go_allowance.py",
+    "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
+    "test_prompt_preparation.py",
 }
 
 

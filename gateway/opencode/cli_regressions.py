@@ -68,6 +68,8 @@ def run(binary, *, live=False):
         subprocess.run([sys.executable, "-B", HERE / "test_development_agents_integration.py",
                         scenario], check=True, env=env, timeout=120)
     subprocess.run([sys.executable, "-B", HERE / "test_scope_prompt.py"], check=True, env=env, timeout=150)
+    subprocess.run([sys.executable, "-B", HERE.parent / "prompt_preparation_cli.py",
+                    "--binary", binary], check=True, env=env, timeout=300)
     subprocess.run([sys.executable, "-B", HERE / "test_skill_router_integration.py"],
                    check=True, env=env, timeout=240)
     subprocess.run([sys.executable, "-B", HERE / "test_tracker_reconciliation_integration.py", "--binary", binary],
