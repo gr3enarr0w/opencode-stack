@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "paid_fallback.py",
@@ -29,7 +30,7 @@ GATEWAY_FILES = {
     "go_allowance.py",
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
-    "rollback.py", "test_rollback.py",
+    "context_usage.py", "test_context_usage.py",
 }
 
 
