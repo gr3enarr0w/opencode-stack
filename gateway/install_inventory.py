@@ -17,13 +17,15 @@ BINARIES = [
 ]
 MANAGED_JOBS_BACKUP = "Library/LaunchAgents/.opencode-stack-managed-jobs"
 SERVICE_JOURNAL = "Library/LaunchAgents/.opencode-stack-service-lifecycle.json"
+MIGRATION_BACKUP = ".config/opencode/.opencode-stack-migration.json"
+MIGRATION_LOCK = ".config/opencode/.opencode-stack-migration.lock"
 PATHS = (
     BINARIES
     + [
         ".config/opencode/opencode.json",
         ".config/opencode/opencode.jsonc",
-        ".config/opencode/.opencode-stack-migration.json",
-        ".config/opencode/.opencode-stack-migration.lock",
+        MIGRATION_BACKUP,
+        MIGRATION_LOCK,
         ".config/rex/gateway",
         ".config/rex/gateway/runtime",
         ".config/rex/gateway-private",
@@ -137,7 +139,7 @@ def inventory(home):
     entries = [{"path": p, "kind": kind(home, p)} for p in sorted(PATHS)]
     kinds = {x["path"]: x["kind"] for x in entries}
     target = ".config/opencode/opencode.json"
-    backup = ".config/opencode/.opencode-stack-migration.json"
+    backup = MIGRATION_BACKUP
     status = (
         "untracked"
         if kinds[target] != "absent" or kinds[".config/opencode/opencode.jsonc"] != "absent"

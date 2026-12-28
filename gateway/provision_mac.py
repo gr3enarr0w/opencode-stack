@@ -25,6 +25,10 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
 import check_install
+try:
+    import gsd_install
+except ImportError:  # Optional integration; normal setup remains usable without it.
+    gsd_install = None
 from install_inventory import inspect, open_home
 from managed_jobs import (absolute_directory, directory, file_at, make_directory,
                           private_file, read_json, require)
@@ -57,6 +61,8 @@ HEALTH_INTERVAL = 0.5
 HEALTH_MAX_INTERVAL = 8.0
 DCP_NAME = '@tarquinen/opencode-dcp'
 DCP_REL = 'runtime/dcp/node_modules/@tarquinen/opencode-dcp'
+GSD_CORE_REL = '.config/rex/gsd-core'
+GSD_CORE_SCRIPT = 'gsd_install.py'
 
 
 class ProvisionError(ValueError):
@@ -102,6 +108,83 @@ def _run_tool(gateway, script, args, home, env, label, timeout=120):
             'Review local ownership, conflicts and credentials before retrying.'
         )
     return result
+
+
+def _gsd_core_target(home):
+    return Path(home) / GSD_CORE_REL
+
+
+def _has_gsd_core_source(entries):
+    return any(kind == 'file' and rel == GSD_CORE_SCRIPT
+               for kind, rel, _, _ in entries)
+
+
+def _require_gsd_module():
+    if gsd_install is None:
+        raise ProvisionError('GSD Core installer is not available in the gateway source.')
+    return gsd_install
+
+
+def _gsd_core_plan(report):
+    return {
+        key: report.get(key)
+        for key in ('package', 'version', 'expected_version', 'status', 'ok',
+                    'changed', 'repair_needed', 'repairable', 'message')
+    }
+
+
+def _gsd_core_check(home):
+    module = _require_gsd_module()
+    try:
+        return module.check(
+            _gsd_core_target(home),
+            version=module.VERSION,
+            integrity=module.INTEGRITY,
+        )
+    except (module.GsdInstallError, OSError, ValueError, RecursionError):
+        raise ProvisionError('Cannot verify the managed GSD Core payload safely.') from None
+
+
+def _install_gsd_core(home):
+    module = _require_gsd_module()
+    _ensure_private_directory(home, ('.config', 'rex'))
+    try:
+        return module.install(
+            _gsd_core_target(home),
+            version=module.VERSION,
+            integrity=module.INTEGRITY,
+        )
+    except (module.GsdInstallError, OSError, ValueError, RecursionError):
+        raise ProvisionError(
+            'Cannot install the pinned GSD Core payload. Review local ownership and retry.'
+        ) from None
+
+
+def _uninstall_gsd_core(home):
+    module = _require_gsd_module()
+    try:
+        return module.uninstall(_gsd_core_target(home))
+    except (module.GsdInstallError, OSError, ValueError, RecursionError):
+        raise ProvisionError(
+            'Cannot uninstall the managed GSD Core payload; inspect local ownership and retry.'
+        ) from None
+
+
+def _gsd_core_rollback_action(home):
+    module = _require_gsd_module()
+    try:
+        status = module.check(
+            _gsd_core_target(home),
+            version=module.VERSION,
+            integrity=module.INTEGRITY,
+        )['status']
+    except (module.GsdInstallError, OSError, ValueError, RecursionError):
+        return 'inspect'
+    if status == 'absent':
+        return 'none'
+    if status in ('current', 'incompatible', 'missing'):
+        return 'uninstall'
+    return 'inspect'
 
 
 def inspect_profile(profile, env):
@@ -1129,7 +1212,7 @@ def _profile_inside_source(profile, source):
 
 
 def _provision_apply(home, source, profile, env, state, report, *,
-                     launchctl_factory, health_check, sleep):
+                     launchctl_factory, health_check, sleep, gsd_core=False):
     home = Path(home)
     source = Path(source)
     profile_info = report['profile_validation']
@@ -1161,6 +1244,32 @@ def _provision_apply(home, source, profile, env, state, report, *,
               ['--gateway', installed, '--apply'], home, env,
               'Gateway runtime preparation', timeout=3600)
     report['steps']['runtime'] = 'applied'
+
+    if gsd_core:
+        current = _gsd_core_check(home)
+        if current['ok']:
+            report['steps']['gsd_core'] = 'already installed'
+            gsd_report = _gsd_core_plan(current)
+            gsd_report.update(action='install', changed=False)
+        else:
+            if current['repair_needed'] and not current['repairable']:
+                raise ProvisionError(
+                    'Managed GSD Core payload needs manual inspection before repair.'
+                )
+            installed_payload = _install_gsd_core(home)
+            verified = _gsd_core_check(home)
+            if not verified['ok']:
+                raise ProvisionError(
+                    'Pinned GSD Core payload did not verify after installation.'
+                )
+            report['steps']['gsd_core'] = (
+                'repaired' if installed_payload.get('status') == 'repaired' else 'installed'
+            )
+            gsd_report = _gsd_core_plan(verified)
+            gsd_report.update(
+                action='install', changed=bool(installed_payload.get('changed')),
+            )
+        report['gsd_core'] = gsd_report
 
     if _stage_kind(home) == 'absent':
         # The stable gateway directory is owned by this installer and already
@@ -1225,7 +1334,7 @@ def _provision_apply(home, source, profile, env, state, report, *,
     return report
 
 
-def _rollback_state(home, env):
+def _rollback_state(home, env, *, gsd_core=False):
     try:
         preflight_state = preview(home)
     except (OSError, ValueError, RecursionError):
@@ -1281,6 +1390,11 @@ def _rollback_state(home, env):
                 stage_action = 'remove'
     if record is None and profile_status == 'untracked':
         profile_status = 'untracked-preserved'
+    gsd_action = None
+    if gsd_core:
+        gsd_action = _gsd_core_rollback_action(home)
+        if gsd_action == 'inspect':
+            conflicts.append('managed GSD Core payload needs manual inspection before rollback')
     lifecycle_status = lifecycle.get('status')
     batch_status = managed.get('status')
     if lifecycle_status == 'interrupted':
@@ -1323,6 +1437,7 @@ def _rollback_state(home, env):
         'migration_status': profile_status,
         'source_action': source_action,
         'stage_action': stage_action,
+        'gsd_core_action': gsd_action,
         'profile_status': profile_status,
     }
 
@@ -1398,6 +1513,15 @@ def _rollback_apply(home, source, env, state, report, *, launchctl_factory):
     else:
         report['steps']['migration'] = 'none'
 
+    if state.get('gsd_core_action') is not None:
+        if state['gsd_core_action'] == 'uninstall':
+            removed = _uninstall_gsd_core(home)
+            report['steps']['gsd_core'] = (
+                'uninstalled' if removed.get('changed') else 'absent'
+            )
+        else:
+            report['steps']['gsd_core'] = 'none'
+
     report['steps']['source'] = remove_installed_source(home, source)
     if actions['stage_action'] == 'remove':
         report['steps']['stage'] = remove_installed_stage(home)
@@ -1413,7 +1537,8 @@ def _rollback_apply(home, source, env, state, report, *, launchctl_factory):
 
 
 def provision(home, source, profile, env=None, apply=False, *,
-              launchctl_factory=None, health_check=None, sleep=time.sleep):
+              launchctl_factory=None, health_check=None, sleep=time.sleep,
+              gsd_core=False):
     env = _safe_env(env)
     home = Path(home)
     source = Path(source)
@@ -1428,7 +1553,7 @@ def provision(home, source, profile, env=None, apply=False, *,
         os.close(fd)
     except (OSError, ValueError):
         raise ProvisionError('Home must be an accessible absolute directory without symlink traversal.') from None
-    validate_source(source)
+    source_entries = validate_source(source)
     if profile is None and apply:
         raise ProvisionError('Apply requires --profile pointing to the private provider profile.')
     if profile is not None:
@@ -1444,6 +1569,18 @@ def provision(home, source, profile, env=None, apply=False, *,
         home, state['preflight'], record, state['service_inputs'], state['gateway_kind'],
         state['stage_kind'], state['overrides'], state['prerequisites'], state['lifecycle'],
     )
+    gsd_info = None
+    if gsd_core:
+        if not _has_gsd_core_source(source_entries):
+            conflicts.append('GSD Core installer is missing from the gateway source')
+        else:
+            try:
+                gsd_info = _gsd_core_plan(_gsd_core_check(home))
+            except ProvisionError:
+                conflicts.append('managed GSD Core payload cannot be verified safely')
+            else:
+                if gsd_info['repair_needed'] and not gsd_info['repairable']:
+                    conflicts.append('managed GSD Core payload needs manual inspection')
     missing = profile_info['missing_credentials'] if profile_info else []
     public = {
         'mode': 'apply' if apply else 'preview',
@@ -1460,6 +1597,8 @@ def provision(home, source, profile, env=None, apply=False, *,
         'steps': {},
         'status': 'planned',
     }
+    if gsd_info is not None:
+        public['gsd_core'] = gsd_info
     if profile_info is None:
         public['profile_required'] = True
     if conflicts or missing:
@@ -1477,6 +1616,12 @@ def provision(home, source, profile, env=None, apply=False, *,
             'activation': 'activate verified managed LaunchAgents',
             'health': 'verify loopback alias and roster without inference',
         }
+        if gsd_core:
+            public['steps']['gsd_core'] = (
+                'verify existing pinned GSD Core payload'
+                if gsd_info and gsd_info['ok']
+                else 'install pinned @opengsd/gsd-core payload in an isolated home directory'
+            )
         public['status'] = 'ready'
         return public
     if state['prerequisite_status'] != 0:
@@ -1489,6 +1634,7 @@ def provision(home, source, profile, env=None, apply=False, *,
         result = _provision_apply(
             home, source, profile, env, state, internal,
             launchctl_factory=launchctl_factory, health_check=health_check, sleep=sleep,
+            gsd_core=gsd_core,
         )
     except ProvisionError as exc:
         public['status'] = 'failed'
@@ -1501,7 +1647,8 @@ def provision(home, source, profile, env=None, apply=False, *,
     return public
 
 
-def rollback(home, source, env=None, apply=False, *, launchctl_factory=None):
+def rollback(home, source, env=None, apply=False, *, launchctl_factory=None,
+             gsd_core=False):
     env = _safe_env(env)
     home = Path(home)
     source = Path(source)
@@ -1512,7 +1659,7 @@ def rollback(home, source, env=None, apply=False, *, launchctl_factory=None):
         os.close(fd)
     except (OSError, ValueError):
         raise ProvisionError('Home must be an accessible absolute directory without symlink traversal.') from None
-    state = _rollback_state(home, env)
+    state = _rollback_state(home, env, gsd_core=gsd_core)
     report = {
         'mode': 'rollback',
         'action': 'apply' if apply else 'preview',
@@ -1525,6 +1672,8 @@ def rollback(home, source, env=None, apply=False, *, launchctl_factory=None):
         'source': state['source_action'],
         'stage': state['stage_action'],
     }
+    if gsd_core:
+        report['gsd_core'] = state['gsd_core_action']
     if state['conflicts']:
         return report
     if not apply:
@@ -1559,6 +1708,9 @@ def build_parser():
                        help='Preview rollback, or apply rollback with --apply')
     parser.add_argument('--apply', action='store_true',
                         help='Apply the verified noninteractive installation or rollback plan')
+    parser.add_argument('--gsd-core', action='store_true',
+                        help='Explicitly install or verify the isolated pinned GSD Core payload; '
+                             'with --rollback, remove it')
     return parser
 
 
@@ -1568,12 +1720,13 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
     try:
         if args.rollback:
             report = rollback(args.home, args.gateway, env, args.apply,
-                              launchctl_factory=launchctl_factory)
+                              launchctl_factory=launchctl_factory,
+                              gsd_core=args.gsd_core)
         else:
             report = provision(
                 args.home, args.gateway, args.profile, env, args.apply,
                 launchctl_factory=launchctl_factory,
-                health_check=health_check, sleep=sleep,
+                health_check=health_check, sleep=sleep, gsd_core=args.gsd_core,
             )
     except ProvisionError as exc:
         print(str(exc), file=sys.stderr)

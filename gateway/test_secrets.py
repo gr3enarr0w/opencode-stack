@@ -1,0 +1,566 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MODULE_PATH = HERE / "credential_guard.py"
+
+spec = importlib.util.spec_from_file_location("gateway_credential_guard", MODULE_PATH)
+diagnostic = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(diagnostic)
+
+
+class SecretsModuleTests(unittest.TestCase):
+    def test_stdlib_secrets_is_not_shadowed_when_gateway_is_first_on_sys_path(self):
+        previous = sys.modules.pop("secrets", None)
+        sys.path.insert(0, str(HERE))
+        try:
+            import secrets as imported_secrets
+            module_file = Path(imported_secrets.__file__).resolve()
+            self.assertNotEqual(module_file.parent, HERE)
+            self.assertFalse(module_file.is_relative_to(HERE))
+            self.assertEqual(len(imported_secrets.token_hex(4)), 8)
+            self.assertGreaterEqual(len(imported_secrets.token_urlsafe(12)), 16)
+            self.assertEqual(len(imported_secrets.token_bytes(5)), 5)
+            self.assertTrue(imported_secrets.compare_digest(b"a", b"a"))
+            self.assertFalse(imported_secrets.compare_digest(b"a", b"b"))
+        finally:
+            sys.path.pop(0)
+            sys.modules.pop("secrets", None)
+            if previous is not None:
+                sys.modules["secrets"] = previous
+
+    def test_tracked_profile_inventory_records_controls_and_agent_gaps(self):
+        source = diagnostic.load_config_source(HERE / "opencode/opencode.json",
+                                                source="tracked", scope="tracked")
+        report = diagnostic.inventory([source])
+        loaded, = [item for item in report["configs"] if item["status"] == "loaded"]
+        inventory = loaded["inventory"]
+        self.assertEqual(inventory["env_references"], ["OPENCODE_GATEWAY_KEY"])
+        self.assertEqual(inventory["provider_env"], {"local-gateway": ["OPENCODE_GATEWAY_KEY"]})
+        self.assertEqual(inventory["embedded_credential_fields"], [])
+        self.assertEqual(inventory["external_paths"]["credential_file_references"], [])
+        agent_scopes = inventory["permission_scopes"]["agents"]
+        reader = agent_scopes["free-repo-reader"]
+        self.assertTrue(reader["credential_read_denies_complete"])
+        self.assertEqual(reader["global_action_effects"]["read"], "allow")
+        self.assertEqual(reader["global_action_effects"]["shell"], "deny")
+        for pattern in (".env", ".env.*", "*/.env", "*/.env.*", "*.pem", "*.key",
+                        "*id_rsa*", "*id_ed25519*"):
+            self.assertIn(pattern, reader["configured_read_deny_patterns"])
+        for probe in reader["probes"].values():
+            self.assertEqual(probe["status"], "configured-deny")
+        self.assertFalse(agent_scopes["orchestrator"]["credential_read_denies_complete"])
+        self.assertFalse(agent_scopes["general"]["credential_read_denies_complete"])
+        self.assertFalse(agent_scopes["explore"]["credential_read_denies_complete"])
+        gap_scopes = {gap["scope"] for gap in report["gaps"]}
+        self.assertIn("agent:general", gap_scopes)
+        self.assertIn("agent:explore", gap_scopes)
+        self.assertIn("agent:orchestrator", gap_scopes)
+        self.assertIn("global", gap_scopes)
+        recommended = report["recommended_credential_read_deny_rules"]
+        self.assertEqual(len(recommended), 8)
+        self.assertIn({"action": "read", "resource": ".env", "effect": "deny"}, recommended)
+        self.assertTrue(report["native_controls"]["credential_read_denies_configured"])
+        self.assertIn("shell", report["native_controls"]["actions_configured_with_rules"])
+        self.assertFalse(report["environment_inheritance"]["filtering_configured"])
+        self.assertEqual(report["environment_inheritance"]["required_env_names"],
+                         ["OPENCODE_GATEWAY_KEY"])
+        self.assertTrue(any("precedence" in item for item in report["unverified"]))
+
+    def test_inventory_flags_embedded_values_and_external_paths_without_values(self):
+        literal = "fixture-embedded-value-" + secrets.token_hex(4)
+        mixed_literal = "fixture-mixed-value-" + secrets.token_hex(4)
+        data = {
+            "providers": {
+                "gateway": {
+                    "env": ["AUTH_KEY"],
+                    "settings": {
+                        "apiKey": literal,
+                        "baseURL": "{env:BASE_URL}",
+                        "token": mixed_literal + "-{env:AUTH_KEY}",
+                    },
+                }
+            },
+            "instructions": ["./local-instructions.md"],
+            "plugins": [{"package": "./local-plugin"}, {"package": "remote-package"}],
+            "permission_metadata": {"token": "another-fixture-literal"},
+            "credentials": {"apiKey": "{file:/private/example/secret.txt}"},
+            "agents": {
+                "reader": {
+                    "mode": "subagent",
+                    "permissions": [
+                        {"action": "*", "resource": "*", "effect": "deny"},
+                        {"action": "read", "resource": "*", "effect": "allow"},
+                        {"action": "read", "resource": ".env", "effect": "deny"},
+                        {"action": "read", "resource": "*/.env", "effect": "deny"},
+                    ],
+                }
+            },
+        }
+        report = diagnostic.inventory_config(data, source="fixture", scope="project")
+        self.assertEqual(report["env_references"], ["AUTH_KEY", "BASE_URL"])
+        self.assertIn("providers.gateway.settings.apiKey", report["embedded_credential_fields"])
+        self.assertIn("providers.gateway.settings.token", report["embedded_credential_fields"])
+        self.assertIn("permission_metadata.token", report["embedded_credential_fields"])
+        self.assertNotIn("credentials.apiKey", report["embedded_credential_fields"])
+        self.assertEqual(report["external_paths"]["credential_file_references"], [{
+            "field": "credentials.apiKey",
+            "target": "/private/example/secret.txt",
+        }])
+        self.assertEqual(report["external_paths"]["instruction_paths"],
+                         ["./local-instructions.md"])
+        self.assertEqual(report["external_paths"]["plugin_paths"], ["./local-plugin"])
+        reader = report["permission_scopes"]["agents"]["reader"]
+        self.assertEqual(reader["probes"]["dotenv"]["status"], "configured-deny")
+        self.assertTrue(reader["probes"]["dotenv"]["conflicting_rules"])
+        self.assertEqual(reader["probes"]["dotenv-nested"]["status"], "configured-deny")
+        self.assertEqual(reader["probes"]["private-key"]["status"], "configured-allow")
+        self.assertIn("private-key", reader["uncovered_probes"])
+        self.assertEqual(reader["global_action_effects"]["read"], "allow")
+        self.assertEqual(reader["global_action_effects"]["shell"], "deny")
+        serialized = json.dumps(report)
+        self.assertNotIn(literal, serialized)
+        self.assertNotIn(mixed_literal, serialized)
+        self.assertNotIn("another-fixture-literal", serialized)
+        self.assertNotIn("fixture-embedded-value", serialized)
+        self.assertNotIn("fixture-mixed-value", serialized)
+
+    def test_file_reference_is_inventoried_without_reading_target(self):
+        target = "/private/example/{}.txt".format(secrets.token_hex(4))
+        report = diagnostic.inventory_config({
+            "providers": {"gateway": {"settings": {"apiKey": "{file:" + target + "}"}}}
+        })
+        self.assertEqual(report["external_paths"]["credential_file_references"],
+                         [{"field": "providers.gateway.settings.apiKey", "target": target}])
+        self.assertEqual(report["embedded_credential_fields"], [])
+
+    def test_glob_matching_and_permission_order(self):
+        self.assertTrue(diagnostic._glob_match("*/.env", "config/.env"))
+        self.assertTrue(diagnostic._glob_match("*/.env.*", "config/.env.local"))
+        self.assertTrue(diagnostic._glob_match("*.pem", "certs/server.pem"))
+        self.assertFalse(diagnostic._glob_match(".env", "config/.env"))
+        rules = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "read", "resource": ".env", "effect": "deny"},
+            {"action": "read", "resource": "*/.env", "effect": "deny"},
+        ]
+        valid, malformed = diagnostic._permission_rules(rules)
+        self.assertEqual(malformed, 0)
+        scoped = diagnostic._scope_permissions(valid, malformed)
+        self.assertEqual(scoped["probes"]["dotenv"]["status"], "configured-deny")
+        self.assertEqual(scoped["probes"]["dotenv-local"]["status"], "configured-allow")
+        self.assertEqual(scoped["global_action_effects"]["read"], "allow")
+        self.assertEqual(scoped["global_action_effects"]["shell"], "deny")
+        invalid, count = diagnostic._permission_rules([{"action": "read"}, "bad"])
+        self.assertEqual((invalid, count), ([], 2))
+
+    def test_discover_sources_reports_candidates_and_refuses_unsafe_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            config_home = root / "xdg"
+            explicit = root / "explicit.json"
+            explicit.write_text(json.dumps({"permissions": []}))
+            project.mkdir()
+            (project / ".opencode").mkdir()
+            project_file = project / ".opencode/opencode.json"
+            project_file.write_text(json.dumps({"agents": {}}))
+            global_dir = config_home / "opencode"
+            global_dir.mkdir(parents=True)
+            global_file = global_dir / "opencode.json"
+            global_file.write_text(json.dumps({"providers": {}}))
+            env = {
+                "HOME": str(root / "home"),
+                "XDG_CONFIG_HOME": str(config_home),
+                "OPENCODE_CONFIG": str(explicit),
+            }
+            sources = diagnostic.discover_config_sources(project=project, env=env)
+            loaded = [(item["source"], item["scope"]) for item in sources if item["status"] == "loaded"]
+            self.assertEqual(loaded, [
+                ("OPENCODE_CONFIG", "explicit"),
+                ("project:.opencode-json", "project"),
+                ("global:opencode-json", "global"),
+            ])
+            statuses = {(item["source"], item["status"]) for item in sources}
+            self.assertIn(("project:root-json", "absent"), statuses)
+            self.assertIn(("global:opencode-jsonc", "absent"), statuses)
+            link = root / "linked.json"
+            link.symlink_to(explicit)
+            linked = diagnostic.load_config_source(link)
+            self.assertEqual(linked["status"], "unsupported")
+            self.assertIn("symbolic link", linked["problem"])
+            duplicate = root / "duplicate.json"
+            duplicate.write_text('{"a": 1, "a": 2}')
+            self.assertEqual(diagnostic.load_config_source(duplicate)["status"], "unsupported")
+            directory = root / "directory.json"
+            directory.mkdir()
+            self.assertEqual(diagnostic.load_config_source(directory)["status"], "unsupported")
+            jsonc = root / "config.jsonc"
+            jsonc.write_text('{"a": 1} // comment')
+            self.assertEqual(diagnostic.load_config_source(jsonc)["status"], "unsupported")
+
+    def test_canary_scan_redacts_values_and_skips_sources(self):
+        canary = "fixture-canary-" + secrets.token_hex(8)
+        other = "fixture-other-" + secrets.token_hex(8)
+        canaries = {"denied": canary, "other": other}
+        text_report = diagnostic.scan_text("provider_tool_output", "prefix " + canary, canaries)
+        self.assertEqual(text_report["status"], "exposed")
+        self.assertEqual(text_report["matches"], ["denied"])
+        self.assertNotIn(canary, json.dumps(text_report))
+        self.assertEqual(diagnostic.redact_text("a " + canary + " b", canaries),
+                         "a [redacted] b")
+        env_report = diagnostic.scan_environment(
+            "process_environment",
+            {"SAFE": "value", "FIXTURE_VALUE": canary, "OTHER": other},
+            canaries,
+        )
+        self.assertEqual(env_report["matches"], ["denied", "other"])
+        self.assertEqual(env_report["variables"], ["FIXTURE_VALUE", "OTHER"])
+        self.assertNotIn(canary, json.dumps(env_report))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_text(canary)
+            scan_root = root / "scan"
+            (scan_root / "nested").mkdir(parents=True)
+            source = scan_root / "nested/source.env"
+            source.write_text(canary)
+            (scan_root / "clean.txt").write_text("clean text")
+            link = scan_root / "link.txt"
+            link.symlink_to(outside / "secret.txt")
+            dir_link = scan_root / "outside-link"
+            dir_link.symlink_to(outside)
+            report = diagnostic.scan_path(
+                "state_export_index", scan_root, canaries,
+                exclude=[source],
+                max_files=20,
+                max_bytes=20000,
+                max_file_bytes=10000,
+            )
+            self.assertEqual(report["status"], "clean")
+            self.assertEqual(report["matches"], [])
+            self.assertNotIn(canary, json.dumps(report))
+            exposed = diagnostic.scan_path("state_export_index", scan_root, canaries)
+            self.assertEqual(exposed["status"], "exposed")
+            self.assertEqual(exposed["matches"], ["denied"])
+            self.assertEqual(exposed["matched_files"], 1)
+            self.assertEqual(diagnostic.scan_path("missing", root / "missing", canaries)["status"],
+                             "missing")
+            self.assertEqual(diagnostic.scan_path("link", link, canaries)["status"], "unreadable")
+            limited = diagnostic.scan_path("limited", scan_root, canaries, max_files=0)
+            self.assertTrue(limited["truncated"])
+            self.assertEqual(limited["status"], "truncated")
+            self.assertNotIn(canary, json.dumps(limited))
+            excluded_root = diagnostic.scan_path(
+                "excluded_root", scan_root, canaries, exclude=[scan_root],
+            )
+            self.assertEqual(excluded_root["status"], "clean")
+            self.assertEqual(excluded_root["files_scanned"], 0)
+            self.assertNotIn(canary, json.dumps(excluded_root))
+
+    def test_trace_surfaces_and_environment_audit_never_expose_values(self):
+        canary = "fixture-canary-" + secrets.token_hex(8)
+        required = "OPENCODE_GATEWAY_KEY"
+        unauthorized = "UNRELATED_SECRET_TOKEN"
+        env = {
+            "PATH": "/bin",
+            required: "fixture-auth-" + secrets.token_hex(8),
+            unauthorized: canary,
+        }
+        audit = diagnostic.audit_environment(
+            env,
+            required=[required, "MISSING_KEY"],
+            allowed=[required],
+            canaries={"fixture": canary},
+        )
+        self.assertTrue(audit["required_present"][required])
+        self.assertEqual(audit["required_missing"], ["MISSING_KEY"])
+        self.assertEqual(audit["unexpected_credential_names"], [unauthorized])
+        self.assertFalse(audit["only_required_credentials"])
+        self.assertEqual(audit["canary_matches"], ["fixture"])
+        self.assertEqual(audit["canary_variables"], [unauthorized])
+        self.assertIn("OPENCODE_GATEWAY_KEY", audit["credential_like_names"])
+        self.assertNotIn(canary, json.dumps(audit))
+        self.assertNotIn(env[required], json.dumps(audit))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "surface.txt"
+            path.write_text("clean")
+            trace = diagnostic.trace_surfaces(
+                {"fixture": canary},
+                texts={"model_context": "clean", "child_output": canary},
+                paths={"state": path, "missing": Path(tmp) / "missing"},
+                environments={"process": env},
+            )
+            self.assertEqual(trace["exposed"], ["fixture"])
+            self.assertIn("child_output", trace["exposed_surfaces"])
+            self.assertIn("process", trace["exposed_surfaces"])
+            self.assertIn("state", trace["clean_surfaces"])
+            self.assertNotIn("missing", trace["clean_surfaces"])
+            self.assertIn("missing", trace["unverified_surfaces"])
+            self.assertEqual(trace["canary_count"], 1)
+            self.assertNotIn(canary, json.dumps(trace))
+
+    def test_cli_inventory_and_scan_behave_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "opencode.json"
+            config.write_text(json.dumps({
+                "providers": {"local-gateway": {"env": ["OPENCODE_GATEWAY_KEY"],
+                                                "settings": {"apiKey": "{env:OPENCODE_GATEWAY_KEY}"}}},
+                "agents": {"reader": {"permissions": [
+                    {"action": "read", "resource": ".env", "effect": "deny"},
+                ]}},
+            }))
+            canary = "fixture-cli-canary-" + secrets.token_hex(8)
+            surface = root / "surface.txt"
+            surface.write_text("prefix " + canary + " suffix")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": str(root / "home"),
+                   "CANARY_ONE": canary}
+            inventory_result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "inventory", "--config", str(config)],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(inventory_result.returncode, 0, inventory_result.stderr)
+            inventory_report = json.loads(inventory_result.stdout)
+            self.assertTrue(inventory_report["read_only"])
+            self.assertTrue(inventory_report["gaps"])
+            scan_result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "scan", "--canary-env", "CANARY_ONE",
+                 "--surface", "surface=" + str(surface), "--required-env", "OPENCODE_GATEWAY_KEY"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(scan_result.returncode, 0, scan_result.stderr)
+            self.assertNotIn(canary, scan_result.stdout + scan_result.stderr)
+            scan_report = json.loads(scan_result.stdout)
+            self.assertEqual(scan_report["trace"]["exposed"], ["CANARY_ONE"])
+            surfaces = {item["surface"]: item for item in scan_report["trace"]["surfaces"]}
+            self.assertEqual(surfaces["surface"]["matches"], ["CANARY_ONE"])
+            self.assertEqual(surfaces["process_environment"]["matches"], ["CANARY_ONE"])
+            self.assertEqual(scan_report["environment_audit"]["required_missing"],
+                             ["OPENCODE_GATEWAY_KEY"])
+            exposed_result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "scan", "--canary-env", "CANARY_ONE",
+                 "--surface", "surface=" + str(surface), "--fail-on-exposure"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(exposed_result.returncode, 3, exposed_result.stderr)
+            self.assertNotIn(canary, exposed_result.stdout + exposed_result.stderr)
+            missing_result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "scan", "--canary-env", "ABSENT_CANARY"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(missing_result.returncode, 2)
+            self.assertIn("ABSENT_CANARY", missing_result.stderr)
+            bad_surface = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "scan", "--canary-env", "CANARY_ONE",
+                 "--surface", "missing-separator"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(bad_surface.returncode, 2)
+
+    def test_minimal_environment_keeps_only_baseline_and_authorized_names(self):
+        required = "OPENCODE_GATEWAY_KEY"
+        canary = "fixture-env-" + secrets.token_hex(8)
+        env = {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/fixture-home",
+            "TERM": "xterm",
+            required: "fixture-required-" + secrets.token_hex(4),
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "AWS_SECRET_ACCESS_KEY": canary,
+            "OPENAI_API_KEY": canary,
+            "UNRELATED_TOKEN": canary,
+        }
+        minimal = diagnostic.build_minimal_environment(
+            env,
+            required=[required],
+            allowed=["OPENCODE_DISABLE_MODELS_FETCH"],
+        )
+        self.assertEqual(
+            set(minimal),
+            {"PATH", "HOME", "TERM", required, "OPENCODE_DISABLE_MODELS_FETCH"},
+        )
+        for dropped in ("AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "UNRELATED_TOKEN"):
+            self.assertNotIn(dropped, minimal)
+        audit = diagnostic.audit_environment(
+            minimal,
+            required=[required],
+            allowed=["OPENCODE_DISABLE_MODELS_FETCH"],
+            canaries={"unrelated": canary},
+        )
+        self.assertTrue(audit["only_required_credentials"])
+        self.assertTrue(audit["required_present"][required])
+        self.assertEqual(audit["canary_matches"], [])
+        self.assertNotIn(canary, json.dumps(audit))
+        with self.assertRaises(ValueError):
+            diagnostic.build_minimal_environment(env, required=["BAD-NAME"])
+        with self.assertRaises(ValueError):
+            diagnostic.safe_execution_plan(
+                {"PATH": "/bin"},
+                required=["MISSING_REQUIRED"],
+                protect_credentials=False,
+            )
+
+    def test_protect_config_denies_shell_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "profile"
+            base.mkdir()
+            source = {
+                "permissions": [
+                    {"action": "compress", "resource": "*", "effect": "allow"},
+                ],
+                "instructions": ["./intro.md"],
+                "plugins": [{"package": "./plugin"}, {"package": "remote-package"}],
+                "agents": {
+                    "sheller": {
+                        "permissions": [
+                            {"action": "*", "resource": "*", "effect": "deny"},
+                            {"action": "read", "resource": "*", "effect": "allow"},
+                            {"action": "shell", "resource": "*", "effect": "allow"},
+                        ],
+                    },
+                    "plain": {"mode": "primary"},
+                },
+            }
+            snapshot = json.dumps(source, sort_keys=True)
+            protected = diagnostic.protect_config(source, source_dir=base)
+            self.assertEqual(json.dumps(source, sort_keys=True), snapshot)
+            self.assertEqual(protected["permissions"][-1], diagnostic.SAFE_SHELL_DENY_RULE)
+            self.assertEqual(
+                protected["agents"]["sheller"]["permissions"][-1],
+                diagnostic.SAFE_SHELL_DENY_RULE,
+            )
+            self.assertEqual(
+                protected["agents"]["sheller"]["permissions"][-2],
+                {"action": "shell", "resource": "*", "effect": "allow"},
+            )
+            self.assertEqual(
+                protected["agents"]["plain"]["permissions"],
+                [diagnostic.SAFE_SHELL_DENY_RULE],
+            )
+            self.assertEqual(protected["instructions"], [str((base / "intro.md").resolve())])
+            self.assertEqual(protected["plugins"][0]["package"],
+                             str((base / "plugin").resolve()))
+            self.assertEqual(protected["plugins"][1]["package"], "remote-package")
+            with self.assertRaises(ValueError):
+                diagnostic.protect_config({"permissions": "not-a-list"})
+            with self.assertRaises(ValueError):
+                diagnostic.protect_config({"agents": {"reader": {"permissions": {}}}})
+            with self.assertRaises(ValueError):
+                diagnostic.protect_config({"agents": "not-an-object"})
+
+    def test_safe_run_filters_environment_and_uses_temporary_shell_denied_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "opencode.json"
+            original = {
+                "permissions": [
+                    {"action": "compress", "resource": "*", "effect": "allow"},
+                ],
+                "agents": {
+                    "sheller": {
+                        "permissions": [
+                            {"action": "*", "resource": "*", "effect": "deny"},
+                            {"action": "read", "resource": "*", "effect": "allow"},
+                            {"action": "shell", "resource": "*", "effect": "allow"},
+                        ],
+                    },
+                },
+            }
+            raw = json.dumps(original, sort_keys=True)
+            config.write_text(raw)
+            secret = "fixture-safe-run-secret-" + secrets.token_hex(8)
+            required = "fixture-safe-required-" + secrets.token_hex(4)
+            child_code = (
+                "import json, os;"
+                "path = os.environ.get('OPENCODE_CONFIG');"
+                "data = json.load(open(path)) if path else None;"
+                "print(json.dumps({"
+                "'env': sorted(os.environ),"
+                "'required': os.environ.get('SAFE_REQUIRED'),"
+                "'allowed': os.environ.get('SAFE_ALLOWED'),"
+                "'unrelated': os.environ.get('UNRELATED_SECRET_TOKEN'),"
+                "'opencode_config': path,"
+                "'config': data"
+                "}))"
+            )
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "SAFE_REQUIRED": required,
+                "SAFE_ALLOWED": str(root / "allowed.txt"),
+                "UNRELATED_SECRET_TOKEN": secret,
+                "OPENAI_API_KEY": secret,
+                "OPENCODE_CONFIG": str(config),
+            }
+            result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--config", str(config), "--required-env", "SAFE_REQUIRED",
+                 "--allow-env", "SAFE_ALLOWED", "--protect-credentials", "--",
+                 sys.executable, "-c", child_code],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = json.loads(result.stdout)
+            self.assertEqual(output["required"], required)
+            self.assertEqual(output["allowed"], str(root / "allowed.txt"))
+            self.assertIsNone(output["unrelated"])
+            self.assertNotIn("UNRELATED_SECRET_TOKEN", output["env"])
+            self.assertNotIn("OPENAI_API_KEY", output["env"])
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertNotEqual(output["opencode_config"], str(config))
+            self.assertFalse(Path(output["opencode_config"]).exists())
+            protected = output["config"]
+            self.assertEqual(protected["permissions"][-1], diagnostic.SAFE_SHELL_DENY_RULE)
+            self.assertEqual(
+                protected["agents"]["sheller"]["permissions"][-1],
+                diagnostic.SAFE_SHELL_DENY_RULE,
+            )
+            self.assertEqual(config.read_text(), raw)
+            missing = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--config", str(config), "--required-env", "ABSENT_REQUIRED",
+                 "--protect-credentials", "--",
+                 sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(missing.returncode, 2)
+            self.assertNotIn("SHOULD_NOT_RUN", missing.stdout)
+            self.assertIn("ABSENT_REQUIRED", missing.stderr)
+            self.assertNotIn(secret, missing.stdout + missing.stderr)
+            malformed = root / "malformed.json"
+            malformed.write_text(json.dumps({"permissions": "not-a-list"}))
+            rejected = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--config", str(malformed), "--required-env", "SAFE_REQUIRED",
+                 "--protect-credentials", "--", sys.executable, "-c", "print('NO')"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(rejected.returncode, 2)
+            self.assertNotIn("NO", rejected.stdout)
+            self.assertIn("not a list", rejected.stderr)
+
+    def test_tooling_changes_wires_secret_diagnostics_and_integration(self):
+        sys.path.insert(0, str(HERE))
+        try:
+            import tooling_changes
+        finally:
+            sys.path.pop(0)
+        self.assertTrue(tooling_changes.affects_cli("gateway/credential_guard.py"))
+        self.assertTrue(tooling_changes.affects_cli("gateway/test_secrets.py"))
+        self.assertTrue(tooling_changes.affects_cli("gateway/opencode/test_secrets_integration.py"))
+        self.assertFalse(tooling_changes.affects_cli("docs/secrets.md"))
+
+
+if __name__ == "__main__":
+    unittest.main()
