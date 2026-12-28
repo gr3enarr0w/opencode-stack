@@ -4,6 +4,10 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "test_worktree_isolation.py", "worktree_isolation.py",
+    "attention.py", "test_attention.py",
+    "linux_services.py", "test_linux_services.py",
+    "ssh_stage.py", "test_ssh_stage.py",
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
     "background_jobs.py", "test_background_jobs.py",
@@ -11,6 +15,7 @@ GATEWAY_FILES = {
     "credential_guard.py", "test_secrets.py",
     "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
     "gsd_install.py", "test_gsd_install.py",
+    "gsd_intake.py", "gsd_intake_cli.py", "test_gsd_intake.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
@@ -32,7 +37,6 @@ GATEWAY_FILES = {
     "tracker_updates.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
     "containment.py",
-    "worktree_isolation.py", "test_worktree_isolation.py",
     "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
@@ -44,7 +48,7 @@ GATEWAY_FILES = {
 
 
 def affects_cli(path):
-    return (path in {"test.sh", "docs/background_jobs.md", "docs/worktree_isolation.md"} or path.startswith("gateway/opencode/") or
+    return (path in {"test.sh", "docs/worktree_isolation.md", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 
