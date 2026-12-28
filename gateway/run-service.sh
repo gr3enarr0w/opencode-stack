@@ -4,6 +4,26 @@ set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime="$root/runtime"
+
+managed_python() {
+    _managed="$runtime/litellm-venv/bin/python"
+    [ -f "$_managed" ] && [ -x "$_managed" ] || return 1
+    printf '%s\n' "$_managed"
+}
+
+resolve_python() {
+    if _python=$(/bin/sh "$root/resolve-python.sh" 2>/dev/null); then
+        printf '%s\n' "$_python"
+        return 0
+    fi
+    # launchd does not inherit shell-only discovery overrides such as
+    # OPENCODE_STACK_PYTHON. Use the managed interpreter selected during setup.
+    if [ "${OPENCODE_STACK_PYTHON+x}" != x ] && managed_python; then
+        return 0
+    fi
+    /bin/sh "$root/resolve-python.sh" >/dev/null
+}
+
 case "$1" in
     broker)
         if [ "${OPENCODE_STACK_PROFILE+x}" = x ]; then
@@ -16,7 +36,7 @@ case "$1" in
         fi
         : "${OPENCODE_BROKER_MONTHLY_BUDGET_USD:?Set OPENCODE_BROKER_MONTHLY_BUDGET_USD to the rollback broker monthly budget in USD}"
         export OPENCODE_BROKER_MONTHLY_BUDGET_USD
-        python=$(/bin/sh "$root/resolve-python.sh")
+        python=$(resolve_python)
         ;;
     litellm)
         case "${OPENCODE_STACK_PROFILE+x}:${OPENCODE_STACK_LEGACY+x}" in
@@ -51,9 +71,12 @@ case "$1" in
             printf '%s\n' 'The dedicated PostgreSQL cluster needs initialization.' >&2
             exit 1
         fi
-        python=$(/bin/sh "$root/resolve-python.sh")
+        python=$(resolve_python)
         version=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["postgres_local"])' "$root/versions.json")
         pg=$(/bin/sh "$root/resolve-postgres.sh" "$version") || { printf '%s\n' 'Pinned PostgreSQL executables unavailable.' >&2; exit 1; }
+        if [ "${LC_ALL+x}" != x ]; then
+            export LC_ALL=C
+        fi
         exec "$pg/postgres" -D "$runtime/postgres" \
             -p 4414 -h 127.0.0.1 -k "$runtime"
         ;;
