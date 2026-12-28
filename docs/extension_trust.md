@@ -1,0 +1,118 @@
+# Review repository extension trust
+
+Opening an unfamiliar repository can make project-controlled plugins, MCP servers, skills and command templates part of the effective OpenCode profile. The native-first workflow below inventories those inputs before starting them, keeps untrusted work in disposable state, and separates configuration evidence from behavior that must be observed in the installed client.
+
+The offline auditor is [`gateway/extension_trust.py`](../gateway/extension_trust.py). It is read-only: it does not write configuration, import a project plugin, start an MCP server, run a command template or grant permissions. Its report is an inventory and a list of unobserved questions, not proof of runtime enforcement.
+
+## Inventory a repository without running it
+
+```sh
+python3 -B gateway/extension_trust.py --project /path/to/repository
+```
+
+The JSON report covers:
+
+- Effective global and project configuration sources, including malformed, oversized, duplicate-key or symlinked inputs that were not followed.
+- Server and project plugin declarations, `.opencode/plugins` and `.opencode/plugin` discovery, package pinning and statically detected format/hook events.
+- MCP server origins, loopback/local-command classification, configured enablement and configured permission rules.
+- Project and global skills and command templates, including shell-block locations, same-name override candidates and scope conflicts such as `/review`.
+- Configured plugin, MCP, skill and shell rules, with agent-scoped rules shown separately from global rules.
+- Project-level TUI/client settings (`theme`, `tui_settings`, `tui.json`, keybinds) flagged as needing client observation rather than assumed effective.
+- V1 plugin export candidates and legacy `plugin` configuration fields flagged for migration review.
+- The explicit safe-open entry point, its isolation controls, refusal cases and remaining limitations.
+
+Configured `deny`/`ask` entries are policy configuration only. The audit does not claim that a wildcard, agent-scoped rule, command-template shell block or runtime user denial is enforced.
+
+## Open an untrusted repository in isolation
+
+Use the explicit safe-open entry point when you want to open an unfamiliar repository without allowing its project-controlled plugins, MCP servers, skills, commands or client settings to load before you authorize them:
+
+```sh
+python3 -B gateway/extension_trust.py safe-open \
+  --project /path/to/repository \
+  --binary /path/to/opencode \
+  --trusted-profile /path/to/trusted-opencode-config \
+  -- [opencode arguments...]
+```
+
+`--trusted-profile` is optional and names an explicit operator-trusted OpenCode configuration directory to copy into the disposable profile. It is never modified. Without it, safe-open uses an empty disposable profile. For example, pass OpenCode arguments after `--`, such as `-- serve --hostname 127.0.0.1 --port 4096`, or leave them empty for the TUI.
+
+Safe-open builds a disposable root containing a sanitized copy of the repository, a disposable `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `TMPDIR` and package cache, and an optional copy of the trusted profile. The project view withholds `.opencode` and `.git` at every depth and `opencode.json`, `opencode.jsonc`, `.opencode.json`, `.opencode.jsonc`, `tui.json` and `keybinds.json` at the project root. It drops inherited `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_DISABLE_DEFAULT_PLUGINS`, then sets `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_DEFAULT_PLUGINS=true`, and prepends `--standalone` to the OpenCode invocation. It refuses before launching the project if the binary does not advertise `--standalone` in `--help`.
+
+Safe-open refuses unsupported cases instead of weakening isolation: missing or symlinked project/profile directories, a trusted profile that overlaps the project, missing or non-executable binaries, symlinks anywhere in the project or trusted profile, unsupported special files or unreadable entries, and project/profile trees beyond the bounded entry, byte or depth limits. It cleans up the disposable root after the client exits. This entry point closes the pre-consent project plugin and MCP startup gap without changing the live profile.
+
+Safe-open has deliberate limitations:
+
+- It runs on a disposable copy, so edits made in the session are not written back to the original repository. Use the isolated copy to inspect and review; open the repository normally only after explicitly trusting or authorizing it.
+- Project-controlled extensions and configuration are unavailable in the isolated session until you decide to trust them. Trusted profile contents, the OpenCode binary and its tools are trusted, not sandboxed.
+- It does not replace the native inventory or the probe when the installed client or a new discovery path changes; re-run the probe after OpenCode upgrades.
+- Large trees, special file types and symlinks are refused; resolve those cases manually before opening.
+
+Native controls to combine and verify when you need a normal client session:
+
+1. `--standalone` keeps the session from sharing an existing OpenCode service. Verify it in the installed client's `--help`; it is not by itself proof that project extensions are ignored.
+2. `OPENCODE_DISABLE_PROJECT_CONFIG=1` disables native project configuration discovery. Verify every project discovery path separately because project plugins can also be found from `.opencode/plugins`.
+3. `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` disables default plugins where the installed client supports it. It does not replace review of explicitly configured or discovered project plugins.
+4. Prefer trusted global configuration and explicit plugin/MCP allowlists over project-controlled extensions. Keep personal credentials out of project configs and command templates.
+
+For an unfamiliar repository where native trust controls are insufficient, start with safe-open and only open the project with trusted configuration after reviewing the inventory and observed startup behavior.
+
+## Observe the installed client
+
+Run the isolated probe against the installed binary. It starts disposable CLI, server and TUI sessions with local loopback provider/MCP fixtures and reports what the binary actually did:
+
+```sh
+OPENCODE_TEST_BINARY=/path/to/opencode \
+  python3 -B gateway/opencode/test_extension_trust_integration.py
+```
+
+The probe records:
+
+- Whether harmless project marker plugins in `.opencode/plugins`, project config and the global approved hook load at startup, before any consent decision.
+- Whether `--standalone`, `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` prevent project marker loading, project MCP contact and project command shell execution.
+- Whether the explicit `safe-open` entry point keeps both project markers absent and the project MCP server uncontacted while the trusted global hook still loads and the trusted loopback MCP server is contacted from the copied trusted profile.
+- The approved fixture hook's origin, bounded event fields and completed outcome in a log written inside the disposable directory.
+- Local loopback MCP lifecycle requests (`initialize`, `tools/list`) for trusted and project servers, and whether a tool is exposed to the model.
+- Same-name `/review` command expansion and which definition (global or project override) reached the model, plus whether a project shell block executed before any observed confirmation.
+- Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed).
+- Whether the real TUI shows the fixture reply and whether project-level `tui.json` has any visible effect.
+- Any path the binary cannot show, listed under `unobserved`, and observed isolation/confirmation gaps under `gaps`.
+
+The probe does not claim enforcement from configuration. A missing observation is reported as unobserved, not converted into a pass. It exits non-zero when the isolated fixture session cannot be observed, when the fake credential is exposed, or when safe-open fails to keep project markers/MCP out while retaining the trusted hook/MCP control; other isolation or confirmation observations are listed under `gaps` for operator review.
+
+## Verification commands
+
+Offline auditor, safe-open and fixture-hook regressions:
+
+```sh
+python3 -B -m unittest gateway/test_extension_trust.py
+```
+
+Changed-suite selection from a feature branch (substitute the target ref):
+
+```sh
+./test.sh --changed main
+```
+
+Focused integration probe with the installed binary, then the CLI suite:
+
+```sh
+OPENCODE_TEST_BINARY=/path/to/opencode \
+  python3 -B gateway/opencode/test_extension_trust_integration.py
+./test.sh --cli
+```
+
+The probe is also wired into [`gateway/opencode/cli_regressions.py`](../gateway/opencode/cli_regressions.py) and [`gateway/tooling_changes.py`](../gateway/tooling_changes.py), so OpenCode integration changes select it. See [verification](reference/verification.md) and [OpenCode update checks](how-to/update-opencode.md) for the wider matrix and live-service boundaries.
+
+## Approved fixture hooks and bounded recovery
+
+`extension_trust.run_fixture_hook` is a separate runner for explicitly approved local fixture hooks, such as formatting a changed file. It requires an approval flag, accepts only an argv list, passes a minimal allowlisted JSON payload on stdin, filters environment names/values that look credential-bearing, enforces a short timeout, and terminates the isolated process group. Timeout and failure outcomes are returned in the report so the caller can continue to the next hook without blocking recovery. It is a fixture test helper, not an OpenCode plugin adapter or a sandbox.
+
+## Gaps to keep visible
+
+- The probe reports pre-consent loading and native isolation outcomes but does not establish that every future project discovery path is covered. Safe-open withholds the project-controlled paths above and fixes proven controls, but re-run the probe after OpenCode upgrades and review any new paths.
+- Safe-open works on a disposable copy, so edits are not written back; it also does not sandbox the binary, tools or explicitly trusted profile contents, and refuses symlinks, unsupported special files and trees beyond its limits.
+- Local MCP lifecycle is observed with loopback fixtures only. No independent local MCP lifecycle/trust adapter has been added; add one only after recording a concrete case the native server cannot satisfy.
+- No independent JSON hook adapter has been added; add one only after recording a concrete case the native plugin hook cannot satisfy.
+- Confirmation before command-template shell blocks, scoped agent-rule coverage, V1 plugin ports and project-level TUI/client setting precedence require live client observation. The offline audit and probe flag these as needing observation when the installed client does not expose an observable result.
+- Fixture results do not cover hosted provider behavior, paid calls, live services, personal memory or real credentials.
