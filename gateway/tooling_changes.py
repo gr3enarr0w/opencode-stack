@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "index_comparison.py", "test_index_comparison.py",
     "test_worktree_isolation.py", "worktree_isolation.py",
     "attention.py", "test_attention.py",
     "linux_services.py", "test_linux_services.py",
