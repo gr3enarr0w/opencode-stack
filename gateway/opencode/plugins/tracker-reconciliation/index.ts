@@ -14,8 +14,10 @@ export default Plugin.define({
   async setup(ctx) {
     // Only the operator environment may authorize the repo, workspace and state.
     const { OPENCODE_TRACKER_REPO: repo, OPENCODE_TRACKER_PROJECT: project,
-      OPENCODE_TRACKER_STATE_DIR: state, OPENCODE_TRACKER_RECONCILE: reconcile } = process.env
+      OPENCODE_TRACKER_STATE_DIR: state, OPENCODE_TRACKER_RECONCILE: reconcile,
+      OPENCODE_TRACKER_CLOSE_REPO: closeRepo } = process.env
     const apply = reconcile === "1"
+    const allowClose = apply && !!repo && closeRepo?.toLowerCase() === repo.toLowerCase()
     if (!repo || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(repo) || !project || !state ||
         !isAbsolute(project) || !isAbsolute(state)) return
     let approved: string
@@ -61,6 +63,7 @@ export default Plugin.define({
       const args = ["-E", "-B", script, mode, "--repo", repo!, "--state-dir", state!]
       if (title) args.push(`--proposed-title=${title}`)
       if (apply) args.push(previewOnly ? "--preview-reconciliation" : "--reconcile")
+      if (allowClose) args.push("--allow-close")
       // A timeout or unreadable stdout cannot rule out writes from an apply run.
       const failure: Preview = { result: "failed", ...(apply && !previewOnly && { reconciliation: { result: "failed" } }) }
       // Serialize this process's requests; the existing private lock handles other processes.

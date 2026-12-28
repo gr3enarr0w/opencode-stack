@@ -219,7 +219,7 @@ def run(binary, tracker):
                 tests = tracker.git("rev-parse", "HEAD:test_implementation.py")
                 second_impl = tracker.git("rev-parse", "HEAD:second_impl.py")
                 second_tests = tracker.git("rev-parse", "HEAD:second_test.py")
-                tracker.write_current_reconciliation_plan(
+                plan, path = tracker.write_current_reconciliation_plan(
                     16, follow_up,
                     [dict(id="delivered", description="Delivered", status="met",
                           note="Fixture delivery reverified on the new tip",
@@ -231,6 +231,10 @@ def run(binary, tracker):
                           tests={"second_test.py": second_tests}, checks=[124])],
                     {"91": {"pending": 3}}, issue=91, related_prs=[14, 16],
                     duplicate_candidates=[19], check_id=124)
+                path.unlink()
+                evidence = tracker.output / f"evidence-{follow_up}.json"
+                evidence.write_text(json.dumps(plan["review"]))
+                evidence.chmod(0o600)
                 tracker.data["deny_issue"] = 19
                 tracker.sync()
                 turn("Apply follow-up merge with denied roadmap", "Automatic reconciliation did not finish")

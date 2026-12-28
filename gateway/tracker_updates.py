@@ -14,6 +14,8 @@ ROADMAP = 19
 START = "<!-- tracker-reconciliation:start -->"
 END = "<!-- tracker-reconciliation:end -->"
 BOX = re.compile(r"(- \[)([ xX])(\] )([^\r\n]+)(\r?\n)?")
+OTHER_TASK = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|[0-9]+[.)])\s+\[[ xX]\]")
+UNSAFE_MARKDOWN = re.compile(r"(?mi)^\s*(?:`{3,}|~{3,})|<!--|<\?|<![A-Z]|</?[a-z][\w-]*(?:\s|/?>)")
 
 
 def digest(value):
@@ -61,11 +63,57 @@ def details(row):
     return {key: snapshot[key] for key in ("number", "title", "state")}
 
 
-def current_issue(tracker, issue):
+def current_issue(tracker, issue, saved=None):
     row = tracker.api(f"issues/{issue}")
-    require(details(row)["number"] == issue and row["state"] == "open",
-            f"issue #{issue} changed or is not open")
+    identity = details(row)
+    require(identity["number"] == issue, f"GitHub returned a different issue for #{issue}")
+    if row["state"] == "closed" and saved and saved.get("close_attempted"):
+        require(dict(identity, state="open") == saved["identity"] and row["body"] == saved["body"]
+                and row.get("state_reason") == "completed"
+                and ("closed" not in saved or issue_snapshot(row)["snapshot"] == saved["closed"]),
+                f"issue #{issue} changed during closure")
+    else:
+        require(row["state"] == "open" and not (saved and "closed" in saved),
+                f"issue #{issue} changed or is not open")
     return row
+
+
+def derive_plan(tracker, main, merges, review):
+    _, entries = parse_review(review)
+    require(review["repo"].lower() == tracker.repo and review["main_sha"] == main,
+            "reconciliation evidence is for a different repo or commit")
+    prs = [row["number"] for row in merges if row["merge_sha"] == main]
+    require(len(prs) == 1, "delivery evidence requires a unique landed PR at the current tip")
+    checklists, unmapped = {}, []
+    for issue, entry in sorted(entries.items()):
+        if issue == ROADMAP:
+            continue
+        row = current_issue(tracker, issue)
+        snapshot = check_target(row, entry["snapshot"], None)
+        items = snapshot["checklist_criteria"]
+        targets = {}
+        for criterion in entry["criteria"]:
+            if criterion["status"] != "met":
+                continue
+            description = criterion["description"]
+            matches = [item for item in items if item["description"] == description]
+            require(len(matches) <= 1 and sum(c["description"] == description for c in entry["criteria"]) == 1,
+                    f"ambiguous criterion {criterion['id']!r} for issue #{issue}")
+            if not matches:
+                unmapped.append({"issue": issue, "criterion": criterion["id"]})
+            elif not matches[0]["checked"]:
+                targets[criterion["id"]] = matches[0]["line"]
+        if targets:
+            # Literal task lines inside Markdown examples/comments are not tasks.
+            require(not UNSAFE_MARKDOWN.search(row["body"])
+                    and not re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", row["body"]),
+                    f"issue #{issue} has Markdown that prevents safe task mapping")
+            checklists[str(issue)] = targets
+    if not checklists:
+        return None, unmapped
+    roadmap = issue_snapshot(current_issue(tracker, ROADMAP))
+    return dict(pr=prs[0], branch=tracker.default_branch, review=review, checklists=checklists,
+                roadmap_snapshot=roadmap["snapshot"]), unmapped
 
 
 def validate_plan(plan, tracker, main, merges):
@@ -95,14 +143,19 @@ def validate_journal(journal, identity, issues):
     require(type(journal.get("complete")) is bool and isinstance(intents, dict)
             and intents.keys() == {str(issue) for issue in issues}, "invalid reconciliation journal")
     for issue, target in intents.items():
-        require(fields(target, ("identity", "body"), ("attempted", "confirmed"))
+        require(fields(target, ("identity", "body"), ("attempted", "confirmed", "close", "close_attempted", "closed"))
                 and fields(target["identity"], ("number", "title", "state"))
                 and number(target["identity"]["number"]) and str(target["identity"]["number"]) == issue
                 and isinstance(target["identity"]["title"], str) and target["identity"]["state"] == "open"
                 and isinstance(target["body"], str)
                 and ("attempted" not in target or target["attempted"] is True)
                 and ("confirmed" not in target or sha256_string(target["confirmed"]))
-                and (not journal["complete"] or "confirmed" in target), "invalid reconciliation journal")
+                and ("close" not in target or (issue != str(ROADMAP) and target["close"] is True))
+                and ("close_attempted" not in target or (target.get("close") and "confirmed" in target
+                                                        and target["close_attempted"] is True))
+                and ("closed" not in target or (target.get("close_attempted") and sha256_string(target["closed"])))
+                and (not journal["complete"] or ("confirmed" in target
+                     and (not target.get("close") or "closed" in target))), "invalid reconciliation journal")
 
 
 def check_target(row, expected, saved):
@@ -123,15 +176,23 @@ def check_target(row, expected, saved):
     return snapshot
 
 
-def prepare(tracker, main, plan, review, entries, scope, intents):
+def direct_unreopened(tracker, issue, pr, *, closing=False):
+    timeline = tracker.issue_timeline(issue)
+    forbidden = {"reopened"} if closing else {"reopened", "closed"}
+    return (all(isinstance(event.get("event"), str) and event["event"] not in forbidden for event in timeline)
+            and pr in tracker.cross_references(issue, {pr}, timeline=timeline))
+
+
+def prepare(tracker, main, plan, review, entries, scope, intents, *, allow_close):
     audit = Reconciliation(tracker, main, review, entries)
     lines = [f"Verified reconciliation for PR #{plan['pr']} at `{main}`.", ""]
     proof = []
     changes = {}
 
     def read_target(issue, expected):
-        row = current_issue(tracker, issue)
-        snapshot = check_target(row, expected, intents.get(str(issue)))
+        saved = intents.get(str(issue))
+        row = current_issue(tracker, issue, saved)
+        snapshot = issue_snapshot(row) if row["state"] == "closed" else check_target(row, expected, saved)
         return row, dict(snapshot, snapshot=expected)
 
     def target(issue, row, body):
@@ -145,7 +206,20 @@ def prepare(tracker, main, plan, review, entries, scope, intents):
             blockers, unfinished, _, verified = audit.assess(snapshot)
             by_id = {criterion["id"]: criterion for criterion in verified}
             require(selected.keys() <= by_id.keys(), f"scoped criteria for issue #{issue} are not verified")
-            target(issue, row, checklist_body(row["body"], selected, by_id))
+            body = checklist_body(row["body"], selected, by_id)
+            target(issue, row, body)
+            tasks = snapshot["checklist_criteria"]
+            eligible = (not blockers and not unfinished and tasks
+                        and {task["description"] for task in tasks} == {c["description"] for c in verified}
+                        and all(task["checked"] or task["line"] in selected.values() for task in tasks)
+                        and not UNSAFE_MARKDOWN.search(body)
+                        and all(not OTHER_TASK.match(line) or BOX.fullmatch(line) for line in body.splitlines()))
+            saved = intents.get(str(issue))
+            eligible = eligible and plan["pr"] in entries[issue].get("related_prs", [])
+            if saved and saved.get("close"):
+                require(eligible, f"issue #{issue} no longer has full closure evidence")
+            elif saved is None and allow_close and eligible and direct_unreopened(tracker, issue, plan["pr"]):
+                changes[str(issue)]["close"] = True
             overlap = sorted(set(entries[issue].get("duplicate_candidates", [])))
             leads = "; overlap leads: " + ", ".join(f"#{n}" for n in overlap) if overlap else ""
             remaining = f"{len(unfinished)} unfinished" if not blockers else f"{len(unfinished)} unfinished; review incomplete"
@@ -159,22 +233,52 @@ def prepare(tracker, main, plan, review, entries, scope, intents):
     return changes, proof
 
 
-def reconcile(tracker, directory, main, merges, status, *, apply, publish):
+def reconcile(tracker, directory, main, merges, status, *, apply, publish, allow_close=False):
     plan = read_optional(directory / f"reconcile-{main}.json")
-    if plan is None:
+    delivery = read_optional(directory / f"evidence-{main}.json")
+    journal_path = directory / f"reconciled-{main}.json"
+    journal = read_optional(journal_path)
+    unmapped = []
+    derived = journal is not None and "derived_plan" in journal
+    if derived:
+        # Never derive from post-PATCH checkboxes or take a newer roadmap snapshot on retry.
+        saved = journal["derived_plan"]
+        require(plan is None or plan == saved, "reviewed plan conflicts with recorded delivery intent")
+        require(delivery is not None and isinstance(saved, dict) and saved.get("review") == delivery,
+                "delivery evidence is missing or conflicts with recorded intent")
+        plan = saved
+        unmapped = journal.get("unmapped", [])
+    elif plan is not None:
+        require(delivery is None or plan.get("review") == delivery,
+                "reviewed plan conflicts with delivery evidence")
+    elif journal is not None:
+        require(False, "reviewed plan is missing for recorded intent")
+    elif delivery is not None:
+        plan, unmapped = derive_plan(tracker, main, merges, delivery)
+        if plan is None:
+            tracker.verify_live_tip(main)
+            return {"result": "no_targets", "main_sha": main, "unmapped": unmapped}
+        derived = True
+    else:
         return {"result": "missing", "main_sha": main}
     review, entries, scope = validate_plan(plan, tracker, main, merges)
     identity = digest(plan)
-    journal_path = directory / f"reconciled-{main}.json"
-    journal = read_optional(journal_path)
     if journal is None:
         journal = {"plan": identity, "complete": False, "intents": {}}
+        if derived:
+            journal.update(derived_plan=plan, unmapped=unmapped)
     else:
         validate_journal(journal, identity, {*scope, ROADMAP})
     result = {"pr": plan["pr"], "main_sha": main, "issues": sorted(scope)}
+    if unmapped:
+        result["unmapped"] = unmapped
     if journal["complete"]:
-        return dict(result, result="replayed")
-    intents, proof = prepare(tracker, main, plan, review, entries, scope, journal["intents"])
+        return dict(result, result="replayed",
+                    closed=[issue for issue in sorted(scope) if "closed" in journal["intents"][str(issue)]])
+    intents, proof = prepare(tracker, main, plan, review, entries, scope, journal["intents"],
+                             allow_close=allow_close)
+    closures = [issue for issue in sorted(scope) if intents[str(issue)].get("close")]
+    require(not apply or not closures or allow_close, "pending closures require the separate closure opt-in")
     counts = [{"issue": item["issue"], "verified": len(item["verified_criteria"]),
                "unfinished": len(item["unfinished_criteria"]), "review_incomplete": bool(item["blockers"])}
               for item in proof]
@@ -182,7 +286,7 @@ def reconcile(tracker, directory, main, merges, status, *, apply, publish):
     if not apply:
         tracker.verify_live_tip(main)
         return dict(result, result="planned", evidence=proof,
-                    checklist_lines=plan["checklists"])
+                    checklist_lines=plan["checklists"], would_close=closures if allow_close else [])
 
     # Publish the exact desired bodies before any write. A retry can recognize
     # an accepted PATCH even if its response or the local confirmation was lost.
@@ -198,8 +302,13 @@ def reconcile(tracker, directory, main, merges, status, *, apply, publish):
         if issue == ROADMAP:
             # Do not summarize checklist updates that changed again during the run.
             for checked in sorted(scope):
-                check_target(current_issue(tracker, checked), entries[checked]["snapshot"], intents[str(checked)])
-        row = current_issue(tracker, issue)
+                saved = intents[str(checked)]
+                row = current_issue(tracker, checked, saved)
+                if row["state"] == "open":
+                    check_target(row, entries[checked]["snapshot"], saved)
+        row = current_issue(tracker, issue, target)
+        if row["state"] == "closed":
+            continue  # A prior run reached closure only after confirming all body updates.
         check_target(row, expected, target)
         if row["body"] != target["body"]:
             target["attempted"] = True
@@ -210,7 +319,27 @@ def reconcile(tracker, directory, main, merges, status, *, apply, publish):
                     f"GitHub did not confirm body update for issue #{issue}")
         target["confirmed"] = issue_snapshot(row)["snapshot"]
         save()
+    for issue in closures:
+        target = intents[str(issue)]
+        row = current_issue(tracker, issue, target)
+        require(direct_unreopened(tracker, issue, plan["pr"], closing=row["state"] == "closed"),
+                f"issue #{issue} was reopened or no longer directly linked to the merged PR")
+        checks = tracker.successful_checks(main)
+        require(all(set(criterion["checks"]) <= checks for criterion in entries[issue]["criteria"]),
+                f"issue #{issue} closure checks are no longer verified")
+        tracker.verify_live_tip(main)
+        row = current_issue(tracker, issue, target)
+        if row["state"] == "open":
+            check_target(row, entries[issue]["snapshot"], target)
+            target["close_attempted"] = True
+            save()
+            status["tracker_writes"] = True
+            row = tracker.close_verified_issue(issue)
+            require(details(row) == dict(target["identity"], state="closed") and row["body"] == target["body"]
+                    and row.get("state_reason") == "completed", f"GitHub did not confirm closure of issue #{issue}")
+        target["closed"] = issue_snapshot(row)["snapshot"]
+        save()
     journal["complete"] = True
     save()
     del status["pending_reconciliation"]
-    return dict(result, result="applied", roadmap=ROADMAP)
+    return dict(result, result="applied", roadmap=ROADMAP, closed=closures)

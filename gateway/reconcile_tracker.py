@@ -208,8 +208,11 @@ class Tracker:
                           "merge_sha": row["merge_commit_sha"]}
         return result
 
-    def cross_references(self, issue, merges):
-        rows = self.pages(f"issues/{issue}/timeline?per_page=100")
+    def issue_timeline(self, issue):
+        return self.pages(f"issues/{issue}/timeline?per_page=100")
+
+    def cross_references(self, issue, merges, *, timeline=None):
+        rows = self.issue_timeline(issue) if timeline is None else timeline
         source_repo = f"https://api.github.com/repos/{self.repo}".lower()
         result = set()
         for row in rows:
@@ -697,6 +700,59 @@ class Reconciliation:
         return "closed"
 
 
+def deposit_evidence(repo, checkout, review, entries, commit, report):
+    if os.environ.get("OPENCODE_TRACKER_RECONCILE") != "1":
+        return
+    env_repo = os.environ.get("OPENCODE_TRACKER_REPO")
+    require(text(env_repo) and REPO.fullmatch(env_repo)
+            and env_repo.split("/")[1] not in (".", "..")
+            and env_repo.lower() == repo.lower(),
+            "OPENCODE_TRACKER_REPO does not match --repo")
+    state = os.environ.get("OPENCODE_TRACKER_STATE_DIR")
+    require(text(state) and Path(state).is_absolute(),
+            "OPENCODE_TRACKER_STATE_DIR must be an absolute existing private directory")
+    require(review["repo"].lower() == repo.lower(),
+            "review evidence is for a different repository")
+    require(review["main_sha"] == commit, "review evidence is stale for the current main")
+    current = {row["number"]: row["snapshot"]
+               for row in report["open_issues"] + report["closed_issues"]}
+    for issue, entry in entries.items():
+        require(current.get(issue) == entry["snapshot"],
+                f"review evidence for issue #{issue} is stale or references a missing issue")
+    import fcntl
+    from check_merge_queue import private_file
+    from review_after_merge import publish, require_private_directory
+    try:
+        root = Path(state).resolve(strict=True)
+    except OSError as error:
+        raise ReconcileError("OPENCODE_TRACKER_STATE_DIR must be an existing private directory") from error
+    for source in (Path(__file__).resolve().parents[1], Path(checkout).resolve()):
+        require(root != source and source not in root.parents,
+                "state directory must be outside the checkout")
+    require_private_directory(root)
+    directory = root / repo.lower().replace("/", "+")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require_private_directory(directory)
+    path = directory / f"evidence-{commit}.json"
+    with private_file(directory / "audit.lock", os.O_RDWR | os.O_CREAT) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ReconcileError("another audit is running; retry after it finishes") from error
+        try:
+            with private_file(path, os.O_RDONLY) as stream:
+                try:
+                    existing = json.load(stream, object_pairs_hook=unique_object)
+                except (ReconcileError, ValueError) as error:
+                    raise ReconcileError(
+                        "existing reconciliation evidence is invalid; refusing to overwrite") from error
+        except FileNotFoundError:
+            publish(path, review)
+        else:
+            require(existing == review,
+                    "conflicting reconciliation evidence already exists; refusing to overwrite")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="GitHub.com OWNER/REPO")
@@ -717,6 +773,8 @@ def main(argv=None):
         reconciliation = Reconciliation(tracker, commit, review, entries)
         if args.apply is None:
             output = reconciliation.report(args.proposed_title)
+            if review is not None and args.proposed_title is None:
+                deposit_evidence(args.repo, args.checkout, review, entries, commit, output)
         else:
             output = {"repo": args.repo, "main_sha": commit, "number": args.apply,
                       "result": reconciliation.apply(args.apply)}
