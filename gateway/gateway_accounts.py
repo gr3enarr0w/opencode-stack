@@ -45,12 +45,16 @@ TIMESTAMP = re.compile(
 ANCHOR = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", re.ASCII)
 CURRENCY = re.compile(r"^[A-Z]{3}$", re.ASCII)
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+KEYCHAIN_SERVICE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$", re.ASCII)
+DEFAULT_SECURITY = ("/usr/bin/security",)
+SECURITY_MISSING = "the specified item could not be found in the keychain"
 PLACEHOLDER = install_plan.PLACEHOLDER
 NOTE = (
     "Planning adapter only: no services are deployed or activated, no provider "
-    "requests are sent and no credential values are printed. Runtime LiteLLM "
-    "key scoping, keychain/Infisical transport and callback registration remain "
-    "separate deployment wiring."
+    "requests are sent and no credential values are printed. Keychain and "
+    "Infisical reads require explicit opt-in transports. Runtime LiteLLM key "
+    "scoping, callback registration and deployment activation remain separate "
+    "deployment wiring."
 )
 
 
@@ -181,20 +185,349 @@ class NativeResolver:
         return SecretValue(value, service, host, revision)
 
 
+class KeychainReader:
+    """Opt-in production reader for keychain: references at the gateway.
+
+    Defaults match the generated service wrapper: /usr/bin/security reading
+    the current account's $HOME/Library/Keychains/login.keychain-db. Only the
+    service, account and keychain path appear in argv; the secret value is read
+    from stdout. Tests inject a synthetic runner and never touch the machine.
+    """
+
+    def __init__(self, *, command=DEFAULT_SECURITY, account=None, keychain_path=None,
+                 home=None, runner=None, timeout=10):
+        if isinstance(command, str) or not isinstance(command, (list, tuple)) or not command:
+            raise AccountError("keychain command must be a nonempty argument list")
+        if any(
+            not isinstance(part, str) or not part
+            or any(ord(ch) < 32 for ch in part)
+            for part in command
+        ):
+            raise AccountError("keychain command must be a nonempty argument list")
+        self.command = tuple(command)
+        for label, value in (("account", account), ("keychain path", keychain_path),
+                             ("home", None if home is None else str(home))):
+            if value is not None and (
+                not isinstance(value, str) or not value
+                or any(ch in value for ch in ("\r", "\n", "\0"))
+            ):
+                raise AccountError(f"keychain {label} is invalid")
+        self.account = account
+        self.keychain_path = keychain_path
+        self.home = None if home is None else str(home)
+        if runner is not None and not callable(runner):
+            raise AccountError("keychain runner must be callable")
+        self.runner = runner
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
+            0 < timeout <= 120
+        ):
+            raise AccountError("keychain timeout must be between 0 and 120 seconds")
+        self.timeout = timeout
+
+    def _location(self):
+        account = self.account
+        if account is None:
+            try:
+                import pwd
+                account = pwd.getpwuid(os.geteuid()).pw_name
+            except (ImportError, KeyError, OSError):
+                raise SecretUnavailable() from None
+            if (
+                not isinstance(account, str) or not account
+                or any(ch in account for ch in ("\r", "\n", "\0"))
+            ):
+                raise SecretUnavailable()
+        home = self.home
+        if home is None:
+            try:
+                home = str(Path.home())
+            except RuntimeError:
+                raise SecretUnavailable() from None
+        keychain_path = self.keychain_path
+        if keychain_path is None:
+            keychain_path = str(Path(home) / "Library" / "Keychains" / "login.keychain-db")
+        if (
+            not isinstance(keychain_path, str) or not keychain_path
+            or any(ch in keychain_path for ch in ("\r", "\n", "\0"))
+        ):
+            raise SecretUnavailable()
+        return account, keychain_path, home
+
+    @staticmethod
+    def _process_result(result):
+        if isinstance(result, tuple) and len(result) == 3:
+            returncode, stdout, stderr = result
+        elif hasattr(result, "returncode"):
+            returncode = getattr(result, "returncode", None)
+            stdout = getattr(result, "stdout", "")
+            stderr = getattr(result, "stderr", "")
+        else:
+            raise SecretUnavailable()
+        if isinstance(stdout, (bytes, bytearray)):
+            stdout = bytes(stdout).decode("utf-8", "replace")
+        if isinstance(stderr, (bytes, bytearray)):
+            stderr = bytes(stderr).decode("utf-8", "replace")
+        if (
+            not isinstance(returncode, int) or isinstance(returncode, bool)
+            or not isinstance(stdout, str) or not isinstance(stderr, str)
+        ):
+            raise SecretUnavailable()
+        return returncode, stdout, stderr
+
+    def _run(self, argv, home):
+        try:
+            if self.runner is not None:
+                result = self.runner(argv)
+            else:
+                import subprocess
+                env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+                if home:
+                    env["HOME"] = home
+                result = subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, capture_output=True,
+                    env=env, timeout=self.timeout, check=False, text=True,
+                )
+        except SecretUnavailable:
+            raise
+        except Exception:
+            raise SecretUnavailable() from None
+        return self._process_result(result)
+
+    def read(self, name):
+        if not isinstance(name, str) or not KEYCHAIN_SERVICE.fullmatch(name):
+            raise AccountError("keychain service name is invalid")
+        account, keychain_path, home = self._location()
+        argv = [
+            *self.command, "find-generic-password", "-w", "-a", account,
+            "-s", name, keychain_path,
+        ]
+        returncode, stdout, stderr = self._run(argv, home)
+        if returncode == 0:
+            return stdout[:-1] if stdout.endswith("\n") else stdout
+        if returncode == 44 or SECURITY_MISSING in stderr.lower():
+            raise SecretMissing()
+        raise SecretUnavailable()
+
+    def __call__(self, name):
+        return self.read(name)
+
+    def get(self, name):
+        return self.read(name)
+
+    def resolve(self, ref, *, service, host):
+        return NativeResolver(environ={}, keychain=self).resolve(
+            ref, service=service, host=host,
+        )
+
+
+class InfisicalReader:
+    """Opt-in production reader for scoped infisical:path#field references.
+
+    Each read resolves the separate administrator token at the consuming
+    gateway service and sends it only in the Authorization header. The base
+    URL, project, environment, request transport and timeout are explicit
+    deployment inputs; tests inject a synthetic request transport.
+    """
+
+    MAX_RESPONSE = 1024 * 1024
+
+    def __init__(self, *, base_url, project_id, environment, admin_token_ref,
+                 environ=None, keychain=None, request=None, timeout=10):
+        parsed = install_plan._parse_endpoint(base_url)
+        if parsed is None:
+            raise AccountError("Infisical base URL is invalid")
+        self.base_url = parsed["canonical"].rstrip("/")
+        for label, value in (("project id", project_id), ("environment", environment)):
+            if not isinstance(value, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value, re.ASCII
+            ):
+                raise AccountError(f"Infisical {label} is invalid")
+        self.project_id = project_id
+        self.environment = environment
+        parsed_ref = reference(admin_token_ref)
+        if parsed_ref is None or parsed_ref[0] not in {"env", "keychain"}:
+            raise AccountError("Infisical admin token must use an env or keychain reference")
+        self.admin_token_ref = admin_token_ref
+        self.environ = os.environ if environ is None else environ
+        self.keychain = keychain
+        if request is not None and not callable(request):
+            raise AccountError("Infisical request transport must be callable")
+        self.request = request
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
+            0 < timeout <= 120
+        ):
+            raise AccountError("Infisical timeout must be between 0 and 120 seconds")
+        self.timeout = timeout
+
+    def _validate_path(self, path, field):
+        if not isinstance(path, str) or not isinstance(field, str):
+            raise SecretMissing()
+        if INFISICAL_REF.fullmatch(f"infisical:{path}#{field}") is None:
+            raise SecretMissing()
+        if any(part in {"", ".", ".."} for part in path.split("/")):
+            raise SecretUnavailable("credential_unavailable")
+
+    def _token(self, service, host):
+        resolver = NativeResolver(environ=self.environ, keychain=self.keychain)
+        try:
+            secret = resolver.resolve(self.admin_token_ref, service=service, host=host)
+        except SecretScopeDenied:
+            raise
+        except SecretUnavailable:
+            raise VaultOutage() from None
+        if any(ch in secret.value for ch in ("\r", "\n", "\0")):
+            raise VaultOutage()
+        return secret.value
+
+    def _url(self, path, field):
+        from urllib.parse import quote, urlencode
+        query = urlencode({
+            "workspaceId": self.project_id,
+            "environment": self.environment,
+            "secretPath": "/" + path.lstrip("/"),
+        })
+        return (
+            f"{self.base_url}/api/v3/secrets/raw/{quote(field, safe='')}?"
+            + query
+        )
+
+    @staticmethod
+    def _http_result(result):
+        if isinstance(result, tuple) and len(result) == 2:
+            status, body = result
+        elif hasattr(result, "read"):
+            status = getattr(result, "status", None)
+            if status is None and hasattr(result, "getcode"):
+                status = result.getcode()
+            body = result.read(InfisicalReader.MAX_RESPONSE + 1)
+        else:
+            raise VaultOutage()
+        if isinstance(body, str):
+            body = body.encode("utf-8", "replace")
+        if (
+            isinstance(status, bool) or not isinstance(status, int)
+            or not isinstance(body, (bytes, bytearray))
+            or len(body) > InfisicalReader.MAX_RESPONSE
+        ):
+            raise VaultOutage()
+        return status, bytes(body)
+
+    def _default_request(self, url, headers):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        request = Request(url, headers=headers, method="GET")
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                body = response.read(self.MAX_RESPONSE + 1)
+                return status, body
+        except HTTPError as exc:
+            try:
+                body = exc.read(self.MAX_RESPONSE + 1)
+            except Exception:
+                body = b""
+            finally:
+                exc.close()
+            return exc.code, body
+
+    def _send(self, url, headers):
+        try:
+            if self.request is not None:
+                result = self.request(url, headers, self.timeout)
+            else:
+                result = self._default_request(url, headers)
+        except (SecretUnavailable, SecretScopeDenied):
+            raise
+        except Exception:
+            raise VaultOutage() from None
+        return self._http_result(result)
+
+    def fetch(self, path, field, *, service, host):
+        self._validate_path(path, field)
+        token = self._token(service, host)
+        url = self._url(path, field)
+        headers = {
+            "Accept": "application/json",
+            "Authorization": "Bearer " + token,
+        }
+        status, body = self._send(url, headers)
+        if status == 404:
+            raise SecretMissing()
+        if status == 410:
+            raise SecretRevoked()
+        if status != 200:
+            if status in {401, 403, 408, 429} or status >= 500:
+                raise VaultOutage()
+            raise SecretUnavailable()
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise VaultOutage() from None
+        if not isinstance(payload, dict):
+            raise VaultOutage()
+        secret = payload.get("secret") if isinstance(payload.get("secret"), dict) else payload
+        state = secret.get("state", payload.get("state"))
+        if state is None and secret.get("isDeleted") is True:
+            state = "revoked"
+        value = secret.get("secretValue", secret.get("value"))
+        revision = secret.get(
+            "version", secret.get("revision", payload.get("revision"))
+        )
+        if isinstance(value, str) and value == token:
+            raise SecretScopeDenied("vault administration credentials cannot be route credentials")
+        item = {}
+        if state is not None:
+            item["state"] = state
+        if revision is not None:
+            item["revision"] = revision
+        if value is not None:
+            item["value"] = value
+        return item
+
+    def __call__(self, path, field, *, service, host):
+        return self.fetch(path, field, service=service, host=host)
+
+    def resolve(self, ref, *, service, host):
+        kind, path, field = _scoped_reference(ref, service=service, host=host)
+        if ref == self.admin_token_ref:
+            raise SecretScopeDenied("vault administration credentials cannot be route credentials")
+        if kind != "infisical":
+            raise SecretUnavailable("secret_store_mismatch")
+        item = self.fetch(path, field, service=service, host=host)
+        value, revision = _unpack_secret(item)
+        return SecretValue(value, service, host, revision)
+
+
 class InfisicalResolver:
     """Infisical transport is injected so tests and previews never use a network."""
 
     def __init__(self, fetch, admin_token_ref=None, environ=None, keychain=None):
+        owner = getattr(fetch, "__self__", None)
+        reader = (
+            fetch if isinstance(fetch, InfisicalReader)
+            else owner if isinstance(owner, InfisicalReader)
+            else None
+        )
+        if reader is not None:
+            if admin_token_ref is None:
+                admin_token_ref = reader.admin_token_ref
+            if environ is None:
+                environ = reader.environ
+            if keychain is None:
+                keychain = reader.keychain
         if not callable(fetch):
             raise AccountError("Infisical resolver requires an injected fetch transport")
         self.fetch = fetch
+        self._reader = reader
         self.admin_token_ref = admin_token_ref
         self.environ = os.environ if environ is None else environ
         self.keychain = keychain
 
     def _check_admin(self, host):
         if self.admin_token_ref is None:
-            return
+            return None
         parsed = reference(self.admin_token_ref)
         if parsed is None:
             raise VaultOutage()
@@ -203,18 +536,19 @@ class InfisicalResolver:
             if kind == "env":
                 if name not in self.environ:
                     raise VaultOutage()
-                _unpack_secret(self.environ[name])
+                value, _revision = _unpack_secret(self.environ[name])
             elif kind == "keychain":
                 if self.keychain is None:
                     raise VaultOutage()
                 item = self.keychain(name) if callable(self.keychain) else self.keychain.get(name)
-                _unpack_secret(item)
+                value, _revision = _unpack_secret(item)
             else:
                 raise VaultOutage()
         except SecretUnavailable:
             raise VaultOutage() from None
-        except (KeyError, OSError):
+        except Exception:
             raise VaultOutage() from None
+        return value
 
     def resolve(self, ref, *, service, host):
         kind, path, field = _scoped_reference(ref, service=service, host=host)
@@ -222,14 +556,21 @@ class InfisicalResolver:
             raise SecretScopeDenied("vault administration credentials cannot be route credentials")
         if kind != "infisical":
             raise SecretUnavailable("secret_store_mismatch")
-        self._check_admin(host)
+        admin_value = self._check_admin(host)
         try:
-            item = self.fetch(path, field)
-        except SecretUnavailable:
+            if self._reader is not None:
+                item = self._reader.fetch(path, field, service=service, host=host)
+            else:
+                item = self.fetch(path, field)
+        except (SecretUnavailable, SecretScopeDenied):
             raise
         except (ConnectionError, TimeoutError, OSError):
             raise VaultOutage() from None
+        except Exception:
+            raise VaultOutage() from None
         value, revision = _unpack_secret(item)
+        if admin_value is not None and value == admin_value:
+            raise SecretScopeDenied("vault administration credentials cannot be route credentials")
         return SecretValue(value, service, host, revision)
 
 
@@ -1304,18 +1645,8 @@ def prepare(plan, catalog, home=None, *, resolver=None, now=None, environ=None):
 
 
 def _system_keychain_lookup(service):
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise SecretMissing() from None
-    if result.returncode != 0:
-        raise SecretMissing()
-    return result.stdout.rstrip("\n")
+    """Read a login Keychain item; callers opt in before using this boundary."""
+    return KeychainReader().read(service)
 
 
 def load_document(source, label, stdin=None):
@@ -1337,6 +1668,18 @@ def build_parser():
     parser.add_argument("--catalog", required=True, help="Account catalog JSON path")
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--at", help="Evaluation timestamp with a UTC offset")
+    parser.add_argument(
+        "--opt-in-keychain", action="store_true",
+        help="Allow keychain: references to read the login Keychain (off by default)",
+    )
+    parser.add_argument(
+        "--keychain-account",
+        help="Login Keychain account for --opt-in-keychain (defaults to the current account)",
+    )
+    parser.add_argument(
+        "--keychain-path",
+        help="Login Keychain path for --opt-in-keychain",
+    )
     return parser
 
 
@@ -1344,11 +1687,22 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if (args.keychain_account is not None or args.keychain_path is not None) and not (
+            args.opt_in_keychain
+        ):
+            raise AccountError(
+                "--keychain-account and --keychain-path require --opt-in-keychain"
+            )
+        keychain = None
+        if args.opt_in_keychain:
+            keychain = KeychainReader(
+                account=args.keychain_account, keychain_path=args.keychain_path,
+            )
         plan = load_document(args.plan, "plan")
         catalog = load_document(args.catalog, "catalog")
         result = prepare(
             plan, catalog, args.home, now=args.at,
-            resolver=NativeResolver(environ=os.environ, keychain=_system_keychain_lookup),
+            resolver=NativeResolver(environ=os.environ, keychain=keychain),
         )
     except (AccountError, OSError, ValueError) as exc:
         print(f"{parser.prog}: {exc}", file=sys.stderr)

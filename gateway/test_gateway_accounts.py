@@ -1,5 +1,7 @@
 """Fixture tests for per-account gateway discovery, scoping and allowances."""
+from contextlib import redirect_stdout
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -7,12 +9,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import gateway_accounts
 from gateway_accounts import (
-    AccountError, AllowanceBook, InfisicalResolver, NativeResolver,
-    SecretRevoked, SecretScopeDenied, SecretValue, VaultOutage,
-    cycle_bounds, parse_anchor, parse_zone, prepare,
+    AccountError, AllowanceBook, InfisicalReader, InfisicalResolver, KeychainReader,
+    NativeResolver, SecretMissing, SecretRevoked, SecretScopeDenied,
+    SecretUnavailable, SecretValue, VaultOutage, cycle_bounds, parse_anchor,
+    parse_zone, prepare,
 )
 from tooling_changes import affects_cli
 
@@ -536,6 +541,397 @@ class CredentialResolutionTests(unittest.TestCase):
             resolver.resolve(
                 "env:INFISICAL_ADMIN_TOKEN", service="litellm", host="mac"
             )
+
+
+class RuntimeReaderTests(unittest.TestCase):
+    def test_keychain_reader_synthetic_transport_scoping_rotation_and_unavailable(self):
+        secret = "fixture-keychain-reader-secret-0101"
+        rotated_secret = "fixture-keychain-reader-rotated-0102"
+        store = {"opencode-stack/provider-key": {"value": secret}}
+        calls = []
+
+        def runner(argv):
+            calls.append(list(argv))
+            service = argv[argv.index("-s") + 1]
+            item = store.get(service)
+            if item is None:
+                return subprocess.CompletedProcess(
+                    argv, 44, stdout="",
+                    stderr="security: SecKeychainSearchCopyNext: The specified item "
+                           "could not be found in the keychain.",
+                )
+            if item.get("state") == "locked":
+                return subprocess.CompletedProcess(
+                    argv, 36, stdout="",
+                    stderr="security: SecKeychainSearchCopyNext: The user interaction "
+                           "is not allowed.",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout=item["value"] + "\n", stderr="")
+
+        reader = KeychainReader(
+            runner=runner, account="fixture-account",
+            keychain_path="/fixture/home/Library/Keychains/login.keychain-db",
+            home="/fixture/home",
+        )
+        catalog = catalog_fixture()
+        catalog["accounts"][0]["credentials"] = [
+            {"provider": "local-api", "ref": "keychain:opencode-stack/provider-key"}
+        ]
+        result = build(catalog=catalog, resolver=NativeResolver(ENV, reader))
+        routes = {route["alias"]: route for route in result["routes"]}
+        self.assertEqual(routes["api-chat"]["status"], "available")
+        self.assertEqual(routes["api-chat"]["credential"]["state"], "resolved")
+        self.assertEqual(routes["api-chat"]["credential"]["service"], "litellm")
+        self.assertEqual(routes["api-chat"]["credential"]["host"], "mac")
+        self.assertNotIn(secret, json.dumps(result, sort_keys=True))
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertIn("find-generic-password", argv)
+        self.assertIn("-w", argv)
+        self.assertEqual(argv[argv.index("-a") + 1], "fixture-account")
+        self.assertEqual(argv[argv.index("-s") + 1], "opencode-stack/provider-key")
+        self.assertEqual(argv[-1], "/fixture/home/Library/Keychains/login.keychain-db")
+        self.assertNotIn(secret, " ".join(argv))
+
+        with self.assertRaises(SecretScopeDenied):
+            reader.resolve(
+                "keychain:opencode-stack/provider-key", service="client", host="mac",
+            )
+        self.assertEqual(len(calls), 1)
+
+        store["opencode-stack/provider-key"] = {"value": rotated_secret}
+        rotated = reader.resolve(
+            "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+        )
+        self.assertEqual(rotated.value, rotated_secret)
+        self.assertNotIn(rotated_secret, repr(rotated))
+        rotated_result = build(catalog=catalog, resolver=NativeResolver(ENV, reader))
+        self.assertNotIn(rotated_secret, json.dumps(rotated_result, sort_keys=True))
+        self.assertEqual(len(calls), 3)
+
+        store["opencode-stack/provider-key"] = {"state": "locked"}
+        with self.assertRaises(SecretUnavailable):
+            reader.resolve(
+                "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+            )
+        failed = build(catalog=catalog, resolver=NativeResolver(ENV, reader))
+        failed_routes = {route["alias"]: route for route in failed["routes"]}
+        self.assertEqual(failed_routes["api-chat"]["status"], "unavailable")
+        self.assertIn("credential_unavailable", failed_routes["api-chat"]["reasons"])
+        self.assertEqual(failed_routes["local-free"]["status"], "available")
+        self.assertEqual(failed["status"], "ready")
+        self.assertNotIn(rotated_secret, json.dumps(failed, sort_keys=True))
+
+        del store["opencode-stack/provider-key"]
+        with self.assertRaises(SecretMissing):
+            reader.resolve(
+                "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+            )
+        missing = build(catalog=catalog, resolver=NativeResolver(ENV, reader))
+        missing_routes = {route["alias"]: route for route in missing["routes"]}
+        self.assertEqual(missing_routes["api-chat"]["status"], "unavailable")
+        self.assertIn("credential_missing", missing_routes["api-chat"]["reasons"])
+        self.assertEqual(missing_routes["local-free"]["status"], "available")
+
+        def failing(_argv):
+            raise TimeoutError(f"fixture runner timeout containing {secret}")
+
+        failing_reader = KeychainReader(
+            runner=failing, account="fixture-account", keychain_path="/fixture/keychain",
+        )
+        with self.assertRaises(SecretUnavailable) as caught:
+            failing_reader.resolve(
+                "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+            )
+        self.assertNotIn(secret, str(caught.exception))
+
+    def test_keychain_reader_is_opt_in_for_cli_and_wiring_uses_configured_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_path = root / "plan.json"
+            catalog_path = root / "catalog.json"
+            plan_path.write_text(json.dumps(plan_fixture()), encoding="utf-8")
+            catalog = catalog_fixture()
+            catalog["accounts"][0]["credentials"] = [
+                {"provider": "local-api", "ref": "keychain:opencode-stack/provider-key"}
+            ]
+            catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+            environment = {
+                "HOME": str(root), "PATH": os.environ.get("PATH", ""),
+                "RESTRICTED_API_KEY": ENV["RESTRICTED_API_KEY"],
+            }
+            base_args = [
+                sys.executable, "-B", str(SCRIPT),
+                "--plan", str(plan_path), "--catalog", str(catalog_path),
+                "--home", str(root), "--at", NOW,
+            ]
+            default = subprocess.run(
+                base_args, cwd=str(SCRIPT.parent), env=environment,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(default.returncode, 0, default.stderr)
+            output = json.loads(default.stdout)
+            routes = {route["alias"]: route for route in output["routes"]}
+            self.assertEqual(routes["api-chat"]["status"], "unavailable")
+            self.assertIn("credential_missing", routes["api-chat"]["reasons"])
+            self.assertEqual(routes["local-free"]["status"], "available")
+
+            refused = subprocess.run(
+                [*base_args, "--keychain-path", str(root / "login.keychain-db")],
+                cwd=str(SCRIPT.parent), env=environment,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+            self.assertIn("require --opt-in-keychain", refused.stderr)
+
+            fake_secret = "fixture-cli-keychain-secret-0103"
+            created = []
+
+            class FakeKeychainReader:
+                def __init__(self, **kwargs):
+                    self.kwargs = kwargs
+                    self.calls = []
+                    created.append(self)
+
+                def __call__(self, name):
+                    self.calls.append(name)
+                    return {"value": fake_secret, "revision": 7}
+
+            with mock.patch.object(gateway_accounts, "KeychainReader", FakeKeychainReader), \
+                    mock.patch.dict(os.environ, {
+                        "RESTRICTED_API_KEY": ENV["RESTRICTED_API_KEY"],
+                    }), redirect_stdout(io.StringIO()) as captured:
+                code = gateway_accounts.main([
+                    "--plan", str(plan_path), "--catalog", str(catalog_path),
+                    "--home", str(root), "--at", NOW, "--opt-in-keychain",
+                    "--keychain-account", "fixture-account",
+                    "--keychain-path", "/fixture/login.keychain-db",
+                ])
+            self.assertEqual(code, 0)
+            self.assertNotIn(fake_secret, captured.getvalue())
+            wired = json.loads(captured.getvalue())
+            wired_routes = {route["alias"]: route for route in wired["routes"]}
+            self.assertEqual(wired_routes["api-chat"]["credential"]["state"], "resolved")
+            self.assertEqual(wired_routes["api-chat"]["credential"]["revision"], 7)
+            self.assertEqual(created[0].kwargs, {
+                "account": "fixture-account",
+                "keychain_path": "/fixture/login.keychain-db",
+            })
+            self.assertEqual(created[0].calls, ["opencode-stack/provider-key"])
+
+    def test_infisical_reader_synthetic_transport_scoping_rotation_and_outage(self):
+        provider_secret = "fixture-infisical-reader-provider-0201"
+        restricted_secret = "fixture-infisical-reader-restricted-0202"
+        rotated_secret = "fixture-rotated-reader-0203"
+        store = {
+            ("providers/personal", "key"): {"value": provider_secret, "version": 1},
+            ("providers/restricted", "key"): {"value": restricted_secret, "version": 4},
+        }
+        calls = []
+        mode = {}
+
+        def request(url, headers, timeout):
+            calls.append({"url": url, "headers": dict(headers), "timeout": timeout})
+            if mode.get("kind") == "timeout":
+                raise TimeoutError(f"fixture timeout containing {provider_secret}")
+            if mode.get("kind") == "status":
+                return mode["status"], b"{}"
+            parsed = urlsplit(url)
+            field = unquote(parsed.path.rsplit("/", 1)[-1])
+            query = parse_qs(parsed.query)
+            path = query["secretPath"][0].lstrip("/")
+            item = store.get((path, field))
+            if item is None:
+                return 404, b"{}"
+            if item.get("state") == "revoked":
+                return 200, json.dumps({
+                    "secret": {"state": "revoked"},
+                }).encode("utf-8")
+            return 200, json.dumps({
+                "secret": {
+                    "secretKey": field, "secretValue": item["value"],
+                    "version": item["version"],
+                },
+            }).encode("utf-8")
+
+        environ = dict(ENV)
+        reader = InfisicalReader(
+            base_url="https://vault.fixture.internal/", project_id="fixture-project",
+            environment="staging", admin_token_ref="env:INFISICAL_ADMIN_TOKEN",
+            environ=environ, request=request, timeout=7.5,
+        )
+        resolver = InfisicalResolver(reader)
+        catalog = CredentialResolutionTests.infisical_catalog(self)
+        result = build(catalog=catalog, resolver=resolver)
+        routes = {route["alias"]: route for route in result["routes"]}
+        self.assertEqual(routes["api-chat"]["credential"]["state"], "resolved")
+        self.assertEqual(routes["api-chat"]["credential"]["service"], "litellm")
+        self.assertEqual(routes["api-chat"]["credential"]["host"], "mac")
+        self.assertEqual(routes["api-chat"]["credential"]["revision"], 1)
+        self.assertEqual(routes["restricted-api"]["credential"]["revision"], 4)
+        serialized = json.dumps(result, sort_keys=True)
+        for secret in [*SECRETS, provider_secret, restricted_secret, rotated_secret]:
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            parsed = urlsplit(call["url"])
+            query = parse_qs(parsed.query)
+            self.assertEqual(parsed.netloc, "vault.fixture.internal")
+            self.assertEqual(query["workspaceId"], ["fixture-project"])
+            self.assertEqual(query["environment"], ["staging"])
+            self.assertTrue(query["secretPath"][0].startswith("/providers/"))
+            self.assertEqual(call["timeout"], 7.5)
+            self.assertEqual(
+                call["headers"]["Authorization"],
+                "Bearer " + ENV["INFISICAL_ADMIN_TOKEN"],
+            )
+            self.assertNotIn(ENV["INFISICAL_ADMIN_TOKEN"], call["url"])
+            self.assertNotIn(provider_secret, call["url"])
+            self.assertNotIn(restricted_secret, call["url"])
+
+        with self.assertRaises(SecretScopeDenied):
+            reader.resolve("infisical:providers/personal#key", service="client", host="mac")
+        with self.assertRaises(SecretScopeDenied):
+            reader.resolve(
+                "infisical:providers/personal#key", service="litellm", host="",
+            )
+        with self.assertRaises(SecretScopeDenied):
+            reader.resolve(
+                "env:INFISICAL_ADMIN_TOKEN", service="litellm", host="mac",
+            )
+        with self.assertRaises(SecretScopeDenied):
+            reader.fetch("providers/personal", "key", service="client", host="mac")
+
+        store[("providers/personal", "key")] = {
+            "value": rotated_secret, "version": 2,
+        }
+        rotated = resolver.resolve(
+            "infisical:providers/personal#key", service="litellm", host="mac",
+        )
+        self.assertEqual(rotated.value, rotated_secret)
+        self.assertEqual(rotated.revision, 2)
+        self.assertNotIn(rotated_secret, repr(rotated))
+        rotated_result = build(catalog=catalog, resolver=resolver)
+        rotated_routes = {route["alias"]: route for route in rotated_result["routes"]}
+        self.assertEqual(rotated_routes["api-chat"]["credential"]["revision"], 2)
+        self.assertNotIn(rotated_secret, json.dumps(rotated_result, sort_keys=True))
+
+        rotated_environ = dict(ENV)
+        rotated_environ["INFISICAL_ADMIN_TOKEN"] = "fixture-vault-admin-rotated-0204"
+        rotated_admin_calls = []
+
+        def rotated_request(url, headers, timeout):
+            rotated_admin_calls.append((url, dict(headers)))
+            return 200, json.dumps({
+                "secret": {"secretValue": "fixture-infisical-other-0205", "version": 1},
+            }).encode("utf-8")
+
+        rotated_admin = InfisicalResolver(InfisicalReader(
+            base_url="https://vault.fixture.internal", project_id="fixture-project",
+            environment="staging", admin_token_ref="env:INFISICAL_ADMIN_TOKEN",
+            environ=rotated_environ, request=rotated_request,
+        ))
+        secret = rotated_admin.resolve(
+            "infisical:providers/personal#key", service="litellm", host="mac",
+        )
+        self.assertEqual(secret.revision, 1)
+        self.assertEqual(
+            rotated_admin_calls[0][1]["Authorization"],
+            "Bearer fixture-vault-admin-rotated-0204",
+        )
+        self.assertNotIn("fixture-vault-admin-rotated-0204", rotated_admin_calls[0][0])
+
+        store[("providers/personal", "key")] = {"state": "revoked"}
+        revoked = build(catalog=catalog, resolver=resolver)
+        revoked_routes = {route["alias"]: route for route in revoked["routes"]}
+        self.assertEqual(revoked_routes["api-chat"]["status"], "unavailable")
+        self.assertIn("credential_revoked", revoked_routes["api-chat"]["reasons"])
+        self.assertEqual(revoked_routes["local-free"]["status"], "available")
+        self.assertEqual(revoked_routes["restricted-api"]["status"], "available")
+
+        mode["kind"] = "status"
+        mode["status"] = 410
+        expired = build(catalog=catalog, resolver=resolver)
+        expired_routes = {route["alias"]: route for route in expired["routes"]}
+        self.assertIn("credential_revoked", expired_routes["api-chat"]["reasons"])
+
+        mode.clear()
+        del store[("providers/personal", "key")]
+        missing = build(catalog=catalog, resolver=resolver)
+        missing_routes = {route["alias"]: route for route in missing["routes"]}
+        self.assertEqual(missing_routes["api-chat"]["status"], "unavailable")
+        self.assertIn("credential_missing", missing_routes["api-chat"]["reasons"])
+
+        mode.clear()
+        mode["kind"] = "timeout"
+        failed = build(catalog=catalog, resolver=resolver)
+        failed_routes = {route["alias"]: route for route in failed["routes"]}
+        self.assertEqual(failed_routes["api-chat"]["status"], "unavailable")
+        self.assertIn("vault_outage", failed_routes["api-chat"]["reasons"])
+        self.assertIn("vault_outage", failed_routes["restricted-api"]["reasons"])
+        self.assertEqual(failed_routes["local-free"]["status"], "available")
+        self.assertEqual(failed["status"], "ready")
+        failed_text = json.dumps(failed, sort_keys=True)
+        self.assertNotIn(provider_secret, failed_text)
+        self.assertNotIn(ENV["INFISICAL_ADMIN_TOKEN"], failed_text)
+        self.assertNotIn("fixture timeout containing", failed_text)
+
+        mode["kind"] = "status"
+        mode["status"] = 503
+        outage = build(catalog=catalog, resolver=resolver)
+        outage_routes = {route["alias"]: route for route in outage["routes"]}
+        self.assertIn("vault_outage", outage_routes["api-chat"]["reasons"])
+        self.assertEqual(outage_routes["local-free"]["status"], "available")
+
+    def test_infisical_reader_rejects_unsafe_configuration_and_admin_value_reuse(self):
+        with self.assertRaisesRegex(AccountError, "base URL is invalid"):
+            InfisicalReader(
+                base_url="https://fixture-user:fixture-pass@vault.fixture.internal",
+                project_id="fixture-project", environment="staging",
+                admin_token_ref="env:INFISICAL_ADMIN_TOKEN", environ=ENV,
+            )
+        with self.assertRaisesRegex(AccountError, "admin token must use"):
+            InfisicalReader(
+                base_url="https://vault.fixture.internal", project_id="fixture-project",
+                environment="staging",
+                admin_token_ref="infisical:admin/token#value", environ=ENV,
+            )
+
+        same_value_env = dict(ENV)
+        same_value_env["ROUTE_SAME_AS_ADMIN"] = ENV["INFISICAL_ADMIN_TOKEN"]
+        catalog = CredentialResolutionTests.infisical_catalog(self)
+        catalog["accounts"][0]["credentials"] = [
+            {"provider": "local-api", "ref": "env:ROUTE_SAME_AS_ADMIN"}
+        ]
+
+        def request(_url, _headers, _timeout):
+            return 200, json.dumps({
+                "secret": {
+                    "secretValue": ENV["INFISICAL_ADMIN_TOKEN"], "version": 1,
+                },
+            }).encode("utf-8")
+
+        reader = InfisicalReader(
+            base_url="https://vault.fixture.internal", project_id="fixture-project",
+            environment="staging", admin_token_ref="env:INFISICAL_ADMIN_TOKEN",
+            environ=same_value_env, request=request,
+        )
+        resolver = InfisicalResolver(reader)
+        with self.assertRaises(SecretScopeDenied):
+            resolver.resolve(
+                "infisical:providers/personal#key", service="litellm", host="mac",
+            )
+        # A route credential ref with the same resolved value as the admin token is denied.
+        catalog["accounts"][0]["credentials"] = [
+            {"provider": "local-api", "ref": "infisical:providers/personal#key"}
+        ]
+        result = build(catalog=catalog, resolver=resolver)
+        routes = {route["alias"]: route for route in result["routes"]}
+        self.assertEqual(routes["api-chat"]["status"], "unavailable")
+        self.assertIn("credential_scope_denied", routes["api-chat"]["reasons"])
+        self.assertEqual(routes["local-free"]["status"], "available")
+        self.assertNotIn(ENV["INFISICAL_ADMIN_TOKEN"], json.dumps(result, sort_keys=True))
 
 
 class AllowanceTests(unittest.TestCase):
