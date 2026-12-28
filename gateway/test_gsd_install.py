@@ -220,6 +220,64 @@ class GsdInstallTest(unittest.TestCase):
             gsd_install.check(self.target, version="1.26.0", integrity=integrity)["ok"]
         )
 
+    def test_rollback_after_drift_repair_does_not_report_drift_as_pinned(self):
+        _, data, integrity = self.install_fixture()
+        planned = self.target / "commands" / "plan.md"
+        planned.write_text("# locally edited\n", encoding="utf-8")
+        repaired = gsd_install.install(
+            self.target, data, version="1.26.0", integrity=integrity
+        )
+        self.assertEqual(repaired["status"], "repaired")
+        rolled = gsd_install.rollback(self.target)
+        self.assertTrue(rolled["ok"])
+        self.assertEqual(planned.read_text(encoding="utf-8"), "# locally edited\n")
+        checked = gsd_install.check(
+            self.target, version="1.26.0", integrity=integrity
+        )
+        self.assertFalse(checked["ok"])
+        self.assertEqual(checked["status"], "incompatible")
+        self.assertTrue(checked["repairable"])
+        restored = gsd_install.rollback(self.target)
+        self.assertTrue(restored["ok"])
+        self.assertTrue(
+            gsd_install.check(self.target, version="1.26.0", integrity=integrity)["ok"]
+        )
+        self.assertEqual(planned.read_text(encoding="utf-8"), "# Plan workflow\n")
+
+    def test_rollback_state_write_failure_restores_generations(self):
+        self.install_fixture(version="1.26.0")
+        newer_files = {
+            "package.json": json.dumps({
+                "name": gsd_install.PACKAGE,
+                "version": "1.26.1",
+            }),
+            "commands/plan.md": "# New plan\n",
+        }
+        report, _, second_integrity = self.install_fixture(
+            version="1.26.1", files=newer_files
+        )
+        self.assertEqual(report["status"], "repaired")
+        before_state = self.state.read_bytes()
+        with mock.patch.object(
+            gsd_install,
+            "_write_state",
+            side_effect=gsd_install.GsdInstallError(
+                "Cannot write managed GSD Core state."
+            ),
+        ):
+            with self.assertRaisesRegex(gsd_install.GsdInstallError, "state"):
+                gsd_install.rollback(self.target)
+        self.assertEqual(self.state.read_bytes(), before_state)
+        self.assertTrue(
+            gsd_install.check(
+                self.target, version="1.26.1", integrity=second_integrity
+            )["ok"]
+        )
+        self.assertTrue(self.backup.is_dir())
+        rolled = gsd_install.rollback(self.target)
+        self.assertTrue(rolled["ok"])
+        self.assertEqual(rolled["version"], "1.26.0")
+
     def test_incompatible_version_upgrade_rollback_and_uninstall_preserve_stack(self):
         before_config = self.open_config.read_bytes()
         before_skill = (self.third_party / "SKILL.md").read_bytes()

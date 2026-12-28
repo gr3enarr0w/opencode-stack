@@ -70,7 +70,9 @@ are accepted.
 - `absent`: no managed payload exists; explicit install is available.
 - `missing`: ownership state exists but the payload is gone; install repairs it.
 - `drift`: a recorded file was edited, added, or removed; install replaces the
-  payload with the pinned verified copy and retains the prior generation.
+  payload with the pinned verified copy and retains the pre-repair tree as the
+  previous generation. Because that snapshot is not tied to a verified tarball,
+  restoring it with `rollback` reports `incompatible` rather than `current`.
 - `incompatible`: another installed GSD Core version or integrity differs from the
   pin; install adopts and repairs it, retaining the prior generation for `rollback`.
 - `unmanaged`: a recognizable unmanaged GSD Core package at the matching version can

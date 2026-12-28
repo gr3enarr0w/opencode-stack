@@ -681,7 +681,7 @@ def _read_package_metadata(fd):
     return data if isinstance(data, dict) else None
 
 
-def _snapshot_tree(parent_fd, name, *, fallback_version=None, fallback_integrity=None):
+def _snapshot_tree(parent_fd, name, *, fallback_version=None):
     descriptor = _open_tree_dir(parent_fd, name)
     collected = {"files": {}, "directories": []}
     try:
@@ -703,7 +703,8 @@ def _snapshot_tree(parent_fd, name, *, fallback_version=None, fallback_integrity
     try:
         manifest = _validate_manifest({
             "version": version,
-            "integrity": fallback_integrity,
+            # A live tree snapshot is not tied to a verified tarball digest.
+            "integrity": None,
             "files": collected["files"],
             "directories": sorted(collected["directories"]),
         })
@@ -952,7 +953,6 @@ def install(target, tarball=None, *, version=VERSION, integrity=INTEGRITY):
                                 parent_fd,
                                 target_name,
                                 fallback_version=old_state["current"]["version"],
-                                fallback_integrity=old_state["current"]["integrity"],
                             )
                     except _UnsafeTree:
                         raise _error(
@@ -1373,7 +1373,6 @@ def check(target, *, version=VERSION, integrity=INTEGRITY):
                     parent_fd,
                     target_name,
                     fallback_version=state["current"]["version"],
-                    fallback_integrity=state["current"]["integrity"],
                 )
             except _UnsafeTree:
                 return _report(
@@ -1452,6 +1451,7 @@ def rollback(target):
         except _UnsafeTree:
             raise _error("Managed GSD Core path is unsafe; refusing to roll back.") from None
         swap_name = ".gsd-core-swap-" + token_hex(8)
+        swapped = False
         try:
             os.rename(target_name, swap_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             try:
@@ -1465,6 +1465,7 @@ def rollback(target):
                 os.rename(target_name, backup_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 os.rename(swap_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 raise
+            swapped = True
             new_state = {
                 "schema": SCHEMA_VERSION,
                 "package": PACKAGE,
@@ -1473,6 +1474,16 @@ def rollback(target):
             }
             _write_state(parent_fd, state_name, new_state)
         except GsdInstallError:
+            if swapped:
+                try:
+                    os.rename(target_name, swap_name,
+                              src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    os.rename(backup_name, target_name,
+                              src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    os.rename(swap_name, backup_name,
+                              src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except OSError:
+                    pass
             raise
         except OSError:
             raise _error("Could not roll back the managed GSD Core installation.") from None
