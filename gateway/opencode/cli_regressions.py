@@ -57,7 +57,7 @@ def run(binary, *, live=False):
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "auto_cache_recovery", "decision_review", "prompt_prefix",
-                 "question", "role_developer", "engram_form"):
+                 "question", "role_developer", "engram_form", "steering"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
