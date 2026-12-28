@@ -4,6 +4,8 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "linux_services.py", "test_linux_services.py",
+    "ssh_stage.py", "test_ssh_stage.py",
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
     "background_jobs.py", "test_background_jobs.py",
