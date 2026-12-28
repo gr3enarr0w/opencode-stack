@@ -6,6 +6,7 @@ import sys
 GATEWAY_FILES = {
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
+    "attention.py", "test_attention.py",
     "background_jobs.py", "test_background_jobs.py",
     "steering.py", "test_steering.py",
     "credential_guard.py", "test_secrets.py",
