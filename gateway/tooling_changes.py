@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "compaction.py",
     "background_jobs.py", "test_background_jobs.py",
     "steering.py", "test_steering.py",
     "credential_guard.py", "test_secrets.py",
