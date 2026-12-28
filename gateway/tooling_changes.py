@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "gateway_stream.py", "test_gateway_stream.py",
     "prompt_selection.py", "test_prompt_selection.py",
     "test_transcript_export.py", "transcript_export.py",
     "index_comparison.py", "test_index_comparison.py",
