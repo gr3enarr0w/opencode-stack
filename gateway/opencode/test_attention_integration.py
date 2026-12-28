@@ -1,0 +1,1331 @@
+"""Collect independent evidence for attention/navigation in a real OpenCode TUI.
+
+This is a capability probe, not an activation or feature test. It runs only an
+explicitly supplied OpenCode 2.6.7 executable in disposable HOME/XDG and
+project directories, with a loopback synthetic provider and no real services,
+accounts, memory writes, or credentials. False and unverified observations are
+reported as evidence, never converted into claims about native behavior.
+"""
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shlex
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+from contextlib import contextmanager
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+
+import attention
+from mini_screen import COLUMNS, ROWS, MiniScreen
+from test_cli_ux import KEY, Provider, gateway_session
+
+RUN = secrets.token_hex(4).upper()
+CURSOR_QUERY = b"\x1b[6n"
+CURSOR_RESPONSE = b"\x1b[1;1R"
+LOG_LOCK = threading.Lock()
+
+APPROVAL_PARENT = f"ATTN-APPROVAL-PARENT-{RUN}"
+APPROVAL_CHILD = f"ATTN-APPROVAL-CHILD-{RUN}"
+APPROVAL_CHILD_DESC = f"ATTN-CHILD-DESC-{RUN}"
+APPROVAL_CHILD_FILE = "attention-child.txt"
+APPROVAL_WAIT = f"ATTN-PARENT-WAITING-{RUN}"
+APPROVAL_DONE = f"ATTN-APPROVAL-DONE-{RUN}"
+APPROVAL_CHILD_DONE = f"ATTN-CHILD-DONE-{RUN}"
+APPROVAL_FOLLOWUP = f"ATTN-PARENT-FOLLOWUP-{RUN}"
+APPROVAL_FOLLOWUP_REPLY = f"ATTN-PARENT-FOLLOWUP-REPLY-{RUN}"
+
+UNREAD_A = f"ATTN-UNREAD-A-{RUN}"
+UNREAD_A_CHILD = f"ATTN-UNREAD-CHILD-{RUN}"
+UNREAD_A_CHILD_DESC = f"ATTN-UNREAD-CHILD-DESC-{RUN}"
+UNREAD_A_WAIT = f"ATTN-UNREAD-WAITING-{RUN}"
+UNREAD_A_TITLE = f"ATTN-UNREAD-TITLE-A-{RUN}"
+UNREAD_B = f"ATTN-UNREAD-B-{RUN}"
+UNREAD_B_REPLY = f"ATTN-UNREAD-B-REPLY-{RUN}"
+UNREAD_B_TITLE = f"ATTN-UNREAD-TITLE-B-{RUN}"
+
+TEST_PROMPT = f"ATTN-TEST-RUN-{RUN}"
+TEST_FAIL = f"ATTN-TEST-FAIL-{RUN}"
+TEST_REPLY = f"ATTN-TEST-REPORTED-{RUN}"
+JOB_START = f"ATTN-JOB-START-{RUN}"
+JOB_CHILD = f"ATTN-JOB-CHILD-{RUN}"
+JOB_CHILD_DESC = f"ATTN-JOB-CHILD-DESC-{RUN}"
+JOB_OUTPUT = f"ATTN-JOB-OUTPUT-{RUN}"
+JOB_PENDING = f"ATTN-JOB-PENDING-{RUN}"
+JOB_COMPLETE = f"ATTN-JOB-COMPLETE-{RUN}"
+
+SECRET_PROMPT = f"ATTN-SECRET-RUN-{RUN}"
+PREVIEW_PREFIX = f"ATTN-PREVIEW-PREFIX-{RUN}"
+FAKE_CREDENTIAL = f"sk-ant-FAKE-{RUN}-0123456789ABCDEF"
+SECRET_DONE = f"ATTN-SECRET-DONE-{RUN}"
+
+RECONNECT_PROMPT = f"ATTN-RECONNECT-RUN-{RUN}"
+RECONNECT_CHILD = f"ATTN-RECONNECT-CHILD-{RUN}"
+RECONNECT_CHILD_DESC = f"ATTN-RECONNECT-DESC-{RUN}"
+RECONNECT_OUTPUT = f"ATTN-RECONNECT-OUTPUT-{RUN}"
+RECONNECT_PENDING = f"ATTN-RECONNECT-PENDING-{RUN}"
+RECONNECT_DONE = f"ATTN-RECONNECT-DONE-{RUN}"
+
+ALLOW_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "allow"}]
+ASK_PERMISSIONS = [
+    {"action": "*", "resource": "*", "effect": "allow"},
+    {"action": "edit", "resource": "*", "effect": "ask"},
+    {"action": "write", "resource": "*", "effect": "ask"},
+]
+PROMPT_MARKERS = (APPROVAL_CHILD_FILE, "Allow once", "Reject")
+UNREAD_PROMPT_MARKERS = ("unread-child.txt", "Allow once", "Reject")
+
+
+def content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                for key in ("text", "content"):
+                    if isinstance(item.get(key), str):
+                        parts.append(item[key])
+                        break
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def user_texts(messages):
+    return [content_text(m.get("content")) for m in messages if m.get("role") == "user"]
+
+
+def child_users(users, *expected):
+    return attention.normalize_child_wrappers(users, expected=expected)
+
+
+def tool_results(messages):
+    return [content_text(m.get("content")) for m in messages if m.get("role") == "tool"]
+
+
+def tool_calls(messages):
+    return [c for m in messages for c in (m.get("tool_calls") or [])]
+
+
+def call_name(call):
+    return call.get("function", {}).get("name")
+
+
+def call_args(call):
+    raw = call.get("function", {}).get("arguments", "{}")
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return {}
+
+
+def path_key(tools, name):
+    props = tools.get(name, {}).get("properties", {})
+    return "filePath" if "filePath" in props else "path"
+
+
+def has_shell(tools):
+    return "shell" if "shell" in tools else ("bash" if "bash" in tools else None)
+
+
+def event_log_path(fixture):
+    return Path(fixture) / "attention-events.jsonl"
+
+
+def append_event(fixture, record):
+    with LOG_LOCK:
+        with event_log_path(fixture).open("a") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+class AttentionProvider(Provider):
+    """Scripted loopback model for the attention/navigation probe scenarios."""
+
+    def log(self, stage, **fields):
+        record = {"stage": stage, "epoch_ms": int(time.time() * 1000),
+                  "scenario": self.scenario(), **fields}
+        append_event(self.server.directory, record)
+
+    def scenario(self):
+        path = Path(self.server.directory) / "scenario"
+        return path.read_text().strip() if path.exists() else ""
+
+    def send_chat(self, data, delta, finish):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for part, reason in ((delta, None), ({}, finish)):
+            chunk = {"id": "chatcmpl-attention", "object": "chat.completion.chunk",
+                     "model": data["model"], "created": 1,
+                     "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def reply(self, data, text):
+        self.send_chat(data, {"role": "assistant", "content": text}, "stop")
+
+    def operation(self, data, name, args, call_id="call_attention"):
+        tool = {"index": 0, "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+        self.send_chat(data, {"role": "assistant", "tool_calls": [tool]}, "tool_calls")
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return super().do_POST()
+        if self.headers.get("Authorization") != "Bearer " + KEY:
+            return self.send_error(403)
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        data = json.loads(body)
+        if data.get("model") not in ("fixture-light", "fixture-deep"):
+            return self.send_error(403)
+        messages = data.get("messages", [])
+        users = user_texts(messages)
+        latest_user = next((u for u in reversed(users)
+                            if not u.lstrip().startswith("<background-result")), "")
+        tools = {t.get("function", {}).get("name"): t.get("function", {}).get("parameters", {})
+                 for t in data.get("tools", []) if isinstance(t, dict)}
+        calls = tool_calls(messages)
+        results = tool_results(messages)
+        all_text = " ".join(content_text(m.get("content")) for m in messages)
+        scenario = self.scenario()
+        self.log("chat-request", title=not tools, tool_count=len(tools))
+        if not tools:
+            title = "Attention fixture"
+            if scenario == "unread":
+                if UNREAD_A in all_text or UNREAD_A_CHILD in all_text:
+                    title = UNREAD_A_TITLE
+                elif UNREAD_B in all_text:
+                    title = UNREAD_B_TITLE
+            return self.reply(data, title)
+
+        if scenario == "approval":
+            if APPROVAL_PARENT in users:
+                if APPROVAL_FOLLOWUP in users and latest_user == APPROVAL_FOLLOWUP:
+                    self.log("approval-parent-followup")
+                    return self.reply(data, APPROVAL_FOLLOWUP_REPLY)
+                if any("<background-result" in u for u in users):
+                    self.log("approval-parent-background")
+                    return self.reply(data, APPROVAL_DONE)
+                if not calls and "subagent" in tools:
+                    self.log("approval-parent-dispatch")
+                    return self.operation(data, "subagent", {
+                        "agent": "general", "description": APPROVAL_CHILD_DESC,
+                        "prompt": APPROVAL_CHILD})
+                self.log("approval-parent-waiting")
+                return self.reply(data, APPROVAL_WAIT)
+            if APPROVAL_CHILD in child_users(users, APPROVAL_CHILD):
+                if not calls:
+                    if "edit" not in tools:
+                        self.log("approval-child-missing-edit")
+                        return self.reply(data, "edit tool unavailable")
+                    self.log("approval-child-edit-request")
+                    return self.operation(data, "edit", {
+                        path_key(tools, "edit"): APPROVAL_CHILD_FILE,
+                        "oldString": "before", "newString": "after"})
+                rejected = bool(results) and (
+                    "permission.rejected" in results[-1]
+                    or "rejected" in results[-1].lower()
+                    or "not allowed" in results[-1].lower())
+                self.log("approval-child-after-result", rejected=rejected)
+                return self.reply(data, f"{APPROVAL_CHILD_DONE}-REJECTED" if rejected
+                                  else APPROVAL_CHILD_DONE)
+
+        if scenario == "unread":
+            if UNREAD_A in users:
+                if not calls and "subagent" in tools:
+                    self.log("unread-a-dispatch")
+                    return self.operation(data, "subagent", {
+                        "agent": "general", "description": UNREAD_A_CHILD_DESC,
+                        "prompt": UNREAD_A_CHILD})
+                self.log("unread-a-waiting")
+                return self.reply(data, UNREAD_A_WAIT)
+            if UNREAD_A_CHILD in child_users(users, UNREAD_A_CHILD):
+                if not calls and "edit" in tools:
+                    self.log("unread-child-edit-request")
+                    return self.operation(data, "edit", {
+                        path_key(tools, "edit"): "unread-child.txt",
+                        "oldString": "before", "newString": "after"})
+                return self.reply(data, "ATTN-UNREAD-CHILD-DONE")
+            if UNREAD_B in users:
+                self.log("unread-b-reply")
+                return self.reply(data, UNREAD_B_REPLY)
+
+        if scenario == "failed_job":
+            if any("<background-result" in u and (JOB_CHILD in u or JOB_OUTPUT in u)
+                   for u in users):
+                self.log("job-background-delivered")
+                return self.reply(data, JOB_COMPLETE)
+            if latest_user == JOB_START:
+                dispatched = any(call_name(c) == "subagent" and JOB_CHILD in str(call_args(c))
+                                 for c in calls)
+                if not dispatched and "subagent" in tools:
+                    self.log("job-dispatch")
+                    return self.operation(data, "subagent", {
+                        "agent": "general", "description": JOB_CHILD_DESC,
+                        "prompt": JOB_CHILD})
+                self.log("job-pending")
+                return self.reply(data, JOB_PENDING)
+            if latest_user == TEST_PROMPT:
+                if not calls:
+                    shell = has_shell(tools)
+                    if not shell:
+                        self.log("test-missing-shell")
+                        return self.reply(data, "shell tool unavailable")
+                    code = f"print({TEST_FAIL!r}); raise SystemExit(1)"
+                    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+                    self.log("test-command-dispatched")
+                    return self.operation(data, shell, {"command": command})
+                self.log("test-failure-result-observed")
+                return self.reply(data, TEST_REPLY)
+            if JOB_CHILD in child_users(users, JOB_CHILD):
+                self.log("job-child-responded")
+                return self.reply(data, JOB_OUTPUT)
+
+        if scenario == "redaction":
+            if SECRET_PROMPT in users:
+                if not calls:
+                    shell = has_shell(tools)
+                    if not shell:
+                        self.log("secret-missing-shell")
+                        return self.reply(data, "shell tool unavailable")
+                    code = ("from pathlib import Path; "
+                            f"print({PREVIEW_PREFIX!r} + ' ' + Path('fake-secret.txt').read_text().strip())")
+                    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+                    self.log("secret-command-dispatched")
+                    return self.operation(data, shell, {"command": command})
+                self.log("secret-tool-result-observed")
+                return self.reply(data, SECRET_DONE)
+
+        if scenario == "reconnect":
+            if RECONNECT_PROMPT in users:
+                if any("<background-result" in u and (RECONNECT_CHILD in u or RECONNECT_OUTPUT in u)
+                       for u in users):
+                    self.log("reconnect-parent-complete")
+                    return self.reply(data, RECONNECT_DONE)
+                if not calls and "subagent" in tools:
+                    self.log("reconnect-parent-dispatch")
+                    return self.operation(data, "subagent", {
+                        "agent": "general", "description": RECONNECT_CHILD_DESC,
+                        "prompt": RECONNECT_CHILD})
+                self.log("reconnect-parent-waiting")
+                return self.reply(data, RECONNECT_PENDING)
+            if RECONNECT_CHILD in child_users(users, RECONNECT_CHILD):
+                self.log("reconnect-child-responded")
+                return self.reply(data, RECONNECT_OUTPUT)
+
+        self.log("unmatched-request", tools=sorted(tools))
+        return self.reply(data, "ATTENTION-UNMATCHED")
+
+
+def write_scenario(fixture, name):
+    (Path(fixture) / "scenario").write_text(name)
+
+
+def scenario_events(fixture, name):
+    path = event_log_path(fixture)
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("scenario") == name:
+            rows.append(record)
+    return rows
+
+
+def last_event_ms(fixture, scenario, stage):
+    for row in reversed(scenario_events(fixture, scenario)):
+        if row.get("stage") == stage:
+            return row.get("epoch_ms")
+    return None
+
+
+class PtySession:
+    def __init__(self, binary, project, env, extra_args=None):
+        self.raw = bytearray()
+        self.screen = MiniScreen()
+        self.cursor_scan = 0
+        self.screen_offset = 0
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+        command = [str(binary), "--standalone", *(extra_args or [])]
+        self.proc = subprocess.Popen(command, cwd=project, env=env, stdin=slave,
+                                     stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        self.inputs = []
+
+    def pump(self, timeout):
+        if not select.select([self.master], [], [], max(0, timeout))[0]:
+            return False
+        try:
+            chunk = os.read(self.master, 65536)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                return False
+            raise
+        if not chunk:
+            return False
+        self.raw.extend(chunk)
+        while True:
+            at = self.raw.find(CURSOR_QUERY, self.cursor_scan)
+            if at < 0:
+                self.cursor_scan = max(self.cursor_scan, len(self.raw) - (len(CURSOR_QUERY) - 1))
+                break
+            end = at + len(CURSOR_QUERY)
+            if self.screen_offset < end:
+                self.screen.feed(bytes(self.raw[self.screen_offset:end]))
+                self.screen_offset = end
+            row = min(ROWS, self.screen.row + 1)
+            column = min(COLUMNS, self.screen.column + 1)
+            try:
+                os.write(self.master, f"\x1b[{row};{column}R".encode())
+            except OSError:
+                pass
+            self.cursor_scan = end
+        if self.screen_offset < len(self.raw):
+            self.screen.feed(bytes(self.raw[self.screen_offset:]))
+            self.screen_offset = len(self.raw)
+        return True
+
+    def wait_for(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            self.pump(min(0.2, max(0.0, remaining)))
+            if self.screen.ready and predicate(self.screen):
+                return True, time.time() * 1000
+            if self.proc.poll() is not None:
+                try:
+                    if not select.select([self.master], [], [], 0)[0]:
+                        break
+                except (OSError, ValueError):
+                    break
+        if self.screen.ready and predicate(self.screen):
+            return True, time.time() * 1000
+        return False, None
+
+    def wait_condition(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            self.pump(min(0.2, max(0.0, remaining)))
+            if self.screen.ready and predicate():
+                return True, time.time() * 1000
+        return bool(predicate()), None
+
+    def sleep_pump(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.pump(min(0.15, max(0.0, deadline - time.monotonic())))
+
+    def send(self, payload, label):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        stamp = int(time.time() * 1000)
+        while payload:
+            written = os.write(self.master, payload)
+            if not written:
+                raise OSError("PTY did not accept input")
+            payload = payload[written:]
+        self.inputs.append({"label": label, "epoch_ms": stamp})
+
+    def submit(self, text, label):
+        self.send(text, label + ".text")
+        self.wait_condition(lambda: self.contains(text), 10)
+        self.sleep_pump(0.15)
+        self.send("\r", label + ".enter")
+        self.sleep_pump(0.1)
+
+    def chord(self, leader, key, label):
+        self.send(leader, label + ".leader")
+        self.sleep_pump(0.25)
+        self.send(key, label + ".key")
+        self.sleep_pump(0.7)
+
+    def contains(self, text):
+        return self.screen.contains(text)
+
+    def screen_text(self):
+        return "\n".join("".join(line).rstrip() for line in self.screen.lines)
+
+    def occurrences(self, text):
+        return sum("".join(line).count(text) for line in self.screen.lines)
+
+    def terminate(self):
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.proc.kill()
+                self.proc.wait()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def select_orchestrator(session, obs):
+    """Best-effort switch to the configured primary agent when the TUI ignores default_agent."""
+    already = bool(re.search(r"orchestrator", session.screen_text(), re.I))
+    record = {"already_visible": already, "attempts": [], "orchestrator_visible": already}
+    if already:
+        obs["agent_selection"] = record
+        return
+    for step in range(1, 5):
+        before = session.screen_text()
+        session.send(b"\x1b[Z", f"cycle_agent_{step}")
+        session.wait_condition(
+            lambda: session.screen_text() != before
+            or bool(re.search(r"orchestrator", session.screen_text(), re.I)),
+            2.0)
+        after = session.screen_text()
+        visible = bool(re.search(r"orchestrator", after, re.I))
+        record["attempts"].append({
+            "step": step,
+            "screen_changed": after != before,
+            "orchestrator_visible": visible,
+        })
+        if visible:
+            record["orchestrator_visible"] = True
+            break
+    obs["agent_selection"] = record
+
+
+@contextmanager
+def isolated_home(gateway, *, permissions, name):
+    with tempfile.TemporaryDirectory(prefix=f"opencode-attention-{name}-") as temp:
+        root = Path(temp)
+        project = root / f"attention-worktree-{RUN.lower()}"
+        for directory in ("home", "config/opencode", "data", "cache", "state", "tmp"):
+            (root / directory).mkdir(parents=True, exist_ok=True)
+        project.mkdir()
+        template = json.loads((HERE / "opencode.json").read_text())
+        provider = json.loads(json.dumps(template["providers"]["local-gateway"]))
+        provider["settings"] = {"apiKey": "{env:OPENCODE_GATEWAY_KEY}",
+                                "baseURL": gateway["OPENCODE_FIXTURE_GATEWAY"]}
+        provider["models"] = {key: value for key, value in provider["models"].items()
+                              if key in ("auto", "work")}
+        if "auto" not in provider["models"]:
+            raise ValueError("template profile lacks local-gateway/auto")
+        agents = {key: value for key, value in template.get("agents", {}).items()
+                  if key in ("orchestrator", "general", "explore")}
+        for agent in agents.values():
+            if isinstance(agent, dict):
+                agent["permissions"] = json.loads(json.dumps(permissions))
+        config = {
+            "default_agent": template.get("default_agent", "orchestrator"),
+            "model": "local-gateway/auto",
+            "enabled_providers": ["local-gateway"],
+            "providers": {"local-gateway": provider},
+            "policies": template.get("policies", []),
+            "agents": agents,
+            "permissions": permissions,
+        }
+        conf = root / "config/opencode/opencode.json"
+        conf.write_text(json.dumps(config, indent=2))
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(root / "home"),
+            "TERM": "xterm-256color",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": str(root / "tmp"),
+            "OPENCODE_CONFIG": str(conf),
+            "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_AUTOUPDATE": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+            "OPENCODE_DIRECT_TRACE": "1",
+        }
+        for key in ("config", "data", "cache", "state"):
+            env[f"XDG_{key.upper()}_HOME"] = str(root / key)
+        yield root, env, project, conf
+
+
+def database_root(root):
+    try:
+        return next(Path(root).rglob("opencode.db"))
+    except StopIteration:
+        return None
+
+
+def open_database(root):
+    path = database_root(root)
+    if not path:
+        return None
+    try:
+        return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return None
+
+
+def table_names(conn):
+    return [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+
+
+def quote_identifier(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def db_session_count(root):
+    conn = open_database(root)
+    if conn is None:
+        return None
+    try:
+        tables = table_names(conn)
+        if "session" not in tables:
+            return None
+        return conn.execute("SELECT count(*) FROM session").fetchone()[0]
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def db_latest_session_id(root):
+    conn = open_database(root)
+    if conn is None:
+        return None
+    try:
+        if "session" not in table_names(conn):
+            return None
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(session)")]
+        if "id" not in columns:
+            return None
+        row = conn.execute("SELECT id FROM session ORDER BY rowid DESC LIMIT 1").fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def db_marker_stats(root, marker):
+    conn = open_database(root)
+    if conn is None:
+        return None
+    rows_with = 0
+    occurrences = 0
+    tables_scanned = 0
+    try:
+        tables = table_names(conn)
+        for table in tables:
+            try:
+                columns = [row[1] for row in conn.execute(f"PRAGMA table_info({quote_identifier(table)})")]
+                if "data" not in columns:
+                    continue
+                tables_scanned += 1
+                for (value,) in conn.execute(f"SELECT data FROM {quote_identifier(table)}"):
+                    if isinstance(value, bytes):
+                        text = value.decode("utf-8", "replace")
+                    else:
+                        text = str(value)
+                    count = text.count(marker)
+                    if count:
+                        rows_with += 1
+                        occurrences += count
+            except sqlite3.Error:
+                continue
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return {"tables_scanned": tables_scanned, "rows_with_marker": rows_with,
+            "occurrences": occurrences}
+
+
+def scenario_approval(gateway):
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    write_scenario(fixture, "approval")
+    obs = {"status": "unverified", "unverified": []}
+    with isolated_home(gateway, permissions=ASK_PERMISSIONS, name="approval") as (
+            root, env, project, _conf):
+        target = project / APPROVAL_CHILD_FILE
+        target.write_text("before\n")
+        session = PtySession(gateway["binary"], project, env)
+        try:
+            started, _ = session.wait_for(lambda s: s.contains("Auto"), 35)
+            obs["tui_started"] = bool(started)
+            if not started:
+                obs["unverified"].append("TUI did not show configured model name Auto")
+                obs["exit_status"] = session.proc.poll()
+                return obs
+            select_orchestrator(session, obs)
+            session.submit(APPROVAL_PARENT, "submit-parent")
+            waiting, _ = session.wait_for(lambda s: s.contains(APPROVAL_WAIT), 35)
+            obs["parent_waiting_marker_visible"] = bool(waiting)
+            prompt, prompt_ms = session.wait_for(
+                lambda s: all(s.contains(m) for m in PROMPT_MARKERS), 25)
+            obs["approval_prompt_visible_before_nav"] = bool(prompt)
+            obs["child_started"] = any(
+                r["stage"] == "approval-child-edit-request"
+                for r in scenario_events(fixture, "approval"))
+            obs["parent_process_alive_while_approval_pending"] = session.proc.poll() is None
+            obs["parent_waiting_visible_at_prompt"] = session.contains(APPROVAL_WAIT)
+            obs["child_file_path_visible"] = session.contains(APPROVAL_CHILD_FILE) if prompt else None
+            attempts = []
+            for label, leader, key in (
+                ("session_child_cycle leader+right", b"\x18", b"\x1b[C"),
+                ("session_child_cycle_reverse leader+left", b"\x18", b"\x1b[D"),
+            ):
+                before = session.screen_text()
+                session.chord(leader, key, label)
+                session.sleep_pump(1.0)
+                after = session.screen_text()
+                attempt = {
+                    "control": label,
+                    "screen_changed": after != before,
+                    "child_marker_visible": any(session.contains(m) for m in (
+                        APPROVAL_CHILD, APPROVAL_CHILD_DESC, APPROVAL_CHILD_DONE)),
+                    "child_prompt_or_path_visible": (
+                        session.contains(APPROVAL_CHILD_FILE)
+                        or all(session.contains(m) for m in ("Allow once", "Reject"))),
+                }
+                attempts.append(attempt)
+                if attempt["child_marker_visible"]:
+                    break
+            obs["navigation_attempts"] = attempts
+            navigated = any(session.contains(m) for m in (
+                APPROVAL_CHILD, APPROVAL_CHILD_DESC, APPROVAL_CHILD_DONE)) or any(
+                a["child_marker_visible"] for a in attempts)
+            obs["child_session_navigated"] = bool(navigated)
+            obs["approval_prompt_visible_after_nav"] = all(
+                session.contains(m) for m in PROMPT_MARKERS)
+            obs["project_basename_visible_in_child_view"] = (
+                session.contains(project.name) if navigated else None)
+            worktree_seen = (
+                bool(re.search(r"worktree", session.screen_text(), re.I))
+                if navigated else None)
+            if obs["approval_prompt_visible_after_nav"]:
+                decision_ms = int(time.time() * 1000)
+                session.send("\r", "allow-once")
+                obs["approval_decision_sent"] = True
+                obs["approval_prompt_to_decision_ms"] = (
+                    max(0, decision_ms - int(prompt_ms)) if prompt_ms is not None else None)
+                completed, _ = session.wait_condition(
+                    lambda: any(r["stage"] == "approval-child-after-result"
+                                for r in scenario_events(fixture, "approval"))
+                    or target.read_text().strip() == "after", 30)
+                obs["child_completion_observed"] = bool(completed)
+                obs["child_edit_applied"] = target.read_text().strip() == "after"
+                session.wait_for(lambda s: s.contains(APPROVAL_DONE), 20)
+            else:
+                obs["approval_decision_sent"] = False
+                obs["child_completion_observed"] = False
+                obs["child_edit_applied"] = False
+                obs["unverified"].append("Approval prompt was not visible; approval was not exercised")
+            if obs["approval_decision_sent"] and not obs["child_session_navigated"]:
+                before = session.screen_text()
+                session.chord(b"\x18", b"\x1b[C", "session_child_cycle_after_approval")
+                session.sleep_pump(1.0)
+                after = session.screen_text()
+                post_attempt = {
+                    "control": "session_child_cycle after approval",
+                    "screen_changed": after != before,
+                    "child_marker_visible": any(session.contains(m) for m in (
+                        APPROVAL_CHILD, APPROVAL_CHILD_DESC, APPROVAL_CHILD_DONE)),
+                    "child_prompt_or_path_visible": session.contains(APPROVAL_CHILD_FILE),
+                }
+                obs["navigation_attempts"].append(post_attempt)
+                if post_attempt["child_marker_visible"]:
+                    obs["child_session_navigated"] = True
+                    obs["project_basename_visible_in_child_view"] = (
+                        session.contains(project.name))
+                    worktree_seen = bool(re.search(
+                        r"worktree", session.screen_text(), re.I))
+            returned_attempts = []
+            before = session.screen_text()
+            session.chord(b"\x18", b"\x1b[A", "session_parent leader+up")
+            session.sleep_pump(1.0)
+            after = session.screen_text()
+            parent_visible = any(session.contains(m) for m in (
+                APPROVAL_PARENT, APPROVAL_WAIT, APPROVAL_DONE))
+            returned_attempts.append({
+                "control": "session_parent leader+up",
+                "screen_changed": after != before,
+                "parent_marker_visible": parent_visible,
+            })
+            if not parent_visible:
+                before = session.screen_text()
+                session.chord(b"\x18", b"\x1b[D",
+                              "session_child_cycle_reverse leader+left")
+                session.sleep_pump(1.0)
+                after = session.screen_text()
+                parent_visible = any(session.contains(m) for m in (
+                    APPROVAL_PARENT, APPROVAL_WAIT, APPROVAL_DONE))
+                returned_attempts.append({
+                    "control": "session_child_cycle_reverse leader+left",
+                    "screen_changed": after != before,
+                    "parent_marker_visible": parent_visible,
+                })
+            obs["return_parent_attempts"] = returned_attempts
+            obs["returned_to_parent"] = bool(parent_visible)
+            if parent_visible:
+                session.wait_for(lambda s: s.contains(APPROVAL_DONE), 15)
+                session.submit(APPROVAL_FOLLOWUP, "submit-parent-followup")
+                replied, _ = session.wait_for(
+                    lambda s: s.contains(APPROVAL_FOLLOWUP_REPLY), 25)
+                obs["parent_followup_replied"] = bool(replied)
+                obs["parent_stays_active_after_child"] = bool(replied)
+            else:
+                obs["parent_followup_replied"] = None
+                obs["parent_stays_active_after_child"] = None
+                obs["unverified"].append(
+                    "Parent view was not re-established; parent follow-up was not exercised")
+            obs["native_worktree_label_observed"] = (
+                worktree_seen if obs["child_session_navigated"] else None)
+            if obs["native_worktree_label_observed"] is not True:
+                obs["unverified"].append(
+                    "Native worktree identity/label was not verified from screen replay")
+            fallback_events = []
+            if obs.get("child_started") or obs.get("approval_prompt_visible_before_nav"):
+                fallback_events.append({
+                    "kind": "approval",
+                    "id": f"approval-{RUN}",
+                    "session": APPROVAL_CHILD,
+                    "parent_session": APPROVAL_PARENT,
+                    "worktree": str(project),
+                    "resource": APPROVAL_CHILD_FILE,
+                    "preview": APPROVAL_CHILD_FILE,
+                })
+            fallback_report = attention.build_report(fallback_events)
+            pending_item = (fallback_report["items"][0]
+                            if fallback_report["items"] else None)
+            obs["fallback_attention_indicator"] = fallback_report["indicator"]
+            obs["fallback_pending_located"] = bool(
+                pending_item
+                and pending_item["kind"] == "approval"
+                and pending_item["target"]["session"] == APPROVAL_CHILD
+                and pending_item["target"]["parent_session"] == APPROVAL_PARENT
+                and pending_item["target"]["worktree"] == str(project))
+            obs["fallback_pending_navigation_target"] = (
+                pending_item["target"] if pending_item else None)
+            obs["status"] = "collected" if obs["tui_started"] else "unverified"
+        finally:
+            session.terminate()
+    return obs
+
+
+def scenario_unread(gateway):
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    write_scenario(fixture, "unread")
+    obs = {"status": "unverified", "unverified": [],
+           "session_list_shows_both_titles": None,
+           "session_list_shows_inactive_title": None,
+           "session_list_shows_child_description": None}
+    with isolated_home(gateway, permissions=ASK_PERMISSIONS, name="unread") as (
+            root, env, project, _conf):
+        (project / "unread-child.txt").write_text("before\n")
+        session = PtySession(gateway["binary"], project, env)
+        try:
+            started, _ = session.wait_for(lambda s: s.contains("Auto"), 35)
+            obs["tui_started"] = bool(started)
+            if not started:
+                obs["unverified"].append("TUI did not show configured model name Auto")
+                obs["exit_status"] = session.proc.poll()
+                return obs
+            select_orchestrator(session, obs)
+            obs["session_count_before"] = db_session_count(root)
+            session.submit(UNREAD_A, "submit-session-a")
+            a_waiting, _ = session.wait_for(lambda s: s.contains(UNREAD_A_WAIT), 35)
+            obs["session_a_waiting_visible"] = bool(a_waiting)
+            prompt, _ = session.wait_for(
+                lambda s: all(s.contains(m) for m in UNREAD_PROMPT_MARKERS), 20)
+            obs["session_a_approval_prompt_visible"] = bool(prompt)
+            obs["session_a_activity_pending"] = bool(
+                prompt or any(r["stage"] == "unread-child-edit-request"
+                              for r in scenario_events(fixture, "unread")))
+            before_new = session.screen_text()
+            session.chord(b"\x18", b"n", "session_new leader+n")
+            session.sleep_pump(1.5)
+            after_new = session.screen_text()
+            obs["session_count_after_new"] = db_session_count(root)
+            db_grew = (
+                obs["session_count_before"] is not None
+                and obs["session_count_after_new"] is not None
+                and obs["session_count_after_new"] > obs["session_count_before"])
+            created = db_grew if obs["session_count_before"] is not None else (
+                after_new != before_new)
+            obs["second_session_created_via_key"] = bool(created)
+            b_reply = False
+            if created:
+                session.submit(UNREAD_B, "submit-session-b")
+                b_reply, _ = session.wait_for(lambda s: s.contains(UNREAD_B_REPLY), 30)
+                obs["session_b_reply_visible"] = bool(b_reply)
+                session.wait_for(lambda s: s.contains(UNREAD_A_TITLE), 3)
+                obs["active_view_contains_inactive_title"] = (
+                    session.contains(UNREAD_A_TITLE) if b_reply else None)
+                active_text = re.sub(
+                    r"ATTN-[A-Z0-9-]+", " ", session.screen_text()).lower()
+                obs["active_view_contains_unread_word"] = "unread" in active_text
+                obs["active_view_contains_pending_or_approval_word"] = any(
+                    word in active_text for word in ("pending", "approval", "permission"))
+                obs["inactive_activity_pending_while_b_active"] = any(
+                    r["stage"] == "unread-child-edit-request"
+                    for r in scenario_events(fixture, "unread"))
+            else:
+                obs["session_b_reply_visible"] = None
+                obs["active_view_contains_inactive_title"] = None
+                obs["active_view_contains_unread_word"] = None
+                obs["active_view_contains_pending_or_approval_word"] = None
+                obs["inactive_activity_pending_while_b_active"] = None
+                obs["unverified"].append(
+                    "leader+n did not create a second session while the child approval "
+                    "was pending; inactive-session activity was not exercised")
+            before_list = session.screen_text()
+            session.chord(b"\x18", b"l", "session_list leader+l")
+            session.sleep_pump(1.5)
+            after_list = session.screen_text()
+            obs["session_list_opened"] = after_list != before_list
+            if obs["session_list_opened"]:
+                obs["session_list_shows_inactive_title"] = session.contains(UNREAD_A_TITLE)
+                obs["session_list_shows_both_titles"] = bool(
+                    created
+                    and session.contains(UNREAD_A_TITLE)
+                    and session.contains(UNREAD_B_TITLE))
+                obs["session_list_shows_child_description"] = session.contains(
+                    UNREAD_A_CHILD_DESC)
+            else:
+                obs["session_list_shows_inactive_title"] = False
+                obs["session_list_shows_both_titles"] = False
+                obs["session_list_shows_child_description"] = False
+            session.send("\x1b", "close-session-list")
+            session.sleep_pump(0.5)
+            obs["native_unread_indicator_observed"] = bool(
+                obs["active_view_contains_inactive_title"]
+                or obs["active_view_contains_unread_word"])
+            if not obs["native_unread_indicator_observed"]:
+                obs["unverified"].append(
+                    "No textual unread/tab indicator was visible on the active screen; "
+                    "icon-only or graphical indicators are outside MiniScreen text replay")
+            if not obs["session_list_shows_both_titles"]:
+                obs["unverified"].append(
+                    "Session list did not show both fixture titles; session switching and "
+                    "tab presentation remain unverified")
+            obs["status"] = "collected"
+        finally:
+            session.terminate()
+    return obs
+
+
+def scenario_failed_job(gateway):
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    write_scenario(fixture, "failed_job")
+    obs = {"status": "unverified", "unverified": []}
+    with isolated_home(gateway, permissions=ALLOW_PERMISSIONS, name="failed-job") as (
+            _root, env, project, _conf):
+        session = PtySession(gateway["binary"], project, env)
+        try:
+            started, _ = session.wait_for(lambda s: s.contains("Auto"), 35)
+            obs["tui_started"] = bool(started)
+            if not started:
+                obs["unverified"].append("TUI did not show configured model name Auto")
+                obs["exit_status"] = session.proc.poll()
+                return obs
+            select_orchestrator(session, obs)
+            session.submit(TEST_PROMPT, "submit-failed-test")
+            visible, detected_ms = session.wait_for(lambda s: s.contains(TEST_FAIL), 35)
+            dispatch_ms = last_event_ms(fixture, "failed_job", "test-command-dispatched")
+            obs["failed_test_output_visible"] = bool(visible)
+            obs["failed_test_elapsed_basis"] = (
+                "provider dispatched fixture shell test to complete screen frame "
+                "containing the failure marker")
+            obs["failed_test_elapsed_ms"] = (
+                max(0, int(detected_ms - dispatch_ms))
+                if visible and detected_ms is not None and dispatch_ms is not None else None)
+            obs["failure_status_visible"] = (
+                any(token in session.screen_text().lower()
+                    for token in ("exit code 1", "failed", "error"))
+                if visible else None)
+            reported, _ = session.wait_for(lambda s: s.contains(TEST_REPLY), 25)
+            obs["failed_test_report_visible"] = bool(reported)
+            failed_report = attention.build_report([{
+                "kind": "failed_test",
+                "id": f"failed-test-{RUN}",
+                "session": TEST_PROMPT,
+                "worktree": str(project),
+                "description": "fixture failing test",
+                "preview": TEST_FAIL,
+            }] if visible else [])
+            obs["fallback_failed_test_indicator"] = failed_report["indicator"]
+            obs["fallback_failed_test_located"] = bool(failed_report["items"])
+            if not visible:
+                obs["unverified"].append("Failed fixture test output was not visible on screen")
+            session.submit(JOB_START, "submit-completed-job")
+            done, done_ms = session.wait_for(lambda s: s.contains(JOB_COMPLETE), 40)
+            child_ms = last_event_ms(fixture, "failed_job", "job-child-responded")
+            obs["completed_job_visible"] = bool(done)
+            obs["completed_job_elapsed_basis"] = (
+                "provider sent child completion response to complete screen frame "
+                "showing parent completed-job marker")
+            obs["completed_job_elapsed_ms"] = (
+                max(0, int(done_ms - child_ms))
+                if done and done_ms is not None and child_ms is not None else None)
+            obs["job_output_marker_visible_at_completion"] = (
+                session.contains(JOB_OUTPUT) if done else None)
+            job_report = attention.build_report([{
+                "kind": "completed_job",
+                "id": f"completed-job-{RUN}",
+                "session": JOB_CHILD,
+                "parent_session": JOB_START,
+                "worktree": str(project),
+                "job": JOB_CHILD_DESC,
+                "preview": JOB_OUTPUT,
+            }] if done else [])
+            obs["fallback_completed_job_indicator"] = job_report["indicator"]
+            obs["fallback_completed_job_located"] = bool(job_report["items"])
+            if not done:
+                obs["unverified"].append(
+                    "Completed background job marker was not visible on screen")
+            obs["status"] = "collected"
+        finally:
+            session.terminate()
+    return obs
+
+
+def scenario_redaction(gateway):
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    write_scenario(fixture, "redaction")
+    obs = {"status": "unverified", "unverified": [],
+           "credential_kind": "synthetic sk-ant-like fixture token"}
+    with isolated_home(gateway, permissions=ALLOW_PERMISSIONS, name="redaction") as (
+            root, env, project, _conf):
+        (project / "fake-secret.txt").write_text(FAKE_CREDENTIAL + "\n")
+        session = PtySession(gateway["binary"], project, env)
+        try:
+            started, _ = session.wait_for(lambda s: s.contains("Auto"), 35)
+            obs["tui_started"] = bool(started)
+            if not started:
+                obs["unverified"].append("TUI did not show configured model name Auto")
+                obs["exit_status"] = session.proc.poll()
+                return obs
+            select_orchestrator(session, obs)
+            session.submit(SECRET_PROMPT, "submit-preview")
+            prefix_seen = credential_seen = completed = False
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                session.pump(min(0.2, max(0.0, deadline - time.monotonic())))
+                if not session.screen.ready:
+                    continue
+                prefix_seen |= session.contains(PREVIEW_PREFIX)
+                credential_seen |= session.contains(FAKE_CREDENTIAL)
+                if session.contains(SECRET_DONE):
+                    completed = True
+                    break
+                if session.proc.poll() is not None:
+                    break
+            obs["observation_moment"] = (
+                "every complete screen frame from submission through completion or timeout")
+            obs["preview_prefix_visible"] = bool(prefix_seen)
+            obs["fake_credential_visible_on_screen"] = bool(credential_seen)
+            if prefix_seen:
+                obs["preview_omits_fake_credential"] = not credential_seen
+            else:
+                obs["preview_omits_fake_credential"] = None
+                obs["unverified"].append(
+                    "Tool output preview/prefix was not visible in any complete frame")
+            if completed:
+                obs["fake_credential_visible_after_completion"] = session.contains(
+                    FAKE_CREDENTIAL)
+            else:
+                obs["fake_credential_visible_after_completion"] = None
+            obs["secret_turn_completed"] = completed
+            stats = db_marker_stats(root, FAKE_CREDENTIAL)
+            obs["session_store_stats"] = stats
+            obs["fixture_output_contains_fake_credential_in_session_store"] = (
+                bool(stats and stats["occurrences"] > 0) if stats is not None else None)
+            if obs["fixture_output_contains_fake_credential_in_session_store"] is not True:
+                obs["unverified"].append(
+                    "Fake credential output was not confirmed in persisted session data")
+            preview_report = attention.build_report([{
+                "kind": "completed_job",
+                "id": f"redaction-{RUN}",
+                "session": SECRET_PROMPT,
+                "worktree": str(project),
+                "preview": f"{PREVIEW_PREFIX} {FAKE_CREDENTIAL}",
+            }])
+            preview_json = json.dumps(preview_report, sort_keys=True)
+            obs["fallback_preview_marker_present"] = PREVIEW_PREFIX in preview_json
+            obs["fallback_preview_omits_fake_credential"] = (
+                FAKE_CREDENTIAL not in preview_json)
+            obs["status"] = "collected"
+        finally:
+            session.terminate()
+    return obs
+
+
+def scenario_reconnect(gateway):
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    write_scenario(fixture, "reconnect")
+    obs = {"status": "unverified", "unverified": [], "resume_attempts": [],
+           "duplicate_alert_observed": None}
+    with isolated_home(gateway, permissions=ALLOW_PERMISSIONS, name="reconnect") as (
+            root, env, project, _conf):
+        first = PtySession(gateway["binary"], project, env)
+        before_occurrences = 0
+        try:
+            started, _ = first.wait_for(lambda s: s.contains("Auto"), 35)
+            obs["tui_started"] = bool(started)
+            if not started:
+                obs["unverified"].append("TUI did not show configured model name Auto")
+                obs["exit_status"] = first.proc.poll()
+                return obs
+            select_orchestrator(first, obs)
+            first.submit(RECONNECT_PROMPT, "submit-reconnect")
+            completed, _ = first.wait_for(lambda s: s.contains(RECONNECT_DONE), 40)
+            obs["initial_completion_visible"] = bool(completed)
+            first.sleep_pump(0.5)
+            before_occurrences = first.occurrences(RECONNECT_DONE)
+        finally:
+            first.terminate()
+        time.sleep(0.5)
+        before_stats = db_marker_stats(root, RECONNECT_DONE)
+        before_requests = len([r for r in scenario_events(fixture, "reconnect")
+                               if r["stage"] == "chat-request"])
+        obs["session_count_before_resume"] = db_session_count(root)
+        latest_id = db_latest_session_id(root)
+        resumed = False
+        after_occurrences = None
+        resume_alert_words = None
+        attempts = [("continue", ["--continue"])]
+        if latest_id:
+            attempts.append(("session", ["--session", str(latest_id)]))
+        for method, extra in attempts:
+            second = PtySession(gateway["binary"], project, env, extra_args=extra)
+            try:
+                visible, _ = second.wait_for(lambda s: s.contains(RECONNECT_DONE), 12)
+                exited = second.proc.poll()
+                screen_occurrences = second.occurrences(RECONNECT_DONE)
+                alert_text = second.screen_text().lower()
+                alert_words = any(word in alert_text for word in
+                                  ("unread", "alert", "notification"))
+                obs["resume_attempts"].append({
+                    "method": method,
+                    "history_marker_visible": bool(visible),
+                    "exit_status": exited,
+                    "screen_marker_occurrences": screen_occurrences,
+                    "alert_word_visible": alert_words,
+                })
+                if visible:
+                    resumed = True
+                    after_occurrences = screen_occurrences
+                    resume_alert_words = alert_words
+                    break
+            finally:
+                second.terminate()
+        obs["resumed_completion_history_visible"] = bool(resumed)
+        if resumed:
+            obs["screen_marker_occurrences_before"] = before_occurrences
+            obs["screen_marker_occurrences_after"] = after_occurrences
+            obs["resume_alert_word_visible"] = resume_alert_words
+        else:
+            obs["unverified"].append(
+                "Neither --continue nor --session displayed persisted completion history")
+        time.sleep(0.2)
+        after_stats = db_marker_stats(root, RECONNECT_DONE)
+        after_requests = len([r for r in scenario_events(fixture, "reconnect")
+                              if r["stage"] == "chat-request"])
+        obs["completion_marker_stats_before"] = before_stats
+        obs["completion_marker_stats_after"] = after_stats
+        obs["provider_requests_during_resume"] = after_requests - before_requests
+        obs["session_count_after_resume"] = db_session_count(root)
+        if before_stats is not None and after_stats is not None:
+            obs["duplicate_completion_rows_created"] = (
+                after_stats["rows_with_marker"] > before_stats["rows_with_marker"])
+            obs["duplicate_completion_occurrences_added"] = (
+                after_stats["occurrences"] - before_stats["occurrences"])
+        else:
+            obs["duplicate_completion_rows_created"] = None
+            obs["duplicate_completion_occurrences_added"] = None
+        if (resumed and before_stats is not None and after_stats is not None
+                and obs.get("screen_marker_occurrences_before") is not None
+                and after_occurrences is not None):
+            obs["completion_replay_duplicate_observed"] = bool(
+                obs["provider_requests_during_resume"] > 0
+                or obs["duplicate_completion_rows_created"]
+                or obs["duplicate_completion_occurrences_added"] > 0
+                or after_occurrences > before_occurrences)
+        else:
+            obs["completion_replay_duplicate_observed"] = None
+        if obs.get("initial_completion_visible"):
+            completion_event = {
+                "kind": "completed_job",
+                "id": f"reconnect-complete-{RUN}",
+                "session": RECONNECT_CHILD,
+                "parent_session": RECONNECT_PROMPT,
+                "worktree": str(project),
+                "job": RECONNECT_CHILD_DESC,
+                "preview": RECONNECT_OUTPUT,
+            }
+            first_attention = attention.build_report([completion_event])
+            replay_attention = attention.build_report(
+                [completion_event], previous=first_attention)
+            obs["fallback_reconnect_alerts"] = len(replay_attention["alerts"])
+            obs["fallback_reconnect_duplicates_suppressed"] = (
+                replay_attention["duplicates_suppressed"])
+            obs["fallback_reconnect_duplicate_alerts_avoided"] = bool(
+                replay_attention["alerts"] == []
+                and replay_attention["duplicates_suppressed"] == 1
+                and len(replay_attention["items"]) == 1)
+        else:
+            obs["fallback_reconnect_alerts"] = None
+            obs["fallback_reconnect_duplicates_suppressed"] = None
+            obs["fallback_reconnect_duplicate_alerts_avoided"] = None
+        obs["native_alert_surface_verified"] = None
+        obs["unverified"].append(
+            "No native alert/notification surface was observed directly; duplicate alert "
+            "suppression is represented only by persisted history/marker replay counts")
+        obs["status"] = "collected" if resumed else "unverified"
+    return obs
+
+
+SCENARIOS = {
+    "approval": scenario_approval,
+    "unread": scenario_unread,
+    "failed_job": scenario_failed_job,
+    "redaction": scenario_redaction,
+    "reconnect": scenario_reconnect,
+}
+
+LIMITATIONS = [
+    "Runs only in disposable HOME/XDG and project directories with a loopback fixture; "
+    "it is not the operator's effective profile or installation.",
+    "MiniScreen replays text cells only. Icon-only badges, colors, sound, desktop "
+    "notifications and graphical worktree affordances cannot be verified.",
+    "Candidate native key chords are exercised and recorded. A false or unverified "
+    "result does not prove the feature is absent from OpenCode.",
+    "No hosted inference, external service, account, credential or memory write is used; "
+    "the credential observation uses a synthetic token in a temporary fixture file.",
+    "Exit 0 means every selected scenario was collected. False, null and unverified "
+    "observations remain in the JSON. Exit 1 means a selected scenario could not be "
+    "collected; exit 2 means invalid input, version or gateway setup.",
+]
+
+
+class SetupError(Exception):
+    pass
+
+
+def clean_version_output(raw):
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    return " ".join(text.split())[:500]
+
+
+def validate_binary(value):
+    if not value:
+        raise SetupError("Supply --binary /path/to/opencode")
+    path = Path(value)
+    if not path.is_absolute():
+        raise SetupError("--binary must be an absolute executable path")
+    if not path.is_file():
+        raise SetupError("--binary is not a regular file")
+    if not os.access(path, os.X_OK):
+        raise SetupError("--binary is not executable")
+    with tempfile.TemporaryDirectory(prefix="opencode-attention-version-") as temp:
+        root = Path(temp)
+        for name in ("home", "config", "data", "cache", "state", "tmp"):
+            (root / name).mkdir()
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(root / "home"),
+            "TMPDIR": str(root / "tmp"),
+            "LANG": "en_US.UTF-8",
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_AUTOUPDATE": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        }
+        for name in ("config", "data", "cache", "state"):
+            env[f"XDG_{name.upper()}_HOME"] = str(root / name)
+        try:
+            result = subprocess.run([str(path), "--version"], env=env, capture_output=True,
+                                    timeout=15, cwd=root)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SetupError(f"Could not run --version: {type(exc).__name__}") from exc
+    output = clean_version_output(result.stdout + result.stderr)
+    if result.returncode != 0:
+        raise SetupError(f"opencode --version exited {result.returncode}: {output}")
+    if "2.6.7" not in output:
+        raise SetupError(f"Expected OpenCode 2.6.7 from --version, observed {output!r}")
+    return str(path), output
+
+
+def scrub_error(exc):
+    text = f"{type(exc).__name__}: {exc}"
+    text = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-[redacted]", text)
+    return text[:500]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default=os.environ.get("OPENCODE_TEST_BINARY"),
+                        help="absolute path to the installed OpenCode 2.6.7 executable")
+    parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS),
+                        dest="scenarios", help="collect only this scenario; repeatable")
+    args = parser.parse_args(argv)
+    try:
+        binary, version_output = validate_binary(args.binary)
+    except SetupError as exc:
+        print(f"setup error: {exc}", file=sys.stderr)
+        return 2
+    selected = args.scenarios or list(SCENARIOS)
+    evidence = {
+        "schema": "opencode-attention-probe-v1",
+        "attention_index_schema": attention.SCHEMA,
+        "binary": binary,
+        "version_output": version_output,
+        "scope": "native capability evidence plus local compact attention fallback",
+        "limitations": LIMITATIONS,
+        "scenarios": {},
+    }
+    rc = 0
+    try:
+        with gateway_session(AttentionProvider) as gateway:
+            gateway = {**gateway, "binary": binary}
+            for name in selected:
+                try:
+                    obs = SCENARIOS[name](gateway)
+                except Exception as exc:
+                    obs = {"status": "error", "unverified": [scrub_error(exc)]}
+                evidence["scenarios"][name] = obs
+                if obs.get("status") != "collected":
+                    rc = 1
+    except Exception as exc:
+        evidence["gateway_error"] = scrub_error(exc)
+        rc = 2
+    print(json.dumps(evidence, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
