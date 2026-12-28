@@ -23,6 +23,7 @@ const request = (id = "task-7-r1") => ({
 
 type Tool = {
   name: string
+  description: string
   input: Record<string, unknown>
   execute: (args: unknown, context: { sessionID: string; signal?: AbortSignal }) => Promise<{ content: string }>
 }
@@ -150,6 +151,22 @@ test("ordinary profile with no configured executable exposes no prompt-preparati
     await plugin.setup(ctx as never)
     assert.deepEqual(tools, [], "no prompt-preparation tool is exposed without an absolute configured executable")
   }
+})
+
+test("candidate exposure makes bypass an explicit conditional choice before any preparation", async (t) => {
+  const h = await setup(t)
+  const description = h.tool.description
+  for (const phrase of [
+    "Optional", "only when", "without another request", "separate inference",
+    "clear edit", "already supplied", "incidentally", "skip preparation",
+    "length or the word \"prompt\" alone", "Never call it automatically",
+    "existing permissions", "unavailable", "escalate permissions", "another route",
+  ]) {
+    assert.ok(description.includes(phrase),
+      `tool description must make ${JSON.stringify(phrase)} explicit`)
+  }
+  assert.deepEqual(await h.calls(), [], "exposing the tool must not invoke preparation")
+  await assert.rejects(readdir(h.stateDir), { code: "ENOENT" })
 })
 
 test("explicit candidate tool invokes the local executable once and preserves advice and original", async (t) => {

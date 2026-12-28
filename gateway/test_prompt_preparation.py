@@ -83,6 +83,19 @@ class CandidateBoundaryTest(unittest.TestCase):
                          packages)
         self.assertNotIn("prepare_prompt", json.dumps(profile))
 
+    def test_candidate_tool_description_makes_bypass_conditional_and_explicit(self):
+        source = (HERE / "opencode/plugins/prompt-preparation/index.ts").read_text()
+        for phrase in (
+            "Optional preparation advice",
+            "without another request or separate inference call",
+            "clear edit", "already supplied", "incidentally", "skip preparation",
+            'length or the word \\"prompt\\" alone',
+            "Never call it automatically",
+            "unavailable, denied or not offered",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, source)
+
     def test_cli_fixture_is_runnable_and_documented(self):
         script = HERE / "prompt_preparation_cli.py"
         done = subprocess.run(
