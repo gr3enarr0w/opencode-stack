@@ -5,7 +5,13 @@ import json
 from pathlib import Path
 import sys
 
-from install_inventory import MANAGED_JOBS_BACKUP, SERVICE_JOURNAL, inventory
+from install_inventory import (
+    MANAGED_JOBS_BACKUP,
+    MIGRATION_BACKUP,
+    MIGRATION_LOCK,
+    SERVICE_JOURNAL,
+    inventory,
+)
 from managed_jobs import inspect_batch
 from service_lifecycle import inspect_lifecycle
 
@@ -24,7 +30,7 @@ def preview(home):
     lifecycle = inspect_lifecycle(home)
     if lifecycle['status'] in ('drift', 'unverified', 'interrupted'):
         unsafe = True
-    records = {MANAGED_JOBS_BACKUP, SERVICE_JOURNAL}
+    records = {MANAGED_JOBS_BACKUP, MIGRATION_BACKUP, MIGRATION_LOCK, SERVICE_JOURNAL}
     retained = [entry for entry in report['paths']
                 if entry['kind'] != 'absent' and entry['path'] not in managed
                 and entry['path'] not in records]

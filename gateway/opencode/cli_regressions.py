@@ -56,12 +56,12 @@ def run(binary, *, live=False):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
-                 "allowance", "paid_fallback", "auto_cache_recovery", "decision_review", "prompt_prefix",
-                 "question", "role_developer", "engram_form", "steering"):
+                 "allowance", "paid_fallback", "auto_cache_recovery", "lsp", "decision_review", "prompt_prefix",
+                 "context_usage", "question", "role_developer", "containment", "secrets", "steering", "engram_form", "rollback"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
-        if name == "auto_cache_recovery":
+        if name in ("auto_cache_recovery", "lsp"):
             args.extend(["--binary", binary])
         subprocess.run(args, check=True, env=env, timeout=240)
     for scenario in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):

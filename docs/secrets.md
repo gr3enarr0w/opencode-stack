@@ -1,0 +1,290 @@
+# Credential boundaries for OpenCode tools
+
+This note records the credential-boundary inventory, the native controls that
+already exist, the opt-in safe execution wrapper, and the fixture checks for
+issue #438. No production permission, provider, plugin, live profile or
+environment default was changed.
+
+The diagnostics and opt-in wrapper live in
+[gateway/credential_guard.py](../gateway/credential_guard.py). The inventory and scan commands do
+not read credential values or mutate configuration; their reports identify
+source/scope, configuration gaps, required environment names and canary matches
+by label only. The separate `safe-run` command described below uses a temporary
+protected configuration and a minimal child environment when explicitly asked.
+
+## Existing native controls
+
+The tracked [OpenCode profile](../gateway/opencode/opencode.json) already gives
+`free-repo-reader` explicit `read` deny rules for `.env`, `.env.*`, `*/.env`,
+`*/.env.*`, `*.pem`, `*.key`, `*id_rsa*` and `*id_ed25519*`, while allowing
+only read, glob and grep in that agent's permission list. This is the #423
+credential-read control in the tracked profile.
+
+Running the inventory against that profile also shows the limits:
+
+- `orchestrator`, `general` and `explore` have no agent-declared credential
+  read deny rules.
+- The global permission list contains only a compression allowance, so a
+  deployed agent relies on its own rules or on unverified native defaults.
+- Provider policy separately restricts `provider.use` to the configured
+  provider; that is not a filesystem read rule.
+- Tool permissions gate actions independently. A `read` deny rule does not
+  remove shell execution, delegation, search, edits, plugins or process
+  environment access. Restricting one action does not silently restrict the
+  others.
+
+The diagnostic reports a recommended set of explicit credential read deny
+rules when it finds a gap, but never applies them. Any change to a deployed
+profile still needs an explicit operator edit and verification on that profile.
+
+## Inventory precedence and scope
+
+`gateway/credential_guard.py inventory` reports candidate configuration sources in
+discovery order:
+
+1. an explicit `OPENCODE_CONFIG` path;
+2. project `.opencode/opencode.json` and `.opencode/opencode.jsonc`;
+3. project-root `opencode.json` and `opencode.jsonc`;
+4. global `$XDG_CONFIG_HOME/opencode/opencode.json` and `.jsonc`, falling back
+   to `$HOME/.config/opencode`.
+
+Discovery order is not a claim about native merge precedence. Native merge
+order, wildcard matching details and built-in default permissions are not
+evaluated by the static diagnostic and remain unverified by it. Agent rules
+are evaluated alone as an early-warning coverage check, not as a simulation of
+native global-plus-agent merging.
+
+The diagnostic opens only bounded regular files without following symlinks.
+It rejects JSONC and duplicate JSON keys as unsupported rather than guessing.
+For each loaded source it reports:
+
+- provider environment references and provider `env` lists;
+- `{env:VAR}` references used in configuration values;
+- `{file:PATH}` credential references without reading the target;
+- instruction and local plugin paths from configuration;
+- credential-like fields with embedded literal values, by field path only;
+- per-scope read-rule probes and uncovered credential-file probes.
+
+Dotenv auto-loading, if any exists in a particular client version, is neither
+assumed nor inferred from configuration. External paths are listed as
+references only; the inventory does not open them. That includes the target of
+a `{file:...}` reference and any `.env` file in a project or parent directory.
+
+Useful commands:
+
+```sh
+python3 -B gateway/credential_guard.py inventory --config gateway/opencode/opencode.json
+python3 -B gateway/credential_guard.py inventory --project .
+```
+
+Inventory always prints JSON and exits `0` when it can read/parse the requested
+source, even when it reports gaps. Unsupported or unreadable candidates are
+reported in the JSON; invalid command input exits `2`.
+
+## Environment inheritance
+
+The launching process environment is inherited by OpenCode. A provider's
+`env` array names variables that provider resolution uses; it is not an
+allowlist or a filter for the rest of the child environment. The static
+inventory therefore reports the required environment names but no configured
+filtering.
+
+The CLI fixture verifies inheritance from the isolated launch environment into
+the OpenCode plugin process and a process spawned by that plugin. In the read
+boundary scenario, the required `OPENCODE_GATEWAY_KEY` and a non-credential
+fixture marker reach both; in the shell scenario an additional unrelated
+credential-like fixture variable is inherited by the shell tool. The fixture
+never prints any value. It checks variable names, exact reads and canary labels.
+
+Operator guidance:
+
+- launch OpenCode from a minimal dedicated wrapper that contains only the
+  scoped gateway credential, its endpoint and necessary local runtime settings;
+- keep unrelated cloud, database, source-control and provider credentials out
+  of that wrapper, rather than relying on read deny rules;
+- do not expose a broad personal environment to delegated workers or shell
+  tools;
+- when stronger isolation is required, use a separate OS user, container or
+  sandbox with its own credential injection boundary.
+
+## Opt-in safe execution path
+
+`gateway/credential_guard.py safe-run` is an explicit wrapper for local invocations that
+need credentials without inheriting the whole launching environment. It is
+opt-in: ordinary OpenCode commands are unchanged and no live profile is edited.
+
+```sh
+python3 -B gateway/credential_guard.py safe-run \
+  --config /path/to/opencode.json \
+  --required-env OPENCODE_GATEWAY_KEY \
+  --allow-env XDG_DATA_HOME --allow-env XDG_STATE_HOME \
+  --allow-env XDG_CACHE_HOME --allow-env OPENCODE_DISABLE_MODELS_FETCH \
+  --protect-credentials \
+  -- opencode run --standalone --agent orchestrator "..."
+```
+
+The wrapper:
+
+- passes only a small baseline runtime environment (`PATH`, `HOME`, `TMPDIR`,
+  `LANG`, `TERM`, timezone/user names) plus names explicitly listed with
+  `--required-env` and `--allow-env`; unrelated credential-like and application
+  variables from the parent process are dropped;
+- fails closed with exit status `2` when a required variable is missing or
+  empty, or when the requested configuration cannot be parsed or protected;
+- with `--protect-credentials`, reads the source configuration without
+  modifying it, writes a private temporary copy with `shell` denied globally
+  and at the end of every agent's permission list, and launches the command
+  with `OPENCODE_CONFIG` pointing at that copy, project configuration disabled,
+  and an isolated `XDG_CONFIG_HOME`. This denies uncontained shell instead of
+  relying on file read rules alone;
+- makes relative global instruction and local plugin paths absolute against the
+  source configuration directory before writing the temporary copy, and removes
+  the temporary copy after the child exits;
+- propagates the child's exit status and passes through stdio.
+
+Without `--protect-credentials`, the command still uses the minimal environment
+but does not create a protected configuration or deny shell. Use the flag when
+any credential is present in the child environment.
+
+Limitations of this local wrapper:
+
+- it is not an OS sandbox or container; it removes unrelated environment
+  variables and denies the shell tool, but the required credential remains in
+  the OpenCode process environment where allowed plugins or provider code can
+  read it, and other tools or external services must still be isolated by OS
+  or container boundaries;
+- JSONC, unreadable/symlink configurations and non-list permission declarations
+  are rejected rather than parsed or repaired;
+- only global instructions and local plugin package paths are rewritten for the
+  temporary location; other relative references or provider-specific files may
+  need absolute paths, and project/global configuration sources are
+  intentionally not merged into the protected launch;
+- it does not change an existing interactive session, daemon or service, and
+  signal/terminal edge cases are left to the wrapped command.
+
+## Canary tracing and fixture coverage
+
+The real CLI regression is
+[gateway/opencode/test_secrets_integration.py](../gateway/opencode/test_secrets_integration.py).
+It uses a disposable home, project, XDG config/data/state/cache directories, a
+temporary LiteLLM loopback proxy and a scripted local streaming provider. It
+selects the installed OpenCode binary from `OPENCODE_TEST_BINARY` and seeds
+unique fake canaries into permitted and denied fixtures. No hosted provider or
+personal state is used.
+
+The parent/child scenario gives the parent and child agents explicit deny-all
+permission lists followed by only the required read/subagent allowances and
+the credential read deny rules. It asserts that:
+
+- the parent can read the permitted fixture;
+- the parent is denied reading `.env` and a nested `.env.local`, receiving
+  native `permission.rejected` output without credential contents;
+- the parent delegates to a child whose only allowed tool is `read`;
+- the child can read the permitted fixture and is denied both credential files
+  in the same way;
+- the child's permitted result reaches the parent's background result, while
+  neither denied credential value is present.
+
+The fixture then traces the seeded canary values across:
+
+- provider request JSON (model context, tool results and delegated child
+  output);
+- CLI stdout and stderr;
+- a read-only probe plugin's session context and tool hooks;
+- OpenCode data/log locations, state exports/indexes, cache, home, config,
+  project exports and the fixture plugin directory;
+- the plugin process environment and a child environment spawned by the plugin.
+
+Only labels and counts are reported. The fixture does not include the seeded
+source fixture files themselves in the state scan. It asserts that denied
+canaries are absent from every traced non-environment surface, that no canary
+value appears in a report, and that the process environment contains the
+required gateway key plus only the intentionally seeded labels.
+
+The shell scenario intentionally records an exposed surface. With `shell`
+allowed, the shell tool inherits an unrelated credential-like environment
+variable and can read the same `.env` file that the `read` tool denied. The
+test records only the variable name and the byte count; it does not print the
+credential or the file contents. This confirms that read deny rules are not a
+process or shell sandbox. If credentials must stay out of tool execution, deny
+shell (and delegation/plugin access as appropriate) or isolate the process
+externally.
+
+The safe-execution scenario then runs the same fixture through
+`gateway/credential_guard.py safe-run --protect-credentials`. The source profile allows
+both `read` and `shell`, and the parent launch environment contains two
+unrelated credential canaries plus the required gateway key. The fixture asserts
+that the required key reaches the OpenCode process, both unrelated canaries are
+absent from the plugin process and its child environment, the permitted fixture
+is still readable, the denied `.env` still returns `permission.rejected`, the
+shell tool is absent even though the source profile allowed it, no canary appears
+outside the intentional parent-environment surface, and the source profile bytes
+are unchanged. The source profile's shell allowance existing before launch is
+checked separately so the denial is attributable to the temporary protected
+configuration.
+
+The scanner is bounded and skips symlinks. A complete, truncated, missing or
+unreadable scan is reported in JSON with its status and problem; truncated or
+unreadable surfaces are listed under `unverified_surfaces` rather than
+`clean_surfaces`, and truncation is not treated as proof that a surface is
+clean. Exclusions skip both files and excluded directory roots.
+
+## Verification commands
+
+The focused offline unit checks are:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_secrets.py'
+```
+
+The focused real-binary fixture, using the same pinned test interpreter and
+OpenCode binary expected by the CLI suite, is:
+
+```sh
+OPENCODE_TEST_BINARY=/path/to/opencode \
+  "${OPENCODE_STACK_TEST_PYTHON:-python3}" -B gateway/opencode/test_secrets_integration.py
+```
+
+The CLI wiring is also covered by the repository checks:
+
+```sh
+./test.sh --changed main
+./test.sh --cli
+```
+
+The fixture prints only a short summary and no canary values. `./test.sh --cli`
+runs it after the existing integration scenarios; a change to
+`gateway/credential_guard.py`, `gateway/test_secrets.py` or the integration fixture is
+selected by [gateway/tooling_changes.py](../gateway/tooling_changes.py) for
+CLI regressions.
+
+## Verified gaps and unverified surfaces
+
+Observed or statically established gaps:
+
+- the tracked profile only has the explicit #423 read-deny block on
+  `free-repo-reader`; other agents and global scope lack explicit credential
+  read deny rules;
+- read rules do not constrain shell execution, child processes, plugins,
+  search tools, delegation or inherited environment variables;
+- there is no configured environment allowlist/filter in the inspected
+  configuration; `safe-run --protect-credentials` supplies a minimal child
+  environment and shell denial for opted-in local launches without changing
+  native defaults or the live profile;
+- the fixture shows that explicit per-agent rules are needed for both parent
+  and delegated child; do not assume a child inherits a parent's rule.
+
+Not established by the static inventory or this fixture:
+
+- native configuration merge precedence, wildcard semantics beyond the tested
+  file patterns, config reload behavior and built-in default permissions;
+- dotenv auto-loading behavior in other launch modes or client versions;
+- TUI/interactive terminal flows, browser or remote provider storage, OS
+  process tables, external service logs, MCP connectors, Engram memory and
+  arbitrary third-party plugins;
+- scanning after symlinks, files beyond the bounded scanner limits, or
+  credentials obtained through other tools and channels;
+- enforcement in a real hosted deployment or under concurrent sessions.
+
+For those surfaces, use the OS/process isolation and least-privilege wrapper
+guidance above and verify separately on the deployed binary and services.
