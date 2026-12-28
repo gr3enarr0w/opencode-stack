@@ -4,10 +4,19 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "code_mode.py", "test_code_mode.py",
+    "compaction.py",
+    "background_jobs.py", "test_background_jobs.py",
+    "steering.py", "test_steering.py",
+    "credential_guard.py", "test_secrets.py",
+    "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
+    "gsd_install.py", "test_gsd_install.py",
+    "rollback.py", "test_rollback.py",
+    "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "paid_fallback.py",
     "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
-    "check_install.py", "install_inventory.py", "preview_install.py", "migrate_profile.py", "account_recovery.py", "recover_account.py", "recovery_evidence.py", "handoff_verification.py", "delivery_revision.py", "development_agents.py", "install_development_agents.py", "trial.py", "personal_calibration.py", "claude_session.py", "resolve-python.sh", "run-catalog.sh",
+    "check_install.py", "install_plan.py", "install_inventory.py", "preview_install.py", "test_install_plan.py", "migrate_profile.py", "account_recovery.py", "recover_account.py", "recovery_evidence.py", "handoff_verification.py", "delivery_revision.py", "development_agents.py", "install_development_agents.py", "trial.py", "personal_calibration.py", "claude_session.py", "resolve-python.sh", "run-catalog.sh",
     "context_budget.py", "context_matrix.py", "provider_profiles.py", "mcp_profile.py", "migrate_auto.py", "routing_entrypoints.py", "update_opencode.py",
     "subscription_routes.py",
     "versions.json", "litellm.json", "litellm-enmaas.json", "routes.json",
@@ -22,19 +31,19 @@ GATEWAY_FILES = {
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py", "reconcile_tracker.py",
     "tracker_updates.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
+    "containment.py",
     "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
     "go_allowance.py",
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
-    "extension_trust.py", "test_extension_trust.py",
-    "opencode/test_extension_trust_integration.py",
+    "context_usage.py", "test_context_usage.py",
 }
 
 
 def affects_cli(path):
-    return (path == "test.sh" or path.startswith("gateway/opencode/") or
+    return (path in {"test.sh", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 
