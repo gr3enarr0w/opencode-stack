@@ -74,6 +74,8 @@ def run(binary, *, live=False):
                    check=True, env=env, timeout=240)
     subprocess.run([sys.executable, "-B", HERE / "test_tracker_reconciliation_integration.py", "--binary", binary],
                    check=True, env=env, timeout=240)
+    subprocess.run([sys.executable, "-B", HERE / "test_background_jobs_integration.py", "--binary", binary,
+                    "--suite"], check=True, env=env, timeout=200)
 
 
 if __name__ == "__main__":

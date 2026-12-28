@@ -28,11 +28,13 @@ GATEWAY_FILES = {
     "go_allowance.py",
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
+    "background_jobs.py", "test_background_jobs.py",
 }
 
 
 def affects_cli(path):
-    return (path == "test.sh" or path.startswith("gateway/opencode/") or
+    # Changes to the #442 operator procedure should exercise its native fixture too.
+    return (path in {"test.sh", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 
