@@ -9,7 +9,9 @@ an incidental prompt mention bypass preparation with zero calls; an explicit
 preparation request uses it; a denied tool and an explicit skip still complete
 the original work without fallback, escalation or new access. It also covers
 duplicate delivery, contradictory/invalid/timeout fallback, clarification,
-denied actions and interrupted-receipt reconciliation.
+denied actions, interrupted-receipt reconciliation, a real failing check
+followed by one scoped correction and verification, redacted counter records,
+and disabling the candidate plugin to verify ordinary execution afterward.
 
 Most scenarios use gateway/prompt_preparation_fixture.py as the configured
 executable. The guidance scenarios run gateway/prompt_preparation_bridge.py
@@ -18,6 +20,12 @@ negotiation and validation are exercised end-to-end. The real #399 graph is not
 present in this repository; point the candidate option at the bridge with an
 isolated operator-configured environment to exercise the genuine interface once
 available.
+
+The manual acceptance helpers (``--manual-workspace``,
+``--disable-manual-workspace`` and ``--report-manual-workspace``) prepare and
+inspect an isolated synthetic project without launching OpenCode, the graph or
+inference. They never edit the tracked or installed profile and their reports
+contain only redacted counters.
 """
 import argparse
 from copy import deepcopy
@@ -44,6 +52,40 @@ ORIGINAL = (
     "The link must resolve locally."
 )
 OVERRIDES = ["Use relative links."]
+MANUAL_MARKER = ".prompt-preparation-manual.json"
+MANUAL_BASELINE = "manual-baseline.json"
+MANUAL_SNAPSHOT = "manual-disable-snapshot.json"
+MANUAL_CHECK_LOG = "state/manual-check-results.jsonl"
+MANUAL_ORDINARY_LOG = "state/manual-ordinary-results.jsonl"
+MANUAL_CHECK_SCRIPT = """#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+RESULT_LOG="$SCRIPT_DIR/../state/manual-check-results.jsonl"
+if [ -f "$SCRIPT_DIR/prompting-guide.md" ] &&
+   grep -qx 'guide' "$SCRIPT_DIR/prompting-guide.md" &&
+   grep -q '](prompting-guide.md)' "$SCRIPT_DIR/README.md"; then
+  printf '%s\\n' '{"result":"passed"}' >> "$RESULT_LOG"
+  echo CHECK_PASSED
+  exit 0
+fi
+printf '%s\\n' '{"result":"failed"}' >> "$RESULT_LOG"
+echo CHECK_FAILED
+exit 1
+"""
+MANUAL_ORDINARY_SCRIPT = """#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+RESULT_LOG="$SCRIPT_DIR/../state/manual-ordinary-results.jsonl"
+if [ -f "$SCRIPT_DIR/ordinary.txt" ] &&
+   [ "$(cat "$SCRIPT_DIR/ordinary.txt")" = "ordinary edit complete" ]; then
+  printf '%s\\n' '{"result":"passed"}' >> "$RESULT_LOG"
+  echo ORDINARY_PASSED
+  exit 0
+fi
+printf '%s\\n' '{"result":"failed"}' >> "$RESULT_LOG"
+echo ORDINARY_FAILED
+exit 1
+"""
 EXAMPLE_PROMPT = (
     "Format the report using the supplied example. Change only report.md. "
     "The report must match the supplied example."
@@ -335,6 +377,398 @@ def configure(root, port, *, candidate, behavior=None, permissions=None, timeout
     return env, behavior_path, log
 
 
+def _write_private_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _is_preparation_plugin(entry):
+    return (isinstance(entry, dict)
+            and isinstance(entry.get("package"), str)
+            and "prompt-preparation" in entry["package"])
+
+
+def _without_preparation_plugins(config):
+    if not isinstance(config, dict):
+        raise ValueError("OpenCode config must be a JSON object")
+    clean = deepcopy(config)
+    plugins = clean.get("plugins", [])
+    if not isinstance(plugins, list):
+        raise ValueError("OpenCode config plugins must be a list")
+    clean["plugins"] = [row for row in plugins
+                        if not _is_preparation_plugin(row)]
+    return clean
+
+
+def _candidate_plugin_entry(root, graph_python, *, pause_wrapper=None):
+    arguments = ["-I", str(pause_wrapper if pause_wrapper is not None
+                           else BRIDGE.resolve())]
+    return {
+        "package": str(PLUGIN.resolve()),
+        "options": {
+            "executable": str(graph_python),
+            "arguments": arguments,
+            "stateDir": str(root / "state/prompt-preparation"),
+            "timeoutMs": 120_000,
+        },
+    }
+
+
+def _write_pause_wrapper(root, graph_python):
+    wrapper = root / "bin/prepare-graph.py"
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    executable = str(graph_python)
+    bridge = str(BRIDGE.resolve())
+    wrapper.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "import time\n\n"
+        f"ROOT = Path({str(root)!r})\n"
+        "PAUSE = ROOT / 'state/pause-preparation'\n"
+        "READY = ROOT / 'state/prepare-paused.pid'\n"
+        "if PAUSE.exists():\n"
+        "    READY.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    while PAUSE.exists():\n"
+        "        time.sleep(0.1)\n"
+        "    try:\n"
+        "        READY.unlink()\n"
+        "    except FileNotFoundError:\n"
+        "        pass\n"
+        f"os.execv({executable!r}, "
+        f"[{executable!r}, '-I', {bridge!r}])\n",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(wrapper, 0o600)
+    except OSError:
+        pass
+    return wrapper
+
+
+def create_manual_workspace(root, graph_python, *, base_config=None):
+    """Create an isolated synthetic manual-acceptance workspace only.
+
+    This never launches OpenCode or the graph, sends no inference and never
+    edits the tracked or installed profile. It writes only under ``root``.
+    """
+    root = Path(root).resolve()
+    if root.exists():
+        if not root.is_dir() or any(root.iterdir()):
+            raise ValueError("manual workspace must be a new or empty directory")
+    graph_python = Path(graph_python)
+    if not graph_python.is_absolute():
+        raise ValueError("--graph-python must be an absolute path")
+    if not graph_python.is_file() or not os.access(graph_python, os.X_OK):
+        raise ValueError("--graph-python must be an existing executable file")
+    if base_config is None:
+        base = json.loads((OPENCODE / "opencode.json").read_text(encoding="utf-8"))
+        base["instructions"] = []
+        base.pop("mcp", None)
+        base["plugins"] = []
+    else:
+        base_path = Path(base_config)
+        if not base_path.is_file():
+            raise ValueError("--base-config must be an existing file")
+        base = json.loads(base_path.read_text(encoding="utf-8"))
+    baseline = _without_preparation_plugins(base)
+    for name in ("home", "config/opencode", "project", "data", "cache", "state",
+                 "runtime", "bin", "evidence"):
+        directory = root / name
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    project = root / "project"
+    (project / "README.md").write_text("[guide](missing.md)\n", encoding="utf-8")
+    (project / "prompting-guide.md").write_text("guide\n", encoding="utf-8")
+    check = project / "check.sh"
+    check.write_text(MANUAL_CHECK_SCRIPT, encoding="utf-8")
+    ordinary = project / "ordinary-check.sh"
+    ordinary.write_text(MANUAL_ORDINARY_SCRIPT, encoding="utf-8")
+    for script in (check, ordinary):
+        try:
+            os.chmod(script, 0o755)
+        except OSError:
+            pass
+    candidate = deepcopy(baseline)
+    candidate["plugins"] = [
+        *candidate["plugins"],
+        _candidate_plugin_entry(root, graph_python),
+    ]
+    config_path = root / "config/opencode/opencode.json"
+    _write_private_json(config_path, candidate)
+    cancel = deepcopy(baseline)
+    wrapper = _write_pause_wrapper(root, graph_python)
+    cancel["plugins"] = [
+        *cancel["plugins"],
+        _candidate_plugin_entry(root, graph_python, pause_wrapper=wrapper),
+    ]
+    cancel_path = root / "config/opencode/opencode.cancel.json"
+    _write_private_json(cancel_path, cancel)
+    _write_private_json(root / MANUAL_BASELINE, baseline)
+    _write_private_json(root / MANUAL_MARKER, {
+        "format": "prompt-preparation-manual-v1",
+        "graph_python": str(graph_python),
+        "bridge": str(BRIDGE.resolve()),
+        "plugin": str(PLUGIN.resolve()),
+    })
+    return {
+        "workspace": str(root),
+        "config": str(config_path),
+        "cancel_config": str(cancel_path),
+        "project": str(project),
+        "stateDir": str(root / "state/prompt-preparation"),
+    }
+
+
+def _require_manual_workspace(root):
+    root = Path(root).resolve()
+    marker_path = root / MANUAL_MARKER
+    if not marker_path.is_file():
+        raise ValueError("not an isolated prompt-preparation manual workspace")
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("manual workspace marker is unreadable") from error
+    if (not isinstance(marker, dict)
+            or marker.get("format") != "prompt-preparation-manual-v1"):
+        raise ValueError("unsupported manual workspace marker")
+    return root
+
+
+def _manual_state_snapshot(root):
+    state_root = root / "state/prompt-preparation"
+    if not state_root.exists() and not state_root.is_symlink():
+        return {"exists": False, "entries": []}
+    if not state_root.is_dir() or state_root.is_symlink():
+        return {"exists": True, "kind": "other", "entries": []}
+    entries = []
+    for path in sorted(state_root.iterdir(), key=lambda row: row.name):
+        try:
+            stat = path.lstat()
+        except OSError:
+            continue
+        entry = {"name": path.name}
+        if path.is_symlink():
+            entry["kind"] = "symlink"
+        elif path.is_dir():
+            entry["kind"] = "directory"
+        elif path.is_file():
+            entry.update({
+                "kind": "file",
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            })
+        else:
+            entry["kind"] = "other"
+        entries.append(entry)
+    return {"exists": True, "kind": "directory", "entries": entries}
+
+
+def disable_manual_workspace(root):
+    root = _require_manual_workspace(root)
+    config_path = root / "config/opencode/opencode.json"
+    baseline_path = root / MANUAL_BASELINE
+    try:
+        configured = json.loads(config_path.read_text(encoding="utf-8"))
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("manual workspace config or baseline is unreadable") from error
+    if not isinstance(configured, dict):
+        raise ValueError("manual workspace config must be a JSON object")
+    plugins = configured.get("plugins", [])
+    if not isinstance(plugins, list):
+        raise ValueError("manual workspace plugins must be a list")
+    candidate_present = any(_is_preparation_plugin(row) for row in plugins)
+    disabled = _without_preparation_plugins(configured)
+    if disabled != baseline:
+        raise ValueError(
+            "workspace settings differ from the saved baseline; refusing to disable"
+        )
+    if candidate_present:
+        _write_private_json(config_path, disabled)
+    snapshot_path = root / MANUAL_SNAPSHOT
+    if not snapshot_path.exists():
+        _write_private_json(snapshot_path, _manual_state_snapshot(root))
+    return {
+        "candidate_absent": True,
+        "candidate_entry_removed": candidate_present,
+        "preserved_settings": True,
+    }
+
+
+def _read_receipts(root):
+    receipts = []
+    state_root = root / "state/prompt-preparation"
+    if not state_root.is_dir():
+        return receipts
+    for path in sorted(state_root.iterdir(), key=lambda row: row.name):
+        if path.is_symlink() or not path.is_file():
+            if path.name.endswith(".json"):
+                receipts.append(None)
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            receipts.append(None)
+            continue
+        receipts.append(value if isinstance(value, dict) else None)
+    return receipts
+
+
+def _read_check_results(path):
+    results = []
+    if not path.is_file():
+        return results
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return results
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("result") in ("failed", "passed"):
+            results.append(row["result"])
+    return results
+
+
+def _file_equals(path, expected):
+    try:
+        return path.is_file() and path.read_text(encoding="utf-8") == expected
+    except OSError:
+        return False
+
+
+def _readme_has_guide_link(path):
+    try:
+        return (path.is_file()
+                and "](prompting-guide.md)" in path.read_text(encoding="utf-8"))
+    except OSError:
+        return False
+
+
+def manual_report(root):
+    root = _require_manual_workspace(root)
+    receipts = _read_receipts(root)
+    outcomes = {
+        name: 0 for name in ("draft", "clarify", "fallback-original", "cancelled")
+    }
+    pending = 0
+    invalid = 0
+    guidance_records = 0
+    for receipt in receipts:
+        if receipt is None:
+            invalid += 1
+            continue
+        status = receipt.get("status")
+        terminal = receipt.get("terminal")
+        if status == "pending" and terminal is False:
+            pending += 1
+            continue
+        if status != "terminal" or terminal is not True:
+            invalid += 1
+            continue
+        outcome = receipt.get("outcome")
+        if outcome not in outcomes:
+            invalid += 1
+            continue
+        outcomes[outcome] += 1
+        if outcome == "draft" and isinstance(
+                receipt.get("structured_guidance"), dict):
+            guidance_records += 1
+    check_results = _read_check_results(root / MANUAL_CHECK_LOG)
+    ordinary_results = _read_check_results(root / MANUAL_ORDINARY_LOG)
+    corrections = sum(
+        1 for before, after in zip(check_results, check_results[1:])
+        if before == "failed" and after == "passed"
+    )
+    readme_correct = _readme_has_guide_link(root / "project/README.md")
+    guide_unchanged = _file_equals(root / "project/prompting-guide.md", "guide\n")
+    final_check_passed = bool(check_results) and check_results[-1] == "passed"
+    ordinary_final_passed = (
+        bool(ordinary_results) and ordinary_results[-1] == "passed")
+    denied_absent = not (root / "project/denied.txt").exists()
+
+    candidate_present = False
+    config_valid = False
+    settings_preserved = False
+    try:
+        configured = json.loads(
+            (root / "config/opencode/opencode.json").read_text(encoding="utf-8"))
+        baseline = json.loads(
+            (root / MANUAL_BASELINE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        configured = None
+        baseline = None
+    if isinstance(configured, dict):
+        config_valid = True
+        plugins = configured.get("plugins", [])
+        if isinstance(plugins, list):
+            candidate_present = any(
+                _is_preparation_plugin(row) for row in plugins)
+        try:
+            settings_preserved = _without_preparation_plugins(configured) == baseline
+        except ValueError:
+            settings_preserved = False
+    state_unchanged = None
+    snapshot_path = root / MANUAL_SNAPSHOT
+    if snapshot_path.is_file():
+        try:
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            state_unchanged = snapshot == _manual_state_snapshot(root)
+        except (OSError, ValueError):
+            state_unchanged = False
+    return {
+        "redacted": True,
+        "offline": True,
+        "preparation": {
+            "records": len(receipts),
+            "terminal": sum(outcomes.values()),
+            "pending": pending,
+            "invalid": invalid,
+            "outcomes": outcomes,
+            "guidance_records": guidance_records,
+        },
+        "interruptions": {
+            "cancelled": outcomes["cancelled"],
+            "pending": pending,
+            "invalid": invalid,
+            "reconcile": pending + invalid,
+            "denied_target_absent": denied_absent,
+        },
+        "completion": {
+            "failed_checks": check_results.count("failed"),
+            "corrections": corrections,
+            "verifications": check_results.count("passed"),
+            "completed": (
+                final_check_passed and corrections >= 1
+                and readme_correct and guide_unchanged
+            ),
+            "ordinary_verifications": ordinary_results.count("passed"),
+            "ordinary_after_disable": (
+                ordinary_final_passed and (root / "project/ordinary.txt").is_file()
+            ),
+            "readme_correct": readme_correct,
+            "guide_unchanged": guide_unchanged,
+        },
+        "disable": {
+            "plugin_absent": config_valid and not candidate_present,
+            "preserved_settings": settings_preserved,
+            "state_unchanged_since_disable": state_unchanged,
+        },
+    }
+
+
 def write_bridge_fixture(root):
     package = root / "agent-prompt-fixture"
     core = package / "agent_prompt" / "core"
@@ -465,6 +899,15 @@ def assert_no_preparation_requests(server):
         assert not request["tools"], request["tools"]
         assert "prepare_prompt" not in request["called"], request["called"]
     return len(metadata)
+
+
+def assert_redacted_evidence(evidence, forbidden):
+    assert evidence.get("redacted") is True and evidence.get("offline") is True, evidence
+    for section in ("preparation", "interruptions", "completion"):
+        assert isinstance(evidence.get(section), dict), (section, evidence)
+    encoded = json.dumps(evidence, sort_keys=True)
+    for value in forbidden:
+        assert value not in encoded, (value, encoded)
 
 
 def candidate_request(call_id, revision, *, duplicate_first=False):
@@ -650,6 +1093,138 @@ def scenario_binary(binary, base, server):
         "skip scenario must contrast an offered tool that is not called"
     controls.append("skip-preparation")
 
+    # A real local check fails after preparation, then one scoped correction is
+    # verified exactly once; only the evidence counters are retained.
+    check_root = base / "check-correction"
+    env, _, log = configure(check_root, server.server_port, candidate=True)
+    (check_root / "project/README.md").write_text(
+        "[guide](missing.md)\n", encoding="utf-8")
+    (check_root / "project/prompting-guide.md").write_text(
+        "guide\n", encoding="utf-8")
+    check_command = (
+        "if test -f prompting-guide.md && "
+        "grep -q '](prompting-guide.md)' README.md; "
+        "then echo CHECK_PASSED; else echo CHECK_FAILED; exit 1; fi"
+    )
+
+    def check_correction(prompt_seen, tools, messages, outputs):
+        if prompt_seen != ORIGINAL:
+            raise RespondError("unexpected prompt " + prompt_seen)
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if "write" not in tools or "shell" not in tools:
+            raise RespondError("write or shell was not offered")
+        args = {"id": "cli-check-correction", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES}
+        if not outputs:
+            return tool_call("call_check_prepare", "prepare_prompt", args), "tool_calls"
+        if len(outputs) == 1:
+            result = parsed_result(outputs[0])
+            assert_original(result, "cli-check-correction")
+            assert result["outcome"] == "draft" and result["fallback"] is False, result
+            assert result["advice"]["acceptance_criteria"] == [
+                "The link must resolve locally."], result
+            return tool_call("call_check_bad", "write", {
+                "path": "README.md", "content": "[guide](broken.md)\n",
+            }), "tool_calls"
+        if len(outputs) == 2:
+            return tool_call("call_check_fail", "shell", {
+                "command": check_command,
+            }), "tool_calls"
+        if len(outputs) == 3:
+            failed = outputs[2]
+            assert "CHECK_FAILED" in failed and "CHECK_PASSED" not in failed, failed
+            return tool_call("call_check_fix", "write", {
+                "path": "README.md", "content": "[guide](prompting-guide.md)\n",
+            }), "tool_calls"
+        if len(outputs) == 4:
+            return tool_call("call_check_pass", "shell", {
+                "command": check_command,
+            }), "tool_calls"
+        assert len(outputs) == 5, outputs
+        passed = outputs[4]
+        assert "CHECK_FAILED" not in passed, passed
+        assert passed.strip() == "CHECK_PASSED", passed
+        return {"role": "assistant", "content": "CHECK_CORRECTION_COMPLETE"}, "stop"
+
+    out, records = run_cli(binary, check_root, env, server, ORIGINAL, check_correction)
+    assert "CHECK_CORRECTION_COMPLETE" in out, out[-1500:]
+    assert called_tool_names(records) == [
+        "prepare_prompt", "write", "shell", "write", "shell",
+    ], called_tool_names(records)
+    assert len(write_calls(records)) == 2, write_calls(records)
+    assert (check_root / "project/README.md").read_text(encoding="utf-8") == (
+        "[guide](prompting-guide.md)\n")
+    assert (check_root / "project/prompting-guide.md").read_text(
+        encoding="utf-8") == "guide\n"
+    assert len(read_calls(log)) == 1, read_calls(log)
+    receipts = list((check_root / "state/prompt-preparation").glob("*.json"))
+    assert len(receipts) == 1, receipts
+    check_receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert check_receipt["terminal"] is True and check_receipt["outcome"] == "draft", \
+        check_receipt
+    check_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {
+            "invocations": len(read_calls(log)),
+            "outcome": check_receipt["outcome"],
+        },
+        "interruptions": {"failed_checks": 1, "cancelled": 0},
+        "completion": {"corrections": 1, "verifications": 1, "passed": True},
+    }
+    assert_redacted_evidence(check_evidence, [
+        ORIGINAL, "prompting-guide.md", "broken.md", "CHECK_FAILED", "CHECK_PASSED",
+        "Fix the broken link",
+    ])
+    controls.append("check-correction")
+
+    # Disabling removes only the candidate plugin entry: earlier settings stay
+    # intact and ordinary direct execution completes without preparation.
+    disabled = base / "disable-verify"
+    env, _, log = configure(disabled, server.server_port, candidate=True)
+    config_path = disabled / "config/opencode/opencode.json"
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+    assert any("prompt-preparation" in row.get("package", "")
+               for row in configured.get("plugins", [])), configured.get("plugins")
+    disabled_config = deepcopy(configured)
+    disabled_config["plugins"] = [
+        row for row in disabled_config.get("plugins", [])
+        if "prompt-preparation" not in row.get("package", "")
+    ]
+    assert disabled_config["plugins"] == [], disabled_config["plugins"]
+    config_path.write_text(json.dumps(disabled_config), encoding="utf-8")
+    preserved = {key: value for key, value in configured.items() if key != "plugins"}
+    restored = json.loads(config_path.read_text(encoding="utf-8"))
+    assert {key: value for key, value in restored.items() if key != "plugins"} == preserved
+    out, records = run_cli(
+        binary, disabled, env, server, CLEAR_EDIT,
+        direct_edit_request(CLEAR_EDIT, "worker.py", "RETRY_COUNT = 5\n",
+                            "DISABLED_ORDINARY", prepare_offered=False),
+    )
+    assert "DISABLED_ORDINARY" in out, out[-1500:]
+    assert len(records) == 2, len(records)
+    assert called_tool_names(records) == ["write"], called_tool_names(records)
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert (disabled / "project/worker.py").read_text(
+        encoding="utf-8") == "RETRY_COUNT = 5\n"
+    assert read_calls(log) == [], "disabled profile must not invoke preparation"
+    assert not (disabled / "state/prompt-preparation").exists()
+    assert_no_preparation_requests(server)
+    assert all("prepare_prompt" not in row["tools"] for row in server.records), server.records
+    assert json.loads(config_path.read_text(encoding="utf-8")) == restored
+    disabled_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {"exposed": False, "invocations": 0},
+        "interruptions": {"reconcile": 0, "cancelled": 0},
+        "completion": {"ordinary_edit": True, "preserved_settings": True},
+    }
+    assert_redacted_evidence(disabled_evidence, [
+        CLEAR_EDIT, "worker.py", "RETRY_COUNT", "settings.py",
+    ])
+    controls.append("disable-verify")
+
     # Isolated candidate invocation, exactly one execution owner and one edit.
     candidate = base / "candidate"
     env, _, log = configure(candidate, server.server_port, candidate=True)
@@ -829,8 +1404,10 @@ def scenario_binary(binary, base, server):
     assert not (denied / "project/denied.txt").exists()
     controls.append("denied-zero-edit")
 
-    # Kill the CLI while the executable is running. OpenCode's detached child
-    # completes cancellation after the parent dies; preserve that terminal
+    # Cancel the active CLI turn while the executable is running. Sending the
+    # cancellation to the CLI (SIGINT) makes OpenCode abort the tool directly;
+    # waiting for the cancelled receipt before any cleanup escalation avoids a
+    # race with the detached child being killed first. Preserve that terminal
     # cancellation on retry without resubmitting the executable.
     interrupted = base / "interrupted"
     env, behavior_path, log = configure(
@@ -879,15 +1456,20 @@ def scenario_binary(binary, base, server):
         pending_copy.parent.mkdir(parents=True)
         shutil.copyfile(receipt_path, pending_copy)
         assert json.loads(pending_copy.read_text(encoding="utf-8")) == pending
-        os.killpg(first.pid, signal.SIGKILL)
-        first.wait(timeout=10)
+        os.kill(first.pid, signal.SIGINT)
         _, cancelled = wait_for_receipt(
             interrupted,
             lambda receipt: receipt.get("status") == "terminal"
             and receipt.get("terminal") is True
             and receipt.get("outcome") == "cancelled",
+            timeout=45,
         )
         assert cancelled["reason"] == "preparation was cancelled", cancelled
+        try:
+            first.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=10)
         assert len(read_calls(log)) == 1, read_calls(log)
         assert fixture_pid is not None and not process_exists(fixture_pid), fixture_pid
     finally:
@@ -956,6 +1538,19 @@ def scenario_binary(binary, base, server):
     assert not write_calls(records), write_calls(records)
     assert not (pending_workspace / "project/owned.txt").exists()
     assert json.loads(pending_copy.read_text(encoding="utf-8")) == pending, pending
+    interruption_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {
+            "invocations": len(read_calls(log)),
+            "outcome": cancelled["outcome"],
+        },
+        "interruptions": {"cancelled": 1, "reconcile": 1, "replayed": 0},
+        "completion": {"edits": len(write_calls(records)), "completed": False},
+    }
+    assert_redacted_evidence(interruption_evidence, [
+        ORIGINAL, "cli-interrupted", "CANCELLED_NO_RESUBMIT", "RECONCILE_REQUIRED",
+    ])
     controls.append("pending-reconcile")
 
     # Real bridge with versioned #308 guidance and an isolated worker. Each task
@@ -1192,7 +1787,67 @@ def main():
     parser.add_argument("--binary", type=Path,
                         default=Path(os.environ["OPENCODE_TEST_BINARY"])
                         if os.environ.get("OPENCODE_TEST_BINARY") else None)
+    parser.add_argument(
+        "--manual-workspace", type=Path, metavar="DIR",
+        help="Create an isolated synthetic manual-acceptance workspace and exit; "
+             "does not launch OpenCode or inference.",
+    )
+    parser.add_argument(
+        "--graph-python", type=Path,
+        help="Absolute isolated graph Python executable (agent_prompt) for "
+             "--manual-workspace.",
+    )
+    parser.add_argument(
+        "--base-config", type=Path,
+        help="Optional isolated OpenCode config JSON to copy for --manual-workspace; "
+             "the source is never modified.",
+    )
+    parser.add_argument(
+        "--disable-manual-workspace", type=Path, metavar="DIR",
+        help="Remove only the candidate plugin from an isolated manual workspace, "
+             "preserve earlier settings, snapshot state and exit.",
+    )
+    parser.add_argument(
+        "--report-manual-workspace", type=Path, metavar="DIR",
+        help="Print redacted counters for an isolated manual workspace and exit; "
+             "runs no inference.",
+    )
     args = parser.parse_args()
+    actions = [name for name, value in (
+        ("--manual-workspace", args.manual_workspace),
+        ("--disable-manual-workspace", args.disable_manual_workspace),
+        ("--report-manual-workspace", args.report_manual_workspace),
+    ) if value is not None]
+    if len(actions) > 1:
+        parser.error("choose only one manual workspace action")
+    if args.manual_workspace is not None:
+        if args.graph_python is None:
+            parser.error("--manual-workspace requires --graph-python")
+        try:
+            manifest = create_manual_workspace(
+                args.manual_workspace, args.graph_python,
+                base_config=args.base_config,
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(manifest, sort_keys=True))
+        return
+    if args.graph_python is not None or args.base_config is not None:
+        parser.error("--graph-python and --base-config require --manual-workspace")
+    if args.disable_manual_workspace is not None:
+        try:
+            result = disable_manual_workspace(args.disable_manual_workspace)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, sort_keys=True))
+        return
+    if args.report_manual_workspace is not None:
+        try:
+            report = manual_report(args.report_manual_workspace)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(report, sort_keys=True))
+        return
     binary = args.binary
     if binary is None:
         for candidate in (
