@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "gsd_install.py", "test_gsd_install.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",

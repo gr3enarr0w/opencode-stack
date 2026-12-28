@@ -1,11 +1,12 @@
 """Regression tests for the macOS provisioning orchestrator using disposable homes."""
 
 from contextlib import redirect_stderr, redirect_stdout
-import io, json, os, plistlib, tempfile, types, unittest
+import io, json, os, plistlib, shutil, tempfile, types, unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service
+import gsd_install, managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service
+from test_gsd_install import integrity_for, make_tar
 
 SECRET = 'provision-mac-fixture-provider-secret-41'
 
@@ -525,6 +526,206 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertFalse((self.home / provision_mac.STAGE_REL).exists())
         self.assertFalse((self.home / provision_mac.RECORD_REL).exists())
         self.assertEqual(launchctl.loaded_paths, set())
+
+    def enable_gsd_source(self):
+        path = self.source / 'gsd_install.py'
+        path.write_text('# fixture GSD Core installer\n', encoding='utf-8')
+        path.chmod(0o600)
+        return path
+
+    def gsd_apply(self, launchctl, applied_env=None, *, gsd_core=True):
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac, '_run_tool', new=self.local_tool()), \
+                patch.object(provision_mac, '_activate', new=self.activate(launchctl)):
+            return provision_mac.provision(
+                self.home, self.source, self.profile, applied_env or self.env, apply=True,
+                launchctl_factory=lambda: launchctl,
+                health_check=lambda home, env: 'local roster verified without inference',
+                sleep=lambda interval: None, gsd_core=gsd_core)
+
+    def test_gsd_core_opt_in_preview_apply_repair_and_repeat(self):
+        third_party = self.home / '.config/opencode/skills/third-party/SKILL.md'
+        third_party.parent.mkdir(parents=True, mode=0o700)
+        (self.home / '.config').chmod(0o700)
+        (self.home / '.config/opencode').chmod(0o700)
+        third_party.write_text('# third party skill\n', encoding='utf-8')
+        third_party.chmod(0o600)
+        data = make_tar()
+        integrity = integrity_for(data)
+        target = self.home / provision_mac.GSD_CORE_REL
+        gsd_source = self.enable_gsd_source()
+        source_before = gsd_source.read_bytes()
+
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball',
+                             return_value=data) as fetch:
+            default_preview = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False)
+            self.assertEqual(default_preview['status'], 'ready')
+            self.assertNotIn('gsd_core', default_preview)
+            self.assertNotIn('gsd_core', default_preview['steps'])
+            self.assertFalse(target.exists())
+            fetch.assert_not_called()
+
+            preview = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False, gsd_core=True)
+            self.assertEqual(preview['status'], 'ready')
+            self.assertEqual(preview['gsd_core']['status'], 'absent')
+            self.assertTrue(preview['gsd_core']['repair_needed'])
+            self.assertTrue(preview['gsd_core']['repairable'])
+            self.assertIn('gsd_core', preview['steps'])
+            self.assertFalse(target.exists())
+            self.assertFalse(gsd_install.state_path(target).exists())
+            self.assertFalse((self.home / '.config/rex').exists())
+            fetch.assert_not_called()
+
+        launchctl = FakeLaunchctl()
+        with patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball',
+                             return_value=data) as fetch:
+            applied = self.gsd_apply(launchctl)
+        self.assertEqual(applied['status'], 'applied', applied.get('error'))
+        self.assertEqual(applied['steps']['gsd_core'], 'installed')
+        self.assertEqual(applied['gsd_core']['status'], 'current')
+        self.assertTrue(applied['gsd_core']['changed'])
+        self.assertTrue((target / 'package.json').is_file())
+        self.assertTrue(gsd_install.state_path(target).is_file())
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(third_party.read_text(encoding='utf-8'), '# third party skill\n')
+        self.assertEqual(gsd_source.read_bytes(), source_before)
+        client = json.loads(
+            (self.home / provision_mac.CLIENT_REL).read_text(encoding='utf-8'))
+        self.assertNotIn(str(target), json.dumps(client))
+
+        with patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball',
+                             return_value=data) as fetch:
+            repeated = self.gsd_apply(launchctl)
+        self.assertEqual(repeated['status'], 'applied', repeated.get('error'))
+        self.assertEqual(repeated['steps']['gsd_core'], 'already installed')
+        self.assertEqual(repeated['gsd_core']['status'], 'current')
+        self.assertFalse(repeated['gsd_core']['changed'])
+        fetch.assert_not_called()
+        self.assertEqual(third_party.read_text(encoding='utf-8'), '# third party skill\n')
+
+        newer = make_tar(version='1.26.1')
+        gsd_install.install(
+            target, newer, version='1.26.1', integrity=integrity_for(newer))
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity):
+            incompatible = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False, gsd_core=True)
+        self.assertEqual(incompatible['gsd_core']['status'], 'incompatible')
+        self.assertTrue(incompatible['gsd_core']['repair_needed'])
+        self.assertTrue(incompatible['gsd_core']['repairable'])
+        self.assertEqual(incompatible['gsd_core']['version'], '1.26.1')
+        with patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball',
+                             return_value=data):
+            repaired = self.gsd_apply(launchctl)
+        self.assertEqual(repaired['status'], 'applied', repaired.get('error'))
+        self.assertEqual(repaired['steps']['gsd_core'], 'repaired')
+        self.assertEqual(repaired['gsd_core']['status'], 'current')
+        self.assertEqual(repaired['gsd_core']['version'], '1.26.0')
+
+        shutil.rmtree(target)
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity):
+            missing = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False, gsd_core=True)
+        self.assertEqual(missing['gsd_core']['status'], 'missing')
+        self.assertTrue(missing['gsd_core']['repair_needed'])
+        self.assertTrue(missing['gsd_core']['repairable'])
+        self.assertFalse(target.exists())
+        with patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball',
+                             return_value=data):
+            restored = self.gsd_apply(launchctl)
+        self.assertEqual(restored['status'], 'applied', restored.get('error'))
+        self.assertEqual(restored['steps']['gsd_core'], 'repaired')
+        self.assertEqual(restored['gsd_core']['status'], 'current')
+        self.assertTrue((target / 'commands/plan.md').is_file())
+        self.assertEqual(third_party.read_text(encoding='utf-8'), '# third party skill\n')
+
+    def test_gsd_core_opt_in_rollback_blocks_drift_and_uninstalls_verified_payload(self):
+        data = make_tar()
+        integrity = integrity_for(data)
+        target = self.home / provision_mac.GSD_CORE_REL
+        self.enable_gsd_source()
+        third_party = self.home / '.config/opencode/skills/third-party/SKILL.md'
+        third_party.parent.mkdir(parents=True, mode=0o700)
+        (self.home / '.config').chmod(0o700)
+        (self.home / '.config/opencode').chmod(0o700)
+        third_party.write_text('# third party skill\n', encoding='utf-8')
+        third_party.chmod(0o600)
+        launchctl = FakeLaunchctl()
+        with patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity), \
+                patch.object(provision_mac.gsd_install, 'fetch_tarball', return_value=data):
+            applied = self.gsd_apply(launchctl)
+        self.assertEqual(applied['status'], 'applied', applied.get('error'))
+        self.assertTrue((target / 'commands/plan.md').is_file())
+
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity):
+            default_plan = provision_mac.rollback(
+                self.home, self.source, self.env, apply=False,
+                launchctl_factory=lambda: launchctl)
+            self.assertNotIn('gsd_core', default_plan)
+            planned_path = target / 'commands/plan.md'
+            original = planned_path.read_bytes()
+            planned_path.write_text('# local drift\n', encoding='utf-8')
+            blocked = provision_mac.rollback(
+                self.home, self.source, self.env, apply=False,
+                launchctl_factory=lambda: launchctl, gsd_core=True)
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertEqual(blocked['gsd_core'], 'inspect')
+        self.assertTrue(any('GSD Core' in item for item in blocked['conflicts']))
+        self.assertEqual(planned_path.read_text(encoding='utf-8'), '# local drift\n')
+        planned_path.write_bytes(original)
+
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity):
+            plan = provision_mac.rollback(
+                self.home, self.source, self.env, apply=False,
+                launchctl_factory=lambda: launchctl, gsd_core=True)
+        self.assertEqual(plan['status'], 'planned')
+        self.assertEqual(plan['gsd_core'], 'uninstall')
+        self.assertTrue(target.is_dir())
+        with patch.object(provision_mac, '_run_tool', new=self.local_tool()), \
+                patch.object(provision_mac.gsd_install, 'INTEGRITY', integrity):
+            rolled = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl, gsd_core=True)
+        self.assertEqual(rolled['status'], 'rolled-back', rolled.get('error'))
+        self.assertEqual(rolled['steps']['gsd_core'], 'uninstalled')
+        self.assertFalse(target.exists())
+        self.assertFalse(gsd_install.state_path(target).exists())
+        self.assertFalse(gsd_install.backup_path(target).exists())
+        self.assertTrue(third_party.is_file())
+        self.assertEqual(third_party.read_text(encoding='utf-8'), '# third party skill\n')
+
+    def test_gsd_core_opt_in_missing_source_blocks_only_when_requested(self):
+        with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)):
+            default_preview = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False)
+            self.assertEqual(default_preview['status'], 'ready')
+            self.assertNotIn('gsd_core', default_preview)
+            blocked = provision_mac.provision(
+                self.home, self.source, self.profile, self.env, apply=False, gsd_core=True)
+            self.assertEqual(blocked['status'], 'blocked')
+            self.assertIn('GSD Core installer is missing from the gateway source',
+                          blocked['conflicts'])
+            self.assertEqual(list(self.home.iterdir()), [])
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = provision_mac.main(
+                    ['--home', str(self.home), '--gateway', str(self.source),
+                     '--profile', str(self.profile), '--gsd-core'],
+                    env=self.env)
+        self.assertEqual(code, 1)
+        self.assertIn('GSD Core installer is missing', out.getvalue() + err.getvalue())
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def test_rollback_preserves_untracked_gateway_without_executing_it(self):
         launchctl = FakeLaunchctl()
