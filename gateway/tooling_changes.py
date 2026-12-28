@@ -13,6 +13,7 @@ GATEWAY_FILES = {
     "gsd_install.py", "test_gsd_install.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
+    "index_comparison.py", "test_index_comparison.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "paid_fallback.py",
     "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
