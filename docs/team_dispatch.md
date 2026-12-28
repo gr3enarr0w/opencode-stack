@@ -1,0 +1,207 @@
+# Team dispatch capability check and opt-in helper
+
+This page defines the independent evidence probe and the small opt-in helper
+for native OpenCode team and delegation controls under parent
+[#435](https://github.com/gr3enarr0w/opencode-stack/issues/435). The probe
+still collects observations only. The helper adds bounded local coordination
+only when a caller explicitly opts in; it does not change profiles, plugins,
+permissions, routing, or agent visibility, and it never activates a team
+workflow on its own. Blockers
+[#441](https://github.com/gr3enarr0w/opencode-stack/issues/441) and
+[#442](https://github.com/gr3enarr0w/opencode-stack/issues/442) remain open
+until reviewed evidence clears them.
+
+Do not treat the presence of this page or the probe as evidence that a native
+control exists. Run the probe against the installed binary and inspect its
+recorded output. The helper's fixture checks establish only the helper's own
+behavior with simulated transports and local disposable fixtures.
+
+## What native controls already satisfy
+
+The existing probe treats the following as native session/delegation behavior
+that already works without a team workflow:
+
+- A routine fixture fix stays in one session; the Orchestrator delegates one
+  General child and no team, peer, board or worktree tool is called.
+- Read-only parallel investigation uses native async `subagent` children with
+  named owner descriptions, distinct child session IDs, overlapping execution,
+  and one reconciled parent reply.
+- Follow-up work reuses the returned child `sessionID` and retains child
+  history.
+- Native `--worktree` is the preferred isolation surface for an isolated
+  OpenCode writer session; the helper below does not replace it.
+
+Native timeout/deadline, token-budget, cancellation, team-visibility,
+child-navigation and automatic writer-worktree controls are still reported in
+`missing_team_controls` when the installed profile does not expose them. The
+helper is an explicit local fallback for those gaps, not evidence that the
+native controls exist.
+
+## Opt-in bounded dispatch helper
+
+[team_dispatch.py](../gateway/team_dispatch.py) is the smallest local opt-in
+solution, with fixture regressions in
+[test_team_dispatch.py](../gateway/test_team_dispatch.py). It composes the
+prerequisite [worktree_isolation.py](../gateway/worktree_isolation.py) helper
+and leaves every shipped profile, agent and permission unchanged.
+
+- `select_mode(request, opt_in=False)` returns `solo` for a `small_fix` and
+  refuses `parallel_investigation` or `parallel_writers` unless `opt_in=True`.
+- A `small_fix` runs one solo transport call with no team launch and no
+  worktree.
+- A `parallel_investigation` has named, unique owners, read-only assignments,
+  a wall-clock limit, a run token budget (split evenly or set per owner), a
+  cancellation event, and one reconciled result in owner order.
+- A `parallel_writers` request rejects conflicting write ownership before
+  creating worktrees or launching transport, creates a separate writer
+  worktree per named owner through `worktree_isolation`, and checks reported
+  changed paths against each owner's writable paths. The resulting workdirs
+  can be reviewed, committed and integrated with `worktree_isolation`.
+- Timeouts, budget overruns, ownership violations and explicit cancellation
+  set the shared cancellation event, stop pending owners, and keep terminal
+  status visible per owner. Transport failures fail only that owner unless a
+  bound is exceeded.
+- `compare_to_solo_baseline(team_result, solo_result)` records elapsed time,
+  tokens, rework and child count deltas against a supplied solo baseline.
+
+Example using a simulated transport (no network, host, or shell dependency):
+
+```python
+from team_dispatch import Assignment, DispatchRequest, dispatch
+
+request = DispatchRequest(
+    "parallel_investigation",
+    "inspect two independent areas",
+    (
+        Assignment("alpha", "explore", "inspect alpha", reads=("a.txt",)),
+        Assignment("beta", "explore", "inspect beta", reads=("b.txt",)),
+    ),
+)
+result = dispatch(
+    request, transport=simulated_transport, opt_in=True,
+    max_seconds=30, max_tokens=2000,
+)
+assert result.reconciled["completed_owners"] == ["alpha", "beta"]
+```
+
+The transport contract is the only execution boundary. Regression tests use a
+simulated transport and local disposable fixtures; the integration probe also
+records this simulated helper fixture. Nothing wires the helper into automatic
+OpenCode dispatch or TUI controls.
+
+Run the focused regressions with:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_team_dispatch.py'
+```
+
+## Prerequisites
+
+- An installed, executable OpenCode binary to test. The default expected
+  version is `2.6.7`; pass the actual path with `--binary` (or set
+  `OPENCODE_TEST_BINARY`). A version mismatch fails before fixture startup.
+- Python able to run the repository's existing loopback fixtures. The probe
+  reuses `gateway/opencode/test_cli_ux.py`, `fixture_proxy.py`,
+  `provider_profiles.py`, and helpers from
+  `gateway/opencode/test_delegation_integration.py`.
+- The disposable LiteLLM fixture environment already required by the OpenCode
+  integration tests. The probe starts only loopback providers and a temporary
+  LiteLLM proxy; it uses no hosted account, real service, credential, memory,
+  or user checkout.
+- Temporary isolated `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+  `XDG_STATE_HOME`, and `XDG_CACHE_HOME` directories created by the probe.
+- A runner that is allowed to execute the real binary and Python fixture
+  processes. The probe itself performs no shell tool calls outside its
+  temporary project.
+
+## Run the probe
+
+Run from the repository checkout after confirming the installed binary:
+
+```sh
+python3 -B gateway/opencode/test_team_dispatch_integration.py \
+  --binary "$(command -v opencode)"
+```
+
+The expected version can be supplied explicitly when checking a staged
+binary:
+
+```sh
+python3 -B gateway/opencode/test_team_dispatch_integration.py \
+  --binary /path/to/opencode --expected-version 2.6.7
+```
+
+The probe prints per-topic confirmation and one machine-readable line:
+
+```text
+TEAM_DISPATCH_EVIDENCE { ...sorted JSON summary... }
+```
+
+The JSON summary contains the binary path and observed version, profile
+defaults, TUI observation, per-scenario timings and fixture accounting, tool
+names and `subagent` parameter names, `opt_in_helper` simulated-transport
+checks, and `missing_team_controls`. It contains no provider key, credential,
+or hosted prompt. The scripted provider emits fixed `usage` values; those token
+totals are labelled `scripted_fixture_usage` and are not hosted token
+accounting. The `opt_in_helper` block also uses scripted values and does not
+change the native `activation_ready` decision.
+
+`--require-team-controls` is available for a later gating run. It fails if the
+probe still does not observe timeout/deadline, budget, cancellation, team
+visibility, child-navigation, or worktree-isolation controls, or if the TUI
+does not expose the configured Orchestrator prompt. The default mode is
+evidence-only and exits after reporting the observed baseline and missing
+controls, so a passing exit status alone does not establish team readiness.
+
+## What the probe checks
+
+| Topic | Observed by the fixture | What is not established by the fixture |
+| --- | --- | --- |
+| Installed TUI and effective profile | Runs `--version`; starts the installed binary in the TUI with the generated effective profile; records whether the configured Orchestrator prompt is present and whether the model display/reply path works | The probe does not press navigation keys or perform a complete interactive TUI team workflow. A reported `false` for the Orchestrator prompt is an observed TUI selection caveat, not an inferred behavior change. |
+| Current Orchestrator and configured General/Explore | Checks shipped and generated profile defaults (`default_agent=orchestrator`, primary Orchestrator, Auto-backed `general` and `explore`); records model, credential, tools, and permissions seen on real scripted provider requests | It does not change agent visibility or verify hosted model behavior. |
+| Native async children | Runs an Explore baseline and a two-owner parallel investigation; waits for native `<background-result kind="subagent" sessionID=... state="completed">` wrappers and records child session IDs and timing overlap | It does not prove a hosted provider will return the same tokens or timing. |
+| ID follow-ups | Dispatches a General worker, then sends a second `subagent` request using the returned `sessionID`; asserts the same child session, prior history, and updated file contents | It does not establish follow-up behavior across every agent/role or provider. |
+| Small fixture fix launches no team | Runs one small fixture fix through Orchestrator; confirms one General child updates the file and no team/peer/board/worktree tool is called | A single fixture fix does not cover all small-fix shapes. |
+| Parallel investigation controls | Records distinct named owner descriptions, child session IDs, elapsed wall time, request count, scripted token accounting, overlap, and reconciled parent result; probes `subagent` parameters and available tools for time, budget, cancellation, team visibility, and navigation controls | Missing controls are reported explicitly in `missing_team_controls`; they are not claimed to exist. Hosted cost, latency, and cancellation behavior remain unverified. |
+| Parallel writers and ownership | Launches two General writers against the same temporary `shared.txt`; records both writes, distinct owners, final file content, and whether any worktree control was exposed | No separate-worktree isolation is credited unless observed. A same-path final content is recorded as shared-workspace conflict evidence, not as a merge implementation. |
+| Solo baseline comparison | Runs the same investigation class with one Explore child and records elapsed time, provider requests, child count, scripted tokens, and fixture rework count | The scripted fixture does not measure hosted token savings or real model rework. |
+| Child navigation and current team visibility | Inspects top-level `--help` mentions and all tools/parameters exposed to Orchestrator, Explore, and General; records team, session, child, owner, peer, board, worktree, budget, and cancellation candidates | The probe does not invent unsupported keybindings or assert that a help word is a working UI control. Direct TUI child navigation and shared-board behavior stay unverified until observed. |
+| Opt-in helper fixture | Runs `team_dispatch.dispatch` with a simulated transport and local disposable directories for solo small-fix, parallel investigation, timeout cancellation, separate writer worktrees, ownership conflict rejection and missing opt-in denial | Does not prove a native adapter, hosted model behavior, real cost, TUI presentation, or activation readiness. It changes no profile or agent. |
+
+## Open verification and activation rule
+
+The summary must be reviewed with the blockers before any behavior change.
+Open items include:
+
+- Whether installed OpenCode 2.6.7 exposes named ownership, elapsed/time,
+  budget, cancellation, child navigation, and current team visibility in the
+  TUI/effective profile rather than only native background subagent wrappers.
+  The opt-in helper supplies local bounded enforcement for callers that invoke
+  it explicitly; it does not add those controls to the native tool schema or
+  TUI.
+- Automatic native parallel-writer worktrees remain a native gap; the opt-in
+  helper creates separate worktrees through `worktree_isolation` and rejects
+  contradictory file ownership, and its reported transport change paths must
+  still be reviewed before integration. The native TUI worktree action stays
+  unverified.
+- No native transport adapter is wired to the helper in this change. A future
+  adapter must be separately designed and authorized before any real session
+  dispatch; automatic tests use simulated transports only.
+- Peer messaging and a shared board are considered only after an observed
+  coordination problem. The probe records their absence or presence and the
+  helper does not add either.
+- Hosted elapsed time, token use, rework, and live-service behavior require
+  separate authorized evidence. Fixed fixture `usage` values and simulated
+  helper counters are synthetic, not hosted accounting.
+- Existing guidance notes that OpenCode 2.6.7 TUI may ignore `default_agent`;
+  the probe records what the TUI actually exposes instead of assuming manual
+  Shift+Tab selection.
+- Direct TUI child navigation, team visibility, `--require-team-controls`
+  live clearance, and a complete installed-binary run remain unverified in
+  this isolated change.
+
+Until the blockers clear, keep native team controls inactive. Use this probe,
+the opt-in helper only when explicitly invoked, and the existing
+delegation/development-agent checks for independent evidence, then record the
+actual binary, fixture dependencies, observed gaps, and unverified cases in
+the parent issue.
