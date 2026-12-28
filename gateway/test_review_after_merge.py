@@ -71,7 +71,7 @@ elif endpoint.startswith(repo + "/issues/") and endpoint.rsplit("/", 1)[1].isdig
     if method == "PATCH":
         assert issue in (19, 91) and "--input" in args, args
         edit = json.load(sys.stdin)
-        assert set(edit) == {"body"}, edit
+        assert set(edit) == {"body"} or (issue == 91 and edit == {"state": "closed", "state_reason": "completed"}), edit
         if data.get("deny_issue") == issue:
             sys.exit("fixture write denied")
         output.update(edit, updated_at="2026-12-25T00:00:00Z")
@@ -79,7 +79,7 @@ elif endpoint.startswith(repo + "/issues/") and endpoint.rsplit("/", 1)[1].isdig
         pending = path.with_suffix(".write")
         pending.write_text(json.dumps(data))
         pending.replace(path)
-        if issue == data.get("lose_response_for"):
+        if issue == data.get("lose_response_for") or ("state" in edit and data.get("lose_close_response")):
             sys.exit("fixture response lost after write")
 else:
     assert method == "GET" and "--paginate" in args and "--slurp" in args, args
@@ -444,8 +444,15 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.sync()
         return plan, path
 
-    def opt_in(self, flag="--reconcile", code=0):
-        result = subprocess.run(self.command("before-work", flag), env=self.env,
+    def delivery_only(self, plan, path):
+        delivery = path.with_name(f"evidence-{plan['review']['main_sha']}.json")
+        audit_cli.publish(delivery, plan["review"])
+        path.unlink()
+        return delivery
+
+    def opt_in(self, flag="--reconcile", code=0, *, allow_close=False):
+        extra = ["--allow-close"] if allow_close else []
+        result = subprocess.run(self.command("before-work", flag, *extra), env=self.env,
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(code, result.returncode, result.stderr or result.stdout)
         return json.loads(result.stdout)
@@ -455,9 +462,13 @@ class ReviewAfterMergeTest(unittest.TestCase):
         plan, path = self.prepare_reconciliation(11)
         self.data["issues"][0].append(self.issue(92, "open"))
         self.data["prs"][0].append({"number": 13, "merged_at": None, "draft": True})
+        delivery = self.delivery_only(plan, path)
         self.sync()
-        self.run_cli("before-work")  # Existing read-only receipts do not consume a write plan.
-        self.assertEqual("planned", self.opt_in("--preview-reconciliation")["reconciliation"]["result"])
+        self.run_cli("before-work")  # Existing read-only receipts do not consume delivery evidence.
+        preview = self.opt_in("--preview-reconciliation")["reconciliation"]
+        self.assertEqual("planned", preview["result"])
+        self.assertEqual({"91": {"delivered": 2}}, preview["checklist_lines"])
+        self.assertFalse(path.exists())
         self.assertNotIn("patches", json.loads(self.fixture.read_text()))
         self.data["deny_issue"] = 19
         self.sync()
@@ -470,6 +481,11 @@ class ReviewAfterMergeTest(unittest.TestCase):
         preview = self.opt_in("--preview-reconciliation")
         self.assertEqual("planned", preview["reconciliation"]["result"])
         self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+        evidence = delivery.read_bytes()
+        delivery.unlink()
+        self.assertIn("missing or conflicts", self.opt_in(code=1)["error"])
+        delivery.write_bytes(evidence)
+        delivery.chmod(0o600)
         del self.data["deny_issue"]
         self.sync()
         recovered = self.opt_in()
@@ -598,6 +614,71 @@ class ReviewAfterMergeTest(unittest.TestCase):
         self.assertEqual("replayed", replay["reconciliation"]["result"])
         self.assertFalse(replay["tracker_writes"])
         self.assertEqual(self.data, json.loads(self.fixture.read_text()))
+
+    def complete_delivery(self):
+        plan, path = self.prepare_reconciliation(11)
+        entry, = plan["review"]["issues"]
+        met, _ = entry["criteria"]
+        entry["criteria"][1] = dict(met, id="pending", description="Still pending")
+        return plan, path
+
+    def test_automatic_closure_previews_and_recovers_lost_response(self):
+        plan, path = self.complete_delivery()
+        self.delivery_only(plan, path)
+        self.assertEqual([], self.opt_in("--preview-reconciliation")["reconciliation"]["would_close"])
+        preview = self.opt_in("--preview-reconciliation", allow_close=True)
+        self.assertEqual([91], preview["reconciliation"]["would_close"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+        self.data["lose_close_response"] = True
+        self.sync()
+        failed = self.opt_in(code=1, allow_close=True)
+        self.assertIn("fixture response lost", failed["error"])
+        saved = json.loads(self.fixture.read_text())
+        self.assertEqual([[91, {"state": "closed", "state_reason": "completed"}]], saved["patches"][2:])
+        self.assertIn("closure opt-in", self.opt_in(code=1)["error"])
+        recovered = self.opt_in(allow_close=True)
+        self.assertEqual([91], recovered["reconciliation"]["closed"])
+        self.assertFalse(recovered["tracker_writes"])
+        self.assertEqual("replayed", self.opt_in(allow_close=True)["reconciliation"]["result"])
+        self.assertEqual(saved, json.loads(self.fixture.read_text()))
+
+    def test_delivery_conflicts_fail_before_writes(self):
+        plan, path = self.prepare_reconciliation(11)
+        delivery = path.with_name(f"evidence-{self.data['main']}.json")
+        audit_cli.publish(delivery, dict(plan["review"], reviewer="different evidence"))
+        self.assertIn("conflicts with delivery evidence", self.opt_in(code=1)["error"])
+        self.delivery_only(plan, path)
+        self.data["checks"] = {}
+        self.sync()
+        self.assertIn("not verified", self.opt_in(code=1)["error"])
+        self.data["checks"] = {self.data["main"]: [123]}
+        row = self.current_issue_row(91)
+        row["body"] += "- [ ] Delivered\n"
+        plan["review"]["issues"][0]["snapshot"] = issue_snapshot(row)["snapshot"]
+        audit_cli.publish(delivery, plan["review"])
+        self.sync()
+        self.assertIn("ambiguous criterion", self.opt_in(code=1)["error"])
+        self.assertNotIn("patches", json.loads(self.fixture.read_text()))
+
+    def test_automatic_closure_refuses_reopened_indirect_and_unreviewed_tasks(self):
+        plan, path = self.complete_delivery()
+        entry, = plan["review"]["issues"]
+        original = self.data["timeline"]
+        delivery = self.delivery_only(plan, path)
+        for timeline in ([[], []], [[], [*original[1], {"event": "reopened"}]]):
+            with self.subTest(timeline=timeline):
+                self.data["timeline"] = timeline
+                self.sync()
+                preview = self.opt_in("--preview-reconciliation", allow_close=True)
+                self.assertEqual([], preview["reconciliation"]["would_close"])
+        self.data["timeline"] = original
+        row = self.current_issue_row(91)
+        row["body"] += "  - [ ] Unreviewed nested task\n"
+        entry["snapshot"] = issue_snapshot(row)["snapshot"]
+        audit_cli.publish(delivery, plan["review"])
+        self.sync()
+        self.assertEqual([], self.opt_in(allow_close=True)["reconciliation"]["closed"])
+        self.assertEqual([91, 19], [issue for issue, _ in json.loads(self.fixture.read_text())["patches"]])
 
     def test_automatic_updates_recover_lost_response_but_refuse_later_edits(self):
         plan, _ = self.prepare_reconciliation(11)

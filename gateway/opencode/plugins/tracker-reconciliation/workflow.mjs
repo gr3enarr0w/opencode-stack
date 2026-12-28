@@ -70,15 +70,17 @@ export function summarize(result) {
     ambiguityReport.criterion_coverage.ambiguous > 0 ||
     (Array.isArray(ambiguityReport?.indirect_evidence?.ambiguous_references) &&
      ambiguityReport.indirect_evidence.ambiguous_references.length > 0)
-  const progress = !ambiguities && update?.main_sha === result.observed_main_sha &&
-    issue(update?.pr) && targets.length
+  const closed = ids(update?.closed)
+  const wouldClose = ids(update?.would_close)
+  const progress = update?.main_sha === result.observed_main_sha && issue(update?.pr) && targets.length
     ? ({
-        applied: `Verified reconciliation applied for PR #${update.pr}: checklists ${numbered(targets)}; roadmap #19 refreshed. No issues closed.`,
+        applied: `Verified reconciliation applied for PR #${update.pr}: checklists ${numbered(targets)}; roadmap #19 refreshed. ${closed.length ? `Closed ${numbered(closed)}.` : "No issues closed."}`,
         replayed: `Verified reconciliation already recorded for PR #${update.pr}: checklists ${numbered(targets)}. No writes on replay.`,
-        planned: `Verified reconciliation preview for PR #${update.pr}: checklists ${numbered(targets)} and roadmap #19. No writes in this preview.`,
+        planned: `Verified reconciliation preview for PR #${update.pr}: checklists ${numbered(targets)} and roadmap #19.${wouldClose.length ? ` Would close ${numbered(wouldClose)}.` : ""} No writes in this preview.`,
       })[update.result] : undefined
   const ambiguityGuard = ambiguities
-    ? "Tracker ambiguity guard: ambiguous criteria or references require human review; no tracker writes or completion claims." : undefined
+    ? "Tracker ambiguity guard: ambiguous criteria or references require human review and are not completion proof." : undefined
+  const unmapped = Array.isArray(update?.unmapped) ? [...new Set(ids(update.unmapped.map(row => row?.issue)))] : []
   const counts = Array.isArray(update?.criteria) ? update.criteria.filter(row =>
     targets.includes(row?.issue) && Number.isSafeInteger(row.verified) && row.verified >= 0 &&
     Number.isSafeInteger(row.unfinished) && row.unfinished >= 0) : []
@@ -90,7 +92,11 @@ export function summarize(result) {
     `Tracker indirect evidence leads: ${numbered(indirectIds(detail ?? report))}.`,
     ...(coverageLines ? coverageLines.map((line, index) =>
       `${index ? "Tracker criterion coverage by issue" : "Tracker criterion coverage"}: ${line}.`) : []),
-    ambiguityGuard ?? progress ?? refusal,
+    ...(ambiguityGuard ? [ambiguityGuard] : []),
+    progress ?? refusal,
+    ...(update?.result === "missing" ? ["No private delivery evidence for the current tip."] : []),
+    ...(update?.result === "no_targets" ? ["Delivery evidence yielded no unchecked checklist targets."] : []),
+    ...(unmapped.length ? [`Verified claims without an exact task match need review: ${numbered(unmapped)}.`] : []),
     ...(progress && counts.length ? [`Tracker criterion counts: ${counts.slice(0, 16).map(row =>
       `#${row.issue}: ${row.verified} verified, ${row.unfinished} unfinished${row.review_incomplete === true ? ", review incomplete" : ""}`
     ).join("; ")}.`] : []),

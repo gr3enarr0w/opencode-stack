@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the tracker CLI with real Git and a disposable gh executable."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -207,7 +208,7 @@ class ReconcileTrackerTests(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=self.checkout, env=self.env, capture_output=True,
                               check=True, text=True, timeout=30).stdout.strip()
 
-    def invoke(self, *args, reviewed=True, ok=True, expect_failed_patch=False):
+    def invoke(self, *args, reviewed=True, ok=True, expect_failed_patch=False, env=None):
         routes = self.root / "routes.json"
         routes.write_text(json.dumps(self.routes), encoding="utf-8")
         log = self.root / "requests.jsonl"
@@ -219,7 +220,10 @@ class ReconcileTrackerTests(unittest.TestCase):
             command += ["--evidence", str(evidence)]
         if "--repo" not in args:
             command += ["--repo", REPO]
-        result = subprocess.run([*command, *args], env=self.env, capture_output=True,
+        process_env = dict(self.env)
+        if env:
+            process_env.update(env)
+        result = subprocess.run([*command, *args], env=process_env, capture_output=True,
                                 text=True, timeout=30)
         self.requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         if ok:
@@ -524,6 +528,126 @@ class ReconcileTrackerTests(unittest.TestCase):
         self.assertEqual(result["indirect_evidence"]["ambiguous_references"], [73])
         self.assertEqual(result["roadmap"]["inspect_indirect_evidence"], [91])
         self.assert_no_write()
+
+    def tracker_env(self, state, **changes):
+        return dict({"OPENCODE_TRACKER_RECONCILE": "1", "OPENCODE_TRACKER_REPO": REPO,
+                     "OPENCODE_TRACKER_STATE_DIR": str(state)}, **changes)
+
+    def test_configured_evidence_deposits_private_review_for_watcher(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        state.chmod(0o700)
+        result = self.invoke(env=self.tracker_env(state))
+        self.assertEqual(result["roadmap"]["ready_for_authorized_close"], [91])
+        directory = state / "example+opencode"
+        path = directory / f"evidence-{self.commit}.json"
+        self.assertTrue(path.is_file())
+        self.assertEqual(0, path.stat().st_mode & 0o077)
+        self.assertEqual(0, directory.stat().st_mode & 0o077)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), self.review)
+        saved = path.stat().st_ino, path.read_bytes()
+        self.invoke(env=self.tracker_env(state))
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+        self.assert_no_write()
+
+    def test_deposit_only_runs_for_configured_normal_report(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        directory = state / "example+opencode"
+        configured = self.tracker_env(state)
+        unconfigured = {"OPENCODE_TRACKER_REPO": REPO, "OPENCODE_TRACKER_STATE_DIR": str(state)}
+        for env, args, reviewed in (
+                (unconfigured, (), True),
+                (dict(unconfigured, OPENCODE_TRACKER_RECONCILE="0"), (), True),
+                (configured, ("--proposed-title", "Reconcile tracker"), True),
+                (configured, (), False)):
+            with self.subTest(env=env, args=args, reviewed=reviewed):
+                self.invoke(*args, reviewed=reviewed, env=env)
+                self.assertFalse(directory.exists())
+        self.assertEqual(self.invoke("--apply", "91", env=configured)["result"], "closed")
+        self.assertFalse(directory.exists())
+
+    def test_deposit_refuses_stale_foreign_and_unsafe_input(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        env = self.tracker_env(state)
+        target = state / "example+opencode" / f"evidence-{self.commit}.json"
+        self.review["main_sha"] = "3" * 40
+        self.assertIn("stale", self.invoke(env=env, ok=False))
+        self.assertFalse(target.exists())
+        self.review["main_sha"] = self.commit
+        self.review["repo"] = "elsewhere/opencode"
+        self.assertIn("different repository", self.invoke(env=env, ok=False))
+        self.assertFalse(target.exists())
+        self.review["repo"] = REPO
+        self.assertIn("OPENCODE_TRACKER_REPO", self.invoke(
+            env=dict(env, OPENCODE_TRACKER_REPO="other/repo"), ok=False))
+        missing = self.root / "missing"
+        self.assertIn("OPENCODE_TRACKER_STATE_DIR", self.invoke(
+            env=dict(env, OPENCODE_TRACKER_STATE_DIR=str(missing)), ok=False))
+        self.assertFalse(missing.exists())
+        self.assertIn("OPENCODE_TRACKER_STATE_DIR", self.invoke(
+            env=dict(env, OPENCODE_TRACKER_STATE_DIR="relative"), ok=False))
+        open_state = self.root / "open"
+        open_state.mkdir()
+        open_state.chmod(0o755)
+        self.assertIn("private", self.invoke(
+            env=dict(env, OPENCODE_TRACKER_STATE_DIR=str(open_state)), ok=False))
+        self.assertFalse((open_state / "example+opencode").exists())
+        inside = self.checkout / "state"
+        inside.mkdir(mode=0o700)
+        inside.chmod(0o700)
+        self.assertIn("outside", self.invoke(
+            env=dict(env, OPENCODE_TRACKER_STATE_DIR=str(inside)), ok=False))
+        changed = dict(self.issue, body="Acceptance criteria changed")
+        self.routes[f"GET {ISSUES}"] = [[[changed], []]]
+        self.assertIn("stale", self.invoke(env=env, ok=False))
+        self.assertFalse(target.exists())
+
+    def test_deposit_refuses_conflicting_or_unsafe_existing_evidence(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        env = self.tracker_env(state)
+        directory = state / "example+opencode"
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        path = directory / f"evidence-{self.commit}.json"
+        path.write_text(json.dumps(dict(self.review, reviewer="conflicting review")), encoding="utf-8")
+        path.chmod(0o600)
+        saved = path.stat().st_ino, path.read_bytes()
+        self.assertIn("conflicting", self.invoke(env=env, ok=False))
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+        path.write_text(json.dumps(self.review), encoding="utf-8")
+        path.chmod(0o600)
+        saved = path.stat().st_ino, path.read_bytes()
+        self.invoke(env=env)
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+        path.write_text(json.dumps(self.review), encoding="utf-8")
+        path.chmod(0o644)
+        saved = path.stat().st_ino, path.read_bytes()
+        self.assertIn("private", self.invoke(env=env, ok=False))
+        self.assertEqual(saved, (path.stat().st_ino, path.read_bytes()))
+        path.write_text("{not json", encoding="utf-8")
+        path.chmod(0o600)
+        self.assertIn("refusing to overwrite", self.invoke(env=env, ok=False))
+        self.assertEqual("{not json", path.read_text(encoding="utf-8"))
+
+    def test_deposit_respects_watcher_lock(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        directory = state / "example+opencode"
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        lock_path = directory / "audit.lock"
+        lock_path.write_text("", encoding="utf-8")
+        lock_path.chmod(0o600)
+        target = directory / f"evidence-{self.commit}.json"
+        with lock_path.open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("another audit", self.invoke(env=self.tracker_env(state), ok=False))
+            self.assertFalse(target.exists())
+        self.invoke(env=self.tracker_env(state))
+        self.assertTrue(target.is_file())
 
     def test_requires_explicit_evidence_and_complete_review(self):
         self.invoke("--apply", "91", reviewed=False, ok=False)

@@ -45,9 +45,11 @@ class MergeTracker(AuditTracker):
         # Reports include issue rows directly; give them JSON-ready copies.
         return {number: dict(row) for number, row in self._issue_inventory.items()}
 
-    def cross_references(self, issue, merges):
+    def cross_references(self, issue, merges, *, timeline=None):
         # Every report uses the same cycle's merge inventory from AuditTracker.
         # Cache only tracker links, not their ancestry at a particular PR's SHA.
+        if timeline is not None:
+            return super().cross_references(issue, merges, timeline=timeline)
         if issue not in self._cross_references:
             # A failed read raises before it can populate the cache.
             self._cross_references[issue] = frozenset(super().cross_references(issue, merges))
@@ -60,6 +62,10 @@ class MergeTracker(AuditTracker):
     def update_verified_body(self, issue, body):
         require(number(issue) and isinstance(body, str), "invalid verified body update")
         return super().api(f"issues/{issue}", patch={"body": body})
+
+    def close_verified_issue(self, issue):
+        require(number(issue) and issue != 19, "invalid verified closure")
+        return super().api(f"issues/{issue}", patch={"state": "closed", "state_reason": "completed"})
 
     def remote_tip(self):
         metadata = json.loads(self.run(["gh", "api", "--hostname", "github.com", "--method",
@@ -152,7 +158,7 @@ def inventory_summary(report):
             "verified_complete": [], "criterion_evidence": "missing"}
 
 
-def audit(repo, directory, status, *, before_work=False, proposed_title=None, updates=None):
+def audit(repo, directory, status, *, before_work=False, proposed_title=None, updates=None, allow_close=False):
     history = directory / "history.git"
     # One tracker per cycle keeps the live inventory and timeline caches local.
     tracker = MergeTracker(repo, directory)
@@ -205,8 +211,9 @@ def audit(repo, directory, status, *, before_work=False, proposed_title=None, up
                                   "roadmap_19": roadmap["state"] if roadmap else "missing"})
         publish(directory / "status.json", dict(status, result="in_progress"))
     if updates is not None:
+        status["reconciliation"] = {"result": "failed", "main_sha": main}
         status["reconciliation"] = reconcile(tracker, directory, main, merges, status,
-                                             apply=updates == "apply", publish=publish)
+                                             apply=updates == "apply", publish=publish, allow_close=allow_close)
         # The per-merge audit retains its original live inventory. Refresh the
         # before-work inventory after any confirmed writes in this cycle.
         if status["tracker_writes"]:
@@ -228,7 +235,7 @@ def audit(repo, directory, status, *, before_work=False, proposed_title=None, up
 AUDIT_ERRORS = (ReconcileError, OSError, ValueError, subprocess.TimeoutExpired)
 
 
-def cycle(repo, directory, *, before_work=False, proposed_title=None, updates=None):
+def cycle(repo, directory, *, before_work=False, proposed_title=None, updates=None, allow_close=False):
     with private_file(directory / "audit.lock", os.O_RDWR | os.O_CREAT) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -237,7 +244,8 @@ def cycle(repo, directory, *, before_work=False, proposed_title=None, updates=No
         status = {"repo": repo, "result": "ok", "audited": [], "tracker_writes": False,
                   "attempted_at": datetime.now(timezone.utc).isoformat()}
         try:
-            audit(repo, directory, status, before_work=before_work, proposed_title=proposed_title, updates=updates)
+            audit(repo, directory, status, before_work=before_work, proposed_title=proposed_title,
+                  updates=updates, allow_close=allow_close)
         except AUDIT_ERRORS as error:
             status.update(result="failed", error=str(error))
         publish(directory / "status.json", status)
@@ -253,10 +261,14 @@ def main(argv=None):
     parser.add_argument("--interval", type=int, default=60, help="seconds between watch attempts (default: 60)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preview-reconciliation", dest="updates", action="store_const", const="preview",
-                      help="verify the private plan for the current tip without applying it")
+                      help="verify private current-tip evidence without applying changes")
     mode.add_argument("--reconcile", dest="updates", action="store_const", const="apply",
-                      help="allow only body updates authorized by a private current-tip plan")
+                      help="allow verified checklist and roadmap updates for this repo")
+    parser.add_argument("--allow-close", action="store_true",
+                        help="separately opt this repo into verified closure (preview remains read-only)")
     args = parser.parse_args(argv)
+    if args.allow_close and args.updates is None:
+        parser.error("--allow-close requires --reconcile or --preview-reconciliation")
     if args.updates is not None and args.mode == "summary":
         parser.error("summary does not read or apply reconciliation plans")
     if not REPO.fullmatch(args.repo) or args.repo.split("/")[1] in (".", ".."):
@@ -286,7 +298,7 @@ def main(argv=None):
         while True:
             try:
                 status = cycle(repo, directory, before_work=args.mode == "before-work",
-                               proposed_title=args.proposed_title, updates=args.updates)
+                               proposed_title=args.proposed_title, updates=args.updates, allow_close=args.allow_close)
             except AUDIT_ERRORS as error:
                 status = {"repo": repo, "result": "failed", "error": str(error), "tracker_writes": False}
             print(json.dumps(status), flush=True)

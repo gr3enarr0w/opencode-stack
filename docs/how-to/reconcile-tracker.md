@@ -92,32 +92,39 @@ The preview tool never applies its proposed changes. For a local read-only
 preflight, use `catch-up --preview-reconciliation` with the same repo and state
 arguments.
 
-Provide a private, owner-only file `owner+repo/reconcile-SHA.json` in the state
-directory. It authorizes one application for the named PR at the **current**
-default-branch tip, independently of whether a read-only report already exists.
-Use the existing reviewed evidence format below for `review`. The plan has
-these fields:
+When `OPENCODE_TRACKER_RECONCILE=1`, `OPENCODE_TRACKER_REPO` matches `--repo`,
+and `OPENCODE_TRACKER_STATE_DIR` names the existing private state root, a normal
+[`reconcile_tracker.py --evidence`](#record-reviewed-evidence) acceptance report
+automatically deposits its validated current review as an owner-only
+`owner+repo/evidence-SHA.json` under that state root. It uses the same state
+layout and `audit.lock` as the watcher. No second plan, copy or additional human
+step is needed; the next watcher or catch-up cycle consumes that evidence.
+Stale or foreign reviews, unsafe state directories, lock contention and a
+conflicting existing file at the same SHA are refused. Identical replay is a
+no-op, and existing evidence is never overwritten. The deposit only writes
+private local state: unconfigured runs, `--proposed-title` and `--apply` do not
+deposit, and the normal report still does not write to GitHub or infer
+acceptance. Reconciliation derives scope from the unique landed PR at the
+**current** default-branch tip, exact unique criterion text matching an
+unchecked top-level `- [ ]` task, and the current open #19 snapshot.
+Issue #19 must have one ordered pair of standalone
+`<!-- tracker-reconciliation:start -->` and `<!-- tracker-reconciliation:end -->`
+markers. Only their contents are replaced, with the PR/SHA, criterion counts
+and reviewed overlap leads. Existing `reconcile-SHA.json` plans remain usable;
+if both inputs exist, their review evidence must agree.
 
-- `pr`: the merged PR number whose actual merge SHA is `SHA`.
-- `branch`: the exact default branch name.
-- `review`: the nested evidence object, with `main_sha` equal to `SHA`.
-- `checklists`: an object mapping issue numbers (strings) to objects mapping
-  verified criterion IDs to unique one-based issue-body line numbers. Place
-  only explicitly approved top-level `- [ ] description` tasks in scope;
-  `description` must match the criterion exactly.
-- `roadmap_snapshot`: the current open issue #19 snapshot from the read-only
-  inventory. The body must contain exactly one pair of standalone markers
-  `<!-- tracker-reconciliation:start -->` and `<!-- tracker-reconciliation:end -->`.
-  Only the content between them is replaced, with the PR/SHA, criterion counts,
-  and reviewed overlap leads for the scoped issues.
+The tool checks exact issue snapshots, Git blobs and successful check runs at
+that SHA. Missing, conflicting or unmapped evidence is reported, never promoted.
+Catch-up audits historical merges separately but cannot use an older SHA to
+write at a newer tip. No repository file, PR reference or tool argument grants
+write permission. Reconciliation does not post comments.
 
-Use review notes to record what the checks actually exercised (live or fixture),
-what failed or was skipped, and what remains. The program verifies exact issue
-snapshots, Git blobs, and successful check runs on that SHA. Missing evidence
-never promotes a criterion. Catch-up still audits historical merges separately,
-but never uses an older merge's plan to write at a newer tip. Review the newer
-tip separately rather than copying fingerprints from older evidence. No issue
-is closed or commented on by this mode.
+Closure is off by default. With reconciliation enabled, separately set
+`OPENCODE_TRACKER_CLOSE_REPO=OWNER/REPO` to the approved repo, or add
+`--allow-close` to the standalone invocation for that repo. Closure requires a
+fresh, fully verified review of every task, a reviewed link and a direct GitHub
+timeline link to the current landed PR, and no reopen history. Indirect leads
+and PR references alone never qualify. The preview only reports candidates.
 
 A private `reconciled-SHA.json` journal records the intended edits and verified
 paths/check runs, then confirms each body update. A retry never resends an
@@ -311,6 +318,19 @@ example (`snapshot` and object IDs below are placeholders):
 python3 gateway/reconcile_tracker.py --repo "$repo" --evidence /path/to/review.json
 ```
 
+This normal report stays read-only unless the trusted operator environment has
+`OPENCODE_TRACKER_RECONCILE=1`, a matching `OPENCODE_TRACKER_REPO`, and
+`OPENCODE_TRACKER_STATE_DIR` pointing to the existing mode-0700 state root
+outside the checkout. With all three set, and no `--proposed-title` or
+`--apply`, it validates that the review matches the verified repository, current
+`main_sha` and current issue snapshots, then deposits the exact review into the
+same private `owner+repo/evidence-SHA.json` path the watcher reads. The state
+root must already exist and be private; the owner-only repository subdirectory
+is created if needed. An identical existing file is reused unchanged; a
+conflicting or unsafe existing file, a foreign or stale report, or a held
+watcher lock fails rather than overwriting or publishing. The review is not
+applied or treated as completion by this step.
+
 ## Authorize one closure
 
 Only run this after approving the report and evidence for the issue. Use an
@@ -381,7 +401,10 @@ managed segment of #19; single-issue closure remains separate.
 - `gateway/test_reconcile_tracker.py` covers per-criterion checklist coverage
   (including missing and duplicate/ambiguous criteria), deterministic indirect
   evidence discovery from body references, changed-path overlaps, shared
-  evidence paths and shared merged PRs, and ambiguous issue/PR references.
+  evidence paths and shared merged PRs, ambiguous issue/PR references, and the
+  opt-in `--evidence` deposit into private watcher state, including read-only
+  modes, stale/foreign/unsafe input, immutable conflicts and watcher lock
+  contention.
 
 Concrete gaps left by the current implementation:
 
