@@ -8,6 +8,7 @@ GATEWAY_FILES = {
     "compaction.py",
     "background_jobs.py", "test_background_jobs.py",
     "steering.py", "test_steering.py",
+    "approvals.py", "test_approvals.py",
     "credential_guard.py", "test_secrets.py",
     "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
     "gsd_install.py", "test_gsd_install.py",
