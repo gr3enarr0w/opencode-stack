@@ -13,6 +13,7 @@ GATEWAY_FILES = {
     "credential_guard.py", "test_secrets.py",
     "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
     "gsd_install.py", "test_gsd_install.py",
+    "gsd_intake.py", "gsd_intake_cli.py", "test_gsd_intake.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
