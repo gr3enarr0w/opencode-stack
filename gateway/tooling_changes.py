@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
     "account_allowance.py", "allowance_admission.py", "allowance_profile.py", "paid_fallback.py",
     "attachment_routing.py", "work_routing.py", "paid_admission.py", "policy.py",
