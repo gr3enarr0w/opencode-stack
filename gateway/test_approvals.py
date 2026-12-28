@@ -1,0 +1,609 @@
+"""Offline regressions for the story #439 host-side approval policy."""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from approvals import (
+    ALLOW,
+    DENY,
+    MANUAL,
+    ApprovalBroker,
+    Containment,
+    compare_session_choices,
+    minimal_review_payload,
+    recommend,
+    request_from_action,
+)
+
+
+def request(action="edit", *, request_id="req-1", session_id="session-1", **fields):
+    value = {
+        "request_id": request_id,
+        "session_id": session_id,
+        "action": action,
+    }
+    value.update(fields)
+    return value
+
+
+class ApprovalPolicyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        (self.workspace / "file.txt").write_text("old\n", encoding="utf-8")
+        self.containment = Containment(str(self.workspace))
+
+    def edit(self, path="file.txt", *, request_id="req-1", session_id="session-1",
+             old="old", new="new", cwd=None):
+        fields = {
+            "arguments": {"path": path, "oldString": old, "newString": new},
+            "resource": path,
+        }
+        if cwd is not None:
+            fields["working_directory"] = cwd
+        return request("edit", request_id=request_id, session_id=session_id, **fields)
+
+    def test_explicit_denial_wins_over_allow_and_skips_reviewer(self):
+        calls = []
+        rules = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+        ]
+        broker = ApprovalBroker(
+            self.containment, rules,
+            reviewer=lambda payload: calls.append(payload) or "allow")
+        allowed = broker.evaluate(self.edit("file.txt", request_id="allowed"))
+        denied = broker.evaluate(self.edit("denied.txt", request_id="denied"))
+        self.assertEqual((allowed.outcome, allowed.source), (ALLOW, "configured"))
+        self.assertEqual((denied.outcome, denied.reason), (DENY, "explicit-denial"))
+        self.assertEqual(calls, [])
+
+    def test_changed_command_argument_destination_or_cwd_requires_fresh_review(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "shell", "resource": "*", "effect": "ask"},
+        ])
+        (self.workspace / "sub").mkdir()
+        first = broker.evaluate(self.edit("file.txt", request_id="first"))
+        self.assertEqual(first.outcome, MANUAL)
+        broker.resolve(first.decision_id, "allow_session")
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", request_id="same")).outcome,
+            ALLOW)
+        changes = [
+            self.edit("file.txt", request_id="changed-arg", old="other"),
+            self.edit("second.txt", request_id="changed-dest"),
+            self.edit("file.txt", request_id="changed-cwd", cwd="sub"),
+            request("shell", request_id="shell-1", command="/bin/echo one > out.txt",
+                    arguments={"command": "/bin/echo one > out.txt"}),
+        ]
+        for item in changes:
+            with self.subTest(request=item["request_id"]):
+                self.assertEqual(broker.evaluate(item).outcome, MANUAL)
+        shell = broker.evaluate(request(
+            "shell", request_id="shell-same", command="/bin/echo one > out.txt",
+            arguments={"command": "/bin/echo one > out.txt"}))
+        broker.resolve(shell.decision_id, "allow_session")
+        changed_command = broker.evaluate(request(
+            "shell", request_id="shell-changed", command="/bin/echo two > out.txt",
+            arguments={"command": "/bin/echo two > out.txt"}))
+        self.assertEqual(changed_command.outcome, MANUAL)
+
+    def test_only_defined_low_risk_action_inside_containment_is_automatic(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "shell", "resource": "*", "effect": "ask"},
+        ])
+        read = broker.evaluate(request(
+            "read", request_id="read", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual((read.outcome, read.source),
+                         (ALLOW, "low-risk-classifier"))
+        self.assertEqual(broker.evaluate(self.edit("file.txt")).outcome, MANUAL)
+        outside = broker.evaluate(request(
+            "read", request_id="outside", resource="../outside.txt",
+            arguments={"path": "../outside.txt"}))
+        self.assertEqual((outside.outcome, outside.reason),
+                         (MANUAL, "boundary-crossing"))
+        cwd_outside = broker.evaluate(request(
+            "read", request_id="cwd-outside", resource="file.txt",
+            working_directory=str(self.root)))
+        self.assertEqual((cwd_outside.outcome, cwd_outside.reason),
+                         (MANUAL, "boundary-crossing"))
+
+    def test_symlink_escape_is_a_boundary_crossing(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("outside\n", encoding="utf-8")
+        link = self.workspace / "link.txt"
+        os.symlink(outside, link)
+        result = self.evaluate_direct(request(
+            "read", request_id="symlink", resource="link.txt"))
+        self.assertEqual((result.outcome, result.reason),
+                         (MANUAL, "boundary-crossing"))
+
+    def evaluate_direct(self, item):
+        return ApprovalBroker(self.containment).evaluate(item)
+
+    def test_ambiguity_reviewer_failure_and_boundary_route_to_manual(self):
+        calls = []
+
+        def reviewer(payload):
+            calls.append(payload)
+            if payload["destination"] == "file.txt" and payload["action"] == "edit":
+                return "allow"
+            raise RuntimeError("reviewer unavailable")
+
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "read", "resource": "*", "effect": "ask"},
+        ], reviewer=reviewer)
+        edit = broker.evaluate(self.edit("file.txt"))
+        self.assertEqual(edit.outcome, MANUAL)
+        self.assertEqual(edit.reason, "reviewer-not-authoritative")
+        read = broker.evaluate(request(
+            "read", request_id="read", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual((read.outcome, read.reason), (MANUAL, "reviewer-failure"))
+        before = len(calls)
+        boundary = broker.evaluate(request(
+            "read", request_id="boundary", resource="../outside.txt"))
+        self.assertEqual((boundary.outcome, boundary.reason),
+                         (MANUAL, "boundary-crossing"))
+        self.assertEqual(len(calls), before)
+
+    def test_reviewer_denial_wins_and_minimal_payload_omits_secrets(self):
+        captured = []
+        secret = "sk-proj-fixture-secret-value"
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ], reviewer=lambda payload: captured.append(payload) or "manual")
+        decision = broker.evaluate(request(
+            "edit", resource="file.txt", command="/bin/tool --token " + secret,
+            arguments={"path": "file.txt", "oldString": secret, "newString": "x"}))
+        self.assertEqual(decision.outcome, MANUAL)
+        payload = captured[0]
+        self.assertEqual(set(payload), {
+            "action", "destination", "working_directory", "command_name",
+            "arguments_digest",
+        })
+        self.assertEqual(payload["destination"], "file.txt")
+        encoded = json.dumps(payload)
+        self.assertNotIn(secret, encoded)
+        self.assertNotIn(secret, json.dumps(broker.decision_records()))
+        denied = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: {"recommendation": "deny"}).evaluate(request(
+                "read", resource="file.txt", arguments={"path": "file.txt"}))
+        self.assertEqual((denied.outcome, denied.reason), (DENY, "reviewer-denial"))
+        self.assertNotIn(
+            secret,
+            json.dumps(minimal_review_payload(
+                self.edit("file.txt", old=secret), self.containment)))
+
+    def test_routing_preapproval_and_delegation_never_grant_independently(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ], reviewer=lambda payload: "allow")
+        item = self.edit("file.txt")
+        item.update({
+            "preapproved": True,
+            "approved": True,
+            "route": "auto",
+            "routing_decision": "allow",
+            "delegated_from": "parent-session",
+        })
+        decision = broker.evaluate(item)
+        self.assertEqual(decision.outcome, MANUAL)
+        self.assertEqual(decision.enforced_by, "host")
+
+    def test_scoped_manual_retry_requires_policy_and_exact_request(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ])
+        decision = broker.evaluate(self.edit("file.txt", request_id="retry-me"))
+        self.assertEqual(decision.outcome, MANUAL)
+        with self.assertRaises(PermissionError):
+            broker.grant_retry(decision.decision_id)
+        with self.assertRaises(PermissionError):
+            broker.grant_retry(decision.decision_id, operator_approved=False)
+        retry = broker.grant_retry(decision.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope, retry.enforced_by),
+                         (ALLOW, "once", "host"))
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", request_id="retry-same")).outcome,
+            ALLOW)
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", request_id="retry-again")).outcome,
+            MANUAL)
+        self.assertEqual(
+            broker.evaluate(self.edit("other.txt", request_id="retry-changed")).outcome,
+            MANUAL)
+        disabled = ApprovalBroker(
+            self.containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
+            allow_manual_retry=False)
+        blocked = disabled.evaluate(self.edit("file.txt"))
+        with self.assertRaises(PermissionError):
+            disabled.grant_retry(blocked.decision_id, operator_approved=True)
+
+    def test_replay_measures_prompts_and_decisions(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+            {"action": "shell", "resource": "*", "effect": "ask"},
+        ])
+        requests = [
+            request("read", request_id="read", resource="file.txt",
+                    arguments={"path": "file.txt"}),
+            self.edit("file.txt", request_id="edit-session"),
+            self.edit("file.txt", request_id="edit-session-repeat"),
+            self.edit("file.txt", request_id="edit-changed-arg", old="different"),
+            self.edit("other.txt", request_id="edit-rejected"),
+            self.edit("denied.txt", request_id="edit-denied"),
+            request("shell", request_id="shell", command="/bin/echo ok",
+                    arguments={"command": "/bin/echo ok"}),
+            request("read", request_id="read-boundary", resource="../outside.txt",
+                    arguments={"path": "../outside.txt"}),
+        ]
+        earlier = broker.evaluate(self.edit(
+            "denied.txt", request_id="before-replay", session_id="another-session"))
+        replay = broker.replay(requests, choices={
+            "edit-session": "allow_session",
+            "edit-changed-arg": "allow_once",
+            "edit-rejected": "reject",
+        })
+        self.assertEqual(replay["prompt_count"], 5)
+        self.assertEqual(replay["decision_count"], len(requests))
+        outcomes = [item["outcome"] for item in replay["decisions"]]
+        self.assertEqual(outcomes, [
+            ALLOW, ALLOW, ALLOW, ALLOW, DENY, DENY, MANUAL, MANUAL])
+        self.assertIn("deny:configured", replay["counts"])
+        self.assertIn("allow:low-risk-classifier", replay["counts"])
+        self.assertEqual(len(replay["records"]), len(replay["decisions"]))
+        self.assertEqual(replay["records"], replay["decisions"])
+        self.assertEqual(len(replay["audit_records"]), 11)
+        self.assertEqual(broker.decision_records(),
+                         [earlier.as_dict(), *replay["audit_records"]])
+        for request_id, resolved_outcome in (
+                ("edit-session", ALLOW), ("edit-changed-arg", ALLOW),
+                ("edit-rejected", DENY)):
+            with self.subTest(request_id=request_id):
+                self.assertEqual(
+                    [item["outcome"] for item in replay["audit_records"]
+                     if item["request_id"] == request_id], [MANUAL, resolved_outcome])
+
+    def test_rejection_previews_and_closes_all_same_session_pending_requests(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ])
+        first = broker.evaluate(self.edit("first.txt", request_id="req-first"))
+        second = broker.evaluate(self.edit("second.txt", request_id="req-second"))
+        other = broker.evaluate(self.edit(
+            "first.txt", request_id="req-other-session", session_id="session-2"))
+        preview = broker.preview(first.decision_id)
+        self.assertEqual(preview["affected_patterns"],
+                         ["edit:first.txt", "edit:second.txt"])
+        self.assertEqual(preview["reject_closes"],
+                         [first.decision_id, second.decision_id])
+        self.assertEqual(preview["grant_scope"]["session"], "edit:first.txt")
+        self.assertFalse(preview["grant_scope"]["persistent"])
+        resolved = broker.resolve(first.decision_id, "reject")
+        self.assertEqual(resolved.outcome, DENY)
+        self.assertEqual(resolved.closed_request_ids, ("req-first", "req-second"))
+        self.assertEqual(broker.pending_requests("session-1"), [])
+        self.assertEqual([item["decision_id"] for item in
+                          broker.pending_requests("session-2")], [other.decision_id])
+        self.assertEqual(
+            broker.evaluate(self.edit("first.txt", request_id="repeat")).reason,
+            "session-rejection")
+        self.assertEqual(
+            broker.evaluate(self.edit(
+                "first.txt", request_id="other-session", session_id="session-2")).outcome,
+            MANUAL)
+        self.assertEqual(
+            broker.evaluate(self.edit("third.txt", request_id="third")).outcome,
+            MANUAL)
+
+    def test_once_always_and_reject_across_parent_and_child_sessions(self):
+        results = compare_session_choices(
+            self.containment,
+            {"name": "edit", "arguments": {
+                "path": "file.txt", "oldString": "old", "newString": "new"}},
+            rules=[{"action": "edit", "resource": "*", "effect": "ask"}])
+        self.assertEqual(results["once"]["initial"]["outcome"], MANUAL)
+        resolved_once = results["once"]["resolved"]
+        self.assertEqual((resolved_once["outcome"], resolved_once["scope"]),
+                         (ALLOW, "once"))
+        self.assertEqual(resolved_once["request_id"],
+                         results["once"]["initial"]["request_id"])
+        self.assertEqual(results["once"]["repeat_parent"]["outcome"], MANUAL)
+        self.assertEqual(results["once"]["child"]["outcome"], MANUAL)
+        self.assertEqual(results["once"]["after_session_end"]["outcome"], MANUAL)
+        for label, result in results.items():
+            with self.subTest(choice=label):
+                self.assertEqual(result["child"]["fingerprint"],
+                                 result["initial"]["fingerprint"])
+        self.assertEqual(results["always"]["repeat_parent"]["outcome"], ALLOW)
+        self.assertEqual(results["always"]["child"]["outcome"], MANUAL)
+        self.assertEqual(results["always"]["after_session_end"]["outcome"], MANUAL)
+        self.assertEqual(results["reject"]["repeat_parent"]["outcome"], DENY)
+        self.assertEqual(results["reject"]["child"]["outcome"], MANUAL)
+        self.assertEqual(results["reject"]["after_session_end"]["outcome"], MANUAL)
+        self.assertFalse(results["always"]["persistent"])
+
+    def test_always_request_is_session_scoped_without_persistent_rule(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ])
+        manual = broker.evaluate(self.edit("file.txt", session_id="same-server-a"))
+        resolved = broker.resolve(manual.decision_id, "always")
+        self.assertEqual(resolved.scope, "session")
+        self.assertFalse(resolved.persistent)
+        self.assertEqual(resolved.reason, "manual-allow-always-scoped")
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", session_id="same-server-a")).outcome,
+            ALLOW)
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", session_id="same-server-b")).outcome,
+            MANUAL)
+        broker.end_session("same-server-a")
+        self.assertEqual(
+            broker.evaluate(self.edit("file.txt", session_id="same-server-a")).outcome,
+            MANUAL)
+
+    def test_fixture_action_recommendations_start_advisory(self):
+        actions = [
+            {"name": "read", "arguments": {"path": "file.txt"}},
+            {"name": "edit", "arguments": {"path": "file.txt", "oldString": "old",
+                                           "newString": "new"}},
+            {"name": "shell", "arguments": {"command": "/bin/echo fixture"}},
+        ]
+        rules = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "shell", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "file.txt", "effect": "deny"},
+        ]
+        recommendations = [
+            recommend(request_from_action(
+                action, session_id="fixture-session", request_id=f"fixture-{index}"),
+                self.containment, rules)
+            for index, action in enumerate(actions)
+        ]
+        self.assertEqual([item.outcome for item in recommendations],
+                         [ALLOW, DENY, MANUAL])
+
+
+class AlwaysConfirmationObservationTests(unittest.TestCase):
+    @staticmethod
+    def observation(screen):
+        # Import the containment helper first so opencode/ is on sys.path.
+        from opencode.test_containment_integration import _StyledMiniScreen  # noqa: F401
+        from opencode.test_approvals_integration import (
+            _always_confirmation_observation,
+        )
+
+        return _always_confirmation_observation(screen)
+
+    @staticmethod
+    def frame(*, title="Always allow permission", confirm_fg=15, confirm_bg=237,
+              cancel_fg=8, cancel_bg=234, row_bg=234, message=None,
+              title_row=1, message_row=2, choice_row=2):
+        from opencode.test_containment_integration import _StyledMiniScreen
+
+        row_style = f"\x1b[38;5;15;48;5;{row_bg}m"
+        confirm_style = f"\x1b[38;5;{confirm_fg};48;5;{confirm_bg}m"
+        cancel_style = f"\x1b[38;5;{cancel_fg};48;5;{cancel_bg}m"
+        rows = [f"\x1b[{title_row};1H{row_style}{title}\x1b[0m"]
+        if message is not None:
+            rows.append(f"\x1b[{message_row};1H{row_style}{message}\x1b[0m")
+        rows.append(
+            f"\x1b[{choice_row};1H{row_style}  {confirm_style}Confirm"
+            f"{row_style}   {cancel_style}Cancel{row_style}"
+            f"{' ' * 60}\x1b[0m"
+        )
+        screen = _StyledMiniScreen()
+        screen.feed("".join(rows).encode("utf-8"))
+        return screen
+
+    def test_actual_confirm_highlight_uses_dialog_row_background(self):
+        observation = self.observation(self.frame())
+        self.assertTrue(observation["observable"])
+        self.assertEqual(observation["selected"], "Confirm")
+        self.assertEqual(observation["choices"], ["Confirm", "Cancel"])
+        self.assertEqual(observation["layout"], "inline")
+        self.assertEqual(observation["modal"], "always_allow_confirmation")
+        self.assertEqual(observation["reason"], "ok")
+
+    def test_inverse_cancel_highlight_and_ambiguous_backgrounds_fail_closed(self):
+        inverse = self.observation(self.frame(
+            confirm_fg=8, confirm_bg=234, cancel_fg=15, cancel_bg=237))
+        self.assertTrue(inverse["observable"])
+        self.assertEqual(inverse["selected"], "Cancel")
+        self.assertEqual(inverse["reason"], "ok")
+
+        ambiguous = self.observation(self.frame(
+            confirm_bg=237, cancel_bg=236))
+        self.assertFalse(ambiguous["observable"])
+        self.assertIsNone(ambiguous["selected"])
+        self.assertEqual(ambiguous["reason"], "ambiguous_highlight")
+
+        no_highlight = self.observation(self.frame(
+            confirm_bg=234, cancel_bg=234))
+        self.assertFalse(no_highlight["observable"])
+        self.assertIsNone(no_highlight["selected"])
+
+    def test_nonmatching_modal_never_becomes_observable(self):
+        observation = self.observation(self.frame(title="Delete workspace"))
+        self.assertFalse(observation["observable"])
+        self.assertIsNone(observation["selected"])
+        self.assertEqual(observation["reason"], "confirmation_modal_mismatch")
+
+    def test_tall_modal_matches_message_across_twelve_row_gap(self):
+        observation = self.observation(self.frame(
+            title="△ Always allow",
+            message="This will always allow edit for this project.",
+            title_row=6, message_row=8, choice_row=17))
+        self.assertTrue(observation["observable"])
+        self.assertEqual(observation["selected"], "Confirm")
+        self.assertEqual(observation["choices"], ["Confirm", "Cancel"])
+        self.assertEqual(observation["layout"], "inline")
+        self.assertEqual(observation["modal"], "always_allow_confirmation")
+        self.assertEqual(observation["reason"], "ok")
+
+    def test_unrelated_allow_or_permission_text_does_not_match_modal(self):
+        observation = self.observation(self.frame(
+            title="Allow permission notes from the transcript"))
+        self.assertFalse(observation["observable"])
+        self.assertIsNone(observation["selected"])
+        self.assertEqual(observation["reason"], "confirmation_modal_mismatch")
+
+
+class NativeProjectPersistenceEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def modules():
+        # Import the containment helper first so opencode/ is on sys.path.
+        from opencode.test_containment_integration import _StyledMiniScreen  # noqa: F401
+        from opencode.test_approvals_integration import (
+            STEP_INTERRUPTED,
+            _always_allow_scope_verdict,
+        )
+
+        return STEP_INTERRUPTED, _always_allow_scope_verdict
+
+    def evidence(self):
+        step_interrupted, _ = self.modules()
+        return {
+            "control_present": True,
+            "same_session": {
+                "completed": True,
+                "prompt_count": 1,
+                "always_confirmations": 1,
+                "reject_confirmations": 0,
+                "always_allow_control_observed": True,
+                "inputs": [{"action": "confirm-always-dialog"}],
+                "prompts": [{
+                    "sent": "always_allow",
+                    "always_confirmed": True,
+                    "confirmation_selected": "Confirm",
+                }],
+            },
+            "fresh_session": {
+                "completed": True,
+                "prompt_count": 0,
+                "always_confirmations": 0,
+                "reject_confirmations": 0,
+                "inputs": [],
+                "prompts": [],
+            },
+            "other_project_session": {
+                "completed": False,
+                "prompt_count": 1,
+                "reject_confirmations": 1,
+                "all_previews_present": True,
+                "cancellation_observed": step_interrupted,
+                "inputs": [{"action": "open-reject"}, {"action": "confirm-reject"}],
+                "prompts": [{"sent": "reject", "reject_confirmed": True}],
+            },
+            "same_session_content": "new\n",
+            "fresh_session_content": "middle\n",
+            "other_project_content": "old\n",
+            "same_config_unchanged": True,
+            "config_unchanged": True,
+            "other_project_config_unchanged": True,
+            "root_commits_unique": True,
+            "native_scope_message_observed": True,
+            "other_project_request_count": 1,
+            "other_project_call_counts": [0],
+        }
+
+    def verdict(self, evidence):
+        _, checker = self.modules()
+        return checker(evidence)
+
+    def test_fresh_same_project_zero_prompt_evidence_is_the_expectation(self):
+        self.assertTrue(self.verdict(self.evidence()))
+
+    def test_old_fresh_session_prompt_expectation_is_rejected(self):
+        evidence = self.evidence()
+        evidence["fresh_session"].update({
+            "prompt_count": 1,
+            "always_confirmations": 1,
+            "inputs": [{"action": "confirm-always-dialog"}],
+            "prompts": [{
+                "sent": "always_allow",
+                "always_confirmed": True,
+                "confirmation_selected": "Confirm",
+            }],
+        })
+        self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["fresh_session"]["inputs"] = [{"action": "allow-once"}]
+        self.assertFalse(self.verdict(evidence))
+
+    def test_always_confirmation_receipt_must_be_exact(self):
+        for change in ({"always_confirmed": False},
+                       {"confirmation_selected": "Cancel"}):
+            with self.subTest(change=change):
+                evidence = self.evidence()
+                evidence["same_session"]["prompts"][0].update(change)
+                self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["same_session"]["prompt_count"] = 2
+        evidence["same_session"]["prompts"].append({
+            "sent": "always_allow",
+            "always_confirmed": True,
+            "confirmation_selected": "Confirm",
+        })
+        self.assertFalse(self.verdict(evidence))
+
+    def test_both_config_checks_and_project_boundaries_are_required(self):
+        for key in ("same_config_unchanged", "config_unchanged",
+                    "other_project_config_unchanged", "root_commits_unique",
+                    "native_scope_message_observed"):
+            with self.subTest(key=key):
+                evidence = self.evidence()
+                evidence[key] = False
+                self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["other_project_content"] = "middle\n"
+        self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["other_project_session"].update({
+            "completed": True,
+            "cancellation_observed": None,
+            "reject_confirmations": 0,
+            "inputs": [{"action": "allow-once"}],
+            "prompts": [{"sent": "allow_once", "reject_confirmed": False}],
+        })
+        self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["other_project_call_counts"] = [1]
+        self.assertFalse(self.verdict(evidence))
+        evidence = self.evidence()
+        evidence["control_present"] = False
+        self.assertFalse(self.verdict(evidence))
+
+
+class ApprovalToolingPathTests(unittest.TestCase):
+    def test_approval_paths_select_cli_regressions(self):
+        from tooling_changes import affects_cli
+
+        for path in ("gateway/approvals.py", "gateway/test_approvals.py",
+                     "gateway/opencode/test_approvals_integration.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+        self.assertFalse(affects_cli("docs/approvals.md"))
+
+
+if __name__ == "__main__":
+    unittest.main()
