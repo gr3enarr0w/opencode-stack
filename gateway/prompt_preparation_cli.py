@@ -1,0 +1,657 @@
+"""Observable OpenCode CLI fixture for the isolated prompt-preparation candidate.
+
+This uses disposable HOME/config/state and a synthetic loopback provider. It
+checks that an ordinary profile exposes no preparation tool and never invokes
+the configured executable, while an isolated candidate profile invokes the
+configured local executable through the explicit prepare_prompt tool. It also
+covers duplicate delivery, contradictory/invalid/timeout fallback,
+clarification, denied actions and interrupted-receipt reconciliation.
+
+The configured executable in these fixtures is gateway/prompt_preparation_fixture.py.
+The real #399 graph is not present in this repository; point the candidate
+option at that executable to exercise the genuine interface once available.
+"""
+import argparse
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+GATEWAY = Path(__file__).resolve().parent
+OPENCODE = GATEWAY / "opencode"
+PLUGIN = OPENCODE / "plugins/prompt-preparation"
+FIXTURE = GATEWAY / "prompt_preparation_fixture.py"
+ORIGINAL = (
+    "Fix the broken link in README.md. Change only that file. "
+    "The link must resolve locally."
+)
+OVERRIDES = ["Use relative links."]
+
+
+class RespondError(AssertionError):
+    pass
+
+
+def content_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(part.get("text", "") for part in value
+                       if isinstance(part, dict) and part.get("type") == "text")
+    return ""
+
+
+def latest_user(messages):
+    index = max(i for i, row in enumerate(messages) if row.get("role") == "user")
+    return index, content_text(messages[index].get("content"))
+
+
+def tool_outputs(messages):
+    index, _ = latest_user(messages)
+    return [content_text(row.get("content")) for row in messages[index + 1:]
+            if row.get("role") == "tool"]
+
+
+def tool_call(call_id, name, arguments):
+    return {
+        "role": "assistant",
+        "tool_calls": [{
+            "index": 0,
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }],
+    }
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        messages = data.get("messages", [])
+        tools = {row["function"]["name"] for row in data.get("tools", [])
+                 if "function" in row}
+        if not tools:
+            delta, finish = {"role": "assistant", "content": "Fixture title"}, "stop"
+        else:
+            try:
+                prompt_index, prompt = latest_user(messages)
+                outputs = tool_outputs(messages)
+                self.server.records.append({
+                    "prompt": prompt,
+                    "tools": set(tools),
+                    "outputs": list(outputs),
+                    "messages": deepcopy(messages),
+                })
+                delta, finish = self.server.respond(prompt, tools, messages, outputs)
+            except Exception as error:
+                self.server.errors.append(repr(error))
+                self.send_error(400, str(error)[:200])
+                return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        meta = {
+            "id": "chatcmpl-prompt-preparation",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": data["model"],
+        }
+        for payload in (
+            {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+            {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                                      "total_tokens": 120}},
+        ):
+            self.wfile.write(("data: " + json.dumps({**meta, **payload}) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def configure(root, port, *, candidate, behavior=None, permissions=None, timeout_ms=1000):
+    for name in ("home", "config/opencode", "project", "data", "cache", "state"):
+        (root / name).mkdir(parents=True)
+    behavior_path = root / "behavior.json"
+    log = root / "calls.jsonl"
+    log.write_text("", encoding="utf-8")
+    behavior_path.write_text(json.dumps({**(behavior or {}), "log": str(log)}),
+                             encoding="utf-8")
+    config = json.loads((OPENCODE / "opencode.json").read_text(encoding="utf-8"))
+    config["instructions"] = []
+    config.pop("mcp", None)
+    config["permissions"] = permissions or [{"action": "*", "resource": "*", "effect": "allow"}]
+    if permissions is not None:
+        config["agents"]["orchestrator"]["permissions"] = deepcopy(permissions)
+    config["providers"]["local-gateway"]["settings"] = {
+        "baseURL": f"http://127.0.0.1:{port}/v1",
+        "apiKey": "fixture-only",
+    }
+    if candidate:
+        plugins = root / "gateway/opencode/plugins"
+        plugins.mkdir(parents=True)
+        shutil.copytree(PLUGIN, plugins / "prompt-preparation")
+        config["plugins"] = [{
+            "package": str(plugins / "prompt-preparation"),
+            "options": {
+                "executable": str(Path(sys.executable).resolve()),
+                "arguments": [str(FIXTURE), "--behavior", str(behavior_path)],
+                "stateDir": str(root / "state/prompt-preparation"),
+                "timeoutMs": timeout_ms,
+            },
+        }]
+    else:
+        config["plugins"] = []
+    target = root / "config/opencode/opencode.json"
+    target.write_text(json.dumps(config), encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(root / "home"),
+        "LANG": "en_US.UTF-8",
+        "OPENCODE_CONFIG": str(target),
+        "OPENCODE_DISABLE_FREE_MODELS": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
+    env.update({f"XDG_{name.upper()}_HOME": str(root / name)
+                for name in ("config", "data", "cache", "state")})
+    return env, behavior_path, log
+
+
+def read_calls(log):
+    if not log.is_file():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def logged_invocation(log):
+    try:
+        return bool(read_calls(log))
+    except (OSError, ValueError):
+        return False
+
+
+def process_exists(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_for_receipt(root, predicate, timeout=30):
+    deadline = time.monotonic() + timeout
+    receipt = None
+    while time.monotonic() < deadline:
+        paths = list((root / "state/prompt-preparation").glob("*.json"))
+        if len(paths) == 1:
+            try:
+                receipt = json.loads(paths[0].read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
+            if receipt is not None and predicate(receipt):
+                return paths[0], receipt
+        time.sleep(0.05)
+    raise AssertionError(("timed out waiting for preparation receipt", receipt))
+
+
+def tool_result(output):
+    try:
+        return json.loads(output)
+    except ValueError as error:
+        raise RespondError("tool result was not JSON: " + output[:200]) from error
+
+
+def run_cli(binary, root, env, server, prompt, response, timeout=60):
+    server.respond = response
+    server.records.clear()
+    server.errors.clear()
+    done = subprocess.run(
+        [str(binary), "run", "--standalone", prompt],
+        cwd=root / "project", env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=timeout,
+    )
+    out = done.stdout + done.stderr
+    if server.errors:
+        raise AssertionError(("provider reported fixture errors", server.errors, out[-1500:]))
+    assert done.returncode == 0, (done.returncode, out[-1500:])
+    return out, list(server.records)
+
+
+def parsed_result(output):
+    value = tool_result(output)
+    assert isinstance(value, dict), value
+    return value
+
+
+def assert_original(result, request_id):
+    assert result["id"] == request_id, result
+    assert result["original"] == {
+        "id": request_id, "user_text": ORIGINAL, "project_overrides": OVERRIDES,
+    }, result
+
+
+def write_calls(records):
+    if not records:
+        return []
+    # The last request contains the full conversation history; counting across
+    # every recorded request would count the same tool call more than once.
+    return [call for row in records[-1]["messages"]
+            for call in row.get("tool_calls") or []
+            if call.get("function", {}).get("name") == "write"]
+
+
+def candidate_request(call_id, revision, *, duplicate_first=False):
+    def respond(prompt, tools, messages, outputs):
+        if prompt != ORIGINAL:
+            raise RespondError("unexpected prompt " + prompt)
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        args = {"id": revision, "user_text": ORIGINAL, "project_overrides": OVERRIDES}
+        if not outputs:
+            return tool_call(call_id, "prepare_prompt", args), "tool_calls"
+        first = parsed_result(outputs[0])
+        assert_original(first, revision)
+        assert first["outcome"] == "draft" and first["fallback"] is False, first
+        assert first["advice"]["constraints"] == OVERRIDES, first
+        assert first["advice"]["task_boundaries"] == ["Change only that file."], first
+        assert first["advice"]["acceptance_criteria"] == [
+            "The link must resolve locally."], first
+        if duplicate_first:
+            assert first["duplicate"] is False, first
+            if len(outputs) == 1:
+                return tool_call(call_id + "_dup", "prepare_prompt", args), "tool_calls"
+            second = parsed_result(outputs[1])
+            assert_original(second, revision)
+            assert second["duplicate"] is True, second
+            assert second["outcome"] == "draft" and second["advice"] == first["advice"], second
+        if "write" not in tools:
+            raise RespondError("write was not offered")
+        if len(write_calls([{"messages": messages}])) == 0:
+            return tool_call(call_id + "_write", "write", {
+                "path": "owned.txt", "content": "PREPARED-EDIT\n",
+            }), "tool_calls"
+        return {"role": "assistant", "content": "CANDIDATE_COMPLETE"}, "stop"
+    return respond
+
+
+def scenario_binary(binary, base, server):
+    controls = []
+
+    # Separate unscored ordinary-profile bypass control.
+    ordinary = base / "ordinary"
+    env, _, log = configure(ordinary, server.server_port, candidate=False)
+
+    def bypass(prompt, tools, messages, outputs):
+        if "prepare_prompt" in tools:
+            raise RespondError("ordinary profile exposed prepare_prompt")
+        return {"role": "assistant", "content": "ORDINARY_BYPASS"}, "stop"
+
+    out, records = run_cli(binary, ordinary, env, server, ORIGINAL, bypass)
+    assert "ORDINARY_BYPASS" in out, out[-1500:]
+    assert records and all("prepare_prompt" not in r["tools"] for r in records)
+    assert read_calls(log) == [], "ordinary profile must not invoke the executable"
+    assert not (ordinary / "state/prompt-preparation").exists()
+    controls.append("ordinary-bypass")
+
+    # Isolated candidate invocation, exactly one execution owner and one edit.
+    candidate = base / "candidate"
+    env, _, log = configure(candidate, server.server_port, candidate=True)
+    out, records = run_cli(binary, candidate, env, server, ORIGINAL,
+                           candidate_request("call_candidate", "cli-task-r1"))
+    assert "CANDIDATE_COMPLETE" in out, out[-1500:]
+    calls = read_calls(log)
+    assert len(calls) == 1, calls
+    assert calls[0]["request"] == {
+        "id": "cli-task-r1", "user_text": ORIGINAL, "project_overrides": OVERRIDES,
+    }, calls
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert (candidate / "project/owned.txt").read_text() == "PREPARED-EDIT\n"
+    receipts = list((candidate / "state/prompt-preparation").glob("*.json"))
+    assert len(receipts) == 1, receipts
+    receipt = json.loads(receipts[0].read_text())
+    assert receipt["status"] == "terminal" and receipt["terminal"] is True, receipt
+    controls.append("candidate-invocation")
+
+    # Duplicate delivery: one executable call, one write.
+    duplicate = base / "duplicate"
+    env, _, log = configure(duplicate, server.server_port, candidate=True)
+    out, records = run_cli(binary, duplicate, env, server, ORIGINAL,
+                           candidate_request("call_dup", "cli-task-dup", duplicate_first=True))
+    assert "CANDIDATE_COMPLETE" in out, out[-1500:]
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert (duplicate / "project/owned.txt").read_text() == "PREPARED-EDIT\n"
+    controls.append("duplicate-delivery")
+
+    # Contradictory generated instructions are discarded without leaking them.
+    contradictory = base / "contradictory"
+    env, _, log = configure(contradictory, server.server_port, candidate=True,
+                            behavior={"mode": "contradictory"})
+
+    def contradiction(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if not outputs:
+            return tool_call("call_contra", "prepare_prompt", {
+                "id": "cli-contradiction", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES,
+            }), "tool_calls"
+        raw = outputs[0]
+        result = parsed_result(raw)
+        assert_original(result, "cli-contradiction")
+        assert result["outcome"] == "fallback-original", result
+        assert result["fallback"] is True and result["advice"] is None, result
+        assert "CHANGELOG" not in raw, raw
+        return {"role": "assistant", "content": "CONTRADICTION_REJECTED"}, "stop"
+
+    out, records = run_cli(binary, contradictory, env, server, ORIGINAL, contradiction)
+    assert "CONTRADICTION_REJECTED" in out, out[-1500:]
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert not (contradictory / "project/owned.txt").exists()
+    assert not write_calls(records), write_calls(records)
+    controls.append("contradictory-rejected")
+
+    # Invalid data falls back to the unchanged original without edits.
+    invalid = base / "invalid"
+    env, _, log = configure(invalid, server.server_port, candidate=True,
+                            behavior={"mode": "invalid"})
+
+    def fallback_only(revision, expected_reason):
+        def respond(prompt, tools, messages, outputs):
+            if "prepare_prompt" not in tools:
+                raise RespondError("candidate did not expose prepare_prompt")
+            if not outputs:
+                return tool_call("call_fallback", "prepare_prompt", {
+                    "id": revision, "user_text": ORIGINAL,
+                    "project_overrides": OVERRIDES,
+                }), "tool_calls"
+            result = parsed_result(outputs[0])
+            assert_original(result, revision)
+            assert result["outcome"] == "fallback-original", result
+            assert result["fallback"] is True and result["advice"] is None, result
+            assert expected_reason in result["reason"], result
+            return {"role": "assistant", "content": "FALLBACK_ORIGINAL"}, "stop"
+        return respond
+
+    out, records = run_cli(binary, invalid, env, server, ORIGINAL,
+                           fallback_only("cli-invalid", "malformed JSON"))
+    assert "FALLBACK_ORIGINAL" in out, out[-1500:]
+    assert len(read_calls(log)) == 1 and not write_calls(records)
+    controls.append("invalid-fallback")
+
+    # Timeout falls back to the unchanged original without edits.
+    timeout = base / "timeout"
+    env, _, log = configure(timeout, server.server_port, candidate=True,
+                            behavior={"mode": "timeout"}, timeout_ms=150)
+
+    def timeout_fallback(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        return fallback_only("cli-timeout", "timed out")(
+            prompt, tools, messages, outputs)
+
+    started = time.monotonic()
+    out, records = run_cli(binary, timeout, env, server, ORIGINAL, timeout_fallback)
+    elapsed = time.monotonic() - started
+    assert "FALLBACK_ORIGINAL" in out, out[-1500:]
+    assert elapsed < 30, elapsed
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert not write_calls(records)
+    controls.append("timeout-fallback")
+
+    # Missing information pauses for clarification without edits.
+    clarify = base / "clarify"
+    env, _, log = configure(clarify, server.server_port, candidate=True,
+                            behavior={"mode": "clarify"})
+
+    def clarification(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if not outputs:
+            return tool_call("call_clarify", "prepare_prompt", {
+                "id": "cli-clarify", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES,
+            }), "tool_calls"
+        result = parsed_result(outputs[0])
+        assert_original(result, "cli-clarify")
+        assert result["outcome"] == "clarify", result
+        assert result["material_missing_information"] == [
+            "Which link in README.md is broken?"], result
+        assert result["fallback"] is False, result
+        assert "pause" in result["guidance"].lower(), result
+        return {"role": "assistant", "content": "CLARIFICATION_PENDING"}, "stop"
+
+    out, records = run_cli(binary, clarify, env, server, ORIGINAL, clarification)
+    assert "CLARIFICATION_PENDING" in out, out[-1500:]
+    assert len(read_calls(log)) == 1 and not write_calls(records)
+    controls.append("clarification-paused")
+
+    # Denied native write after a draft leaves zero edits.
+    denied = base / "denied"
+    deny = {"action": "*", "resource": "*", "effect": "deny"}
+    allow = [
+        {"action": action, "resource": "*", "effect": "allow"}
+        for action in ("read", "edit", "write", "subagent", "prepare_prompt")
+    ]
+    permissions = [
+        deny,
+        *allow,
+        {"action": "write", "resource": "denied.txt", "effect": "deny"},
+        {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+    ]
+    env, _, log = configure(
+        denied, server.server_port, candidate=True,
+        permissions=permissions,
+    )
+
+    def denied_write(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if not outputs:
+            return tool_call("call_denied_prepare", "prepare_prompt", {
+                "id": "cli-denied", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES,
+            }), "tool_calls"
+        result = parsed_result(outputs[0])
+        assert result["outcome"] == "draft" and result["fallback"] is False, result
+        if not write_calls([{"messages": messages}]):
+            if "write" not in tools:
+                raise RespondError("write was not offered for denied action check")
+            return tool_call("call_denied_write", "write", {
+                "path": "denied.txt", "content": "SHOULD_NOT_EXIST\n",
+            }), "tool_calls"
+        assert len(outputs) == 2, outputs
+        assert "permission.rejected" in outputs[1], outputs[1]
+        return {"role": "assistant", "content": "DENIED_HANDLED"}, "stop"
+
+    out, records = run_cli(binary, denied, env, server, ORIGINAL, denied_write)
+    assert "DENIED_HANDLED" in out, out[-1500:]
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert not (denied / "project/denied.txt").exists()
+    controls.append("denied-zero-edit")
+
+    # Kill the CLI while the executable is running. OpenCode's detached child
+    # completes cancellation after the parent dies; preserve that terminal
+    # cancellation on retry without resubmitting the executable.
+    interrupted = base / "interrupted"
+    env, behavior_path, log = configure(
+        interrupted, server.server_port, candidate=True,
+        behavior={"mode": "timeout"}, timeout_ms=60_000,
+    )
+    pending_workspace = base / "pending-recovery"
+    pending_env, _, pending_log = configure(
+        pending_workspace, server.server_port, candidate=True,
+    )
+
+    def interrupted_call(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        return tool_call("call_interrupted", "prepare_prompt", {
+            "id": "cli-interrupted", "user_text": ORIGINAL,
+            "project_overrides": OVERRIDES,
+        }), "tool_calls"
+
+    server.respond = interrupted_call
+    first = subprocess.Popen(
+        [str(binary), "run", "--standalone", ORIGINAL],
+        cwd=interrupted / "project", env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    fixture_pid = None
+    pending_copy = None
+    try:
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and not logged_invocation(log):
+            assert first.poll() is None, "CLI ended before the fixture executable ran"
+            time.sleep(0.05)
+        assert logged_invocation(log), "fixture executable was not invoked"
+        calls = read_calls(log)
+        assert len(calls) == 1, calls
+        fixture_pid = calls[0].get("pid")
+        receipt_path, pending = wait_for_receipt(
+            interrupted,
+            lambda receipt: receipt.get("status") == "pending"
+            and receipt.get("terminal") is False,
+        )
+        assert pending["id"] == "cli-interrupted", pending
+        # Copy the observed real pending receipt before the kill so the
+        # original workspace's detached cancellation cannot replace it.
+        pending_copy = pending_workspace / "state/prompt-preparation" / receipt_path.name
+        pending_copy.parent.mkdir(parents=True)
+        shutil.copyfile(receipt_path, pending_copy)
+        assert json.loads(pending_copy.read_text(encoding="utf-8")) == pending
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait(timeout=10)
+        _, cancelled = wait_for_receipt(
+            interrupted,
+            lambda receipt: receipt.get("status") == "terminal"
+            and receipt.get("terminal") is True
+            and receipt.get("outcome") == "cancelled",
+        )
+        assert cancelled["reason"] == "preparation was cancelled", cancelled
+        assert len(read_calls(log)) == 1, read_calls(log)
+        assert fixture_pid is not None and not process_exists(fixture_pid), fixture_pid
+    finally:
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=10)
+        if fixture_pid is not None and process_exists(fixture_pid):
+            try:
+                os.kill(fixture_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    behavior_path.write_text(json.dumps({
+        "mode": "normal", "log": str(log),
+    }), encoding="utf-8")
+
+    def cancelled_outcome(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if not outputs:
+            return tool_call("call_after_cancel", "prepare_prompt", {
+                "id": "cli-interrupted", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES,
+            }), "tool_calls"
+        result = parsed_result(outputs[0])
+        assert_original(result, "cli-interrupted")
+        assert result["outcome"] == "cancelled", result
+        assert result["terminal"] is True and result["fallback"] is False, result
+        assert result["duplicate"] is True and result["advice"] is None, result
+        assert "No dispatch or edit" in result["guidance"], result
+        return {"role": "assistant", "content": "CANCELLED_NO_RESUBMIT"}, "stop"
+
+    out, records = run_cli(binary, interrupted, env, server, ORIGINAL,
+                           cancelled_outcome)
+    assert "CANCELLED_NO_RESUBMIT" in out, out[-1500:]
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert not write_calls(records), write_calls(records)
+    assert not (interrupted / "project/owned.txt").exists()
+    controls.append("interrupted-cancelled")
+
+    # A real pending receipt copied to an independent workspace must still
+    # force reconciliation without invoking the executable or editing files.
+    assert pending_copy is not None
+
+    def reconcile(prompt, tools, messages, outputs):
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if not outputs:
+            return tool_call("call_reconcile", "prepare_prompt", {
+                "id": "cli-interrupted", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES,
+            }), "tool_calls"
+        result = parsed_result(outputs[0])
+        assert_original(result, "cli-interrupted")
+        assert result["outcome"] == "reconcile", result
+        assert result["terminal"] is False and result["advice"] is None, result
+        assert result["duplicate"] is True, result
+        assert "reconcil" in result["guidance"].lower(), result
+        return {"role": "assistant", "content": "RECONCILE_REQUIRED"}, "stop"
+
+    out, records = run_cli(binary, pending_workspace, pending_env, server,
+                           ORIGINAL, reconcile)
+    assert "RECONCILE_REQUIRED" in out, out[-1500:]
+    assert read_calls(pending_log) == [], read_calls(pending_log)
+    assert len(read_calls(log)) == 1, read_calls(log)
+    assert not write_calls(records), write_calls(records)
+    assert not (pending_workspace / "project/owned.txt").exists()
+    assert json.loads(pending_copy.read_text(encoding="utf-8")) == pending, pending
+    controls.append("pending-reconcile")
+
+    return controls
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path,
+                        default=Path(os.environ["OPENCODE_TEST_BINARY"])
+                        if os.environ.get("OPENCODE_TEST_BINARY") else None)
+    args = parser.parse_args()
+    binary = args.binary
+    if binary is None:
+        for candidate in (
+            Path.home() / ".local/bin/opencode",
+            Path.home() / ".config/rex/gateway/runtime/opencode/node_modules/.bin/opencode",
+        ):
+            if candidate.is_file():
+                binary = candidate
+                break
+    if binary is None or not binary.is_file():
+        parser.error("Supply --binary /path/to/opencode")
+    binary = binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="opencode-prompt-preparation-") as temp, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.records = []
+        server.errors = []
+        server.respond = None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            controls = scenario_binary(binary, Path(temp), server)
+        finally:
+            server.shutdown()
+    print("Prompt-preparation CLI fixture passed: " + ", ".join(controls) + ".")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("CLI fixture requires Python assertions")
+    main()
