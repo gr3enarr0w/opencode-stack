@@ -105,12 +105,24 @@ class CandidateBoundaryTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Observable OpenCode CLI fixture", done.stdout)
 
+    def test_acceptance_record_keeps_manual_evidence_separate_and_redacted(self):
+        document = (HERE.parent / "docs/prompt-preparation-acceptance.md").read_text()
+        for phrase in (
+            "actual graph", "OpenCode", "redacted", "preparation", "interruptions",
+            "completion", "without raw content", "private reasoning",
+            "Disable and verify", "ordinary execution",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, document)
+
     def test_prompt_preparation_paths_select_cli_regressions(self):
         sys.path.insert(0, str(HERE))
         from tooling_changes import affects_cli
         for path in (
             "gateway/opencode/plugins/prompt-preparation/index.ts",
             "gateway/opencode/plugins/prompt-preparation/index.test.ts",
+            "gateway/opencode/test_question_integration.py",
+            "gateway/opencode/test_prompt_preparation_feedback.py",
             "gateway/prompt_preparation_cli.py",
             "gateway/prompt_preparation_fixture.py",
             "gateway/test_prompt_preparation.py",

@@ -9,7 +9,9 @@ an incidental prompt mention bypass preparation with zero calls; an explicit
 preparation request uses it; a denied tool and an explicit skip still complete
 the original work without fallback, escalation or new access. It also covers
 duplicate delivery, contradictory/invalid/timeout fallback, clarification,
-denied actions and interrupted-receipt reconciliation.
+denied actions, interrupted-receipt reconciliation, a real failing check
+followed by one scoped correction and verification, redacted counter records,
+and disabling the candidate plugin to verify ordinary execution afterward.
 
 Most scenarios use gateway/prompt_preparation_fixture.py as the configured
 executable. The guidance scenarios run gateway/prompt_preparation_bridge.py
@@ -467,6 +469,15 @@ def assert_no_preparation_requests(server):
     return len(metadata)
 
 
+def assert_redacted_evidence(evidence, forbidden):
+    assert evidence.get("redacted") is True and evidence.get("offline") is True, evidence
+    for section in ("preparation", "interruptions", "completion"):
+        assert isinstance(evidence.get(section), dict), (section, evidence)
+    encoded = json.dumps(evidence, sort_keys=True)
+    for value in forbidden:
+        assert value not in encoded, (value, encoded)
+
+
 def candidate_request(call_id, revision, *, duplicate_first=False):
     def respond(prompt, tools, messages, outputs):
         if prompt != ORIGINAL:
@@ -649,6 +660,138 @@ def scenario_binary(binary, base, server):
     assert all("prepare_prompt" in row["tools"] for row in server.records), \
         "skip scenario must contrast an offered tool that is not called"
     controls.append("skip-preparation")
+
+    # A real local check fails after preparation, then one scoped correction is
+    # verified exactly once; only the evidence counters are retained.
+    check_root = base / "check-correction"
+    env, _, log = configure(check_root, server.server_port, candidate=True)
+    (check_root / "project/README.md").write_text(
+        "[guide](missing.md)\n", encoding="utf-8")
+    (check_root / "project/prompting-guide.md").write_text(
+        "guide\n", encoding="utf-8")
+    check_command = (
+        "if test -f prompting-guide.md && "
+        "grep -q '](prompting-guide.md)' README.md; "
+        "then echo CHECK_PASSED; else echo CHECK_FAILED; exit 1; fi"
+    )
+
+    def check_correction(prompt_seen, tools, messages, outputs):
+        if prompt_seen != ORIGINAL:
+            raise RespondError("unexpected prompt " + prompt_seen)
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        if "write" not in tools or "shell" not in tools:
+            raise RespondError("write or shell was not offered")
+        args = {"id": "cli-check-correction", "user_text": ORIGINAL,
+                "project_overrides": OVERRIDES}
+        if not outputs:
+            return tool_call("call_check_prepare", "prepare_prompt", args), "tool_calls"
+        if len(outputs) == 1:
+            result = parsed_result(outputs[0])
+            assert_original(result, "cli-check-correction")
+            assert result["outcome"] == "draft" and result["fallback"] is False, result
+            assert result["advice"]["acceptance_criteria"] == [
+                "The link must resolve locally."], result
+            return tool_call("call_check_bad", "write", {
+                "path": "README.md", "content": "[guide](broken.md)\n",
+            }), "tool_calls"
+        if len(outputs) == 2:
+            return tool_call("call_check_fail", "shell", {
+                "command": check_command,
+            }), "tool_calls"
+        if len(outputs) == 3:
+            failed = outputs[2]
+            assert "CHECK_FAILED" in failed and "CHECK_PASSED" not in failed, failed
+            return tool_call("call_check_fix", "write", {
+                "path": "README.md", "content": "[guide](prompting-guide.md)\n",
+            }), "tool_calls"
+        if len(outputs) == 4:
+            return tool_call("call_check_pass", "shell", {
+                "command": check_command,
+            }), "tool_calls"
+        assert len(outputs) == 5, outputs
+        passed = outputs[4]
+        assert "CHECK_FAILED" not in passed, passed
+        assert passed.strip() == "CHECK_PASSED", passed
+        return {"role": "assistant", "content": "CHECK_CORRECTION_COMPLETE"}, "stop"
+
+    out, records = run_cli(binary, check_root, env, server, ORIGINAL, check_correction)
+    assert "CHECK_CORRECTION_COMPLETE" in out, out[-1500:]
+    assert called_tool_names(records) == [
+        "prepare_prompt", "write", "shell", "write", "shell",
+    ], called_tool_names(records)
+    assert len(write_calls(records)) == 2, write_calls(records)
+    assert (check_root / "project/README.md").read_text(encoding="utf-8") == (
+        "[guide](prompting-guide.md)\n")
+    assert (check_root / "project/prompting-guide.md").read_text(
+        encoding="utf-8") == "guide\n"
+    assert len(read_calls(log)) == 1, read_calls(log)
+    receipts = list((check_root / "state/prompt-preparation").glob("*.json"))
+    assert len(receipts) == 1, receipts
+    check_receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert check_receipt["terminal"] is True and check_receipt["outcome"] == "draft", \
+        check_receipt
+    check_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {
+            "invocations": len(read_calls(log)),
+            "outcome": check_receipt["outcome"],
+        },
+        "interruptions": {"failed_checks": 1, "cancelled": 0},
+        "completion": {"corrections": 1, "verifications": 1, "passed": True},
+    }
+    assert_redacted_evidence(check_evidence, [
+        ORIGINAL, "prompting-guide.md", "broken.md", "CHECK_FAILED", "CHECK_PASSED",
+        "Fix the broken link",
+    ])
+    controls.append("check-correction")
+
+    # Disabling removes only the candidate plugin entry: earlier settings stay
+    # intact and ordinary direct execution completes without preparation.
+    disabled = base / "disable-verify"
+    env, _, log = configure(disabled, server.server_port, candidate=True)
+    config_path = disabled / "config/opencode/opencode.json"
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+    assert any("prompt-preparation" in row.get("package", "")
+               for row in configured.get("plugins", [])), configured.get("plugins")
+    disabled_config = deepcopy(configured)
+    disabled_config["plugins"] = [
+        row for row in disabled_config.get("plugins", [])
+        if "prompt-preparation" not in row.get("package", "")
+    ]
+    assert disabled_config["plugins"] == [], disabled_config["plugins"]
+    config_path.write_text(json.dumps(disabled_config), encoding="utf-8")
+    preserved = {key: value for key, value in configured.items() if key != "plugins"}
+    restored = json.loads(config_path.read_text(encoding="utf-8"))
+    assert {key: value for key, value in restored.items() if key != "plugins"} == preserved
+    out, records = run_cli(
+        binary, disabled, env, server, CLEAR_EDIT,
+        direct_edit_request(CLEAR_EDIT, "worker.py", "RETRY_COUNT = 5\n",
+                            "DISABLED_ORDINARY", prepare_offered=False),
+    )
+    assert "DISABLED_ORDINARY" in out, out[-1500:]
+    assert len(records) == 2, len(records)
+    assert called_tool_names(records) == ["write"], called_tool_names(records)
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert (disabled / "project/worker.py").read_text(
+        encoding="utf-8") == "RETRY_COUNT = 5\n"
+    assert read_calls(log) == [], "disabled profile must not invoke preparation"
+    assert not (disabled / "state/prompt-preparation").exists()
+    assert_no_preparation_requests(server)
+    assert all("prepare_prompt" not in row["tools"] for row in server.records), server.records
+    assert json.loads(config_path.read_text(encoding="utf-8")) == restored
+    disabled_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {"exposed": False, "invocations": 0},
+        "interruptions": {"reconcile": 0, "cancelled": 0},
+        "completion": {"ordinary_edit": True, "preserved_settings": True},
+    }
+    assert_redacted_evidence(disabled_evidence, [
+        CLEAR_EDIT, "worker.py", "RETRY_COUNT", "settings.py",
+    ])
+    controls.append("disable-verify")
 
     # Isolated candidate invocation, exactly one execution owner and one edit.
     candidate = base / "candidate"
@@ -956,6 +1099,19 @@ def scenario_binary(binary, base, server):
     assert not write_calls(records), write_calls(records)
     assert not (pending_workspace / "project/owned.txt").exists()
     assert json.loads(pending_copy.read_text(encoding="utf-8")) == pending, pending
+    interruption_evidence = {
+        "redacted": True,
+        "offline": True,
+        "preparation": {
+            "invocations": len(read_calls(log)),
+            "outcome": cancelled["outcome"],
+        },
+        "interruptions": {"cancelled": 1, "reconcile": 1, "replayed": 0},
+        "completion": {"edits": len(write_calls(records)), "completed": False},
+    }
+    assert_redacted_evidence(interruption_evidence, [
+        ORIGINAL, "cli-interrupted", "CANCELLED_NO_RESUBMIT", "RECONCILE_REQUIRED",
+    ])
     controls.append("pending-reconcile")
 
     # Real bridge with versioned #308 guidance and an isolated worker. Each task
