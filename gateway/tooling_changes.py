@@ -39,11 +39,12 @@ GATEWAY_FILES = {
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
     "context_usage.py", "test_context_usage.py",
+    "transcript_export.py", "test_transcript_export.py",
 }
 
 
 def affects_cli(path):
-    return (path in {"test.sh", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
+    return (path in {"test.sh", "docs/background_jobs.md", "docs/transcript_export.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 
