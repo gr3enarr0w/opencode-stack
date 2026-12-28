@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "outage_recovery.py", "test_outage_recovery.py",
     "approvals.py", "test_approvals.py",
     "gateway_accounts.py", "test_gateway_accounts.py",
     "gateway_stream.py", "test_gateway_stream.py",
