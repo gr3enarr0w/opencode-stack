@@ -321,6 +321,50 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(task_report["aggregate"]["group_by"], "task")
         self.assertEqual(task_report["task_budget"]["dispatch"]["decision"], "stop")
 
+    def test_partial_spend_conservative_stop_and_invalid_rows(self):
+        partial = usage_summary([
+            {"session": "parent", "billed_usd": 0.2},
+            {"session": "child", "parent_session": "parent", "prompt_tokens": 5},
+        ])
+        self.assertEqual(partial["costs"]["billed_usd"]["status"], "partial")
+        decision = dispatch_decision(partial, limit_usd=1.0, stop_on_unknown=True)
+        self.assertEqual(decision["decision"], "stop")
+        self.assertEqual(decision["reason"], "spend_unknown_conservative_stop")
+        self.assertAlmostEqual(decision["used_usd"], 0.2)
+        self.assertEqual(dispatch_decision(partial, limit_usd=1.0)["decision"], "continue")
+
+        rows = [
+            {"session": "parent", "billed_usd": 0.2},
+            {"session": "child", "parent_session": "parent", "prompt_tokens": 5},
+        ]
+        aggregate = aggregate_usage(
+            rows, root="parent", group_by="session", limit_usd=1.0, stop_on_unknown=True)
+        self.assertEqual(aggregate["dispatch"]["decision"], "stop")
+        self.assertEqual(aggregate["total"]["costs"]["billed_usd"]["status"], "partial")
+
+        invalid_rows = [None, {"session": "s", "billed_usd": 0.2}]
+        invalid_aggregate = aggregate_usage(invalid_rows, group_by="session")
+        self.assertEqual(invalid_aggregate["problems"]["invalid_row"], 1)
+        self.assertEqual(invalid_aggregate["total"]["invalid_rows"], 1)
+        self.assertFalse(invalid_aggregate["total"]["costs"]["billed_usd"]["complete"])
+        self.assertEqual(invalid_aggregate["total"]["costs"]["billed_usd"]["status"], "partial")
+        report = budget_status(CONFIG, usage=invalid_rows, session="s")
+        self.assertEqual(report["aggregate"]["problems"]["invalid_row"], 1)
+        self.assertFalse(report["usage"]["costs"]["billed_usd"]["complete"])
+        self.assertEqual(report["usage"]["costs"]["billed_usd"]["status"], "partial")
+
+    def test_task_and_session_filters_intersect(self):
+        rows = [
+            {"task": "task-a", "session": "ses_a", "billed_usd": 0.1},
+            {"task": "task-a", "session": "ses_b", "billed_usd": 0.2},
+            {"task": "task-b", "session": "ses_a", "billed_usd": 0.3},
+        ]
+        report = budget_status(CONFIG, usage=rows, task="task-a", session="ses_a")
+        self.assertEqual(report["filters"]["task_ref"], reference("task", "task-a"))
+        self.assertEqual(report["filters"]["session_ref"], reference("session", "ses_a"))
+        self.assertEqual(report["filters"]["selected_rows"], 1)
+        self.assertAlmostEqual(report["usage"]["costs"]["billed_usd"]["total"], 0.1)
+
 
 class RecapTests(unittest.TestCase):
     def test_recap_parses_sprint_summary_and_messages_without_model_call(self):
@@ -377,6 +421,24 @@ Verify native context usage.
         self.assertNotIn("Keep native compaction enabled.", report["pending_decisions"])
         self.assertNotIn("Read the sprint note.", report["active_work"])
 
+    def test_recap_ignores_markers_inside_code_fences(self):
+        sprint = """# Handoff
+```text
+Pending decision: documented example only.
+# Fake heading
+Blocked: quoted example.
+```
+## Decisions
+- [ ] Real choice.
+"""
+        report = recap(sprint, messages=[
+            "```\nPending decision: quoted example.\n```\nPending decision: actual.",
+        ])
+        self.assertEqual(report["pending_decisions"], ["Real choice.", "Pending decision: actual."])
+        self.assertEqual(report["blocked"], [])
+        self.assertNotIn("Pending decision: documented example only.",
+                         report["pending_decisions"])
+
     def test_recap_empty_and_placeholder_values(self):
         report = recap("## Decisions\n- None\n## Work State\n### Blocked\n- N/A\n")
         self.assertEqual(report["pending_decisions"], [])
@@ -398,7 +460,7 @@ class SamplingAuditTests(unittest.TestCase):
             {"agent": "bounded", "model_ref": "local-gateway/bounded#off",
              "body": {"thinking": {"type": "disabled"}}},
             {"agent": "general", "model_ref": "local-gateway/auto#thinking",
-             "body": {"thinking": {"type": "enabled"}, "temperature": 0.2}},
+             "body": {"thinking": {"type": "enabled"}}},
         ]
         report = audit_sampling(CONFIG, requests)
         self.assertTrue(report["complete"])
@@ -406,7 +468,7 @@ class SamplingAuditTests(unittest.TestCase):
         self.assertEqual(report["matched"], 4)
         self.assertEqual(report["mismatched"], 0)
         self.assertEqual(report["unverified"], 0)
-        self.assertEqual(report["unexpected_sampling_fields"], 1)
+        self.assertEqual(report["unexpected_sampling_fields"], 0)
         self.assertEqual(report["agents"]["general"]["matched"], 2)
         self.assertEqual(report["agents"]["general"]["observed_efforts"], ["low"])
         self.assertEqual(report["agents"]["orchestrator"]["observed_efforts"], ["high"])
@@ -415,6 +477,27 @@ class SamplingAuditTests(unittest.TestCase):
         dumped = json.dumps(report)
         self.assertNotIn("secret prompt", dumped)
         self.assertNotIn("messages", dumped)
+
+        unexpected = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#thinking",
+             "body": {"thinking": {"type": "enabled"}, "temperature": 0.2}},
+        ])
+        self.assertFalse(unexpected["complete"])
+        self.assertEqual(unexpected["mismatched"], 1)
+        self.assertEqual(unexpected["unexpected_sampling_fields"], 1)
+        self.assertEqual(unexpected["requests"][0]["unexpected_sampling_fields"],
+                         ["temperature"])
+        self.assertEqual(unexpected["requests"][0]["status"], "mismatch")
+
+        config_only = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#thinking",
+             "body": {"thinking": {"type": "enabled"},
+                      "allowed_openai_params": ["thinking"]}},
+        ])
+        self.assertFalse(config_only["complete"])
+        self.assertEqual(config_only["mismatched"], 1)
+        self.assertEqual(config_only["requests"][0]["unexpected_sampling_fields"],
+                         ["allowed_openai_params"])
 
         # The configured general agent expected auto#high; no model_ref needed.
         agent_level = audit_sampling(CONFIG, [
@@ -457,6 +540,163 @@ class SamplingAuditTests(unittest.TestCase):
         self.assertFalse(empty["complete"])
         self.assertEqual(empty["invalid_samples"], 2)
         self.assertIn("no_requests", empty["problems"])
+
+    def test_implicit_output_cap_requires_exact_configured_limit(self):
+        accepted = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 8192}},
+        ])
+        self.assertTrue(accepted["complete"])
+        self.assertEqual(accepted["matched"], 1)
+        self.assertEqual(accepted["unexpected_sampling_fields"], 0)
+        detail = accepted["requests"][0]
+        self.assertEqual(detail["configured_output_limit"], 8192)
+        self.assertEqual(detail["implicit_output_cap"],
+                         {"field": "max_completion_tokens", "value": 8192})
+        self.assertEqual(detail["expected_wire_body"], {"reasoning_effort": "low"})
+        self.assertEqual(detail["observed_sampling"], {
+            "reasoning_effort": "low", "max_completion_tokens": 8192,
+        })
+
+        # max_tokens is also an output cap when it matches the configured limit.
+        alternate = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_tokens": 8192}},
+        ])
+        self.assertTrue(alternate["complete"])
+        self.assertEqual(alternate["requests"][0]["implicit_output_cap"],
+                         {"field": "max_tokens", "value": 8192})
+
+        wrong = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 4096}},
+        ])
+        self.assertFalse(wrong["complete"])
+        self.assertEqual(wrong["mismatched"], 1)
+        self.assertEqual(wrong["unexpected_sampling_fields"], 1)
+        self.assertIsNone(wrong["requests"][0]["implicit_output_cap"])
+        self.assertEqual(wrong["requests"][0]["unexpected_sampling_fields"],
+                         ["max_completion_tokens"])
+
+        unconfigured_config = copy.deepcopy(CONFIG)
+        unconfigured_config["providers"]["local-gateway"]["models"]["auto"]["limit"].pop("output")
+        unconfigured = audit_sampling(unconfigured_config, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 8192}},
+        ])
+        self.assertFalse(unconfigured["complete"])
+        self.assertEqual(unconfigured["mismatched"], 1)
+        self.assertIsNone(unconfigured["requests"][0]["configured_output_limit"])
+        self.assertEqual(unconfigured["requests"][0]["unexpected_sampling_fields"],
+                         ["max_completion_tokens"])
+
+        both_caps = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 8192,
+                      "max_tokens": 8192}},
+        ])
+        self.assertFalse(both_caps["complete"])
+        self.assertEqual(both_caps["unexpected_sampling_fields"], 2)
+        self.assertIsNone(both_caps["requests"][0]["implicit_output_cap"])
+
+    def test_implicit_output_cap_with_agent_variants_and_overrides(self):
+        agent_variant_config = copy.deepcopy(CONFIG)
+        agent_variant_config["agents"]["orchestrator"].update({
+            "variant": "low",
+            "body": {"temperature": 0.5},
+        })
+        agent_variant = audit_sampling(agent_variant_config, [
+            {"agent": "orchestrator",
+             "body": {"reasoning_effort": "low", "temperature": 0.5,
+                      "max_completion_tokens": 8192}},
+        ])
+        self.assertTrue(agent_variant["complete"])
+        self.assertEqual(agent_variant["matched"], 1)
+        self.assertEqual(agent_variant["requests"][0]["variant"], "low")
+        self.assertEqual(agent_variant["requests"][0]["expected_wire_body"], {
+            "reasoning_effort": "low", "temperature": 0.5,
+        })
+        self.assertEqual(agent_variant["requests"][0]["implicit_output_cap"],
+                         {"field": "max_completion_tokens", "value": 8192})
+
+        agent_body_config = copy.deepcopy(CONFIG)
+        agent_body_config["agents"]["general"]["body"] = {"temperature": 0.25}
+        agent_body = audit_sampling(agent_body_config, [
+            {"agent": "general",
+             "body": {"reasoning_effort": "high", "temperature": 0.25,
+                      "max_completion_tokens": 8192}},
+        ])
+        self.assertTrue(agent_body["complete"])
+        self.assertEqual(agent_body["requests"][0]["expected_wire_body"], {
+            "reasoning_effort": "high", "temperature": 0.25,
+        })
+        self.assertEqual(agent_body["requests"][0]["implicit_output_cap"],
+                         {"field": "max_completion_tokens", "value": 8192})
+
+        explicit_variant_config = copy.deepcopy(CONFIG)
+        explicit_variant_config["providers"]["local-gateway"]["models"]["auto"]["variants"].append(
+            {"id": "capped", "body": {
+                "reasoning_effort": "low", "max_completion_tokens": 4096,
+            }})
+        explicit_override = audit_sampling(explicit_variant_config, [
+            {"agent": "general", "model_ref": "local-gateway/auto#capped",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 8192}},
+        ])
+        self.assertFalse(explicit_override["complete"])
+        self.assertEqual(explicit_override["mismatched"], 1)
+        self.assertIsNone(explicit_override["requests"][0]["implicit_output_cap"])
+        self.assertEqual(explicit_override["requests"][0]["mismatches"], [{
+            "field": "max_completion_tokens", "expected": 4096, "observed": 8192,
+        }])
+
+        explicit_match = audit_sampling(explicit_variant_config, [
+            {"agent": "general", "model_ref": "local-gateway/auto#capped",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 4096}},
+        ])
+        self.assertTrue(explicit_match["complete"])
+        self.assertIsNone(explicit_match["requests"][0]["implicit_output_cap"])
+
+        # An explicit agent max_tokens override suppresses the implicit cap.
+        explicit_agent_config = copy.deepcopy(CONFIG)
+        explicit_agent_config["agents"]["general"]["body"] = {"max_tokens": 4096}
+        explicit_agent = audit_sampling(explicit_agent_config, [
+            {"agent": "general",
+             "body": {"reasoning_effort": "high", "max_tokens": 4096,
+                      "max_completion_tokens": 8192}},
+        ])
+        self.assertFalse(explicit_agent["complete"])
+        self.assertEqual(explicit_agent["mismatched"], 1)
+        self.assertIsNone(explicit_agent["requests"][0]["implicit_output_cap"])
+        self.assertEqual(explicit_agent["requests"][0]["unexpected_sampling_fields"],
+                         ["max_completion_tokens"])
+
+    def test_implicit_output_cap_keeps_extra_and_config_only_mismatches(self):
+        extra = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#low",
+             "body": {"reasoning_effort": "low", "max_completion_tokens": 8192,
+                      "temperature": 0.2}},
+        ])
+        self.assertFalse(extra["complete"])
+        self.assertEqual(extra["mismatched"], 1)
+        self.assertEqual(extra["unexpected_sampling_fields"], 1)
+        self.assertEqual(extra["requests"][0]["unexpected_sampling_fields"],
+                         ["temperature"])
+        self.assertEqual(extra["requests"][0]["implicit_output_cap"],
+                         {"field": "max_completion_tokens", "value": 8192})
+
+        config_only = audit_sampling(CONFIG, [
+            {"agent": "general", "model_ref": "local-gateway/auto#thinking",
+             "body": {"thinking": {"type": "enabled"},
+                      "allowed_openai_params": ["thinking"],
+                      "max_completion_tokens": 8192}},
+        ])
+        self.assertFalse(config_only["complete"])
+        self.assertEqual(config_only["mismatched"], 1)
+        self.assertEqual(config_only["unexpected_sampling_fields"], 1)
+        self.assertEqual(config_only["requests"][0]["unexpected_sampling_fields"],
+                         ["allowed_openai_params"])
+        self.assertEqual(config_only["requests"][0]["implicit_output_cap"],
+                         {"field": "max_completion_tokens", "value": 8192})
 
 
 class CliTests(unittest.TestCase):
@@ -537,6 +777,19 @@ class CliTests(unittest.TestCase):
                              "--requests", str(requests)])
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(output.getvalue())["complete"])
+
+            requests.write_text(json.dumps({
+                "agent": "general", "model_ref": "local-gateway/auto#low",
+                "body": {"reasoning_effort": "low", "temperature": 0.2},
+            }) + "\n")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(["audit-sampling", "--config", str(config),
+                             "--requests", str(requests)])
+            self.assertEqual(code, 1)
+            report = json.loads(output.getvalue())
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["unexpected_sampling_fields"], 1)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,8 @@ TOKENS_IN = 137
 TOKENS_OUT = 11
 REPLY = "Fixture context usage reply."
 CLI_PROMPT = "Fixture CLI usage probe."
+AGENT_PROMPT = "Fixture agent body probe."
+SWITCH_PROMPT = "Fixture model switch probe."
 API_PROMPT = "Fixture API usage probe."
 UNSUPPORTED_VARIANT = "unsupported"
 
@@ -127,7 +129,11 @@ def fixture_config(port):
         },
         "agents": {
             "orchestrator": {"mode": "primary"},
-            "general": {"model": "local-gateway/auto#high"},
+            "general": {
+                "mode": "primary",
+                "model": "local-gateway/auto#high",
+                "body": {"temperature": 0.25},
+            },
         },
         "compaction": {
             "auto": True, "buffer": "20%", "keep": {"tokens": 12000}, "prune": False,
@@ -152,11 +158,16 @@ def fixture_env(root):
     return env
 
 
-def run_cli(binary, root, env, prompt, model):
+def run_cli(binary, root, env, prompt, model=None, agent=None):
+    command = [str(binary), "run", "--standalone", "--format", "json",
+               "--title", "Context usage fixture"]
+    if agent:
+        command += ["--agent", agent]
+    if model:
+        command += ["--model", model]
+    command.append(prompt)
     result = subprocess.run(
-        [str(binary), "run", "--standalone", "--format", "json",
-         "--title", "Context usage fixture", "--model", model, prompt],
-        cwd=root / "project", env=env, stdin=subprocess.DEVNULL,
+        command, cwd=root / "project", env=env, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=60,
     )
     events = []
@@ -300,8 +311,173 @@ def main():
             "body": low_requests[-1]["body"],
         }])
         assert audit["complete"] and audit["matched"] == 1, audit
-        assert audit["requests"][0]["observed_sampling"]["reasoning_effort"] == "low"
+        low_body = low_requests[-1]["body"]
+        low_detail = audit["requests"][0]
+        assert low_detail["observed_sampling"]["reasoning_effort"] == "low"
+        assert low_detail["configured_output_limit"] == 8192, low_detail
+        observed_cap = next((field for field in ("max_completion_tokens", "max_tokens")
+                             if field in low_body), None)
+        if observed_cap is not None:
+            assert low_body[observed_cap] == 8192, low_body
+            assert low_detail["implicit_output_cap"] == {
+                "field": observed_cap, "value": 8192,
+            }, low_detail
+        else:
+            assert low_detail["implicit_output_cap"] is None, low_detail
         assert CLI_PROMPT not in json.dumps(audit), "Sampling audit retained prompt text"
+
+        # Wrong, unconfigured and explicitly overridden caps remain mismatches.
+        wrong_cap = context_usage.audit_sampling(config, [{
+            "agent": "orchestrator",
+            "model_ref": "local-gateway/auto#low",
+            "body": {"reasoning_effort": "low", "max_completion_tokens": 4096},
+        }])
+        assert not wrong_cap["complete"] and wrong_cap["mismatched"] == 1, wrong_cap
+        assert wrong_cap["requests"][0]["implicit_output_cap"] is None, wrong_cap
+        assert wrong_cap["requests"][0]["unexpected_sampling_fields"] == [
+            "max_completion_tokens"], wrong_cap
+
+        unconfigured_config = json.loads(json.dumps(config))
+        unconfigured_config["providers"]["local-gateway"]["models"]["auto"]["limit"].pop("output")
+        unconfigured_cap = context_usage.audit_sampling(unconfigured_config, [{
+            "agent": "orchestrator",
+            "model_ref": "local-gateway/auto#low",
+            "body": {"reasoning_effort": "low", "max_completion_tokens": 8192},
+        }])
+        assert not unconfigured_cap["complete"] and unconfigured_cap["mismatched"] == 1, (
+            unconfigured_cap)
+        assert unconfigured_cap["requests"][0]["unexpected_sampling_fields"] == [
+            "max_completion_tokens"], unconfigured_cap
+
+        overridden_config = json.loads(json.dumps(config))
+        overridden_config["agents"]["general"]["body"]["max_tokens"] = 4096
+        overridden_cap = context_usage.audit_sampling(overridden_config, [{
+            "agent": "general",
+            "body": {"reasoning_effort": "high", "temperature": 0.25,
+                     "max_tokens": 4096, "max_completion_tokens": 8192},
+        }])
+        assert not overridden_cap["complete"] and overridden_cap["mismatched"] == 1, (
+            overridden_cap)
+        assert overridden_cap["requests"][0]["implicit_output_cap"] is None, overridden_cap
+        assert overridden_cap["requests"][0]["unexpected_sampling_fields"] == [
+            "max_completion_tokens"], overridden_cap
+
+        extra_sampling = context_usage.audit_sampling(config, [{
+            "agent": "orchestrator",
+            "model_ref": "local-gateway/auto#low",
+            "body": {"reasoning_effort": "low", "max_completion_tokens": 8192,
+                     "temperature": 0.2},
+        }])
+        assert not extra_sampling["complete"] and extra_sampling["mismatched"] == 1, (
+            extra_sampling)
+        assert extra_sampling["requests"][0]["unexpected_sampling_fields"] == [
+            "temperature"], extra_sampling
+        assert extra_sampling["requests"][0]["implicit_output_cap"] == {
+            "field": "max_completion_tokens", "value": 8192,
+        }, extra_sampling
+
+        config_only = context_usage.audit_sampling(config, [{
+            "agent": "orchestrator",
+            "model_ref": "local-gateway/auto#low",
+            "body": {"reasoning_effort": "low", "max_completion_tokens": 8192,
+                     "allowed_openai_params": ["reasoning_effort"]},
+        }])
+        assert not config_only["complete"] and config_only["mismatched"] == 1, config_only
+        assert config_only["requests"][0]["unexpected_sampling_fields"] == [
+            "allowed_openai_params"], config_only
+
+        # Switching to the fixture general agent routes its configured model.
+        # OpenCode 2.6.7 forwards the variant's reasoning_effort and implicit
+        # output cap but omits the configured agent-body temperature; the audit
+        # must flag that missing configured field as a mismatch.
+        agent_result, agent_events = run_cli(
+            binary, root, env, AGENT_PROMPT, agent="general")
+        assert agent_result.returncode == 0, (agent_result.returncode, agent_result.stderr[-1200:])
+        agent_requests = exact_requests(provider, AGENT_PROMPT)
+        assert agent_requests, "Agent-level fixture made no provider request"
+        agent_body = agent_requests[-1]["body"]
+        assert agent_body.get("reasoning_effort") == "high", agent_body
+        assert "temperature" not in agent_body, agent_body
+        agent_usage = context_usage.token_usage_from_events(agent_events)
+        assert agent_usage is not None, agent_events
+        agent_capacity = context_usage.capacity_status(
+            config, agent="general", used_tokens=agent_usage["prompt_tokens"])
+        assert agent_capacity["active_agent"] == "general", agent_capacity
+        assert agent_capacity["model_ref"] == "local-gateway/auto#high", agent_capacity
+        assert agent_capacity["used_tokens"] == TOKENS_IN, agent_capacity
+        assert agent_capacity["remaining_tokens"] == 65536 - TOKENS_IN, agent_capacity
+        assert agent_capacity["variant_body"] == {"reasoning_effort": "high"}, agent_capacity
+        agent_audit = context_usage.audit_sampling(config, [{
+            "agent": "general",
+            "body": agent_body,
+        }])
+        assert not agent_audit["complete"] and agent_audit["mismatched"] == 1, agent_audit
+        observed_agent = agent_audit["requests"][0]
+        assert observed_agent["status"] == "mismatch", observed_agent
+        assert observed_agent["observed_sampling"]["reasoning_effort"] == "high"
+        assert "temperature" not in observed_agent["observed_sampling"], observed_agent
+        assert observed_agent["missing_fields"] == ["temperature"], observed_agent
+        assert observed_agent["mismatches"] == [], observed_agent
+        assert observed_agent["configured_output_limit"] == 8192, observed_agent
+        assert observed_agent["expected_wire_body"] == {
+            "reasoning_effort": "high", "temperature": 0.25,
+        }, observed_agent
+        agent_cap = next((field for field in ("max_completion_tokens", "max_tokens")
+                          if field in agent_body), None)
+        if agent_cap is not None:
+            assert agent_body[agent_cap] == 8192, agent_body
+            assert observed_agent["implicit_output_cap"] == {
+                "field": agent_cap, "value": 8192,
+            }, observed_agent
+        else:
+            assert observed_agent["implicit_output_cap"] is None, observed_agent
+
+        # A synthetic body that also carries the configured agent temperature
+        # verifies the good exact-match path for audit_sampling.
+        synthetic_agent_body = dict(agent_body)
+        synthetic_agent_body["temperature"] = 0.25
+        synthetic_audit = context_usage.audit_sampling(config, [{
+            "agent": "general",
+            "body": synthetic_agent_body,
+        }])
+        assert synthetic_audit["complete"] and synthetic_audit["matched"] == 1, synthetic_audit
+        synthetic_detail = synthetic_audit["requests"][0]
+        assert synthetic_detail["status"] == "match", synthetic_detail
+        expected_sampling = {"reasoning_effort": "high", "temperature": 0.25}
+        if agent_cap is not None:
+            expected_sampling[agent_cap] = 8192
+        assert synthetic_detail["observed_sampling"] == expected_sampling, synthetic_detail
+        assert synthetic_detail["missing_fields"] == [], synthetic_detail
+        assert synthetic_detail["mismatches"] == [], synthetic_detail
+        assert synthetic_detail["expected_wire_body"] == {
+            "reasoning_effort": "high", "temperature": 0.25,
+        }, synthetic_detail
+        if agent_cap is not None:
+            assert synthetic_detail["implicit_output_cap"] == {
+                "field": agent_cap, "value": 8192,
+            }, synthetic_detail
+        else:
+            assert synthetic_detail["implicit_output_cap"] is None, synthetic_detail
+
+        # An actual model switch reports unknown capacity explicitly.
+        switch_result, switch_events = run_cli(
+            binary, root, env, SWITCH_PROMPT, model="local-gateway/nolimit")
+        assert switch_result.returncode == 0, (
+            switch_result.returncode, switch_result.stderr[-1200:])
+        switch_requests = exact_requests(provider, SWITCH_PROMPT)
+        assert switch_requests, "Model switch made no provider request"
+        switch_usage = context_usage.token_usage_from_events(switch_events)
+        assert switch_usage is not None, switch_events
+        switch_capacity = context_usage.capacity_status(
+            config, model="local-gateway/nolimit",
+            used_tokens=switch_usage["prompt_tokens"])
+        assert switch_capacity["active_agent"] == "orchestrator", switch_capacity
+        assert switch_capacity["model_ref"] == "local-gateway/nolimit", switch_capacity
+        assert switch_capacity["used_tokens"] == TOKENS_IN, switch_capacity
+        assert switch_capacity["limits"] == {
+            "context": None, "input": None, "output": None}, switch_capacity
+        assert switch_capacity["remaining_tokens"] is None, switch_capacity
+        assert "context_limit" in switch_capacity["missing"], switch_capacity
 
         # Unsupported variant fails before any provider request.
         before = len(provider.requests)
@@ -378,7 +554,8 @@ def main():
         assert recap["provider_calls"] == 0 and recap["compaction_performed"] is False
         assert len(provider.requests) == before_recap, "Recap triggered a provider request"
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
-              "supported/unsupported variants, CLI/API tokens, advisory stop and local recap.")
+              "supported/unsupported variants, agent body, model switch, CLI/API tokens, "
+              "advisory stop and local recap.")
 
 
 if __name__ == "__main__":

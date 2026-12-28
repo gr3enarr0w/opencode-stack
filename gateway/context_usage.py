@@ -50,7 +50,9 @@ SAMPLING_FIELDS = (
     "max_completion_tokens",
     "seed",
 )
+OUTPUT_CAP_FIELDS = ("max_completion_tokens", "max_tokens")
 CONFIG_ONLY_VARIANT_FIELDS = frozenset({"allowed_openai_params"})
+AUDITED_BODY_FIELDS = SAMPLING_FIELDS + tuple(sorted(CONFIG_ONLY_VARIANT_FIELDS))
 
 _CHECKPOINT_START = "<!-- OpenCode native checkpoint -->"
 _CHECKPOINT_END = "<!-- End OpenCode native checkpoint -->"
@@ -512,7 +514,8 @@ def dispatch_decision(usage, *, limit_usd=None, next_dispatch_usd=0, reserve_usd
 
     A known cost total is required: provider-confirmed billed cost, explicit
     estimate, recorded gateway cost or provider list cost, in that order. Missing
-    values are never treated as zero; a partial total uses only known amounts.
+    values are never treated as zero; a partial total uses only known amounts,
+    and ``stop_on_unknown`` conservatively stops when any spend is missing.
     """
     invalid = []
     limit = _decimal(limit_usd) if limit_usd is not None else None
@@ -526,6 +529,7 @@ def dispatch_decision(usage, *, limit_usd=None, next_dispatch_usd=0, reserve_usd
         invalid.append("reserve_usd")
 
     basis = None
+    basis_complete = True
     used = None
     costs = _mapping(_mapping(usage).get("costs"))
     for field in ("billed_usd", "estimated_cost_usd", "recorded_cost_usd", "list_cost_usd"):
@@ -534,6 +538,9 @@ def dispatch_decision(usage, *, limit_usd=None, next_dispatch_usd=0, reserve_usd
         if value is not None:
             basis = field
             used = value
+            basis_complete = not (
+                item.get("complete") is False or item.get("status") in ("partial", "unknown")
+            )
             break
 
     stop = None
@@ -555,8 +562,12 @@ def dispatch_decision(usage, *, limit_usd=None, next_dispatch_usd=0, reserve_usd
         projected = used + next_amount + reserve_amount
         remaining = max(limit - used, Decimal(0))
         overshoot = max(projected - limit, Decimal(0))
-        stop = projected >= limit
-        reason = "projected_at_or_above_limit" if stop else "projected_below_limit"
+        if not basis_complete and stop_on_unknown:
+            stop = True
+            reason = "spend_unknown_conservative_stop"
+        else:
+            stop = projected >= limit
+            reason = "projected_at_or_above_limit" if stop else "projected_below_limit"
 
     decision = "unknown" if stop is None else ("stop" if stop else "continue")
     return {
@@ -641,7 +652,8 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
     """
     raw_rows = list(rows or ())
     valid_rows = [row for row in raw_rows if isinstance(row, Mapping)]
-    invalid_count = len(raw_rows) - len(valid_rows)
+    invalid_rows = [row for row in raw_rows if not isinstance(row, Mapping)]
+    invalid_count = len(invalid_rows)
     group = _infer_group_by(valid_rows, group_by)
     problems = {}
     if invalid_count:
@@ -751,7 +763,7 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
     root_known = bool(root_key is not None)
     if root_key is not None:
         total_rows = _collect_descendant_rows(root_key, rows_by_key, children, set(), problems)
-        total = usage_summary(total_rows)
+        total = usage_summary(total_rows + invalid_rows)
         scope = "root"
     else:
         total_rows = []
@@ -768,7 +780,7 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
         if not (isinstance(root, str) and root.strip()):
             for root_key_item in roots:
                 gather(root_key_item, set())
-        total = usage_summary(total_rows)
+        total = usage_summary(total_rows + invalid_rows)
         scope = "unknown_root" if isinstance(root, str) and root.strip() else "forest"
 
     decision = dispatch_decision(
@@ -793,72 +805,90 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
     }
 
 
-def _filter_usage(rows, session=None, task=None):
-    raw = [row for row in rows or () if isinstance(row, Mapping)]
-    if task is not None and isinstance(task, str) and task:
-        selected = set()
-        keys = set()
+def _task_selection(raw, task):
+    selected = set()
+    keys = set()
+    for row in raw:
+        if row.get("task") == task or row.get("task_hash") == task:
+            selected.add(id(row))
+            for field in ("task", "task_hash", "session", "session_id"):
+                value = row.get(field)
+                if isinstance(value, str) and value:
+                    keys.add(value)
+    changed = True
+    while changed:
+        changed = False
         for row in raw:
-            if row.get("task") == task or row.get("task_hash") == task:
+            if id(row) in selected:
+                continue
+            parent = row.get("parent_task") or row.get("parent_assignment") or row.get("parent")
+            if isinstance(parent, str) and parent in keys:
                 selected.add(id(row))
                 for field in ("task", "task_hash", "session", "session_id"):
                     value = row.get(field)
                     if isinstance(value, str) and value:
                         keys.add(value)
-        changed = True
-        while changed:
-            changed = False
-            for row in raw:
-                if id(row) in selected:
-                    continue
-                parent = row.get("parent_task") or row.get("parent_assignment") or row.get("parent")
-                if isinstance(parent, str) and parent in keys:
-                    selected.add(id(row))
-                    for field in ("task", "task_hash", "session", "session_id"):
-                        value = row.get(field)
-                        if isinstance(value, str) and value:
-                            keys.add(value)
-                    changed = True
-        return [row for row in raw if id(row) in selected]
-    if session is not None and isinstance(session, str) and session:
-        selected = set()
-        sessions = {session}
+                changed = True
+    return selected
+
+
+def _session_selection(raw, session):
+    selected = set()
+    sessions = {session}
+    for row in raw:
+        if row.get("session") == session or row.get("session_id") == session:
+            selected.add(id(row))
+            value = row.get("task")
+            if isinstance(value, str) and value:
+                sessions.add(value)
+    changed = True
+    while changed:
+        changed = False
         for row in raw:
-            if row.get("session") == session or row.get("session_id") == session:
+            if id(row) in selected:
+                continue
+            parent = (
+                row.get("parent_session")
+                or row.get("parent_session_id")
+                or row.get("parent_task")
+                or row.get("parent")
+            )
+            if isinstance(parent, str) and parent in sessions:
                 selected.add(id(row))
-                value = row.get("task")
-                if isinstance(value, str) and value:
-                    sessions.add(value)
-        changed = True
-        while changed:
-            changed = False
-            for row in raw:
-                if id(row) in selected:
-                    continue
-                parent = (
-                    row.get("parent_session")
-                    or row.get("parent_session_id")
-                    or row.get("parent_task")
-                    or row.get("parent")
-                )
-                if isinstance(parent, str) and parent in sessions:
-                    selected.add(id(row))
-                    for field in ("session", "session_id", "task", "task_hash"):
-                        value = row.get(field)
-                        if isinstance(value, str) and value:
-                            sessions.add(value)
-                    changed = True
-        return [row for row in raw if id(row) in selected]
-    return raw
+                for field in ("session", "session_id", "task", "task_hash"):
+                    value = row.get(field)
+                    if isinstance(value, str) and value:
+                        sessions.add(value)
+                changed = True
+    return selected
+
+
+def _filter_usage(rows, session=None, task=None):
+    all_rows = list(rows or ())
+    raw = [row for row in all_rows if isinstance(row, Mapping)]
+    task_active = isinstance(task, str) and bool(task)
+    session_active = isinstance(session, str) and bool(session)
+    if not task_active and not session_active:
+        return all_rows
+    selected = _task_selection(raw, task) if task_active else None
+    if session_active:
+        session_selected = _session_selection(raw, session)
+        selected = session_selected if selected is None else selected & session_selected
+    # Invalid rows cannot match a filter, but they still make selected totals incomplete.
+    return [
+        row for row in all_rows
+        if not isinstance(row, Mapping) or id(row) in selected
+    ]
 
 
 def _usage_filter_scope(rows, session=None, task=None):
+    mappings = [row for row in rows if isinstance(row, Mapping)]
     if task and any(row.get("task") == task or row.get("task_hash") == task or
-                    row.get("parent_task") == task for row in rows):
+                    row.get("parent_task") == task for row in mappings):
         return "task", task
     if session and any(row.get("session") == session or row.get("session_id") == session or
                        row.get("parent_session") == session or row.get("parent_task") == session
-                       for row in rows):
+                       for row in mappings):
         return "session", session
     return "auto", None
 
@@ -942,15 +972,22 @@ def _clean_item(text):
     return value
 
 
-def _parse_section_entries(lines):
-    entries = []
+def _unfenced_lines(lines):
     in_fence = False
     for raw in lines:
         stripped = raw.strip()
         if stripped.startswith("```") or stripped.startswith("~~~"):
             in_fence = not in_fence
             continue
-        if in_fence or not stripped:
+        if not in_fence:
+            yield raw
+
+
+def _parse_section_entries(lines):
+    entries = []
+    for raw in _unfenced_lines(lines):
+        stripped = raw.strip()
+        if not stripped:
             continue
         if stripped.startswith("<!--") and stripped.endswith("-->"):
             continue
@@ -974,8 +1011,14 @@ def _parse_sections(text):
     sections = []
     preamble = []
     current = None
+    in_fence = False
     for line in _strip_checkpoint_markers(text).splitlines():
-        match = _HEADING.match(line)
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            (preamble if current is None else current["lines"]).append(line)
+            continue
+        match = None if in_fence else _HEADING.match(line)
         if match:
             current = {"level": len(match.group(1)), "title": match.group(2).strip(), "lines": []}
             sections.append(current)
@@ -1046,7 +1089,7 @@ def _recap_block(text):
         return result
 
     def add_marker_lines(lines, target):
-        for line in lines:
+        for line in _unfenced_lines(lines):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -1132,7 +1175,7 @@ def recap(sprint=None, summary=None, messages=(), *, session=None):
         text = _message_text(message)
         if not text:
             continue
-        for line in text.splitlines():
+        for line in _unfenced_lines(text.splitlines()):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -1252,6 +1295,8 @@ def audit_sampling(config, requests):
         variant = variant.strip() if isinstance(variant, str) and variant.strip() else None
 
         entry = _model_entry(config, provider, alias) if provider and alias else None
+        limit_cfg = _mapping(entry.get("limit")) if entry else {}
+        configured_output_limit = _positive_int(limit_cfg.get("output"))
         expected_body = {}
         expected_source = None
         variant_supported = None
@@ -1280,6 +1325,26 @@ def audit_sampling(config, requests):
         observed_sampling = {
             key: body.get(key) for key in SAMPLING_FIELDS if key in body
         }
+        explicit_cap_fields = [
+            key for key in OUTPUT_CAP_FIELDS if key in expected_wire
+        ]
+        implicit_output_cap = None
+        if configured_output_limit is not None and not explicit_cap_fields:
+            observed_caps = [
+                key for key in OUTPUT_CAP_FIELDS
+                if key in body and key not in expected_wire
+            ]
+            if len(observed_caps) == 1:
+                cap_field = observed_caps[0]
+                cap_value = body.get(cap_field)
+                if type(cap_value) is int and cap_value == configured_output_limit:
+                    implicit_output_cap = {
+                        "field": cap_field,
+                        "value": cap_value,
+                    }
+        accepted_implicit_field = (
+            implicit_output_cap["field"] if implicit_output_cap else None
+        )
         missing_fields = []
         mismatches = []
         for key, expected in expected_wire.items():
@@ -1292,17 +1357,23 @@ def audit_sampling(config, requests):
                     "observed": body.get(key),
                 })
         unexpected = sorted(
-            key for key in SAMPLING_FIELDS
+            key for key in AUDITED_BODY_FIELDS
             if key in body and key not in expected_wire
+            and key != accepted_implicit_field
         )
+        unexpected_mismatch = bool(unexpected) and expected_source is not None
         if unexpected:
             unexpected_total += len(unexpected)
+            if unexpected_mismatch:
+                reasons.append("unexpected_sampling_fields")
 
         verifiable = bool(expected_wire) and variant_supported is not False and not any(
             reason == "model_config_missing" for reason in reasons
         )
-        if reasons or missing_fields or mismatches:
-            if "model_config_missing" in reasons and not (missing_fields or mismatches):
+        if reasons or missing_fields or mismatches or unexpected_mismatch:
+            if "model_config_missing" in reasons and not (
+                missing_fields or mismatches or unexpected_mismatch
+            ):
                 status = "unverified"
             else:
                 status = "mismatch"
@@ -1329,12 +1400,14 @@ def audit_sampling(config, requests):
             "provider": provider,
             "model": alias,
             "model_configured": entry is not None,
+            "configured_output_limit": configured_output_limit,
             "variant": variant,
             "variant_supported": variant_supported,
             "expected_source": expected_source,
             "expected_body": expected_body,
             "expected_wire_body": expected_wire,
             "observed_sampling": observed_sampling,
+            "implicit_output_cap": implicit_output_cap,
             "unexpected_sampling_fields": unexpected,
             "missing_fields": missing_fields,
             "mismatches": mismatches,
