@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -490,6 +492,94 @@ def wait_until(predicate, timeout=3.0):
     return predicate()
 
 
+def _openssl(*args):
+    result = subprocess.run(
+        ["openssl", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr or result.stdout)
+
+
+def generate_tls_material(root):
+    """Create disposable CA and server certificates through local openssl."""
+    if shutil.which("openssl") is None:
+        raise unittest.SkipTest("openssl is required for the TLS fixture")
+    ca_config = root / "ca.cnf"
+    ca_config.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = Disposable Fixture CA\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n",
+        encoding="utf-8",
+    )
+    request_config = root / "request.cnf"
+    request_config.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = gateway-fixture\n",
+        encoding="utf-8",
+    )
+    good_ext = root / "good.ext"
+    good_ext.write_text(
+        "basicConstraints = critical,CA:FALSE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage = serverAuth\n"
+        "subjectAltName = DNS:localhost,IP:127.0.0.1\n",
+        encoding="utf-8",
+    )
+    wrong_ext = root / "wrong.ext"
+    wrong_ext.write_text(
+        "basicConstraints = critical,CA:FALSE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage = serverAuth\n"
+        "subjectAltName = DNS:other.internal\n",
+        encoding="utf-8",
+    )
+    ca_cert = root / "ca.crt"
+    ca_key = root / "ca.key"
+    _openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2",
+        "-config", str(ca_config), "-keyout", str(ca_key), "-out", str(ca_cert),
+    )
+    material = {"ca_cert": ca_cert}
+    for name, extension, serial in (
+        ("good", good_ext, "1"),
+        ("wrong", wrong_ext, "2"),
+    ):
+        key = root / f"{name}.key"
+        csr = root / f"{name}.csr"
+        cert = root / f"{name}.crt"
+        _openssl(
+            "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+            "-config", str(request_config), "-keyout", str(key), "-out", str(csr),
+        )
+        _openssl(
+            "x509", "-req", "-in", str(csr), "-CA", str(ca_cert),
+            "-CAkey", str(ca_key), "-set_serial", serial, "-days", "2",
+            "-sha256", "-extfile", str(extension), "-out", str(cert),
+        )
+        material[f"{name}_cert"] = cert
+        material[f"{name}_key"] = key
+    return material
+
+
+def server_tls_context(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+    return context
+
+
 class _FakeRawResponse:
     """Streaming response surface mirroring http.client.HTTPResponse."""
 
@@ -678,7 +768,7 @@ class _CancelRaceTransport:
 
 class GatewayStreamTestCase(unittest.TestCase):
     def make_stack(self, script=default_script, *, grants=None, identity=IDENTITY,
-                   ledger=None, timeout=3.0):
+                   ledger=None, timeout=3.0, ssl_context=None):
         upstream = ScriptedUpstream(script).start()
         self.addCleanup(upstream.stop)
         transport = gs.HttpUpstream(upstream.endpoint, timeout=timeout)
@@ -688,6 +778,7 @@ class GatewayStreamTestCase(unittest.TestCase):
             grants=grants,
             ledger=ledger,
             upstream_timeout=timeout,
+            ssl_context=ssl_context,
         ).start()
         self.addCleanup(adapter.stop)
         return upstream, adapter
@@ -1522,6 +1613,148 @@ class CancellationAndAccountingTests(GatewayStreamTestCase):
             with self.assertRaises(ValueError):
                 ledger.record(dict(row, dispatch="c" * 32, status="running"))
             self.assertEqual(len(ledger.rows()), 1)
+
+
+class TlsTransportTests(GatewayStreamTestCase):
+    def test_tls_listener_verifies_trusted_certificate_and_rejects_bad_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            material = generate_tls_material(root)
+            trusted = ssl.create_default_context(cafile=str(material["ca_cert"]))
+            untrusted = ssl.create_default_context()
+            good_server = server_tls_context(
+                material["good_cert"], material["good_key"]
+            )
+            wrong_server = server_tls_context(
+                material["wrong_cert"], material["wrong_key"]
+            )
+
+            upstream, adapter = self.make_stack(ssl_context=good_server)
+            self.assertTrue(
+                adapter.endpoint.startswith("https://127.0.0.1:"), adapter.endpoint
+            )
+            credential = adapter.issue("lead", "terminal")
+            untrusted_client = gs.GatewayClient(
+                adapter.endpoint,
+                credential.token,
+                expected_identity=IDENTITY,
+                ssl_context=untrusted,
+            )
+            with self.assertRaises(gs.IdentityError) as untrusted_error:
+                untrusted_client.models()
+            self.assertEqual(untrusted_error.exception.code, "tls_identity_mismatch")
+            self.assertEqual(upstream.requests, [])
+            self.assertEqual(adapter.ledger.rows(), [])
+
+            client = gs.GatewayClient(
+                adapter.endpoint,
+                credential.token,
+                expected_identity=IDENTITY,
+                ssl_context=trusted,
+            )
+            self.assertEqual(
+                [item["id"] for item in client.models()["data"]],
+                ["auto", "work"],
+            )
+            response = client.chat({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "nonstream-simple"}],
+            })
+            self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+            result = client.stream_chat({
+                "model": "auto",
+                "stream": True,
+                "messages": [{"role": "user", "content": "incremental-text"}],
+            }).collect()
+            self.assertEqual(result["text"], "firstsecond")
+            self.assertIsNone(result["error"])
+            self.assertTrue(wait_until(lambda: len(adapter.ledger.rows()) == 2))
+            self.assertEqual(
+                [row["status"] for row in adapter.ledger.rows()],
+                ["completed", "completed"],
+            )
+            self.assertEqual(len(upstream.requests), 2)
+
+            wrong_upstream, wrong_adapter = self.make_stack(ssl_context=wrong_server)
+            wrong_credential = wrong_adapter.issue("lead", "terminal")
+            wrong_client = gs.GatewayClient(
+                wrong_adapter.endpoint,
+                wrong_credential.token,
+                expected_identity=IDENTITY,
+                ssl_context=trusted,
+            )
+            with self.assertRaises(gs.IdentityError) as host_error:
+                wrong_client.models()
+            self.assertEqual(host_error.exception.code, "tls_identity_mismatch")
+            self.assertEqual(wrong_upstream.requests, [])
+            self.assertEqual(wrong_adapter.ledger.rows(), [])
+
+    def test_tls_stream_cancellation_records_one_terminal_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            material = generate_tls_material(root)
+            trusted = ssl.create_default_context(cafile=str(material["ca_cert"]))
+            server_context = server_tls_context(
+                material["good_cert"], material["good_key"]
+            )
+            upstream, adapter = self.make_stack(ssl_context=server_context)
+            credential = adapter.issue("lead", "terminal")
+            client = gs.GatewayClient(
+                adapter.endpoint,
+                credential.token,
+                expected_identity=IDENTITY,
+                ssl_context=trusted,
+            )
+            stream = client.stream_chat({
+                "model": "auto",
+                "stream": True,
+                "messages": [{"role": "user", "content": "slow-cancel"}],
+            })
+            iterator = iter(stream)
+            first = next(iterator)
+            self.assertEqual(first["choices"][0]["delta"]["content"], "first")
+            stream.cancel()
+            iterator.close()
+            self.assertTrue(wait_until(lambda: len(adapter.ledger.rows()) == 1))
+            row = adapter.ledger.rows()[0]
+            self.assertEqual(row["status"], "cancelled")
+            self.assertTrue(row["terminal"])
+            self.assertTrue(row["upstream_cancelled"])
+            self.assertEqual(row["dispatch_attempts"], 1)
+            self.assertTrue(upstream.aborted.wait(3.0))
+            time.sleep(0.1)
+            self.assertEqual(len(adapter.ledger.rows()), 1)
+
+    def test_tls_contexts_validate_and_adapter_rejects_public_binds(self):
+        insecure = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        insecure.check_hostname = False
+        insecure.verify_mode = ssl.CERT_NONE
+        for context in (object(), insecure):
+            with self.subTest(context=type(context).__name__):
+                with self.assertRaises(gs.ConfigError):
+                    gs.GatewayClient(
+                        "https://gateway.internal/v1",
+                        "token",
+                        expected_identity=IDENTITY,
+                        ssl_context=context,
+                    )
+                with self.assertRaises(gs.ConfigError):
+                    gs.HttpUpstream(
+                        "https://upstream.internal/v1", ssl_context=context
+                    )
+        with self.assertRaises(gs.ConfigError):
+            gs.GatewayAdapter(
+                _FakeTransport("dispatch"),
+                identity=IDENTITY,
+                host="0.0.0.0",
+                ssl_context=object(),
+            )
+        with self.assertRaises(gs.ConfigError):
+            gs.GatewayAdapter(
+                _FakeTransport("dispatch"),
+                identity=IDENTITY,
+                ssl_context=object(),
+            )
 
 
 class ClientToolPermissionTests(GatewayStreamTestCase):

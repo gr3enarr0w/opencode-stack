@@ -98,11 +98,22 @@ ledger.
 ## Security boundaries and fixture use
 
 `GatewayAdapter` binds only a loopback address and is intended for isolated
-fixtures. It bounds inbound request bodies, upstream events and total stream
-size. `GatewayClient` validates HTTP(S) endpoints, requires HTTPS for a
-non-loopback endpoint, verifies the public identity header and bounds response
-sizes. `client_from_config(config, surface, credential)` rejects a surface or
-prepared endpoint that does not match the issued credential or configuration.
+fixtures. The listener remains plain HTTP by default. Passing a caller-provided
+server `ssl.SSLContext` to `GatewayAdapter` (or `server_ssl_context` to
+`prepare_adapter`) opts into a TLS listener and advertises an `https://`
+loopback endpoint; non-loopback bind addresses are still rejected. It bounds
+inbound request bodies, upstream events and total stream size.
+
+`GatewayClient`, `client_from_config` and `HttpUpstream` accept caller-provided
+client `ssl.SSLContext` objects for private endpoint trust. Client contexts must
+verify certificates and hostnames; contexts with verification disabled are
+rejected. Certificate chain and hostname verification failures fail closed as
+`IdentityError` with code `tls_identity_mismatch` before the response body is
+accepted or a gateway request is dispatched. `GatewayClient` also validates
+HTTP(S) endpoints, requires HTTPS for a non-loopback endpoint, verifies the
+public identity header and bounds response sizes.
+`client_from_config(config, surface, credential)` rejects a surface or prepared
+endpoint that does not match the issued credential or configuration.
 `prepare_adapter` derives the adapter grants from the same validated preview
 report used by `prepare_clients`.
 
@@ -123,6 +134,12 @@ uses temporary homes and local loopback servers. It covers:
   private JSONL append and duplicate rejection;
 - permitted tool calls and denials from both terminal and desktop clients with
   unchanged local permission files;
+- opt-in TLS listener and client certificate verification using disposable
+  certificates generated under temporary directories by local `openssl`:
+  trusted certificate positive model/chat/stream coverage, TLS cancellation
+  with one accounting row, wrong-host and untrusted-CA rejection before
+  dispatch, rejected unverified client contexts and unchanged loopback HTTP
+  fixtures;
 - `gateway_stream.py` and `test_gateway_stream.py` select the CLI regression
   boundary in `tooling_changes.py`.
 
@@ -144,11 +161,13 @@ gateway:
 - The fixture adapter is not wired into the managed LiteLLM/OpenCode service
   launchers, generated provider profiles, profile migration or client startup
   configuration. Preparing JSON settings does not apply them to any client.
-- The fixture listener is loopback HTTP only. Split/remote installation needs a
-  reviewed HTTPS listener, certificate/SNI configuration, trusted certificate
-  loading for clients and a real remote-host acceptance check. The client and
-  plan fields support HTTPS configuration, but no TLS service is started or
-  verified here.
+- TLS is available only as an opt-in loopback fixture listener with
+  caller-supplied SSL contexts. Split/remote installation still needs managed
+  certificate provisioning and rotation, SNI configuration, service launcher
+  wiring, client trust-store deployment and a real private remote-host
+  acceptance check. Automated TLS checks generate disposable certificates in
+  temporary directories; no private keys are committed and no public or remote
+  listener is started.
 - Credential issuance in `CredentialStore` is in-memory for fixtures. Durable
   credential provisioning, secure rotation, revocation propagation across
   processes and real keychain/environment loading remain unverified and must

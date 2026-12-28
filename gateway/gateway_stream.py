@@ -3,8 +3,9 @@
 
 The adapter is intentionally local and fixture-oriented. It proves authentication,
 grant scoping, streaming, cancellation and single-record accounting against
-synthetic upstreams. It does not deploy, activate, read real credentials or write
-client configuration.
+synthetic upstreams, with an optional caller-supplied TLS listener for private
+endpoint verification. It does not deploy, activate, read real credentials or
+write client configuration.
 """
 
 import argparse
@@ -166,6 +167,24 @@ def validate_identity(value):
     if not isinstance(value, str) or not IDENTITY.fullmatch(value):
         raise ConfigError("server identity must be a short public identifier")
     return value
+
+
+def _client_ssl_context(context):
+    if context is None:
+        return ssl.create_default_context()
+    if not isinstance(context, ssl.SSLContext):
+        raise ConfigError("client SSL context must be an ssl.SSLContext")
+    if context.verify_mode == ssl.CERT_NONE or not context.check_hostname:
+        raise ConfigError("client SSL context must verify certificates and hostnames")
+    return context
+
+
+def _server_ssl_context(context):
+    if context is None:
+        return None
+    if not isinstance(context, ssl.SSLContext):
+        raise ConfigError("server SSL context must be an ssl.SSLContext")
+    return context
 
 
 @dataclass(frozen=True)
@@ -847,7 +866,9 @@ class HttpUpstream:
             raise ConfigError("upstream API key is malformed")
         self._api_key = api_key
         self.timeout = timeout
-        self._ssl_context = ssl_context
+        self._ssl_context = (
+            _client_ssl_context(ssl_context) if ssl_context is not None else None
+        )
 
     def dispatch(self, body, *, stream=False, timeout=None):
         target = self.info["path"] + "/chat/completions"
@@ -875,6 +896,18 @@ class HttpUpstream:
             connection.request("POST", target, payload, headers)
             sock = connection.sock
             response = connection.getresponse()
+        except ssl.SSLCertVerificationError:
+            connection.close()
+            raise IdentityError(
+                "Upstream TLS identity did not match", code="tls_identity_mismatch"
+            ) from None
+        except ssl.SSLError as error:
+            connection.close()
+            if getattr(error, "verify_code", None) is not None:
+                raise IdentityError(
+                    "Upstream TLS identity did not match", code="tls_identity_mismatch"
+                ) from None
+            raise
         except BaseException:
             connection.close()
             raise
@@ -1021,7 +1054,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             upstream = self.adapter.upstream.dispatch(
                 dict(body), stream=stream, timeout=self.adapter.upstream_timeout
             )
-        except (OSError, http.client.HTTPException, TimeoutError, socket.timeout):
+        except (IdentityError, OSError, http.client.HTTPException, TimeoutError, socket.timeout):
             finish("ambiguous", error="upstream_unavailable")
             self._error(502, "upstream_unavailable", "Upstream response is unavailable")
             return
@@ -1093,10 +1126,13 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 if not readable:
                     continue
                 try:
-                    peek = self.connection.recv(1, socket.MSG_PEEK)
+                    if isinstance(self.connection, ssl.SSLSocket):
+                        peek = self.connection.recv(1)
+                    else:
+                        peek = self.connection.recv(1, socket.MSG_PEEK)
                 except (BlockingIOError, TimeoutError, socket.timeout):
                     continue
-                except OSError:
+                except (OSError, ValueError):
                     peek = b""
                 if peek == b"":
                     client_gone.set()
@@ -1223,11 +1259,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
 
 class GatewayAdapter:
-    """Loopback HTTP server exposing only authenticated model and chat routes."""
+    """Loopback HTTP(S) server exposing only authenticated model and chat routes."""
 
     def __init__(
         self, upstream, *, identity, grants=None, ledger=None, host="127.0.0.1",
-        port=0, upstream_timeout=30.0,
+        port=0, upstream_timeout=30.0, ssl_context=None,
     ):
         if not is_loopback(host):
             raise ConfigError("the fixture adapter only binds a loopback address")
@@ -1238,6 +1274,7 @@ class GatewayAdapter:
         self.upstream_timeout = upstream_timeout
         self._host = host
         self._port = port
+        self._ssl_context = _server_ssl_context(ssl_context)
         self._server = None
         self._thread = None
         self.endpoint = None
@@ -1253,12 +1290,21 @@ class GatewayAdapter:
         if self._server is not None:
             return self
         server = _GatewayHTTPServer((self._host, self._port), self)
+        if self._ssl_context is not None:
+            try:
+                server.socket = self._ssl_context.wrap_socket(
+                    server.socket, server_side=True
+                )
+            except (ssl.SSLError, OSError, ValueError):
+                server.server_close()
+                raise ConfigError("could not start the TLS listener") from None
         self._server = server
         bind_host = self._host
         if bind_host == "localhost":
             bind_host = "127.0.0.1"
         formatted = "[" + bind_host + "]" if ":" in bind_host else bind_host
-        self.endpoint = f"http://{formatted}:{server.server_address[1]}/v1"
+        scheme = "https" if self._ssl_context is not None else "http"
+        self.endpoint = f"{scheme}://{formatted}:{server.server_address[1]}/v1"
         self._port = server.server_address[1]
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
@@ -1396,7 +1442,9 @@ class GatewayClient:
         if surface is not None and surface not in CLIENT_SURFACES:
             raise ConfigError("client surface must be terminal or desktop")
         self.surface = surface
-        self._ssl_context = ssl_context
+        self._ssl_context = (
+            _client_ssl_context(ssl_context) if ssl_context is not None else None
+        )
 
     def _open(self, method, suffix, body=None, *, stream=False):
         headers = {
@@ -1428,6 +1476,20 @@ class GatewayClient:
             connection.request(method, self.info["path"] + suffix, payload, headers)
             sock = connection.sock
             response = connection.getresponse()
+        except ssl.SSLCertVerificationError:
+            connection.close()
+            raise IdentityError(
+                "Gateway TLS identity did not match", code="tls_identity_mismatch"
+            ) from None
+        except ssl.SSLError as error:
+            connection.close()
+            if getattr(error, "verify_code", None) is not None:
+                raise IdentityError(
+                    "Gateway TLS identity did not match", code="tls_identity_mismatch"
+                ) from None
+            raise GatewayTransportError(
+                "Could not reach the gateway endpoint", code="unreachable"
+            ) from None
         except (OSError, http.client.HTTPException, socket.timeout):
             connection.close()
             raise GatewayTransportError("Could not reach the gateway endpoint", code="unreachable") from None
@@ -1570,9 +1632,13 @@ def client_from_config(config, surface, credential, *, timeout=10.0, ssl_context
 
 def prepare_adapter(
     report, upstream, *, server_identity, ledger=None, ssl_context=None,
-    host="127.0.0.1", port=0, upstream_timeout=30.0,
+    server_ssl_context=None, host="127.0.0.1", port=0, upstream_timeout=30.0,
 ):
-    """Build a fixture adapter using the grants derived from an install-plan preview."""
+    """Build a fixture adapter using grants from an install-plan preview.
+
+    ``ssl_context`` configures client trust for an https upstream URL;
+    ``server_ssl_context`` opts the loopback listener into TLS.
+    """
     config = prepare_clients(report, server_identity=server_identity)
     if isinstance(upstream, str):
         upstream = HttpUpstream(upstream, ssl_context=ssl_context)
@@ -1586,6 +1652,7 @@ def prepare_adapter(
         host=host,
         port=port,
         upstream_timeout=upstream_timeout,
+        ssl_context=server_ssl_context,
     )
 
 
