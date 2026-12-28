@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "credential_guard.py", "test_secrets.py",
     "gsd_install.py", "test_gsd_install.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
