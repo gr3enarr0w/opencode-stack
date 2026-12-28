@@ -1,0 +1,351 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from opencode.test_background_jobs_integration import WORKER, supervised_scenario
+
+SCRIPT = Path(__file__).with_name("background_jobs.py").resolve()
+
+LONG_WORKER = r'''
+import pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+starts = path.parent / (path.name + ".starts")
+with starts.open("a") as stream:
+    stream.write("start\n")
+print("442-SUPERVISED-RECENT-" + path.name, flush=True)
+heartbeat = path.parent / (path.name + ".heartbeat")
+for tick in range(400):
+    heartbeat.write_text(str(tick))
+    time.sleep(.05)
+'''
+
+IGNORE_TERM_WORKER = r'''
+import pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+path = pathlib.Path(sys.argv[1])
+starts = path.parent / (path.name + ".starts")
+with starts.open("a") as stream:
+    stream.write("start\n")
+print("442-IGNORE-TERM-RECENT", flush=True)
+heartbeat = path.parent / (path.name + ".heartbeat")
+for tick in range(400):
+    heartbeat.write_text(str(tick))
+    time.sleep(.05)
+'''
+
+QUICK_WORKER = r'''
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+starts = path.parent / (path.name + ".starts")
+with starts.open("a") as stream:
+    stream.write("start\n")
+print("442-QUICK-RECENT", flush=True)
+'''
+
+FAILING_WORKER = QUICK_WORKER + "raise SystemExit(7)\n"
+
+
+class BackgroundJobsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.state = self.root / "state"
+        self.owner = "ses_fixture_build_owner"
+        self.other_owner = "ses_fixture_other_owner"
+        self.jobs = []
+        self.addCleanup(self.cleanup_jobs)
+
+    def cleanup_jobs(self):
+        seen = set()
+        for owner, job in reversed(self.jobs):
+            if (owner, job) in seen:
+                continue
+            seen.add((owner, job))
+            try:
+                self.cli("cancel", "--owner", owner, "--job", job, "--grace", "0.2",
+                         ok=False, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def cli(self, *args, ok=True, cwd=None, timeout=15):
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--state-dir", str(self.state), *map(str, args)],
+            cwd=str(cwd or self.root), capture_output=True, text=True, timeout=timeout,
+        )
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def start(self, owner, source, name, *extra):
+        result = self.cli(
+            "start", "--owner", owner, "--label", name, *extra,
+            "--", sys.executable, "-c", source, self.root / name,
+        )
+        row = json.loads(result.stdout)
+        self.jobs.append((owner, row["job"]))
+        return row
+
+    def start_long(self, owner, name, *extra):
+        return self.start(owner, LONG_WORKER, name, *extra)
+
+    def status(self, owner, job, ok=True):
+        result = self.cli("status", "--owner", owner, "--job", job, ok=ok)
+        return json.loads(result.stdout) if ok else result
+
+    def output(self, owner, job, tail=None):
+        args = ["output", "--owner", owner, "--job", job]
+        if tail is not None:
+            args += ["--tail", str(tail)]
+        return json.loads(self.cli(*args).stdout)
+
+    def wait_for(self, predicate, message, seconds=8):
+        deadline = time.monotonic() + seconds
+        last = None
+        while time.monotonic() < deadline:
+            last = predicate()
+            if last:
+                return last
+            time.sleep(.05)
+        self.fail(f"{message}; last={last!r}")
+
+    def wait_status(self, owner, job, check, message, seconds=8):
+        def sample():
+            row = self.status(owner, job)
+            return row if check(row) else None
+
+        return self.wait_for(sample, message, seconds)
+
+    def wait_heartbeat(self, name, *, after=None, seconds=6):
+        path = self.root / f"{name}.heartbeat"
+
+        def sample():
+            try:
+                value = int(path.read_text())
+            except (ValueError, FileNotFoundError):
+                return None
+            if after is not None and value <= after:
+                return None
+            return value
+
+        return self.wait_for(sample, f"heartbeat did not advance for {name}", seconds)
+
+    def start_count(self, name):
+        path = self.root / f"{name}.starts"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def test_supervised_scenario_reports_cancellation_outcomes(self):
+        (self.root / "fixture_build.py").write_text(WORKER)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            supervised_scenario((self.owner, self.other_owner, "ses_fixture_completed_owner"), self.root)
+
+        records = {}
+        for line in output.getvalue().splitlines():
+            self.assertTrue(line.startswith("JOBS_442 "), line)
+            row = json.loads(line.removeprefix("JOBS_442 "))
+            records[row["probe"]] = row
+        for probe, cancel_outcome in (
+            ("supervisor_cancel_scope", "cancelled"),
+            ("supervisor_completed_cancel", "already_terminal"),
+            ("supervisor_timeout_cancel", "cancelled"),
+        ):
+            with self.subTest(probe=probe):
+                self.assertEqual(records[probe]["outcome"], "observed")
+                self.assertEqual(records[probe]["cancel_outcome"], cancel_outcome)
+
+    def test_owner_scoped_list_output_cancel_and_sibling_preserved(self):
+        build = self.start_long(self.owner, "build")
+        same_owner_sibling = self.start_long(self.owner, "same-sibling")
+        other_owner_sibling = self.start_long(self.other_owner, "other-sibling")
+        for name in ("build", "same-sibling", "other-sibling"):
+            self.wait_heartbeat(name)
+        for owner, row in ((self.owner, build), (self.owner, same_owner_sibling),
+                           (self.other_owner, other_owner_sibling)):
+            self.wait_status(owner, row["job"], lambda status: status["state"] == "running"
+                             and status["active"], "job did not reach running state")
+
+        owner_jobs = json.loads(self.cli("list", "--owner", self.owner).stdout)["jobs"]
+        self.assertEqual({row["job"] for row in owner_jobs},
+                         {build["job"], same_owner_sibling["job"]})
+        other_jobs = json.loads(self.cli("list", "--owner", self.other_owner).stdout)["jobs"]
+        self.assertEqual({row["job"] for row in other_jobs}, {other_owner_sibling["job"]})
+
+        denied = self.status(self.other_owner, build["job"], ok=False)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("denied", denied.stderr)
+        self.assertNotEqual(self.cli("cancel", "--owner", self.other_owner,
+                                     "--job", build["job"], ok=False).returncode, 0)
+        self.assertTrue(self.status(self.owner, build["job"])["active"])
+
+        # A new client invocation recovers persisted recent output.
+        other_cwd = self.root / "reconnected-client"
+        other_cwd.mkdir()
+        recovered = json.loads(self.cli("output", "--owner", self.owner, "--job",
+                                        build["job"], "--tail", "4096", cwd=other_cwd).stdout)
+        self.assertIn("442-SUPERVISED-RECENT-build", recovered["output"])
+
+        same_before = self.wait_heartbeat("same-sibling")
+        other_before = self.wait_heartbeat("other-sibling")
+        cancelled = json.loads(self.cli("cancel", "--owner", self.owner,
+                                        "--job", build["job"], "--grace", "1").stdout)
+        self.assertEqual(cancelled["outcome"], "cancelled")
+        self.assertTrue(cancelled["signalled"])
+        self.assertFalse(cancelled["restarted"])
+        status = self.status(self.owner, build["job"])
+        self.assertEqual(status["state"], "cancelled")
+        self.assertFalse(status["active"])
+        self.assertTrue(status["retry_allowed"])
+
+        self.wait_heartbeat("same-sibling", after=same_before)
+        self.wait_heartbeat("other-sibling", after=other_before)
+        self.assertEqual(self.start_count("build"), 1)
+        self.assertIn("442-SUPERVISED-RECENT-build", self.output(
+            self.owner, build["job"])["output"])
+
+        # Cancelling an already cancelled job is a no-op, not a restart.
+        repeated = json.loads(self.cli("cancel", "--owner", self.owner,
+                                       "--job", build["job"]).stdout)
+        self.assertEqual(repeated["outcome"], "already_terminal")
+        self.assertFalse(repeated["signalled"])
+        self.assertFalse(repeated["restarted"])
+        self.assertEqual(self.start_count("build"), 1)
+        self.wait_heartbeat("same-sibling", after=same_before)
+        self.wait_heartbeat("other-sibling", after=other_before)
+
+        tail = self.output(self.owner, build["job"], tail=4)
+        self.assertTrue(tail["truncated"])
+        self.assertEqual(len(tail["output"].encode("utf-8")), 4)
+
+    def test_timeout_status_reports_active_process_and_blocks_retry(self):
+        job = self.start_long(self.owner, "timed", "--timeout", "0.3")
+        self.wait_heartbeat("timed")
+        status = self.wait_status(
+            self.owner, job["job"],
+            lambda row: row["state"] == "timed_out" and row["active"],
+            "timeout was not reported while the process remained active",
+        )
+        self.assertTrue(status["timed_out"])
+        self.assertFalse(status["retry_allowed"])
+        before = self.wait_heartbeat("timed")
+        self.wait_heartbeat("timed", after=before)
+        self.assertEqual(self.start_count("timed"), 1)
+
+        cancelled = json.loads(self.cli("cancel", "--owner", self.owner,
+                                        "--job", job["job"], "--grace", "1").stdout)
+        self.assertEqual(cancelled["outcome"], "cancelled")
+        status = self.status(self.owner, job["job"])
+        self.assertEqual(status["state"], "cancelled")
+        self.assertFalse(status["active"])
+        self.assertTrue(status["timed_out"])
+        self.assertTrue(status["retry_allowed"])
+        self.assertEqual(self.start_count("timed"), 1)
+
+    def test_descendant_keeps_timed_out_job_active_and_writing_after_command_exits(self):
+        # The original command exits immediately; the child inherits its group and log.
+        launcher = ("import subprocess, sys; "
+                    f"subprocess.Popen([sys.executable, '-c', {IGNORE_TERM_WORKER!r}, sys.argv[1]])")
+        job = self.start(self.owner, launcher, "descendant", "--timeout", "0.3")
+        before = self.wait_heartbeat("descendant")
+        self.wait_heartbeat("descendant", after=before)
+        status = self.wait_status(self.owner, job["job"], lambda row: row["timed_out"],
+                                  "descendant deadline not observed")
+        self.assertEqual(status["state"], "timed_out")
+        self.assertTrue(status["active"])
+        self.assertFalse(status["retry_allowed"])
+        self.assertIn("442-IGNORE-TERM-RECENT", self.output(self.owner, job["job"])["output"])
+
+        cancelled = json.loads(self.cli("cancel", "--owner", self.owner, "--job",
+                                        job["job"], "--grace", "0.2").stdout)
+        self.assertEqual(cancelled["outcome"], "cancelled")
+        self.assertTrue(cancelled["escalated"])
+        self.assertFalse(cancelled["job"]["active"])
+        self.assertTrue(cancelled["job"]["retry_allowed"])
+        self.assertEqual(self.start_count("descendant"), 1)
+
+    def test_completed_cancel_is_noop_without_restart_or_sibling_impact(self):
+        sibling = self.start_long(self.other_owner, "completed-sibling")
+        self.wait_heartbeat("completed-sibling")
+        quick = self.start(self.owner, QUICK_WORKER, "quick")
+        completed = self.wait_status(
+            self.owner, quick["job"],
+            lambda row: row["state"] == "completed" and not row["active"],
+            "quick job did not complete",
+        )
+        self.assertEqual(completed["exit_code"], 0)
+        self.assertTrue(completed["retry_allowed"])
+        before = self.wait_heartbeat("completed-sibling")
+        cancelled = json.loads(self.cli("cancel", "--owner", self.owner,
+                                        "--job", quick["job"]).stdout)
+        self.assertEqual(cancelled["outcome"], "already_terminal")
+        self.assertFalse(cancelled["signalled"])
+        self.assertFalse(cancelled["restarted"])
+        self.assertEqual(self.start_count("quick"), 1)
+        self.assertEqual(self.status(self.owner, quick["job"])["state"], "completed")
+        self.assertIn("442-QUICK-RECENT", self.output(self.owner, quick["job"])["output"])
+        self.wait_heartbeat("completed-sibling", after=before)
+
+    def test_failed_job_and_cancel_escalation_are_scoped(self):
+        failed = self.start(self.owner, FAILING_WORKER, "failing")
+        failed_status = self.wait_status(
+            self.owner, failed["job"],
+            lambda row: row["state"] == "failed" and not row["active"],
+            "failing job did not finish",
+        )
+        self.assertEqual(failed_status["exit_code"], 7)
+        self.assertTrue(failed_status["retry_allowed"])
+
+        stubborn = self.start(self.owner, IGNORE_TERM_WORKER, "stubborn")
+        self.start_long(self.other_owner, "escalation-sibling")
+        self.wait_heartbeat("stubborn")
+        self.wait_heartbeat("escalation-sibling")
+        self.wait_status(self.owner, stubborn["job"], lambda row: row["active"],
+                         "stubborn job was not active")
+        before = self.wait_heartbeat("escalation-sibling")
+        cancelled = json.loads(self.cli("cancel", "--owner", self.owner,
+                                        "--job", stubborn["job"], "--grace", "0.2").stdout)
+        self.assertEqual(cancelled["outcome"], "cancelled")
+        self.assertTrue(cancelled["signalled"])
+        self.assertTrue(cancelled["escalated"])
+        self.assertEqual(self.status(self.owner, stubborn["job"])["state"], "cancelled")
+        self.assertIn("442-IGNORE-TERM-RECENT", self.output(
+            self.owner, stubborn["job"])["output"])
+        self.wait_heartbeat("escalation-sibling", after=before)
+
+    def test_validation_private_permissions_and_missing_jobs(self):
+        self.assertNotEqual(self.cli("list", ok=False).returncode, 0)
+        self.assertNotEqual(self.cli("start", "--owner", self.owner,
+                                     "--", ok=False).returncode, 0)
+        self.assertNotEqual(self.cli("start", "--owner", " bad", "--", "true",
+                                     ok=False).returncode, 0)
+        self.assertNotEqual(self.cli("start", "--owner", self.owner, "--timeout", "0",
+                                     "--", sys.executable, "-c", "pass", ok=False).returncode, 0)
+        job = self.start(self.owner, QUICK_WORKER, "private")
+        self.wait_status(self.owner, job["job"], lambda row: row["state"] == "completed",
+                         "private job did not complete")
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        job_dir = self.state / "jobs" / job["job"]
+        self.assertEqual(stat.S_IMODE(job_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((job_dir / "meta.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((job_dir / "output.log").stat().st_mode), 0o600)
+
+        missing = self.cli("status", "--owner", self.owner, "--job",
+                           "job_0000000000000000", ok=False)
+        self.assertEqual(missing.returncode, 4)
+        traversal = self.cli("status", "--owner", self.owner, "--job", "../meta.json", ok=False)
+        self.assertEqual(traversal.returncode, 2)
+        self.assertEqual(self.cli("output", "--owner", self.owner, "--job", job["job"],
+                                  "--tail", "0", ok=False).returncode, 2)
+        self.assertEqual(self.cli("output", "--owner", self.owner, "--job", job["job"],
+                                  "--tail", "999999", ok=False).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

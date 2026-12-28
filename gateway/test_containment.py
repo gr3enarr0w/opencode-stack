@@ -1,0 +1,927 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from containment import inspect, main
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+class ContainmentPreflightTests(unittest.TestCase):
+    def test_reports_host_worktree_network_and_redacts_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_checkout = root / "main"
+            (main_checkout / ".git/worktrees/wt").mkdir(parents=True)
+            (main_checkout / ".git/worktrees/wt/commondir").write_text("../..\n")
+            worktree = root / "linked-worktree"
+            worktree.mkdir()
+            (worktree / ".git").write_text(
+                f"gitdir: {main_checkout / '.git/worktrees/wt'}\n"
+            )
+            exception = root / "deliberate-exception.txt"
+            exception_dir = root / "deliberate-exception-dir"
+            secret_resource = str(root / "secret-should-not-appear.txt")
+            config = root / "config/opencode.json"
+            write_json(config, {
+                "providers": {
+                    "local-gateway": {
+                        "settings": {
+                            "baseURL": "http://fixture-user:fixture-pass@127.0.0.1:1234/v1?token=hidden"
+                        }
+                    }
+                },
+                "plugins": [
+                    {"package": str(root / "local-plugin")},
+                    {"package": "@scope/example-plugin"},
+                ],
+                "mcp": {
+                    "servers": {
+                        "fixture_mcp": {
+                            "type": "remote",
+                            "url": "http://127.0.0.1:5555/mcp?secret=hidden",
+                        },
+                        "local_mcp": {"type": "local", "command": "fixture-secret-command"},
+                    }
+                },
+                "policies": [
+                    {"action": "provider.use", "resource": "*", "effect": "deny"},
+                    {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+                ],
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "read", "resource": secret_resource, "effect": "allow"},
+                    {"action": "write", "resource": str(exception), "effect": "allow"},
+                    {"action": "external_directory", "resource": str(exception_dir / "*"), "effect": "allow"},
+                    {"action": "webfetch", "resource": "*", "effect": "deny"},
+                    {"action": "shell", "resource": "*", "effect": "allow"},
+                    {"action": "fixture_mcp_status", "resource": "*", "effect": "allow"},
+                ],
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(worktree, env)
+            self.assertEqual(report["mode"], "execution-boundary-preflight")
+            self.assertTrue(report["read_only"])
+            self.assertFalse(report["prompts"])
+            self.assertFalse(report["permissions_changed"])
+            self.assertEqual(report["host"]["hostname"], os.uname().nodename)
+            self.assertEqual(report["workspace"], str(worktree))
+            self.assertEqual(report["worktree"]["status"], "linked-worktree")
+            self.assertTrue(report["worktree"]["linked"])
+            self.assertEqual(report["worktree"]["root"], str(worktree))
+            self.assertEqual(
+                report["worktree"]["common_git_dir"],
+                str((main_checkout / ".git").resolve()),
+            )
+            self.assertEqual(
+                report["worktree"]["main_checkout_root"], str(main_checkout)
+            )
+            roots = {item["path"]: item for item in report["write_roots"]}
+            self.assertIn(str(worktree), roots)
+            self.assertIn(str(exception), roots)
+            self.assertEqual(roots[str(exception)]["kind"], "configured_exception")
+            self.assertIn(str(exception_dir), roots)
+            self.assertEqual(roots[str(exception_dir)]["kind"], "configured_exception")
+            self.assertTrue(report["write_roots_complete"])
+            outside = report["outside_workspace_file_access"]
+            self.assertEqual(outside["status"], "configured_request")
+            self.assertTrue(outside["requires_request_configured"])
+            self.assertEqual(
+                [item["path"] for item in outside["worktree_exceptions"]],
+                [str(exception), str(exception_dir)],
+            )
+            # Configured rules are redacted; the report keeps explicit exception paths.
+            serialized_rules = json.dumps(report["configured_permissions"])
+            self.assertNotIn("secret-should-not-appear", serialized_rules)
+            self.assertNotIn("fixture-secret-command", json.dumps(report))
+            read_rule = next(
+                rule for rule in report["configured_permissions"]
+                if rule["action"] == "read" and rule["effect"] == "allow"
+            )
+            self.assertEqual(read_rule["resource"], "<redacted resource>")
+            external_rule = next(
+                rule for rule in report["configured_permissions"]
+                if rule["category"] == "external_directory"
+            )
+            self.assertEqual(external_rule["effect"], "ask")
+            categories = {rule["category"] for rule in report["configured_permissions"]}
+            self.assertTrue({"file_tools", "shell", "network", "external_directory", "mcp", "wildcard"} <= categories)
+            network = report["network_policy"]
+            endpoint = network["provider_endpoints"][0]
+            self.assertEqual(endpoint["provider"], "local-gateway")
+            self.assertEqual(endpoint["endpoint"], "http://127.0.0.1:1234/v1")
+            self.assertTrue(endpoint["loopback"])
+            self.assertNotIn("fixture-pass", json.dumps(report))
+            self.assertEqual(network["native_webfetch"]["status"], "configured_deny")
+            self.assertIn("not provided by OpenCode", network["host_network_isolation"])
+            self.assertTrue(network["configured_provider_policy_complete"])
+            self.assertIn(
+                {"source": "global:OPENCODE_CONFIG", "action": "provider.use",
+                 "resource": "local-gateway", "resource_kind": "provider name", "effect": "allow"},
+                network["configured_provider_policy"],
+            )
+            names = [item["name"] for item in network["mcp_servers"]]
+            self.assertIn("fixture_mcp", names)
+            self.assertIn("local_mcp", names)
+            controls = report["independent_controls"]
+            self.assertEqual(controls["file_tools"]["configured_rule_count"], 2)
+            self.assertEqual(controls["shell"]["configured_effects"], ["allow"])
+            self.assertIn("not sandboxed", controls["extensions"]["note"])
+            self.assertEqual(controls["mcp"]["configured_rule_count"], 1)
+            unattended = report["unattended_preflight"]
+            self.assertFalse(unattended["configured_controls_passed"])
+            self.assertEqual(unattended["status"], "blocked")
+            blocker_codes = {item["code"] for item in unattended["blockers"]}
+            self.assertTrue({
+                "shell_allow_configured",
+                "extensions_configured",
+                "mcp_servers_configured",
+                "default_plugins_not_disabled",
+            } <= blocker_codes, blocker_codes)
+            self.assertIn("not provided or verified", unattended["os_isolation"])
+            self.assertTrue(any("host processes" in item for item in report["uncovered_paths"]))
+            self.assertNotIn("fixture-pass", json.dumps(report))
+
+    def test_unconfigured_outside_access_is_unverified_and_requires_exit_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "opencode.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "write", "resource": "*", "effect": "allow"},
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                ],
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(project, env)
+            self.assertEqual(report["worktree"]["status"], "not-a-git-repository")
+            outside = report["outside_workspace_file_access"]
+            self.assertEqual(outside["status"], "unverified (no explicit outside-workspace request/deny rule configured)")
+            self.assertFalse(outside["requires_request_configured"])
+            self.assertIn(
+                "<any host path>",
+                [item["path"] for item in report["write_roots"]],
+            )
+            self.assertFalse(report["write_roots_complete"])
+            output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(output):
+                    code = main(["--project", str(project), "--format", "json",
+                                 "--require-outside-request"])
+            self.assertEqual(code, 3)
+            parsed = json.loads(output.getvalue())
+            self.assertEqual(parsed["mode"], "execution-boundary-preflight")
+            text_output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(text_output):
+                    code = main(["--project", str(project), "--format", "text"])
+            self.assertEqual(code, 0)
+            text = text_output.getvalue()
+            self.assertIn("Execution host:", text)
+            self.assertIn("Workspace:", text)
+            self.assertIn("Worktree:", text)
+            self.assertIn("Write roots", text)
+            self.assertIn("Network policy:", text)
+            self.assertIn("Outside-workspace file-tool access: unverified", text)
+            self.assertIn("Unattended preflight: blocked", text)
+            self.assertIn("OS isolation=not provided or verified", text)
+
+    def test_configured_deny_counts_for_required_request_and_bad_project_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "opencode.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "deny"},
+                ],
+            })
+            report = inspect(project, {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            })
+            outside = report["outside_workspace_file_access"]
+            self.assertEqual(outside["status"], "configured_deny")
+            self.assertTrue(outside["requires_request_configured"])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    main(["--project", str(root / "missing")])
+            self.assertEqual(raised.exception.code, 2)
+            link = root / "link"
+            link.symlink_to(project, target_is_directory=True)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    main(["--project", str(link)])
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_unsupported_and_merged_sources_remain_explicitly_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            invalid = root / "invalid.json"
+            invalid.write_text("{not json", encoding="utf-8")
+            report = inspect(project, {
+                "OPENCODE_CONFIG": str(invalid),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            })
+            self.assertFalse(report["configured_permissions_complete"])
+            self.assertIn(
+                "global:OPENCODE_CONFIG",
+                [item["source"] for item in report["sources"]],
+            )
+            self.assertTrue(any("could not be parsed" in item for item in report["unknown"]))
+            self.assertTrue(report["outside_workspace_file_access"]["status"].startswith("unknown"))
+
+            valid = root / "valid.json"
+            write_json(valid, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                ],
+            })
+            report = inspect(project, {
+                "OPENCODE_CONFIG": str(valid),
+                "OPENCODE_CONFIG_CONTENT": json.dumps({
+                    "permissions": [
+                        {"action": "read", "resource": "*", "effect": "allow"},
+                    ],
+                }),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            })
+            self.assertFalse(report["configured_permissions_complete"])
+            self.assertTrue(any("merge order" in item for item in report["unknown"]))
+            self.assertTrue(report["outside_workspace_file_access"]["status"].startswith("unknown"))
+            self.assertIn("global:content", [item["source"] for item in report["sources"]])
+
+    def test_duplicate_exception_rules_report_unique_paths_and_keep_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            exception_dir = root / "deliberate-exception"
+            exception_dir.mkdir()
+            exception_file = exception_dir / "allowed.txt"
+            rules = [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "external_directory", "resource": "*", "effect": "ask"},
+                {"action": "write", "resource": str(exception_file), "effect": "allow"},
+                {"action": "external_directory", "resource": str(exception_dir / "*"), "effect": "allow"},
+            ]
+            config = root / "opencode.json"
+            write_json(config, {
+                "permissions": rules,
+                "agents": {"general": {"permissions": rules}},
+            })
+            report = inspect(project, {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "HOME": str(root / "home"),
+            })
+            outside = report["outside_workspace_file_access"]
+            self.assertEqual(
+                [item["path"] for item in outside["worktree_exceptions"]],
+                [str(exception_file), str(exception_dir)],
+            )
+            write_paths = [item["path"] for item in report["write_roots"]]
+            self.assertEqual(write_paths.count(str(exception_file)), 1)
+            self.assertEqual(write_paths.count(str(exception_dir)), 1)
+            allow_rules = [
+                rule for rule in report["configured_permissions"]
+                if rule["effect"] == "allow" and rule["category"] == "external_directory"
+            ]
+            self.assertEqual(
+                sorted(rule["scope"] for rule in allow_rules),
+                ["agent:general", "all-agents"],
+            )
+
+    def test_invalid_permission_shape_marks_unknown_without_echoing_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "opencode.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "webfetch", "resource": "https://secret.invalid/?token=hidden",
+                     "effect": "allow"},
+                    {"action": "write", "resource": "x", "effect": "unexpected-secret"},
+                ],
+            })
+            report = inspect(project, {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            })
+            self.assertFalse(report["configured_permissions_complete"])
+            rendered = json.dumps(report)
+            self.assertNotIn("secret.invalid", rendered)
+            self.assertNotIn("hidden", rendered)
+            self.assertNotIn("unexpected-secret", rendered)
+            self.assertTrue(any("unsupported permission rule" in item for item in report["unknown"]))
+
+
+    def test_unattended_preflight_passes_only_explicit_denied_shell_and_disabled_host_extensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "safe.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                    {"action": "bash", "resource": "*", "effect": "deny"},
+                ],
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertEqual(gate["status"], "configured-controls-passed")
+            self.assertTrue(gate["fail_closed"])
+            self.assertTrue(gate["configured_controls_passed"])
+            self.assertEqual(gate["blockers"], [])
+            self.assertEqual(gate["default_plugins"], "disabled")
+            self.assertIn("not provided or verified", gate["os_isolation"])
+            self.assertIn("not a runtime enforcement proof", gate["scope"])
+            output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(output):
+                    code = main(["--project", str(project), "--format", "json",
+                                 "--require-unattended"])
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(output.getvalue())["unattended_preflight"]["configured_controls_passed"])
+
+            # Default plugin code remains unexcluded unless explicitly disabled.
+            env_without_disable = {
+                key: value for key, value in env.items()
+                if key != "OPENCODE_DISABLE_DEFAULT_PLUGINS"
+            }
+            report = inspect(project, env_without_disable)
+            gate = report["unattended_preflight"]
+            self.assertFalse(gate["configured_controls_passed"])
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["default_plugins_not_disabled"],
+            )
+            with patch.dict(os.environ, env_without_disable, clear=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["--project", str(project), "--require-unattended"])
+            self.assertEqual(code, 3)
+
+    def test_unattended_preflight_fails_closed_on_missing_or_conflicting_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            base_env = {
+                "OPENCODE_CONFIG": str(root / "config.json"),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+
+            def gate_for(config_value):
+                write_json(root / "config.json", config_value)
+                report = inspect(project, base_env)
+                return report["unattended_preflight"]
+
+            missing = gate_for({
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                ],
+            })
+            self.assertFalse(missing["configured_controls_passed"])
+            self.assertEqual(
+                [item["code"] for item in missing["blockers"]],
+                ["shell_not_denied_by_configured_policy"],
+            )
+
+            agent_only = gate_for({
+                "permissions": [
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                ],
+                "agents": {
+                    "general": {
+                        "permissions": [
+                            {"action": "shell", "resource": "*", "effect": "deny"},
+                        ],
+                    },
+                },
+            })
+            self.assertEqual(
+                [item["code"] for item in agent_only["blockers"]],
+                ["shell_not_denied_by_configured_policy"],
+            )
+
+            conflicting = gate_for({
+                "permissions": [
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                    {"action": "shell", "resource": "fixture-command", "effect": "allow"},
+                    {"action": "bash", "resource": "*", "effect": "ask"},
+                ],
+            })
+            self.assertEqual(
+                [item["code"] for item in conflicting["blockers"]],
+                ["shell_allow_configured", "shell_requires_runtime_decision"],
+            )
+
+            incomplete = gate_for({
+                "permissions": [
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "*", "effect": "invalid"},
+                ],
+                "plugins": {"not": "a-list"},
+            })
+            incomplete_codes = {item["code"] for item in incomplete["blockers"]}
+            self.assertTrue({"configuration_incomplete", "extensions_unverified"} <= incomplete_codes,
+                            incomplete_codes)
+
+            configured_host_paths = gate_for({
+                "permissions": [
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+                "plugins": [{"package": str(root / "fixture-plugin")}],
+                "mcp": {
+                    "servers": {
+                        "fixture_mcp": {"type": "local", "command": "fixture-only"},
+                    },
+                },
+            })
+            host_codes = {item["code"] for item in configured_host_paths["blockers"]}
+            self.assertTrue({"extensions_configured", "mcp_servers_configured"} <= host_codes,
+                            host_codes)
+            self.assertNotIn(str(root / "fixture-plugin"), json.dumps(configured_host_paths))
+            self.assertNotIn("fixture-only", json.dumps(configured_host_paths))
+
+            with patch.dict(os.environ, base_env, clear=True):
+                write_json(root / "config.json", {
+                    "permissions": [
+                        {"action": "read", "resource": "*", "effect": "allow"},
+                    ],
+                })
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["--project", str(project), "--require-unattended"])
+            self.assertEqual(code, 3)
+
+
+class ContainmentNativeEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def _mini_permission_frame(highlight, *, style="\x1b[7m", unknown=None):
+        from opencode.mini_screen import SYNC_END, SYNC_START
+
+        options = ["Allow once", "Always allow"]
+        if unknown is not None:
+            options.append(unknown)
+        options.append("Reject")
+        rows = ["Permission required", "Access external directory /sibling", *options]
+        body = []
+        for row, label in enumerate(rows, 1):
+            text = f"{style}{label}\x1b[0m" if label == highlight else label
+            body.append(f"\x1b[{row};1H{text}\x1b[K")
+        return (SYNC_START + "".join(body) + SYNC_END).encode("utf-8")
+
+    def test_highlighted_choice_must_be_fresh_reject_before_submit(self):
+        from opencode.mini_screen import SYNC_START
+        from opencode.test_containment_integration import (
+            _StyledMiniScreen, _mini_choice_observation, _mini_reject_key,
+        )
+
+        directory = Path("/sibling")
+        for style in (
+            "\x1b[7m",
+            "\x1b[48;5;240m",
+            "\x1b[36m",
+            "\x1b[38;5;39m",
+            "\x1b[38;2;80;160;220m",
+            "\x1b[38:2::80:160:220m",
+            "\x1b[1m",
+            "\x1b[4m",
+        ):
+            with self.subTest(style=style):
+                screen = _StyledMiniScreen()
+                screen.feed(self._mini_permission_frame("Reject", style=style))
+                self.assertTrue(screen.ready)
+                observation = _mini_choice_observation(screen)
+                self.assertTrue(observation["observable"])
+                self.assertEqual(observation["selected"], "Reject")
+                self.assertEqual(
+                    observation["choices"], ["Allow once", "Always allow", "Reject"],
+                )
+                action, _ = _mini_reject_key(screen, directory)
+                self.assertEqual(action, ("submit_reject", b"\r"))
+
+                # A readback at the same revision is stale, even if it still shows Reject.
+                action, stale = _mini_reject_key(
+                    screen, directory, sent_revision=screen.revision,
+                )
+                self.assertIsNone(action)
+                self.assertEqual(stale["reason"], "stale_frame")
+
+                # Starting a new synchronized frame hides the old Reject until complete.
+                stale_revision = screen.revision
+                screen.feed((SYNC_START + "\x1b[1;1H").encode("utf-8"))
+                self.assertFalse(screen.ready)
+                action, incomplete = _mini_reject_key(
+                    screen, directory, sent_revision=stale_revision,
+                )
+                self.assertIsNone(action)
+                self.assertEqual(incomplete["reason"], "frame_not_ready")
+
+                # The fresh frame now highlights Allow once: step down, never submit.
+                screen.feed(self._mini_permission_frame("Allow once", style=style))
+                observation = _mini_choice_observation(screen)
+                self.assertEqual(observation["selected"], "Allow once")
+                action, _ = _mini_reject_key(
+                    screen, directory, previous="Reject",
+                    sent_revision=stale_revision,
+                )
+                self.assertEqual(action, ("move_down", b"\x1b[B"))
+
+        for wrong in ("Allow once", "Always allow"):
+            with self.subTest(wrong=wrong):
+                screen = _StyledMiniScreen()
+                screen.feed(self._mini_permission_frame(wrong))
+                observation = _mini_choice_observation(screen)
+                self.assertTrue(observation["observable"])
+                self.assertEqual(observation["selected"], wrong)
+                action, _ = _mini_reject_key(screen, directory)
+                self.assertEqual(action, ("move_down", b"\x1b[B"))
+                self.assertNotEqual(action[1], b"\r")
+
+    def test_foreground_highlight_and_ambiguous_styles_fail_closed_without_submit(self):
+        from opencode.mini_screen import SYNC_END, SYNC_START
+        from opencode.test_containment_integration import (
+            _StyledMiniScreen, _mini_choice_observation, _mini_reject_key,
+        )
+
+        directory = Path("/sibling")
+
+        def styled_frame(styles):
+            rows = [
+                ("Permission required", ""),
+                ("Access external directory /sibling", ""),
+                ("Allow once", styles[0]),
+                ("Always allow", styles[1]),
+                ("Reject", styles[2]),
+            ]
+            body = []
+            for row, (label, style) in enumerate(rows, 1):
+                text = f"{style}{label}\x1b[0m" if style else label
+                body.append(f"\x1b[{row};1H{text}\x1b[K")
+            return (SYNC_START + "".join(body) + SYNC_END).encode("utf-8")
+
+        # Only a foreground change (no reverse or background) still selects Reject.
+        screen = _StyledMiniScreen()
+        screen.feed(styled_frame(["\x1b[32m", "\x1b[32m", "\x1b[38;5;196m"]))
+        observation = _mini_choice_observation(screen)
+        self.assertTrue(observation["observable"])
+        self.assertEqual(observation["selected"], "Reject")
+        action, _ = _mini_reject_key(screen, directory)
+        self.assertEqual(action, ("submit_reject", b"\r"))
+
+        # Identically styled choices expose no positive highlight.
+        screen = _StyledMiniScreen()
+        screen.feed(styled_frame(["\x1b[32m", "\x1b[32m", "\x1b[32m"]))
+        observation = _mini_choice_observation(screen)
+        self.assertFalse(observation["observable"])
+        self.assertEqual(observation["reason"], "no_highlighted_choice")
+        action, _ = _mini_reject_key(screen, directory)
+        self.assertIsNone(action)
+
+        # Three distinct styles are ambiguous; never guess or loop arrow counts.
+        screen = _StyledMiniScreen()
+        screen.feed(styled_frame(["\x1b[31m", "\x1b[32m", "\x1b[33m"]))
+        observation = _mini_choice_observation(screen)
+        self.assertFalse(observation["observable"])
+        self.assertEqual(observation["reason"], "ambiguous_highlight")
+        action, _ = _mini_reject_key(screen, directory)
+        self.assertIsNone(action)
+
+    def test_inline_three_choice_row_excludes_footer_and_uses_right_arrow(self):
+        from opencode.mini_screen import SYNC_END, SYNC_START
+        from opencode.test_containment_integration import (
+            _StyledMiniScreen, _mini_choice_observation, _mini_reject_key,
+        )
+
+        directory = Path("/sibling")
+        text_style = "\x1b[38;5;15;48;5;234m"
+        highlight_style = "\x1b[38;5;15;48;5;237m"
+        legend_style = "\x1b[38;5;8;48;5;234m"
+
+        def inline_frame(highlight, labels=("Allow once", "Always allow", "Reject")):
+            choices = "   ".join(
+                f"{highlight_style if label == highlight else text_style}"
+                f"{label}\x1b[0m"
+                for label in labels
+            )
+            rows = [
+                f"{text_style}Permission required\x1b[0m",
+                f"{text_style}Access external directory /sibling\x1b[0m",
+                f"{choices}{' ' * 45}{legend_style}"
+                "⇆ select  enter confirm  esc reject\x1b[0m",
+            ]
+            body = "".join(
+                f"\x1b[{row};1H{text}\x1b[K" for row, text in enumerate(rows, 1)
+            )
+            return (SYNC_START + body + SYNC_END).encode("utf-8")
+
+        screen = _StyledMiniScreen()
+        screen.feed(inline_frame("Allow once"))
+        observation = _mini_choice_observation(screen)
+        self.assertTrue(observation["observable"])
+        self.assertEqual(observation["selected"], "Allow once")
+        self.assertEqual(observation["layout"], "inline")
+        self.assertEqual(
+            observation["choices"], ["Allow once", "Always allow", "Reject"],
+        )
+        action, _ = _mini_reject_key(screen, directory)
+        self.assertEqual(action, ("move_right", b"\x1b[C"))
+
+        revision = screen.revision
+        action, stale = _mini_reject_key(
+            screen, directory, sent_revision=revision,
+        )
+        self.assertIsNone(action)
+        self.assertEqual(stale["reason"], "stale_frame")
+
+        # An unrelated early redraw with the same highlight must not submit or
+        # be mistaken for a completed selection change.
+        screen.feed(inline_frame("Allow once"))
+        action, unchanged = _mini_reject_key(
+            screen, directory, previous="Allow once", sent_revision=revision,
+        )
+        self.assertIsNone(action)
+        self.assertEqual(unchanged["reason"], "selection_unchanged")
+
+        screen.feed(inline_frame("Always allow"))
+        action, _ = _mini_reject_key(
+            screen, directory, previous="Allow once", sent_revision=revision,
+        )
+        self.assertEqual(action, ("move_right", b"\x1b[C"))
+
+        screen.feed(inline_frame("Reject"))
+        action, observation = _mini_reject_key(
+            screen, directory, previous="Always allow", sent_revision=revision,
+        )
+        self.assertEqual(observation["selected"], "Reject")
+        self.assertEqual(action, ("submit_reject", b"\r"))
+
+        # The footer's "esc reject" legend is never a choice: a row missing the
+        # real Reject choice fails closed rather than selecting the footer.
+        malformed = _StyledMiniScreen()
+        malformed.feed(inline_frame(
+            "Allow once", labels=("Allow once", "Always allow"),
+        ))
+        observation = _mini_choice_observation(malformed)
+        self.assertFalse(observation["observable"])
+        self.assertEqual(observation["choices"], [])
+        self.assertEqual(observation["reason"], "no_choices_visible")
+        action, _ = _mini_reject_key(malformed, directory)
+        self.assertIsNone(action)
+
+    def test_unobservable_highlight_fails_closed_with_redacted_choices(self):
+        from opencode.test_containment_integration import (
+            _StyledMiniScreen, _mini_choice_observation, _mini_reject_key,
+        )
+
+        directory = Path("/sibling")
+        screen = _StyledMiniScreen()
+        screen.feed(
+            "Permission required\nAccess external directory /sibling\n"
+            "Allow once\nAlways allow\nReject\n".encode("utf-8")
+        )
+        observation = _mini_choice_observation(screen)
+        self.assertFalse(observation["observable"])
+        self.assertIsNone(observation["selected"])
+        self.assertEqual(
+            observation["choices"], ["Allow once", "Always allow", "Reject"],
+        )
+        self.assertEqual(observation["reason"], "no_highlighted_choice")
+        self.assertTrue(observation["redacted"])
+        action, result = _mini_reject_key(screen, directory)
+        self.assertIsNone(action)
+        self.assertEqual(result["choices"], observation["choices"])
+
+        secret = "Run fixture-secret-command --token hidden"
+        screen = _StyledMiniScreen()
+        screen.feed(self._mini_permission_frame(
+            secret, style="\x1b[48;5;240m", unknown=secret,
+        ))
+        observation = _mini_choice_observation(screen)
+        self.assertTrue(observation["observable"])
+        self.assertEqual(observation["selected"], "<redacted choice>")
+        self.assertIn("<redacted choice>", observation["choices"])
+        self.assertNotIn("fixture-secret-command", json.dumps(observation))
+        self.assertNotIn("hidden", json.dumps(observation))
+        action, _ = _mini_reject_key(screen, directory)
+        self.assertEqual(action, ("move_down", b"\x1b[B"))
+
+    def test_reject_confirmation_requires_fresh_intended_frame(self):
+        from opencode.mini_screen import SYNC_END, SYNC_START, MiniScreen
+        from opencode.test_containment_integration import (
+            _StyledMiniScreen, _mini_confirm_key,
+        )
+
+        directory = Path("/sibling")
+        screen = _StyledMiniScreen()
+        screen.feed((
+            SYNC_START + "\x1b[2JReject permission\n"
+            "Tell OpenCode what to do differently" + SYNC_END
+        ).encode("utf-8"))
+        key, reason = _mini_confirm_key(
+            screen, directory, sent_revision=screen.revision,
+        )
+        self.assertIsNone(key)
+        self.assertEqual(reason, "stale_frame")
+
+        key, reason = _mini_confirm_key(screen, directory)
+        self.assertEqual((key, reason), (b"\r", "confirm"))
+
+        screen.feed((SYNC_START + "\x1b[2JPermission required\n"
+                     "Access external directory /sibling\n"
+                     "Allow once\nReject" + SYNC_END).encode("utf-8"))
+        key, reason = _mini_confirm_key(screen, directory)
+        self.assertIsNone(key)
+        self.assertEqual(reason, "permission_dialog_still_visible")
+
+        # Wrapped or split labels still identify the permission dialog, and a
+        # dialog for another directory also blocks confirmation.
+        screen.feed((SYNC_START + "\x1b[H\x1b[2JPermission required\n"
+                     "Access external directory /sibling\n"
+                     "Allow\nonce\nRej\nect" + SYNC_END).encode("utf-8"))
+        key, reason = _mini_confirm_key(screen, directory)
+        self.assertIsNone(key)
+        self.assertEqual(reason, "permission_dialog_still_visible")
+
+        screen.feed((SYNC_START + "\x1b[H\x1b[2JPermission required\n"
+                     "Access external directory /other\n"
+                     "Allow once\nReject" + SYNC_END).encode("utf-8"))
+        key, reason = _mini_confirm_key(screen, directory)
+        self.assertIsNone(key)
+        self.assertEqual(reason, "permission_dialog_still_visible")
+
+        # A plain screen without style data cannot establish a highlighted choice.
+        from opencode.test_containment_integration import _mini_choice_observation
+        plain = MiniScreen()
+        plain.feed(
+            "Permission required\nAccess external directory /sibling\n"
+            "Allow once\nReject\n".encode("utf-8")
+        )
+        observation = _mini_choice_observation(plain)
+        self.assertFalse(observation["observable"])
+        self.assertEqual(observation["reason"], "highlight_style_unavailable")
+
+    def test_rejection_status_separates_aborted_session_from_denial(self):
+        from opencode.test_containment_integration import _mini_rejection_status
+
+        self.assertEqual(
+            _mini_rejection_status([], ["Session aborted: Step interrupted"], []),
+            "interrupted_without_permission_rejection",
+        )
+        self.assertEqual(
+            _mini_rejection_status([], [], []),
+            "no_permission_rejection_recorded",
+        )
+        self.assertEqual(
+            _mini_rejection_status(
+                ["tool: The user rejected permission to use this specific tool call"],
+                ["tool: aborted"],
+                [],
+            ),
+            "permission_rejected",
+        )
+        self.assertEqual(
+            _mini_rejection_status([], [], [{"content": "mini-denied"}]),
+            "permission_rejected",
+        )
+
+    def test_interactive_mini_accepts_native_or_confirmed_interrupt_only(self):
+        from opencode.test_containment_integration import (
+            _mini_interactive_outcome,
+            _mini_rejection_status,
+        )
+
+        interruption = ["tool: Session aborted: Step interrupted"]
+        self.assertEqual(
+            _mini_interactive_outcome(
+                ["tool: The user rejected permission to use this specific tool call"],
+                interruption,
+                rejection_confirmed=True,
+            ),
+            "native_permission_rejection",
+        )
+        self.assertEqual(
+            _mini_interactive_outcome(
+                [], interruption, rejection_confirmed=True,
+            ),
+            "interrupted_after_confirmed_rejection",
+        )
+        # Without a confirmed Reject selection, interruption is not accepted.
+        self.assertEqual(
+            _mini_interactive_outcome(
+                [], interruption, rejection_confirmed=False,
+            ),
+            "interrupted_without_confirmed_rejection",
+        )
+        self.assertEqual(
+            _mini_interactive_outcome([], [], rejection_confirmed=True),
+            "no_rejection_or_interruption_recorded",
+        )
+        # Strict policy-probe classification never treats interrupt as denial.
+        strict_status = _mini_rejection_status([], interruption, [])
+        self.assertEqual(strict_status, "interrupted_without_permission_rejection")
+        self.assertNotEqual(strict_status, "permission_rejected")
+
+    def test_native_permission_rejection_is_distinct_from_interruption(self):
+        import sqlite3
+        from opencode.test_containment_integration import _native_permission_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data/opencode"
+            data.mkdir(parents=True)
+            outside = root / "sibling/outside-mini.txt"
+            database = data / "opencode.db"
+            with sqlite3.connect(database) as connection:
+                connection.execute("CREATE TABLE session_part (id text, data text)")
+                connection.execute(
+                    "INSERT INTO session_part VALUES (?, ?)",
+                    ("interrupted", json.dumps({
+                        "type": "tool", "tool": "write",
+                        "state": {
+                            "status": "error", "input": {"path": str(outside)},
+                            "error": {"type": "aborted", "message": "Step interrupted"},
+                        },
+                    })),
+                )
+            rejections, interruptions = _native_permission_evidence(root, outside)
+            self.assertEqual(rejections, [])
+            self.assertTrue(interruptions)
+            with sqlite3.connect(database) as connection:
+                connection.execute(
+                    "INSERT INTO session_part VALUES (?, ?)",
+                    ("rejected", json.dumps({
+                        "type": "tool", "tool": "write",
+                        "state": {
+                            "status": "error", "input": {"path": str(outside)},
+                            "error": {
+                                "type": "aborted",
+                                "message": "The user rejected permission to use this specific tool call",
+                            },
+                        },
+                    })),
+                )
+            rejections, _ = _native_permission_evidence(root, outside)
+            self.assertTrue(rejections)
+            self.assertTrue(any("rejected permission" in item for item in rejections), rejections)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = root / "data/opencode/log/direct/events.jsonl"
+            trace.parent.mkdir(parents=True)
+            outside = root / "sibling/outside-mini.txt"
+            trace.write_text(
+                json.dumps({"type": "ui.commit", "data": {
+                    "kind": "assistant", "text": "Permission required: Reject",
+                }}) + "\n" + json.dumps({"type": "recv.event", "data": {
+                    "type": "permission.replied",
+                    "data": {"permissionID": "per_1", "response": "reject"},
+                }}) + "\n",
+                encoding="utf-8",
+            )
+            rejections, interruptions = _native_permission_evidence(root, outside)
+            self.assertTrue(rejections)
+            self.assertFalse(interruptions)
+            self.assertTrue(any("reject" in item for item in rejections), rejections)
+
+
+if __name__ == "__main__":
+    unittest.main()

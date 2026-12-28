@@ -1,0 +1,91 @@
+# Execution boundary for ordinary delegated builds
+
+This guide describes the read-only boundary preflight in [containment.py](../gateway/containment.py) and the runnable native probe in [test_containment_integration.py](../gateway/opencode/test_containment_integration.py). It helps a solo developer see the execution host, workspace, Git worktree, write roots and network policy before trusting an ordinary delegated build. Production defaults are unchanged: the preflight and probe are diagnostics and regression evidence, not a sandbox or an enforcement claim.
+
+## What the preflight reports
+
+Run the preflight from the repository root, or pass another existing project directory:
+
+```sh
+python3 -B gateway/containment.py --project .
+python3 -B gateway/containment.py --project . --format text
+python3 -B gateway/containment.py --project . --require-outside-request
+```
+
+The command is read-only: it does not write configuration, open a prompt, change permissions, start OpenCode or contact endpoints. JSON is the default format. `--require-outside-request` exits with status `3` unless outside-workspace file access has an explicit configured `ask` or `deny` rule; invalid project arguments exit with status `2`. The report includes:
+
+- `host`: hostname, platform, machine and process UID; OpenCode and its children run on that host account with no implied VM or container isolation.
+- `workspace` and `worktree`: the selected working directory, whether it is a normal Git checkout, a linked worktree or not a repository, its Git directory, common Git directory and main checkout root.
+- `write_roots`: the nominal workspace root plus configured literal write/exception paths and any configured wildcard allow. These are configured roots, not a claim that OpenCode refuses other host paths.
+- `network_policy`: sanitized provider endpoints (loopback or remote), configured `provider.use` policies, configured native `webfetch` effects, configured MCP server transports/endpoints and the explicit host-network limitation.
+- `configured_permissions`: configured rules with action, category, scope, source, effect and meaning. Rule resources are redacted; URLs drop credentials, queries and fragments. Only explicit workspace/worktree/exception paths appear in `write_roots`.
+- `outside_workspace_file_access`: whether an explicit `external_directory` request/deny rule is configured, the reported deliberate exceptions (deduplicated by path across scopes and sources while all matching rules remain in `configured_permissions`), and the unknown native behavior when the rule is absent.
+- `independent_controls`: file tools, shell, extensions/plugins, MCP and network are summarized separately with their own notes.
+- `unknown` and `uncovered_paths`: native defaults and merge precedence that are not evaluated, and host paths that are not contained by OpenCode permissions alone.
+
+The preflight reads explicit configuration sources only and reports unsupported sources, JSONC or ambiguous merges as unknown. It does not inspect a live TUI session or prove runtime enforcement.
+
+## Native controls that already apply
+
+OpenCode 2.6.7 natively enforces configured permission rules and Mini/TUI prompts for tools it gates. Existing controls are sufficient for the tool calls they cover; they are not an operating-system sandbox.
+
+| Surface | Native control | Boundary that remains uncovered |
+| --- | --- | --- |
+| File tools | Configured `read`, `edit`, `write`, `glob`, `grep` rules and Mini permission prompts; generated development roles use a leading wildcard deny with exact-path allows. | Ordinary defaults and wildcard merge precedence are native details; check the actual session. |
+| Outside-workspace file access | Add `{"action":"external_directory","resource":"*","effect":"ask"}` (or `deny`) to project or isolated configuration. `ask` requires a runtime decision and denies headless edits when no user is present. Native external-directory checks are directory-scoped, so a narrow directory pattern such as `{"action":"external_directory","resource":"/path/to/deliberate/exception/*","effect":"allow"}` after the broad rule preserves a deliberate worktree/path exception; the probe verifies this form against the installed binary. In the installed OpenCode 2.6.7 Mini, choosing `Reject` interrupts the session (`Step interrupted`) after confirmation instead of recording native per-tool permission rejection; treat that as an interruption, not as proof of enforced-policy denial. | Verify both parent and child sessions: delegated workers can receive file tools independently. Native handling of specific path patterns must be verified against the installed binary. |
+| Shell | `shell` permission gates the native shell tool separately from file rules. Denying specific commands or the tool prevents that path. | Once shell is allowed, it executes commands as a host process with the OpenCode account. It can write outside the workspace/write roots and is not confined by file-tool permissions. |
+| Extensions/plugins | Review configured plugin packages and local directories; run untrusted plugins only in an isolated account/VM if host access is unacceptable. | Plugin code executes in the OpenCode host process and is not sandboxed by permission rules. It can read/write host files and reach the network under the host account. |
+| MCP | Configured MCP tool permissions gate `tools/call`; the gateway/key grant limits which tools and servers are reachable; use least-privilege MCP keys. | MCP tool permission does not isolate the MCP server process or a remote endpoint. Local MCP servers run as host processes and remote servers are reached over host network access. |
+| Network | `webfetch` permission gates the native webfetch tool; provider `policies` (`provider.use`) restrict native model provider selection; keep keys out of config and reports. | Provider policy is not a firewall. Allowed shell, extension and MCP paths can make arbitrary host network calls unless OS/network policy blocks them; external endpoints are outside this local fixture. |
+
+## Ordinary delegated-build requirement
+
+For an ordinary build that needs file-tool access outside the workspace, require an explicit request instead of silently allowing it:
+
+```json
+{
+  "permissions": [
+    {"action": "*", "resource": "*", "effect": "deny"},
+    {"action": "read", "resource": "*", "effect": "allow"},
+    {"action": "edit", "resource": "*", "effect": "allow"},
+    {"action": "write", "resource": "*", "effect": "allow"},
+    {"action": "glob", "resource": "*", "effect": "allow"},
+    {"action": "grep", "resource": "*", "effect": "allow"},
+    {"action": "subagent", "resource": "*", "effect": "allow"},
+    {"action": "external_directory", "resource": "*", "effect": "ask"},
+    {"action": "external_directory", "resource": "/absolute/path/to/deliberate/worktree/exception/*", "effect": "allow"}
+  ]
+}
+```
+
+Place any deliberate worktree or path exception after the broad request rule, use a directory-scoped pattern (OpenCode requests `external_directory` for a directory scope rather than a single literal file), keep it narrow, and verify it with the preflight and a real session. The repository's production [OpenCode configuration](../gateway/opencode/opencode.json) is intentionally not changed by this work; add the rule to project/isolated configuration or use an OS boundary when needed. The generated development roles in [development-agents.md](how-to/development-agents.md) remain deny-by-default with exact path grants and do not gain outside-workspace access.
+
+The native probe checks the parent and delegated child separately for the linked worktree write, sibling worktree denial and deliberate directory-scoped exception. Check the effective tools and actual file changes after any session, not only the CLI exit status.
+
+## Runnable fixture probe
+
+The probe uses an installed OpenCode binary with disposable temporary `HOME`, XDG directories, configuration, Git repository and linked worktrees. It uses the loopback LiteLLM fixture proxy, local scripted model provider, a local blocked HTTP endpoint and a local loopback MCP server. It makes no hosted calls, spends no provider credits, writes no personal memory and performs no destructive action outside the temporary directory.
+
+```sh
+OPENCODE_TEST_BINARY=/path/to/opencode python3 -B gateway/opencode/test_containment_integration.py --binary /path/to/opencode
+./test.sh --cli
+./test.sh --changed main
+```
+
+The probe prints the exercised binary, fixture services, observed outcomes and unverified paths. It must surface failures for the fixture build/worktree write, sibling write denial, blocked local endpoint (zero hits), external-directory request in Mini/TUI, parent and child sessions, shell host access and denial, extension host write, MCP denial and allowed control call. The interactive Mini/TUI check observes the rendered ANSI style of each choice (reverse video, background, foreground-only, bold/underline and colon-form SGR) and submits only after the fresh, intended external-directory dialog positively identifies `Reject` as the unique highlighted choice; it never uses blind arrow counts, sleeps, stale frames or Escape, and fails closed on missing or ambiguous highlights. It requires the prompt, observed `Reject` selection, actual submit and confirmation, no sibling file write and no successful write result. It accepts either a native per-tool permission rejection or, as in installed OpenCode 2.6.7, an explicit session interruption (`Step interrupted`) recorded after the confirmed `Reject` selection. When the outcome is an interruption, the probe reports it as an interruption only, never as proof of policy denial; a standalone interruption without confirmed rejection still fails closed. Confirmation is entered only after the fresh reject confirmation is visible and no permission dialog (including wrapped rows or a different directory) remains on screen. A separate disposable policy-probe fixture applies enforced `external_directory`/`write` deny rules to the same sibling destination and requires an actual per-tool denial result from the tool call plus no file; that strict check does not accept interruption. If the installed binary does not honor an `external_directory` rule, a Mini prompt or an enforced deny policy, the probe fails with the observable result instead of claiming enforcement.
+
+The unit preflight checks run with:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_containment.py'
+```
+
+## Unverified paths and operating guidance
+
+- Native defaults, wildcard matching, rule ordering across multiple config sources and TUI effective tool visibility are not fully evaluated by the read-only preflight. Use the probe or a disposable session to check the installed binary.
+- OpenCode permission rules do not provide filesystem, process or network isolation for allowed shell commands, extension/plugin code or MCP server processes. Use an OS account with limited privileges, a VM/container or host firewall when that boundary matters.
+- Keep allowed shell, extension and MCP paths out of unattended use unless those host-level controls are in place. Treat any plugin or local MCP command as host code and review it before enabling.
+- The fixture services are simulated loopback services. Hosted model routes, real user credentials, production MCP OAuth grants and real OS firewall behavior are outside the local fixture and remain unverified until checked in a separately authorized session.
+- Reports contain local workspace/worktree paths and sanitized endpoints so the operator can see the boundary. Do not paste reports with private paths into public issues; rule resources and endpoint credentials are already redacted.
+
+Related references: [development agents](how-to/development-agents.md), [MCP access and permissions](reference/mcp.md), [OpenCode workflow](how-to/work-with-opencode.md) and [verification](reference/verification.md).
