@@ -13,6 +13,7 @@ import unittest
 import managed_jobs
 import service_lifecycle
 import setup_service
+import stage_launchagents
 
 
 SCRIPT = Path(__file__).resolve().with_name('setup_mac.py')
@@ -161,6 +162,65 @@ class SetupServiceTests(unittest.TestCase):
         )
         self.assertEqual(plan['staged_configs'], 'match generated profile')
         self.assertTrue(plan['managed_jobs'].startswith('Would provision: '))
+
+    def test_managed_profile_legacy_jobs_stay_idle_and_legacy_renderer_preserves_them(self):
+        legacy = ('local.opencodestack.broker', 'local.opencodestack.laya')
+        labels = (*LABELS, *legacy)
+        for label in labels:
+            role = label.rsplit('.', 1)[1]
+            (self.gateway / (label + '.plist')).write_bytes(plistlib.dumps({
+                'Label': label,
+                'ProgramArguments': [
+                    '/bin/sh', '__OPENCODE_STACK_GATEWAY__/run-service.sh', role,
+                ],
+                'KeepAlive': True,
+                'RunAtLoad': True,
+            }))
+
+        report = json.loads(
+            self.run_cli('--profile', self.profile, '--prepare', self.stage).stdout
+        )
+        self.assertEqual(report['launchagents'], len(labels))
+        agents = self.stage / 'LaunchAgents'
+        self.assertEqual({path.name for path in agents.iterdir()},
+                         {label + '.plist' for label in labels})
+        manifest = json.loads((self.stage / 'LaunchAgents.ownership.json').read_bytes())
+        self.assertEqual(set(manifest['jobs']), {label + '.plist' for label in labels})
+        for label in labels:
+            name = label + '.plist'
+            data = (agents / name).read_bytes()
+            rendered = plistlib.loads(data)
+            self.assertEqual(rendered['Label'], label)
+            if label != LABELS[0]:
+                self.assertEqual(rendered['ProgramArguments'][2], label.rsplit('.', 1)[1])
+            self.assertEqual(manifest['jobs'][name], managed_jobs.sha256(data).hexdigest())
+            if label in legacy:
+                self.assertIs(rendered['KeepAlive'], False)
+                self.assertIs(rendered['RunAtLoad'], False)
+            else:
+                self.assertIs(rendered['KeepAlive'], True)
+                self.assertIs(rendered['RunAtLoad'], True)
+        self.assertEqual(
+            plistlib.loads((agents / (LABELS[0] + '.plist')).read_bytes())['ProgramArguments'],
+            [str(setup_service.wrapper_path(self.home))],
+        )
+
+        legacy_stage = self.root / 'legacy-stage'
+        legacy_stage.mkdir(mode=0o700)
+        stage_launchagents.stage(self.gateway, legacy_stage / 'agents')
+        for label in labels:
+            legacy_rendered = plistlib.loads(
+                (legacy_stage / 'agents' / (label + '.plist')).read_bytes()
+            )
+            self.assertIs(legacy_rendered['KeepAlive'], True)
+            self.assertIs(legacy_rendered['RunAtLoad'], True)
+
+        self.run_cli('--apply', '--stage', self.stage, '--profile', self.profile)
+        live = self.home / 'Library/LaunchAgents'
+        self.assertEqual({path.name for path in live.iterdir() if path.name.endswith('.plist')},
+                         {label + '.plist' for label in labels})
+        self.run_cli('--rollback')
+        self.assertFalse(any((live / (label + '.plist')).exists() for label in labels))
 
     def test_service_inputs_preview_apply_repeat_drift_and_rollback(self):
         folder = self.prepare_folder()

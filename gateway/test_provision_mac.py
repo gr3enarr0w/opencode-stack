@@ -401,6 +401,58 @@ class ProvisionMacTest(unittest.TestCase):
                 self.assertFalse(temporary.exists())
                 self.assertFalse(temporary.parent.exists())
 
+    def test_managed_profile_legacy_jobs_stay_idle_and_roll_back(self):
+        labels = (
+            'local.opencodestack.litellm',
+            'local.opencodestack.broker',
+            'local.opencodestack.laya',
+        )
+        for label in labels:
+            template = self.source / (label + '.plist')
+            template.write_bytes(plistlib.dumps({
+                'Label': label,
+                'ProgramArguments': [
+                    '/bin/sh', '__OPENCODE_STACK_GATEWAY__/run-service.sh',
+                    label.rsplit('.', 1)[1],
+                ],
+                'KeepAlive': True,
+                'RunAtLoad': True,
+            }))
+            template.chmod(0o600)
+        launchctl = FakeLaunchctl()
+        self.apply_healthy(launchctl)
+        agents = self.home / 'Library/LaunchAgents'
+        stage_agents = self.home / provision_mac.STAGE_REL / 'LaunchAgents'
+        expected = {label + '.plist' for label in labels}
+        self.assertEqual({path.name for path in stage_agents.iterdir()}, expected)
+        self.assertEqual(
+            {path.name for path in agents.iterdir() if path.name.endswith('.plist')},
+            expected,
+        )
+        self.assertTrue((agents / service_lifecycle.STATE).is_file())
+        for label in labels:
+            staged = plistlib.loads((stage_agents / (label + '.plist')).read_bytes())
+            live = plistlib.loads((agents / (label + '.plist')).read_bytes())
+            self.assertEqual(staged, live)
+            if label == 'local.opencodestack.litellm':
+                self.assertEqual(
+                    staged['ProgramArguments'],
+                    [str(setup_service.wrapper_path(self.home))],
+                )
+                self.assertIs(staged['KeepAlive'], True)
+                self.assertIs(staged['RunAtLoad'], True)
+            else:
+                self.assertEqual(staged['ProgramArguments'][2], label.rsplit('.', 1)[1])
+                self.assertIs(staged['KeepAlive'], False)
+                self.assertIs(staged['RunAtLoad'], False)
+        with patch.object(provision_mac, '_run_tool', new=self.local_tool()):
+            rolled = provision_mac.rollback(
+                self.home, self.source, self.env, apply=True,
+                launchctl_factory=lambda: launchctl)
+        self.assertEqual(rolled['status'], 'rolled-back', rolled.get('error'))
+        self.assertEqual(launchctl.loaded_paths, set())
+        self.assertFalse(any((agents / (label + '.plist')).exists() for label in labels))
+
     def test_health_retry_covers_cold_start_and_exhausts_without_unbounded_wait(self):
         sleeps, attempts = [], []
 

@@ -27,6 +27,7 @@ WRAPPER_NAME = 'start-litellm.sh'
 RECORD_NAME = '.opencode-stack-setup-service.json'
 LITELLM_TEMPLATE = 'local.opencodestack.litellm.plist'
 LITELLM_LABEL = 'local.opencodestack.litellm'
+LEGACY_IDLE_LABELS = ('local.opencodestack.broker', 'local.opencodestack.laya')
 FILE_LIMIT = 10_000_000
 RECORD_LIMIT = 64_000
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -233,6 +234,12 @@ def _render_templates(gateway, wrapper):
         data = replace(data)
         if data.get('Label') != template.stem:
             raise ValueError('template label mismatch')
+        if data.get('Label') in LEGACY_IDLE_LABELS:
+            # Managed profiles use LiteLLM rather than the historical broker
+            # and Laya services. Keep their files in the verified inventory but
+            # prevent launchd from starting or repeatedly retrying them.
+            data['KeepAlive'] = False
+            data['RunAtLoad'] = False
         if (template.name == LITELLM_TEMPLATE and data.get('Label') == LITELLM_LABEL
                 and data.get('ProgramArguments') == ['/bin/sh', str(gateway / 'run-service.sh'), 'litellm']):
             data['ProgramArguments'] = [str(wrapper)]
