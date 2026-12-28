@@ -11,7 +11,14 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from install_inventory import inspect as inspect_path, open_home
+from install_inventory import (
+    MANAGED_JOBS_BACKUP,
+    MIGRATION_BACKUP,
+    MIGRATION_LOCK,
+    SERVICE_JOURNAL,
+    inspect as inspect_path,
+    open_home,
+)
 from preview_install import preview as preview_installation
 
 SCHEMA_VERSION = 1
@@ -20,6 +27,19 @@ COMPONENTS = ("accounting", "classification", "client", "litellm", "secrets", "s
 SERVICE_ALIASES = {"classifier": "classification", "gateway": "litellm"}
 SERVER_COMPONENTS = ("accounting", "classification", "litellm", "secrets", "storage")
 REQUIRED_DATA_COMPONENTS = ("accounting", "client", "litellm", "storage")
+RECORD_PATHS = frozenset(
+    {MANAGED_JOBS_BACKUP, MIGRATION_BACKUP, MIGRATION_LOCK, SERVICE_JOURNAL}
+)
+CLIENT_SURFACES = (
+    "tui",
+    "desktop",
+    "orchestrator",
+    "skills",
+    "mcp_servers",
+    "plugins",
+    "permissions",
+    "repository_operations",
+)
 ALLOWED_TOP_FIELDS = {
     "schema_version", "profile", "name", "local_host", "hosts", "services", "providers"
 }
@@ -580,28 +600,86 @@ def _normalize_providers(plan, issues):
     return providers
 
 
-def _component_for_retained(path, services, host_by_id):
+def _declared_component_for_path(path, services, host_by_id):
     matches = []
     for component, service in sorted(services.items()):
         host = host_by_id.get(service.get("host"))
         if not host or host.get("kind") != "local":
             continue
-        if path in service.get("data_paths", []):
-            matches.append(component)
+        for declared in service.get("data_paths", []):
+            if declared.startswith("/"):
+                continue
+            if path == declared or path.startswith(declared + "/"):
+                matches.append((-len(declared), component))
     if matches:
-        return sorted(matches)[0]
-    if path in KNOWN_LOCAL_COMPONENTS:
-        return KNOWN_LOCAL_COMPONENTS[path]
-    if path == ".config/opencode" or path.startswith(".config/opencode/"):
-        return "client"
-    if path.startswith(".config/rex/gateway/runtime"):
-        return "litellm"
-    if path == ".config/rex/gateway" or path.startswith(".config/rex/gateway/"):
-        return "litellm"
+        return sorted(matches)[0][1]
     return None
 
 
-def _detect_unmanaged(state, services, host_by_id):
+def _fallback_component_for_path(path, services, host_by_id):
+    component = KNOWN_LOCAL_COMPONENTS.get(path)
+    if component is None:
+        if path == ".config/opencode" or path.startswith(".config/opencode/"):
+            component = "client"
+        elif path.startswith(".config/rex/gateway/runtime"):
+            component = "litellm"
+        elif path == ".config/rex/gateway" or path.startswith(".config/rex/gateway/"):
+            component = "litellm"
+    if component is None:
+        return None
+    service = services.get(component)
+    host = host_by_id.get(service.get("host")) if service else None
+    if not host or host.get("kind") != "local":
+        return None
+    return component
+
+
+def _component_for_retained(path, services, host_by_id):
+    component = _declared_component_for_path(path, services, host_by_id)
+    if component is not None:
+        return component
+    return _fallback_component_for_path(path, services, host_by_id)
+
+
+def _list_home_directory(home, rel):
+    fd = open_home(home)
+    try:
+        for part in rel.split("/"):
+            if part in ("", ".", ".."):
+                return None
+            child = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+            )
+            os.close(fd)
+            fd = child
+        return sorted(os.listdir(fd))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _scan_directory_unmanaged(home, rel, managed, records):
+    entries = _list_home_directory(home, rel)
+    if entries is None:
+        return [rel]
+    if not entries:
+        return [rel]
+    unmanaged = []
+    for name in entries:
+        child = rel + "/" + name
+        if child in managed or child in records:
+            continue
+        if any(item.startswith(child + "/") for item in managed) or any(
+            item.startswith(child + "/") for item in records
+        ):
+            unmanaged.extend(_scan_directory_unmanaged(home, child, managed, records))
+        else:
+            unmanaged.append(child)
+    return unmanaged
+
+
+def _detect_unmanaged(state, home, services, host_by_id):
     managed = {
         item for item in state.get("managed_candidates", []) if isinstance(item, str)
     }
@@ -609,11 +687,28 @@ def _detect_unmanaged(state, services, host_by_id):
     for entry in state.get("retained_unverified", []):
         if isinstance(entry, dict) and isinstance(entry.get("path"), str):
             retained.add(entry["path"])
+    candidates = set(retained - managed) - RECORD_PATHS
+    for component, service in sorted(services.items()):
+        host = host_by_id.get(service.get("host"))
+        if not host or host.get("kind") != "local":
+            continue
+        for declared in service.get("data_paths", []):
+            if declared.startswith("/") or declared in managed or declared in RECORD_PATHS:
+                continue
+            kind, _ = inspect_path(home, declared)
+            if kind == "absent":
+                continue
+            if kind == "directory":
+                candidates.update(
+                    _scan_directory_unmanaged(home, declared, managed, RECORD_PATHS)
+                )
+            else:
+                candidates.add(declared)
     detected = {}
-    for path in sorted(retained - managed):
+    for path in sorted(candidates - managed - RECORD_PATHS):
         component = _component_for_retained(path, services, host_by_id)
         if component in services:
-            detected.setdefault(component, []).append(path)
+            detected.setdefault(component, set()).add(path)
     return {key: sorted(value) for key, value in detected.items()}
 
 
@@ -799,6 +894,28 @@ def _check_cross_plan(plan, issues, profile, hosts, host_by_id, local_host_id, s
                     claimed_paths[key] = component
 
 
+def _client_surface_settings(client):
+    key_ref = client.get("gateway_key_ref")
+    match = ENV_REF.fullmatch(key_ref) if isinstance(key_ref, str) else None
+    env_name = match.group(1) if match else None
+    provider = client.get("provider")
+    policies = [
+        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        {"action": "provider.use", "resource": provider, "effect": "allow"},
+    ]
+    return {
+        "provider": provider,
+        "model": client.get("model"),
+        "endpoint": client.get("endpoint"),
+        "credential_ref": key_ref,
+        "api_key": "{env:" + env_name + "}" if env_name else None,
+        "env": [env_name] if env_name else [],
+        "provider_access": "gateway-only",
+        "direct_provider_access": False,
+        "policies": policies,
+    }
+
+
 def preview(plan, home, *, check_local=True):
     """Return a deterministic, read-only placement preview report."""
     if type(plan) is not dict:
@@ -880,7 +997,7 @@ def preview(plan, home, *, check_local=True):
                 "local_blocked",
                 "local installation preview is blocked; review ownership, lifecycle or launchagent state",
             )
-        detected = _detect_unmanaged(local_state, services, host_by_id)
+        detected = _detect_unmanaged(local_state, home_path, services, host_by_id)
 
     for component, service in sorted(services.items()):
         paths = detected.get(component, [])
@@ -956,7 +1073,9 @@ def preview(plan, home, *, check_local=True):
                 references=sorted(service.get("references", [])),
             )
         services_out[component] = entry
-        for path in reported_paths:
+        adopted_paths = set(service.get("adopted_paths", []))
+        location_paths = set(reported_paths) | adopted_paths
+        for path in sorted(location_paths):
             data_locations.append(
                 {
                     "component": component,
@@ -965,7 +1084,7 @@ def preview(plan, home, *, check_local=True):
                     "local": host_kind == "local",
                     "path": path,
                     "ownership": service.get("ownership"),
-                    "adopted": bool(service.get("adopt", False)),
+                    "adopted": path in adopted_paths,
                 }
             )
     data_locations.sort(
@@ -1054,32 +1173,35 @@ def preview(plan, home, *, check_local=True):
         ],
     }
 
+    client_placement = {
+        "host": client.get("host") if client else None,
+        "host_kind": client_host.get("kind") if client_host else None,
+        "local": bool(client_host and client_host.get("kind") == "local"),
+        "components": {surface: "client" for surface in CLIENT_SURFACES},
+    }
+
     if client is not None:
-        key_ref = client.get("gateway_key_ref")
-        match = ENV_REF.fullmatch(key_ref) if isinstance(key_ref, str) else None
-        env_name = match.group(1) if match else None
-        shared_settings = {
-            "provider": client.get("provider"),
-            "model": client.get("model"),
-            "endpoint": client.get("endpoint"),
-            "credential_ref": key_ref,
-            "api_key": "{env:" + env_name + "}" if env_name else None,
-            "env": [env_name] if env_name else [],
-            "direct_provider_access": False,
-        }
-        terminal_settings = dict(shared_settings)
-        desktop_settings = dict(shared_settings)
-        settings_digest = _digest(shared_settings)
-        equivalent = True
+        terminal_settings = _client_surface_settings(client)
+        desktop_settings = _client_surface_settings(client)
+        terminal_digest = _digest(terminal_settings)
+        desktop_digest = _digest(desktop_settings)
+        equivalent = terminal_digest == desktop_digest
+        settings_digest = _digest(
+            {"terminal": terminal_digest, "desktop": desktop_digest}
+        )
     else:
         terminal_settings = {}
         desktop_settings = {}
+        terminal_digest = None
+        desktop_digest = None
         settings_digest = None
         equivalent = False
     client_settings = {
         "terminal": terminal_settings,
         "desktop": desktop_settings,
         "equivalent": equivalent,
+        "terminal_digest": terminal_digest,
+        "desktop_digest": desktop_digest,
         "settings_digest": settings_digest,
     }
 
@@ -1118,6 +1240,7 @@ def preview(plan, home, *, check_local=True):
         "data_locations": data_locations,
         "topology": topology,
         "client_endpoints": client_endpoints,
+        "client_placement": client_placement,
         "client_settings": client_settings,
         "local_inventory": local_inventory,
         "conflicts": conflict_messages,

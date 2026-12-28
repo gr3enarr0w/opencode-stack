@@ -700,6 +700,131 @@ class InstallPlanTests(unittest.TestCase):
             self.assertNotIn("Traceback", relative_home.stderr)
             self.assertEqual(list(home.iterdir()), [])
 
+    def test_declared_local_data_paths_detect_existing_unmanaged_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = self.fresh_home(root)
+            skills = home / ".config/opencode/skills"
+            skills.mkdir(parents=True)
+            (skills / "SKILL.md").write_text("fixture\n", encoding="utf-8")
+            custom = home / ".config/custom-gateway"
+            custom.mkdir(parents=True)
+            (custom / "config.json").write_text("{}\n", encoding="utf-8")
+            plan = local_plan()
+            plan["services"]["litellm"]["data_paths"].append(".config/custom-gateway")
+            before = snapshot(home)
+
+            report = install_plan.preview(plan, home)
+            self.assertTrue(report["blocked"])
+            self.assertIn("unmanaged_adoption", report["conflict_codes"])
+            conflicts = "\n".join(report["conflicts"])
+            self.assertIn(".config/opencode/skills", conflicts)
+            self.assertIn(".config/custom-gateway", conflicts)
+            self.assertEqual(snapshot(home), before)
+
+            adopted = copy.deepcopy(plan)
+            adopted["services"]["client"]["adopt"] = True
+            adopted["services"]["litellm"]["adopt"] = True
+            accepted = install_plan.preview(adopted, home)
+            self.assertEqual(accepted["status"], "ready", accepted["conflicts"])
+            self.assertIn(
+                ".config/opencode/skills",
+                accepted["services"]["client"]["adopted_paths"],
+            )
+            self.assertIn(
+                ".config/custom-gateway/config.json",
+                accepted["services"]["litellm"]["adopted_paths"],
+            )
+            self.assertEqual(snapshot(home), before)
+
+    def test_split_plan_does_not_attribute_local_leftovers_to_remote_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = self.fresh_home(root)
+            legacy = home / ".config/rex/gateway"
+            legacy.mkdir(parents=True)
+            (legacy / "litellm.json").write_text("{}\n", encoding="utf-8")
+            plan = split_plan()
+            plan["services"]["litellm"]["adopt"] = True
+
+            report = install_plan.preview(plan, home)
+            self.assertEqual(report["status"], "ready", report["conflicts"])
+            self.assertEqual(report["services"]["litellm"]["adopted_paths"], [])
+            litellm_locations = [
+                location
+                for location in report["data_locations"]
+                if location["component"] == "litellm"
+            ]
+            self.assertTrue(litellm_locations)
+            self.assertTrue(
+                all(location["path"].startswith("/") for location in litellm_locations)
+            )
+            self.assertIn(
+                ".config/rex/gateway",
+                report["local_inventory"]["retained_unverified"],
+            )
+
+    def test_adoption_is_reported_per_data_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = self.fresh_home(root)
+            config_dir = home / ".config/opencode"
+            config_dir.mkdir(parents=True)
+            target = config_dir / "opencode.json"
+            target.write_bytes(b'{"existing":true}')
+            target.chmod(0o600)
+            plan = local_plan()
+            plan["services"]["client"]["adopt"] = True
+
+            report = install_plan.preview(plan, home)
+            self.assertEqual(report["status"], "ready", report["conflicts"])
+            locations = {
+                location["path"]: location["adopted"]
+                for location in report["data_locations"]
+                if location["component"] == "client"
+            }
+            self.assertTrue(locations[".config/opencode/opencode.json"])
+            self.assertFalse(locations[".config/opencode"])
+            self.assertFalse(locations[".local/state/opencode"])
+            for location in report["data_locations"]:
+                service = report["services"][location["component"]]
+                self.assertEqual(
+                    location["adopted"],
+                    location["path"] in service["adopted_paths"],
+                )
+
+    def test_client_settings_enforce_gateway_only_and_report_client_placement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = self.fresh_home(root)
+            report = install_plan.preview(split_plan(), home)
+            self.assertEqual(report["status"], "ready", report["conflicts"])
+            expected_policies = [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {
+                    "action": "provider.use",
+                    "resource": "local-gateway",
+                    "effect": "allow",
+                },
+            ]
+            terminal = report["client_settings"]["terminal"]
+            desktop = report["client_settings"]["desktop"]
+            self.assertEqual(terminal, desktop)
+            self.assertEqual(terminal["policies"], expected_policies)
+            self.assertEqual(desktop["policies"], expected_policies)
+            self.assertEqual(terminal["provider_access"], "gateway-only")
+            self.assertTrue(report["client_settings"]["equivalent"])
+            self.assertEqual(
+                report["client_settings"]["terminal_digest"],
+                report["client_settings"]["desktop_digest"],
+            )
+            placement = report["client_placement"]
+            self.assertEqual(placement["host"], "mac")
+            self.assertEqual(placement["host_kind"], "local")
+            self.assertTrue(placement["local"])
+            for surface in install_plan.CLIENT_SURFACES:
+                self.assertEqual(placement["components"][surface], "client")
+
     def test_new_integration_paths_select_cli_regressions(self):
         self.assertTrue(affects_cli("gateway/install_plan.py"))
         self.assertTrue(affects_cli("gateway/test_install_plan.py"))

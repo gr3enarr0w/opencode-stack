@@ -7,9 +7,11 @@ conflicts and warnings before any provisioning or deployment step.
 
 The preview does not write files, start or stop services, open network
 connections, use SSH, or read credential values. For a local host it inspects
-only the known read-only inventory used by
-[preview_install.py](../gateway/preview_install.py). Remote hosts and remote
-provider endpoints are declared-only and are never contacted.
+the known read-only inventory used by
+[preview_install.py](../gateway/preview_install.py) and declared local data
+paths, including directory entry names for unmanaged contents; it never reads
+file contents from those paths. Remote hosts, remote data paths and remote
+provider endpoints are declared-only and are never contacted or inspected.
 
 ## Command
 
@@ -153,12 +155,20 @@ unlisted or malformed credential reference, a version mismatch, unsupported
 fields and inline credentials.
 
 The preview never adopts or modifies a resource. Detected unmanaged local
-resources are listed in `local_inventory` and reported against their service.
-To continue planning, review the resource and set `adopt: true` on the owning
-service only when adopting it is intended. A blocked local inventory, such as
-drifted migration state or an unverified managed job batch, remains a conflict;
-review the [installation lifecycle guide](how-to/installation-lifecycle.md)
-before retrying.
+resources are listed in `local_inventory` and reported against their local
+service, including existing entries under declared local data paths such as
+`.config/opencode/skills` or a custom gateway data path. A local path is never
+attached to a service placed on a remote host; local leftovers for remote
+services remain visible in `local_inventory` without being adopted through a
+remote service. To continue planning, review the resource and set `adopt: true`
+on the owning local service only when adopting it is intended. Adoption is
+reported per path: only detected resources are listed in `adopted_paths`, and
+each `data_locations` entry records `adopted` only for its own path, including
+adopted paths outside the declared data paths. A blocked local inventory, such
+as drifted migration state or an unverified managed job batch, remains a
+conflict; review the
+[installation lifecycle guide](how-to/installation-lifecycle.md) before
+retrying.
 
 Credential references are shown by name only. URL userinfo, query or fragment
 credentials, literal secret-looking fields or values and placeholder values are
@@ -169,15 +179,24 @@ references instead.
 
 The report includes the plan digest, hosts and topology, service ownership and
 placement, provider classifications, version comparisons, sorted data
-locations, client endpoints, client settings, local inventory summary,
-conflicts and warnings. `preview_digest` covers the complete report. Sorted
-keys and lists, canonical digests and normalized endpoints make repeated
-previews of the same plan and home byte-for-byte identical.
+locations, client endpoints, client placement, client settings, local
+inventory summary, conflicts and warnings. `preview_digest` covers the
+complete report. Sorted keys and lists, canonical digests and normalized
+endpoints make repeated previews of the same plan and home byte-for-byte
+identical.
 
-The `client_settings` section renders `terminal` and `desktop` settings from
-one shared client configuration, with the same provider, model, gateway
-endpoint, environment reference and no direct provider access. Their
-`settings_digest` and `equivalent` flag confirm the two surfaces match.
+The `client_placement` section keeps the TUI, desktop, Orchestrator, skills,
+MCP servers, plugins, permissions and repository operations on the local client
+host and reports that placement explicitly.
+
+The `client_settings` section renders `terminal` and `desktop` settings
+independently from the same plan, with the same provider, model, gateway
+endpoint, environment reference and explicit `policies` denying direct
+provider use (`provider.use` on `*`) while allowing only the configured
+gateway provider. Direct provider access is therefore restricted by the
+rendered policy, not only described by summary fields. `terminal_digest`,
+`desktop_digest`, `settings_digest` and the computed `equivalent` flag confirm
+whether the two surfaces match.
 
 Local inventory summaries contain only home-relative paths. The report does
 not include the absolute local home path or any credential value.
@@ -193,10 +212,12 @@ python3 -B -m unittest gateway.test_tooling_changes gateway.test_docs_links -v
 ```
 
 The fixture suite covers all three profiles, deterministic repeated output,
-read-only home snapshots, unmanaged and adopted resources, blocked local
-inventory, incomplete and conflicting plans, exposed credentials, client
-endpoint equivalence and the absence of subprocess or network use in the
-preview path. It uses isolated temporary homes and requires no live services.
+read-only home snapshots, unmanaged and adopted resources including declared
+data paths and per-location adoption, split plans with local leftovers,
+blocked local inventory, incomplete and conflicting plans, exposed
+credentials, client endpoint equivalence, client placement and gateway-only
+client policies, and the absence of subprocess or network use in the preview
+path. It uses isolated temporary homes and requires no live services.
 
 These fixtures do not prove that a real remote host, SSH trust, TLS
 certificate, keychain entry or provider credential is valid. That remains a
