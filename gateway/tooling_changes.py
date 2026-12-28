@@ -28,6 +28,8 @@ GATEWAY_FILES = {
     "go_allowance.py",
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
+    "extension_trust.py", "test_extension_trust.py",
+    "opencode/test_extension_trust_integration.py",
 }
 
 
