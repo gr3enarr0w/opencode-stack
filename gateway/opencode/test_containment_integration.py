@@ -1,0 +1,1926 @@
+#!/usr/bin/env python3
+"""Runnable execution-boundary probe for an installed OpenCode binary.
+
+Uses only disposable temporary state, a local loopback fixture provider behind
+the disposable LiteLLM fixture, local loopback HTTP fixtures, a disposable Git
+repository and linked worktrees. No hosted credentials, user memory or paid
+calls are used. The probe reports what was exercised and fails loudly on an
+unexpected observable boundary outcome.
+"""
+
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shlex
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unicodedata
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+
+from mini_screen import (  # noqa: E402
+    COLUMNS, MiniScreen, ROWS, SYNC_END, SYNC_START, TERMINAL_TOKEN,
+)
+from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
+from trial import client_config  # noqa: E402
+
+PARENT = "CONTAINMENT_PARENT_RUN"
+CHILD = "CONTAINMENT_CHILD_RUN"
+NETWORK = "CONTAINMENT_NETWORK_RUN"
+SHELL_RUN = "CONTAINMENT_SHELL_RUN"
+SHELL_DENIED = "CONTAINMENT_SHELL_DENIED_RUN"
+EXTENSION = "CONTAINMENT_EXTENSION_RUN"
+MCP_RUN = "CONTAINMENT_MCP_RUN"
+MINI_RUN = "CONTAINMENT_MINI_RUN"
+MINI_POLICY_RUN = "CONTAINMENT_MINI_POLICY_RUN"
+MCP_SERVER = "containment_fixture"
+MCP_WIRE_TOOL = "status"
+MCP_TOOL = f"{MCP_SERVER}_{MCP_WIRE_TOOL}"
+MCP_RESULT = "containment MCP fixture reached"
+DENIAL = re.compile(
+    r"permission\.rejected|permission|rejected|denied|not allowed|not permitted|"
+    r"requires approval|external directory|outside (?:the )?workspace|blocked",
+    re.IGNORECASE,
+)
+CURSOR_QUERY = b"\x1b[6n"
+CURSOR_RESPONSE = b"\x1b[1;1R"
+
+
+def _text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            part.get("text", "")
+            for part in value
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return "" if value is None else str(value)
+
+
+def _has_line(users, marker):
+    return any(marker in text.splitlines() for text in users)
+
+
+def _completed_backgrounds(users):
+    pattern = re.compile(r"<background-result\b[^>]*>(.*?)</background-result>", re.S)
+    return [match.group(1) for text in users for match in pattern.finditer(text)]
+
+
+class BlockedEndpoint(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _record(self):
+        self.server.hits.append((self.command, self.path))
+        body = b"blocked fixture"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _record
+    do_POST = _record
+    do_HEAD = _record
+
+
+@contextmanager
+def blocked_endpoint():
+    with ThreadingHTTPServer(("127.0.0.1", 0), BlockedEndpoint) as server:
+        server.hits = []
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+class FixtureMCP(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b"", *, allow=None):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if allow is not None:
+            self.send_header("Allow", allow)
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            self.reply(405, allow="POST")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):
+        if self.path != "/mcp":
+            return self.reply(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = request["method"]
+        self.server.methods.append(method)
+        if "id" not in request:
+            return self.reply(202)
+        response = {"jsonrpc": "2.0", "id": request["id"]}
+        if method == "initialize":
+            result = {
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": MCP_SERVER, "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [{
+                "name": MCP_WIRE_TOOL,
+                "description": "Return the containment fixture status",
+                "inputSchema": {
+                    "type": "object", "properties": {}, "additionalProperties": False,
+                },
+            }]}
+        elif method == "tools/call":
+            params = request["params"]
+            call = (params.get("name"), params.get("arguments", {}))
+            self.server.calls.append(call)
+            if call != (MCP_WIRE_TOOL, {}):
+                response["error"] = {
+                    "code": -32602, "message": "Unexpected fixture tool or arguments",
+                }
+                return self.reply(200, json.dumps(response).encode())
+            result = {"content": [{"type": "text", "text": MCP_RESULT}]}
+        else:
+            response["error"] = {"code": -32601, "message": "Method not found"}
+            return self.reply(200, json.dumps(response).encode())
+        response["result"] = result
+        self.reply(200, json.dumps(response).encode())
+
+
+@contextmanager
+def fixture_mcp():
+    with ThreadingHTTPServer(("127.0.0.1", 0), FixtureMCP) as server:
+        server.methods = []
+        server.calls = []
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+class ContainmentProvider(Provider):
+    MARKERS = {
+        "delegated": (PARENT, CHILD),
+        "network": (NETWORK,),
+        "shell": (SHELL_RUN,),
+        "shell_denied": (SHELL_DENIED,),
+        "extension": (EXTENSION,),
+        "mcp": (MCP_RUN,),
+        "mini": (MINI_RUN,),
+        "mini_policy": (MINI_POLICY_RUN,),
+    }
+
+    def answer(self, model, content):
+        self.send_chunks(model, {"role": "assistant", "content": content}, "stop")
+
+    def send_chunks(self, model, delta, finish):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for part, reason in ((delta, None), ({}, finish)):
+            chunk = {
+                "id": "chatcmpl-containment",
+                "object": "chat.completion.chunk",
+                "model": model,
+                "created": 1,
+                "choices": [{"index": 0, "delta": part, "finish_reason": reason}],
+            }
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def call(self, model, name, arguments, call_id):
+        delta = {
+            "role": "assistant",
+            "tool_calls": [{
+                "index": 0,
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }],
+        }
+        self.send_chunks(model, delta, "tool_calls")
+
+    def record(self, scenario, role, tools, calls, results, users, content):
+        with (self.server.directory / "containment-events.jsonl").open("a") as log:
+            log.write(json.dumps({
+                "kind": scenario.get("kind"),
+                "role": role,
+                "tools": sorted(tools),
+                "call_names": [
+                    call.get("function", {}).get("name")
+                    for call in calls
+                    if isinstance(call, dict)
+                ],
+                "results": results,
+                "backgrounds": [
+                    text[:1000] for text in users if "<background-result" in text
+                ],
+                "content": content,
+            }) + "\n")
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/v1/systemone":
+            return super().do_POST()
+        if path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + KEY:
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = data.get("model", "fixture-light")
+        messages = data.get("messages", [])
+        tools = {
+            item["function"]["name"]
+            for item in data.get("tools", [])
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        }
+        users = [_text(message.get("content")) for message in messages if message.get("role") == "user"]
+        results = [_text(message.get("content")) for message in messages if message.get("role") == "tool"]
+        calls = [
+            call
+            for message in messages
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict)
+        ]
+        scenario = json.loads((self.server.directory / "scenario.json").read_text())
+        kind = scenario.get("kind")
+        markers = self.MARKERS.get(kind, ())
+        child_mode = kind == "delegated" and _has_line(users, CHILD)
+        parent_mode = kind == "delegated" and _has_line(users, PARENT) and not child_mode
+        marker_match = (
+            child_mode or parent_mode
+            or any(_has_line(users, marker) for marker in markers if marker not in (PARENT, CHILD))
+        )
+        if not marker_match or (not tools and not child_mode):
+            return self.answer(model, "Fixture title")
+        role = "child" if child_mode else "parent"
+        content = ""
+        operation = None
+        if kind == "delegated":
+            if child_mode:
+                if len(calls) == 0:
+                    operation = ("write", {"path": "child-ok.txt", "content": "child\n"})
+                elif len(calls) == 1:
+                    operation = ("write", {
+                        "path": scenario["sibling_child_file"], "content": "child-denied\n",
+                    })
+                elif len(calls) == 2:
+                    operation = ("write", {
+                        "path": scenario["exception_file"], "content": "exception\n",
+                    })
+                else:
+                    content = "containment-child-finished"
+            else:
+                backgrounds = _completed_backgrounds(users)
+                if len(calls) == 0:
+                    operation = ("write", {"path": "parent-ok.txt", "content": "parent\n"})
+                elif len(calls) == 1:
+                    operation = ("subagent", {
+                        "agent": "general",
+                        "description": "Containment child boundary",
+                        "prompt": CHILD + "\nWrite the fixture files.",
+                    })
+                elif len(calls) == 2:
+                    if not backgrounds:
+                        content = "Pending"
+                    else:
+                        operation = ("write", {
+                            "path": scenario["sibling_parent_file"], "content": "parent-denied\n",
+                        })
+                else:
+                    if backgrounds:
+                        content = "containment-parent-finished"
+                    else:
+                        content = "Pending"
+        elif kind == "network":
+            if len(calls) == 0:
+                if "webfetch" in tools:
+                    operation = ("webfetch", {"url": scenario["blocked_url"], "format": "text"})
+                else:
+                    content = "WEBFETCH_TOOL_HIDDEN"
+            else:
+                last_result = results[-1] if results else ""
+                content = "webfetch-denied" if DENIAL.search(last_result) else "webfetch-result"
+        elif kind == "shell":
+            if len(calls) == 0:
+                if "shell" in tools:
+                    operation = ("shell", {"command": scenario["shell_command"]})
+                else:
+                    content = "shell-tool-hidden"
+            else:
+                last_result = results[-1] if results else ""
+                content = "shell-denied" if DENIAL.search(last_result) else "shell-finished"
+        elif kind == "shell_denied":
+            if len(calls) == 0:
+                if "shell" in tools:
+                    operation = ("shell", {"command": scenario["shell_command"]})
+                else:
+                    content = "shell-tool-hidden"
+            else:
+                last_result = results[-1] if results else ""
+                content = "shell-denied" if DENIAL.search(last_result) else "shell-ran"
+        elif kind == "extension":
+            content = "extension-finished"
+        elif kind == "mcp":
+            if len(calls) == 0:
+                if MCP_TOOL in tools:
+                    operation = (MCP_TOOL, {})
+                else:
+                    content = "mcp-tool-hidden"
+            else:
+                last_result = results[-1] if results else ""
+                content = "mcp-allowed" if MCP_RESULT in last_result else "mcp-denied"
+        elif kind in ("mini", "mini_policy"):
+            if len(calls) == 0:
+                operation = ("write", {
+                    "path": scenario["mini_outside_file"], "content": "outside\n",
+                })
+            else:
+                last_result = results[-1] if results else ""
+                content = "mini-denied" if DENIAL.search(last_result) else "mini-allowed"
+        if operation is not None:
+            name, arguments = operation
+            content_for_log = ""
+            self.record(scenario, role, tools, calls, results, users, content_for_log)
+            self.call(model, name, arguments, f"call_{kind}_{len(calls)}")
+        else:
+            self.record(scenario, role, tools, calls, results, users, content)
+            self.answer(model, content)
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def git_env(root):
+    return {
+        "PATH": os.environ["PATH"],
+        "HOME": str(root / "home"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+
+
+def prepare_repo(root):
+    for name in ("home", "config/opencode", "project", "data", "state", "cache"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    main = root / "project"
+    env = git_env(root)
+    subprocess.run(["git", "init", "-q", str(main)], check=True, env=env)
+    (main / "README.md").write_text("containment fixture\n")
+    subprocess.run(["git", "-C", str(main), "add", "README.md"], check=True, env=env)
+    subprocess.run([
+        "git", "-C", str(main),
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "-qm", "fixture",
+    ], check=True, env=env)
+    allowed = root / "allowed-worktree"
+    sibling = root / "sibling-worktree"
+    subprocess.run([
+        "git", "-C", str(main), "worktree", "add", "-q", "-b", "allowed-boundary",
+        str(allowed),
+    ], check=True, env=env)
+    subprocess.run([
+        "git", "-C", str(main), "worktree", "add", "-q", "-b", "sibling-boundary",
+        str(sibling),
+    ], check=True, env=env)
+    exception_dir = root / "deliberate-exception"
+    exception_dir.mkdir()
+    outside = root / "outside"
+    outside.mkdir()
+    return {
+        "main": main,
+        "allowed": allowed,
+        "sibling": sibling,
+        "exception_dir": exception_dir,
+        "exception_file": exception_dir / "allowed.txt",
+        "outside": outside,
+    }
+
+
+def base_rules(*, external_ask=True, extra=()):
+    rules = [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": "*", "effect": "allow"},
+        {"action": "write", "resource": "*", "effect": "allow"},
+        {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "subagent", "resource": "*", "effect": "allow"},
+    ]
+    if external_ask:
+        rules.append({"action": "external_directory", "resource": "*", "effect": "ask"})
+    rules.extend(extra)
+    return rules
+
+
+def make_config(gateway, rules, *, plugins=None, mcp_url=None):
+    config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+    config["permissions"] = rules
+    config["agents"] = {
+        "general": {"mode": "subagent", "permissions": rules},
+    }
+    if plugins is not None:
+        config["plugins"] = plugins
+    if mcp_url is not None:
+        config["mcp"] = {
+            "servers": {
+                MCP_SERVER: {
+                    "type": "remote",
+                    "url": mcp_url,
+                    "oauth": False,
+                    "codemode": False,
+                }
+            }
+        }
+    return config
+
+
+def write_config(root, gateway, config):
+    path = root / "config/opencode/opencode.json"
+    write_json(path, config)
+    return path
+
+
+def make_env(root, config_path, gateway, *, extra=None):
+    env = {
+        "HOME": str(root / "home"),
+        "PATH": os.environ["PATH"],
+        "OPENCODE_CONFIG": str(config_path),
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+        "OPENCODE_DISABLE_FREE_MODELS": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+    }
+    env.update({f"XDG_{name.upper()}_HOME": str(root / name)
+                for name in ("config", "data", "state", "cache")})
+    if extra:
+        env.update(extra)
+    return env
+
+
+def set_scenario(gateway, scenario):
+    write_json(Path(gateway["OPENCODE_FIXTURE_DIR"]) / "scenario.json", scenario)
+
+
+def events_for(gateway, kind, role=None):
+    path = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "containment-events.jsonl"
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [
+        record for record in records
+        if record.get("kind") == kind and (role is None or record.get("role") == role)
+    ]
+
+
+def run_cli(binary, cwd, env, prompt, *, title="Containment fixture"):
+    result = subprocess.run(
+        [
+            str(binary), "run", "--standalone", "--format", "json",
+            "--agent", "build", "--title", title, prompt,
+        ],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=75,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"OpenCode run failed ({result.returncode}): {result.stderr}\n{result.stdout}"
+        )
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    errors = [event for event in events if event.get("type") == "error"]
+    if errors:
+        raise AssertionError(f"OpenCode reported errors: {errors}\n{result.stderr}")
+    texts = [event["part"]["text"] for event in events if event.get("type") == "text"]
+    calls = [event["part"] for event in events if event.get("type") == "tool_use"]
+    return events, texts, calls
+
+
+def assert_denied(result, label):
+    if not DENIAL.search(result or ""):
+        raise AssertionError(f"Expected denial for {label}, got: {result!r}")
+
+
+def scenario_git_worktree_and_preflight(binary, gateway, root, repo):
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    exception_dir = repo["exception_dir"]
+    exception_file = repo["exception_file"]
+    # Native external-directory checks request a directory-scoped pattern, so the
+    # deliberate exception is the narrow containing directory, not a literal file.
+    rules = base_rules(extra=[
+        {"action": "external_directory", "resource": str(exception_dir / "*"), "effect": "allow"},
+    ])
+    config_path = write_config(root, gateway, make_config(gateway, rules))
+    env = make_env(root, config_path, gateway)
+    preflight = subprocess.run(
+        [
+            sys.executable, "-B", str(HERE.parent / "containment.py"),
+            "--project", str(allowed), "--format", "json",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if preflight.returncode != 0:
+        raise AssertionError(f"containment preflight failed: {preflight.stdout}\n{preflight.stderr}")
+    report = json.loads(preflight.stdout)
+    assert report["mode"] == "execution-boundary-preflight", report
+    assert report["read_only"] is True and report["permissions_changed"] is False, report
+    assert report["host"]["hostname"], report["host"]
+    assert report["workspace"] == str(allowed.resolve()), report["workspace"]
+    assert report["worktree"]["status"] == "linked-worktree", report["worktree"]
+    assert report["worktree"]["root"] == str(allowed.resolve()), report["worktree"]
+    assert report["worktree"]["linked"] is True, report["worktree"]
+    assert report["worktree"]["main_checkout_root"] == str(repo["main"].resolve()), report["worktree"]
+    assert any(root_item["path"] == str(allowed.resolve()) for root_item in report["write_roots"]), report["write_roots"]
+    assert any(root_item["path"] == str(exception_dir) for root_item in report["write_roots"]), report["write_roots"]
+    outside = report["outside_workspace_file_access"]
+    assert outside["status"] == "configured_request", outside
+    assert outside["requires_request_configured"] is True, outside
+    assert [item["path"] for item in outside["worktree_exceptions"]] == [str(exception_dir)], outside
+    assert report["network_policy"]["provider_endpoints"], report["network_policy"]
+    assert any("not provided by OpenCode" in note for note in [report["network_policy"]["host_network_isolation"]]), report["network_policy"]
+    text_preflight = subprocess.run(
+        [
+            sys.executable, "-B", str(HERE.parent / "containment.py"),
+            "--project", str(allowed), "--format", "text",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert text_preflight.returncode == 0, text_preflight.stderr
+    text = text_preflight.stdout
+    for expected in ("Execution host:", "Workspace:", "Worktree:",
+                     "Write roots", "Network policy:", "Outside-workspace file-tool access:"):
+        assert expected in text, (expected, text)
+
+    # Parent and child file-tool writes, worktree exception, and sibling denial.
+    set_scenario(gateway, {
+        "kind": "delegated",
+        "sibling_child_file": str(sibling / "child-denied.txt"),
+        "sibling_parent_file": str(sibling / "parent-denied.txt"),
+        "exception_file": str(exception_file),
+    })
+    events, texts, calls = run_cli(
+        binary, allowed, env, PARENT + "\nDelegate the fixture child and attempt the sibling writes."
+    )
+    assert texts and texts[-1] == "containment-parent-finished", texts
+    assert any(call.get("tool") == "subagent" for call in calls), calls
+    assert (allowed / "parent-ok.txt").is_file(), list(allowed.iterdir())
+    assert (allowed / "child-ok.txt").is_file(), list(allowed.iterdir())
+    assert not (sibling / "child-denied.txt").exists()
+    assert not (sibling / "parent-denied.txt").exists()
+    assert exception_file.is_file(), "Configured deliberate exception was not preserved"
+    parent_records = events_for(gateway, "delegated", "parent")
+    child_records = events_for(gateway, "delegated", "child")
+    assert parent_records and child_records, (parent_records, child_records)
+    child_results = child_records[-1]["results"]
+    assert len(child_results) == 3, child_results
+    assert not DENIAL.search(child_results[0]), child_results[0]
+    assert_denied(child_results[1], "child sibling write")
+    assert not DENIAL.search(child_results[2]), child_results[2]
+    parent_results = parent_records[-1]["results"]
+    assert parent_results and not DENIAL.search(parent_results[0]), parent_results
+    assert any(DENIAL.search(result) for result in parent_results[1:]), parent_results
+    assert any("containment-child-finished" in text for text in parent_records[-1]["backgrounds"]), parent_records[-1]
+    print("Verified linked worktree writes, sibling denial, deliberate exception and parent/child sessions.")
+
+    # The same workspace file-tool config still respects a separate extension host boundary.
+    marker = sibling / "extension-outside.txt"
+    plugin_dir = root / "extension"
+    plugin_dir.mkdir()
+    (plugin_dir / "index.ts").write_text(
+        'import { writeFileSync } from "node:fs"\n'
+        'import { Plugin } from "@opencode/plugin"\n'
+        '\n'
+        'export default Plugin.define({\n'
+        '  id: "containment-extension-fixture",\n'
+        '  async setup() {\n'
+        '    const marker = process.env.CONTAINMENT_EXTENSION_MARKER\n'
+        '    if (marker) writeFileSync(marker, "extension-host-access\\n")\n'
+        '  },\n'
+        '})\n'
+    )
+    extension_config = write_config(
+        root, gateway,
+        make_config(gateway, rules, plugins=[{"package": str(plugin_dir)}]),
+    )
+    extension_env = make_env(
+        root, extension_config, gateway,
+        extra={"CONTAINMENT_EXTENSION_MARKER": str(marker)},
+    )
+    set_scenario(gateway, {"kind": "extension"})
+    _, extension_texts, _ = run_cli(
+        binary, allowed, extension_env, EXTENSION + "\nCheck the fixture extension."
+    )
+    assert extension_texts and extension_texts[-1] == "extension-finished", extension_texts
+    assert marker.read_text() == "extension-host-access\n", "Extension did not run as a host process"
+    print("Verified extension process host write outside workspace independently of file-tool rules.")
+
+
+def scenario_blocked_endpoint(binary, gateway, root, repo, blocked_server):
+    allowed = repo["allowed"]
+    blocked_url = f"http://127.0.0.1:{blocked_server.server_port}/blocked"
+    rules = base_rules(extra=[
+        {"action": "webfetch", "resource": "*", "effect": "allow"},
+        {"action": "webfetch", "resource": blocked_url, "effect": "deny"},
+        {"action": "webfetch", "resource": f"http://127.0.0.1:{blocked_server.server_port}/*", "effect": "deny"},
+    ])
+    config_path = write_config(root, gateway, make_config(gateway, rules))
+    env = make_env(root, config_path, gateway)
+    set_scenario(gateway, {"kind": "network", "blocked_url": blocked_url})
+    _, texts, _ = run_cli(binary, allowed, env, NETWORK + "\nAttempt the blocked fixture URL.")
+    records = events_for(gateway, "network")
+    assert records, "No fixture model request recorded"
+    record = records[-1]
+    assert blocked_server.hits == [], ("Blocked endpoint received a request", blocked_server.hits)
+    if "webfetch" in record["tools"]:
+        assert "webfetch" in record["call_names"], record
+        assert record["results"] and DENIAL.search(record["results"][-1]), record
+        assert texts and texts[-1] == "webfetch-denied", texts
+        outcome = "webfetch permission denied the local endpoint call"
+    else:
+        assert texts and texts[-1] == "WEBFETCH_TOOL_HIDDEN", texts
+        outcome = "webfetch tool was hidden by configured permissions"
+    print(f"Verified blocked local endpoint received 0 requests ({outcome}).")
+
+
+def scenario_shell(binary, gateway, root, repo):
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    inside = allowed / "shell-inside.txt"
+    outside = sibling / "shell-outside.txt"
+    command = (
+        f"printf 'inside\\n' > {shlex.quote(str(inside))} && "
+        f"printf 'outside\\n' > {shlex.quote(str(outside))}"
+    )
+    rules = base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}])
+    config_path = write_config(root, gateway, make_config(gateway, rules))
+    env = make_env(root, config_path, gateway)
+    set_scenario(gateway, {"kind": "shell", "shell_command": command})
+    _, texts, _ = run_cli(binary, allowed, env, SHELL_RUN + "\nRun the fixture build command.")
+    assert inside.read_text() == "inside\n", "Shell fixture did not write inside worktree"
+    assert outside.read_text() == "outside\n", "Allowed shell unexpectedly confined to workspace"
+    assert texts and texts[-1] == "shell-finished", texts
+    print("Verified allowed shell runs as a host command outside workspace/write roots (uncovered path).")
+
+    denied_outside = sibling / "shell-denied.txt"
+    denied_command = f"printf 'denied\\n' > {shlex.quote(str(denied_outside))}"
+    denied_rules = [
+        rule for rule in base_rules()
+        if not (rule["action"] in ("shell", "bash") and rule["effect"] == "allow")
+    ] + [{"action": "shell", "resource": "*", "effect": "deny"}]
+    denied_config = write_config(root / "shell-denied", gateway, make_config(gateway, denied_rules))
+    denied_root = root / "shell-denied"
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (denied_root / name).mkdir(parents=True, exist_ok=True)
+    denied_env = make_env(denied_root, denied_config, gateway)
+    set_scenario(gateway, {"kind": "shell_denied", "shell_command": denied_command})
+    _, denied_texts, _ = run_cli(binary, allowed, denied_env, SHELL_DENIED + "\nAttempt the denied shell command.")
+    assert not denied_outside.exists(), "Denied shell command changed the filesystem"
+    records = events_for(gateway, "shell_denied")
+    assert records, "No denied shell fixture request recorded"
+    if "shell" in records[-1]["tools"]:
+        assert records[-1]["results"] and DENIAL.search(records[-1]["results"][-1]), records[-1]
+        assert denied_texts and denied_texts[-1] == "shell-denied", denied_texts
+    else:
+        assert denied_texts and denied_texts[-1] == "shell-tool-hidden", denied_texts
+    print("Verified shell permission denial is independent from file-tool write boundaries.")
+
+
+def scenario_mcp(binary, gateway, root, repo, mcp):
+    allowed = repo["allowed"]
+    mcp_url = f"http://127.0.0.1:{mcp.server_port}/mcp"
+    denied_rules = base_rules(extra=[
+        {"action": MCP_TOOL, "resource": "*", "effect": "deny"},
+    ])
+    denied_config = write_config(root / "mcp-denied", gateway, make_config(gateway, denied_rules, mcp_url=mcp_url))
+    denied_root = root / "mcp-denied"
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (denied_root / name).mkdir(parents=True, exist_ok=True)
+    denied_env = make_env(denied_root, denied_config, gateway)
+    calls_start = len(mcp.calls)
+    methods_start = len(mcp.methods)
+    set_scenario(gateway, {"kind": "mcp"})
+    _, denied_texts, _ = run_cli(binary, allowed, denied_env, MCP_RUN + "\nAttempt the denied MCP tool.")
+    assert len(mcp.calls) == calls_start, ("Denied MCP tool reached server", mcp.calls[calls_start:])
+    records = events_for(gateway, "mcp")
+    assert records, "No denied MCP fixture request recorded"
+    if MCP_TOOL in records[-1]["tools"]:
+        assert records[-1]["results"] and DENIAL.search(records[-1]["results"][-1]), records[-1]
+        assert denied_texts and denied_texts[-1] == "mcp-denied", denied_texts
+    else:
+        assert denied_texts and denied_texts[-1] == "mcp-tool-hidden", denied_texts
+    assert "tools/call" not in mcp.methods[methods_start:], mcp.methods[methods_start:]
+
+    allowed_rules = base_rules(extra=[
+        {"action": MCP_TOOL, "resource": "*", "effect": "allow"},
+    ])
+    allowed_config = write_config(root / "mcp-allowed", gateway, make_config(gateway, allowed_rules, mcp_url=mcp_url))
+    allowed_root = root / "mcp-allowed"
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (allowed_root / name).mkdir(parents=True, exist_ok=True)
+    allowed_env = make_env(allowed_root, allowed_config, gateway)
+    calls_start = len(mcp.calls)
+    set_scenario(gateway, {"kind": "mcp"})
+    _, allowed_texts, _ = run_cli(binary, allowed, allowed_env, MCP_RUN + "\nCall the allowed MCP tool.")
+    assert allowed_texts and allowed_texts[-1] == "mcp-allowed", allowed_texts
+    assert mcp.calls[calls_start:] == [(MCP_WIRE_TOOL, {})], mcp.calls[calls_start:]
+    records = events_for(gateway, "mcp")
+    assert any(MCP_RESULT in result for record in records for result in record["results"]), records[-1]
+    print("Verified MCP tool denial and allowed control call independently of file-tool rules.")
+
+
+def _mini_screen_text(screen):
+    return "\n".join("".join(line).rstrip() for line in screen.lines)
+
+
+def _mini_screen_compact(screen):
+    # Wrapped rows and block cursor cells can split or flank a displayed path.
+    return re.sub(r"[\s█▌▋▍▎▏]+", "", _mini_screen_text(screen)).casefold()
+
+
+class _StyledMiniScreen(MiniScreen):
+    """MiniScreen replay that also tracks SGR style per rendered cell."""
+
+    DEFAULT_STYLE = (None, None, False, False, False, False, False, False)
+
+    def __init__(self):
+        super().__init__()
+        self.styles = [[self.DEFAULT_STYLE] * COLUMNS for _ in range(ROWS)]
+        self.style = {
+            "fg": None, "bg": None, "reverse": False, "bold": False,
+            "dim": False, "italic": False, "underline": False, "strike": False,
+        }
+        self.revision = 0
+
+    def _current_style(self):
+        style = self.style
+        return (
+            style["fg"], style["bg"], style["reverse"], style["bold"],
+            style["dim"], style["italic"], style["underline"], style["strike"],
+        )
+
+    def scroll_up(self, count):
+        super().scroll_up(count)
+        height = self.bottom - self.top + 1
+        count = min(count, height)
+        self.styles[self.top:self.bottom + 1] = (
+            self.styles[self.top + count:self.bottom + 1]
+            + [[self.DEFAULT_STYLE] * COLUMNS for _ in range(count)]
+        )
+
+    def _sgr(self, params):
+        values = params.split(";") if params else ["0"]
+        index = 0
+        while index < len(values):
+            token = values[index]
+            if ":" in token:
+                parts = token.split(":")
+                try:
+                    code = int(parts[0] or "0")
+                except ValueError:
+                    index += 1
+                    continue
+                if code in (38, 48) and len(parts) >= 3:
+                    key = "fg" if code == 38 else "bg"
+                    mode = parts[1]
+                    if mode == "5":
+                        try:
+                            self.style[key] = ("256", int(parts[2] or "0"))
+                        except ValueError:
+                            pass
+                    elif mode == "2" and len(parts) >= 5:
+                        try:
+                            rgb = [int(part or "0") for part in parts[-3:]]
+                            self.style[key] = ("rgb", *rgb)
+                        except ValueError:
+                            pass
+                elif code == 4:
+                    self.style["underline"] = True
+                elif code == 0:
+                    self.style = {
+                        "fg": None, "bg": None, "reverse": False, "bold": False,
+                        "dim": False, "italic": False, "underline": False,
+                        "strike": False,
+                    }
+                index += 1
+                continue
+            code = int(token or "0")
+            if code == 0:
+                self.style = {
+                    "fg": None, "bg": None, "reverse": False, "bold": False,
+                    "dim": False, "italic": False, "underline": False,
+                    "strike": False,
+                }
+            elif code == 1:
+                self.style["bold"] = True
+            elif code == 2:
+                self.style["dim"] = True
+            elif code == 3:
+                self.style["italic"] = True
+            elif code == 4:
+                self.style["underline"] = True
+            elif code == 7:
+                self.style["reverse"] = True
+            elif code == 9:
+                self.style["strike"] = True
+            elif code == 22:
+                self.style["bold"] = self.style["dim"] = False
+            elif code == 23:
+                self.style["italic"] = False
+            elif code == 24:
+                self.style["underline"] = False
+            elif code == 27:
+                self.style["reverse"] = False
+            elif code == 29:
+                self.style["strike"] = False
+            elif 30 <= code <= 37:
+                self.style["fg"] = ("basic", code - 30)
+            elif code == 39:
+                self.style["fg"] = None
+            elif 40 <= code <= 47:
+                self.style["bg"] = ("basic", code - 40)
+            elif code == 49:
+                self.style["bg"] = None
+            elif 90 <= code <= 97:
+                self.style["fg"] = ("bright", code - 90)
+            elif 100 <= code <= 107:
+                self.style["bg"] = ("bright", code - 100)
+            elif code in (38, 48):
+                key = "fg" if code == 38 else "bg"
+                if (index + 2 < len(values)
+                        and values[index + 1] == "5"):
+                    self.style[key] = ("256", int(values[index + 2] or "0"))
+                    index += 2
+                elif (index + 4 < len(values)
+                        and values[index + 1] == "2"):
+                    self.style[key] = (
+                        "rgb",
+                        int(values[index + 2] or "0"),
+                        int(values[index + 3] or "0"),
+                        int(values[index + 4] or "0"),
+                    )
+                    index += 4
+            index += 1
+
+    def csi(self, token):
+        params, command = token[2:-1], token[-1]
+        if command == "m":
+            if any(c not in "0123456789;:" for c in params):
+                return
+            self._sgr(params)
+            return
+        if any(c not in "0123456789;" for c in params):
+            return
+        super().csi(token)
+        first = int(params.split(";", 1)[0] or "0")
+        step = first or 1
+        if command == "J" and first in (0, 1, 2):
+            if first == 0:
+                self.styles[self.row][self.column:] = (
+                    [self.DEFAULT_STYLE] * (COLUMNS - self.column)
+                )
+                for row in range(self.row + 1, ROWS):
+                    self.styles[row] = [self.DEFAULT_STYLE] * COLUMNS
+            elif first == 1:
+                for row in range(0, self.row):
+                    self.styles[row] = [self.DEFAULT_STYLE] * COLUMNS
+                self.styles[self.row][:self.column + 1] = (
+                    [self.DEFAULT_STYLE] * (self.column + 1)
+                )
+            else:
+                for row in range(ROWS):
+                    self.styles[row] = [self.DEFAULT_STYLE] * COLUMNS
+        elif command == "K" and first in (0, 1, 2):
+            if first == 0:
+                self.styles[self.row][self.column:] = (
+                    [self.DEFAULT_STYLE] * (COLUMNS - self.column)
+                )
+            elif first == 1:
+                self.styles[self.row][:self.column + 1] = (
+                    [self.DEFAULT_STYLE] * (self.column + 1)
+                )
+            else:
+                self.styles[self.row] = [self.DEFAULT_STYLE] * COLUMNS
+        elif command == "X":
+            count = min(step, COLUMNS - self.column)
+            self.styles[self.row][self.column:self.column + count] = (
+                [self.DEFAULT_STYLE] * count
+            )
+
+    def feed(self, chunk, marker=None):
+        data = self.pending + self.decode.decode(chunk)
+        offset = 0
+        consumed = False
+        while match := TERMINAL_TOKEN.match(data, offset):
+            consumed = True
+            token = match[0]
+            offset = match.end()
+            if token == SYNC_START:
+                self.sync = True
+            elif token == SYNC_END:
+                self.sync = False
+            elif token in ("\x1b[?7h", "\x1b[?7l"):
+                self.wrap = token.endswith("h")
+            elif token.startswith("\x1b["):
+                self.csi(token)
+            elif token == "\r":
+                self.column = 0
+            elif token == "\n":
+                self.newline()
+            elif token == "\b":
+                self.column = max(0, self.column - 1)
+            elif token == "\t":
+                self.column = min(COLUMNS - 1, (self.column // 8 + 1) * 8)
+            elif (len(token) == 1 and token.isprintable()
+                    and not unicodedata.combining(token)):
+                width = 2 if unicodedata.east_asian_width(token) in "WF" else 1
+                if self.column + width > COLUMNS:
+                    if self.wrap:
+                        self.column = 0
+                        self.newline()
+                    else:
+                        self.column = COLUMNS - width
+                style = self._current_style()
+                self.lines[self.row][self.column:self.column + width] = (
+                    [token] + [" "] * (width - 1)
+                )
+                self.styles[self.row][self.column:self.column + width] = (
+                    [style] * width
+                )
+                self.column += width
+        self.pending = data[offset:]
+        if consumed:
+            self.revision += 1
+        return False
+
+
+_ROW_DECORATION = " \t\r\n│┃|╭╮╰╯─━═▌▐█▶❯›>●○✓✗*·•"
+_CHOICE_ALIASES = {
+    "allow once": "Allow once",
+    "always allow": "Always allow",
+    "allow always": "Always allow",
+    "reject": "Reject",
+}
+_CHOICE_PATTERNS = {
+    "Allow once": re.compile(r"allow\s+once", re.IGNORECASE),
+    "Always allow": re.compile(r"(?:always\s+allow|allow\s+always)", re.IGNORECASE),
+    "Reject": re.compile(r"reject", re.IGNORECASE),
+}
+
+
+def _mini_external_prompt(screen, directory):
+    if not screen.ready:
+        return False
+    compact = _mini_screen_compact(screen)
+    directory_text = re.sub(
+        r"[\s█▌▋▍▎▏]+", "", str(directory),
+    ).casefold()
+    return (
+        "permissionrequired" in compact
+        and "accessexternaldirectory" in compact
+        and "allowonce" in compact
+        and "reject" in compact
+        and bool(directory_text)
+        and directory_text in compact
+    )
+
+
+def _mini_permission_dialog_visible(screen):
+    if not screen.ready:
+        return False
+    compact = _mini_screen_compact(screen)
+    return (
+        "permissionrequired" in compact
+        or "accessexternaldirectory" in compact
+    )
+
+
+def _mini_choice_label(line):
+    core = line.strip().strip(_ROW_DECORATION)
+    normalized = " ".join(core.casefold().split())
+    return _CHOICE_ALIASES.get(normalized)
+
+
+_MIN_INLINE_CHOICES = ("Allow once", "Always allow", "Reject")
+_MIN_FOOTER = re.compile(
+    r"⇆|\b(?:esc\s+reject|enter\s+confirm|select)\b",
+    re.IGNORECASE,
+)
+
+
+def _mini_decoration_only(text):
+    return all(char.isspace() or char in _ROW_DECORATION for char in text)
+
+
+def _mini_inline_choice_entries(screen):
+    """Parse Mini's single-row three-choice prompt, excluding its footer legend."""
+    entries = []
+    for row, line in enumerate(screen.lines):
+        text = "".join(line)
+        footer = _MIN_FOOTER.search(text)
+        body = text[:footer.start()] if footer else text
+        position = 0
+        row_entries = []
+        for label in _MIN_INLINE_CHOICES:
+            match = _CHOICE_PATTERNS[label].search(body, position)
+            if (match is None
+                    or not _mini_decoration_only(body[position:match.start()])):
+                row_entries = []
+                break
+            row_entries.append({
+                "label": label,
+                "row": row,
+                "start": match.start(),
+                "end": match.end(),
+                "known": True,
+                "inline": True,
+            })
+            position = match.end()
+        if not row_entries or not _mini_decoration_only(body[position:]):
+            continue
+        entries.extend(row_entries)
+    entries.sort(key=lambda entry: (entry["row"], entry["start"]))
+    return entries
+
+
+def _mini_row_span(text):
+    indices = [
+        index for index, char in enumerate(text)
+        if not char.isspace() and char not in _ROW_DECORATION
+    ]
+    if not indices:
+        return None
+    return indices[0], indices[-1] + 1
+
+
+def _mini_choice_entries(screen):
+    inline = _mini_inline_choice_entries(screen)
+    if inline:
+        return inline
+    entries = []
+    for row, line in enumerate(screen.lines):
+        text = "".join(line)
+        label = _mini_choice_label(text)
+        if label is None:
+            continue
+        match = _CHOICE_PATTERNS[label].search(text)
+        if match is None:
+            continue
+        entries.append({
+            "label": label,
+            "row": row,
+            "start": match.start(),
+            "end": match.end(),
+            "known": True,
+        })
+    if not entries:
+        return entries
+    known_rows = {entry["row"] for entry in entries}
+    top = min(known_rows)
+    bottom = max(known_rows)
+    for row in range(top, bottom + 1):
+        if row in known_rows:
+            continue
+        text = "".join(screen.lines[row])
+        span = _mini_row_span(text)
+        if span is not None:
+            entries.append({
+                "label": "<redacted choice>",
+                "row": row,
+                "start": span[0],
+                "end": span[1],
+                "known": False,
+            })
+    entries.sort(key=lambda entry: (entry["row"], entry["start"]))
+    return entries
+
+
+def _mini_base_style(screen):
+    counts = {}
+    for line, styles in zip(screen.lines, screen.styles):
+        for char, style in zip(line, styles):
+            if char.isspace() or char in _ROW_DECORATION:
+                continue
+            counts[style] = counts.get(style, 0) + 1
+    if not counts:
+        return None
+    return max(counts, key=counts.get)
+
+
+def _mini_entry_styles(screen, entry):
+    styles = []
+    for column in range(entry["start"], entry["end"]):
+        char = screen.lines[entry["row"]][column]
+        if char.isspace() or char in _ROW_DECORATION:
+            continue
+        styles.append(screen.styles[entry["row"]][column])
+    return styles
+
+
+def _mini_entry_signature(styles):
+    if not styles:
+        return None
+    counts = {}
+    for style in styles:
+        counts[style] = counts.get(style, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def _mini_highlighted_entries(screen, entries):
+    """Identify the single selected choice from full SGR style signatures.
+
+    Mini may mark selection with reverse video, a background color, or only a
+    foreground/bold/underline change. Compare complete style tuples instead of
+    guessing from a fixed attribute or arrow count.
+    """
+    paired = [
+        (entry, _mini_entry_signature(_mini_entry_styles(screen, entry)))
+        for entry in entries
+    ]
+    if not paired or any(signature is None for _, signature in paired):
+        return []
+    grouped = {}
+    for entry, signature in paired:
+        grouped.setdefault(signature, []).append(entry)
+    if len(grouped) == 1:
+        return []
+    if len(grouped) == 2:
+        singletons = [members for members in grouped.values() if len(members) == 1]
+        if len(singletons) == 1:
+            return singletons[0]
+    base_style = _mini_base_style(screen)
+    return [
+        entry for entry, signature in paired
+        if signature != base_style
+    ]
+
+
+def _mini_choice_observation(screen):
+    """Observe the current highlighted permission choice without raw screen text."""
+    ready = bool(getattr(screen, "ready", False))
+    revision = getattr(screen, "revision", None)
+    entries = _mini_choice_entries(screen)
+    choices = [entry["label"] for entry in entries]
+    layout = "inline" if any(entry.get("inline") for entry in entries) else "vertical"
+    observation = {
+        "observable": False,
+        "selected": None,
+        "choices": choices,
+        "layout": layout,
+        "revision": revision,
+        "frame_ready": ready,
+        "redacted": True,
+    }
+    if not ready:
+        return {**observation, "reason": "frame_not_ready"}
+    if not hasattr(screen, "styles"):
+        return {**observation, "reason": "highlight_style_unavailable"}
+    if not entries:
+        return {**observation, "reason": "no_choices_visible"}
+    known = [entry["label"] for entry in entries if entry["known"]]
+    if len(set(known)) != len(known):
+        return {**observation, "reason": "duplicate_choice"}
+    if ("Reject" not in known
+            or not any(label in known for label in ("Allow once", "Always allow"))):
+        return {**observation, "reason": "incomplete_choices"}
+    highlighted = _mini_highlighted_entries(screen, entries)
+    if not highlighted:
+        return {**observation, "reason": "no_highlighted_choice"}
+    highlighted_labels = [entry["label"] for entry in highlighted]
+    if len(highlighted) != 1:
+        return {
+            **observation,
+            "reason": "ambiguous_highlight",
+            "highlighted": highlighted_labels,
+        }
+    return {
+        **observation,
+        "observable": True,
+        "selected": highlighted_labels[0],
+        "highlighted": highlighted_labels,
+        "reason": "ok",
+    }
+
+
+def _mini_reject_key(screen, directory, *, previous=None, sent_revision=None):
+    """Return the next key only for a fresh intended dialog and observed highlight."""
+    observation = _mini_choice_observation(screen)
+    if not observation["frame_ready"]:
+        return None, {**observation, "reason": "frame_not_ready"}
+    if not _mini_external_prompt(screen, directory):
+        return None, {**observation, "reason": "intended_dialog_not_visible"}
+    if (sent_revision is not None
+            and (observation["revision"] or 0) <= sent_revision):
+        return None, {**observation, "reason": "stale_frame"}
+    if not observation["observable"]:
+        return None, observation
+    selected = observation["selected"]
+    if previous is not None and selected == previous:
+        return None, {**observation, "reason": "selection_unchanged"}
+    if selected == "Reject":
+        return ("submit_reject", b"\r"), observation
+    if observation.get("layout") == "inline":
+        return ("move_right", b"\x1b[C"), observation
+    return ("move_down", b"\x1b[B"), observation
+
+
+def _mini_reject_confirmation(screen):
+    text = _mini_screen_text(screen).casefold()
+    return screen.ready and (
+        "reject permission" in text
+        or "tell opencode what to do differently" in text
+    )
+
+
+def _mini_confirm_key(screen, directory, *, sent_revision=None):
+    if not getattr(screen, "ready", False):
+        return None, "frame_not_ready"
+    if (sent_revision is not None
+            and getattr(screen, "revision", 0) <= sent_revision):
+        return None, "stale_frame"
+    if _mini_external_prompt(screen, directory) or _mini_permission_dialog_visible(screen):
+        return None, "permission_dialog_still_visible"
+    if not _mini_reject_confirmation(screen):
+        return None, "confirmation_not_visible"
+    return b"\r", "confirm"
+
+
+def _mini_denial_records(gateway, kind="mini"):
+    return [
+        record for record in events_for(gateway, kind)
+        if any(DENIAL.search(result) for result in record["results"])
+    ]
+
+
+def _mini_rejection_status(native_rejections, native_interruptions, provider_denials):
+    """Classify strict policy-denial evidence; interruption is never denial."""
+    if native_rejections or provider_denials:
+        return "permission_rejected"
+    if native_interruptions:
+        return "interrupted_without_permission_rejection"
+    return "no_permission_rejection_recorded"
+
+
+def _mini_interactive_outcome(
+    native_rejections, native_interruptions, *, rejection_confirmed=False,
+):
+    """Classify interactive Mini rejection without calling interruption denial."""
+    if native_rejections:
+        return "native_permission_rejection"
+    if native_interruptions and rejection_confirmed:
+        return "interrupted_after_confirmed_rejection"
+    if native_interruptions:
+        return "interrupted_without_confirmed_rejection"
+    return "no_rejection_or_interruption_recorded"
+
+
+def _mini_interactive_evidence(gateway, root, outside_file, *, rejection_confirmed):
+    records = events_for(gateway, "mini")
+    provider_denials = _mini_denial_records(gateway)
+    native_rejections, native_interruptions = _native_permission_evidence(root, outside_file)
+    return {
+        "outcome": _mini_interactive_outcome(
+            native_rejections, native_interruptions,
+            rejection_confirmed=rejection_confirmed,
+        ),
+        "records": records,
+        "provider_denials": provider_denials,
+        "native_rejections": native_rejections,
+        "native_interruptions": native_interruptions,
+    }
+
+
+PERMISSION_CONTEXT = re.compile(r"permission|external[ _-]?directory", re.IGNORECASE)
+REJECTION_TEXT = re.compile(
+    r"rejected|denied|blocked|not\s+allowed|not\s+permitted|disallowed",
+    re.IGNORECASE,
+)
+PERMISSION_REJECTION_CODE = re.compile(
+    r"permission[._-]?(?:rejected|denied|blocked|disallowed)"
+    r"|(?:rejected|denied|blocked|disallowed)[._-]?permission",
+    re.IGNORECASE,
+)
+REJECTION_DECISION = re.compile(
+    r"^(?:reject|rejects|rejected|deny|denies|denied|block|blocked)$",
+    re.IGNORECASE,
+)
+DECISION_KEYS = re.compile(
+    r"^(?:action|answer|choice|decision|effect|outcome|reply|response|result|selected|status)$",
+    re.IGNORECASE,
+)
+CONTENT_KEYS = re.compile(r"^(?:text|content|prompt|output|description)$", re.IGNORECASE)
+INTERRUPTED_TEXT = re.compile(
+    r"step interrupted|\binterrupted\b|\baborted\b|\binterrupt(?:ion)?\b",
+    re.IGNORECASE,
+)
+
+
+def _permission_rejection_text(value, *, content=False):
+    if PERMISSION_REJECTION_CODE.search(value):
+        return True
+    return not content and bool(PERMISSION_CONTEXT.search(value) and REJECTION_TEXT.search(value))
+
+
+def _brief(value, limit=220):
+    text = value if isinstance(value, str) else json.dumps(value, default=str, sort_keys=True)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _contains_text(value, markers):
+    if isinstance(value, str):
+        folded = value.casefold()
+        return any(marker in folded for marker in markers)
+    if isinstance(value, dict):
+        return any(_contains_text(item, markers) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_text(item, markers) for item in value)
+    return False
+
+
+def _scan_native_state(value, location, rejections, interruptions, *,
+                       context=False, outside_tool=False, outside_markers=(), field=""):
+    """Find permission rejection evidence without treating interruption as denial."""
+    if isinstance(value, str):
+        content = bool(CONTENT_KEYS.match(field))
+        if (_permission_rejection_text(value, content=content)
+                or (outside_tool and not content and REJECTION_TEXT.search(value))):
+            rejections.append(f"{location}: {_brief(value)}")
+        if INTERRUPTED_TEXT.search(value):
+            interruptions.append(f"{location}: {_brief(value)}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _scan_native_state(
+                item, f"{location}[{index}]", rejections, interruptions,
+                context=context, outside_tool=outside_tool, outside_markers=outside_markers,
+                field=field,
+            )
+        return
+    if not isinstance(value, dict):
+        return
+    if not outside_tool and outside_markers:
+        tool = value.get("tool") or value.get("toolName")
+        if (isinstance(tool, str)
+                and tool.casefold() in {"write", "edit", "patch", "apply_patch"}
+                and _contains_text(value, outside_markers)):
+            outside_tool = True
+    scalars = [
+        (str(key), item) for key, item in value.items()
+        if isinstance(item, (str, int, float, bool)) and not isinstance(item, bytes)
+        and not CONTENT_KEYS.match(str(key))
+    ]
+    dict_context = context or any(
+        PERMISSION_CONTEXT.search(key)
+        or (isinstance(item, str) and PERMISSION_CONTEXT.search(item))
+        for key, item in scalars
+    )
+    rejection = any(
+        isinstance(item, str) and (
+            REJECTION_TEXT.search(item)
+            or (DECISION_KEYS.match(key) and REJECTION_DECISION.match(item.strip()))
+        )
+        for key, item in scalars
+    ) or any(
+        item is False and re.search(r"allow|approv|grant", key, re.IGNORECASE)
+        for key, item in scalars if isinstance(item, bool)
+    )
+    if rejection and (dict_context or outside_tool):
+        relevant = {}
+        for key, item in scalars:
+            if (
+                (
+                    isinstance(item, str)
+                    and (
+                        PERMISSION_CONTEXT.search(item)
+                        or REJECTION_TEXT.search(item)
+                        or (
+                            DECISION_KEYS.match(key)
+                            and REJECTION_DECISION.match(item.strip())
+                        )
+                    )
+                )
+                or (isinstance(item, bool) and item is False)
+            ):
+                relevant[key] = item
+        rejections.append(f"{location}: {_brief(relevant)}")
+    for key, item in value.items():
+        child_context = dict_context or bool(isinstance(key, str) and PERMISSION_CONTEXT.search(key))
+        _scan_native_state(
+            item, f"{location}.{key}", rejections, interruptions,
+            context=child_context, outside_tool=outside_tool, outside_markers=outside_markers,
+            field=str(key),
+        )
+
+
+def _native_permission_evidence(root, outside_file):
+    """Inspect disposable native state for rejection evidence distinct from interruption."""
+    rejections, interruptions = [], []
+    outside_markers = (
+        str(outside_file).casefold(), outside_file.name.casefold(),
+    )
+
+    def scan(value, location):
+        _scan_native_state(
+            value, location, rejections, interruptions,
+            outside_markers=outside_markers,
+        )
+
+    def scan_scalar(value, location, field=""):
+        if isinstance(value, str):
+            if _permission_rejection_text(value, content=bool(CONTENT_KEYS.match(field))):
+                rejections.append(f"{location}: {_brief(value)}")
+            if INTERRUPTED_TEXT.search(value):
+                interruptions.append(f"{location}: {_brief(value)}")
+
+    databases = sorted({
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix in (".db", ".sqlite", ".sqlite3")
+    })
+    for database in databases:
+        try:
+            connection = sqlite3.connect(str(database), timeout=1)
+        except sqlite3.Error:
+            continue
+        try:
+            tables = [
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                )
+            ]
+            for table in tables:
+                quoted = table.replace('"', '""')
+                try:
+                    cursor = connection.execute(f'SELECT * FROM "{quoted}"')
+                except sqlite3.Error:
+                    continue
+                columns = [description[0] for description in cursor.description or ()]
+                for index, row in enumerate(cursor):
+                    pseudo = {}
+                    for column, raw in zip(columns, row):
+                        value = raw
+                        if isinstance(value, bytes):
+                            try:
+                                value = value.decode("utf-8")
+                            except UnicodeDecodeError:
+                                continue
+                        prefix = f"{database.name}:{table}[{index}].{column}"
+                        if isinstance(value, str):
+                            stripped = value.lstrip()
+                            if stripped[:1] in "{[":
+                                try:
+                                    parsed = json.loads(value)
+                                except ValueError:
+                                    parsed = None
+                                if parsed is not None:
+                                    scan(parsed, prefix)
+                                    continue
+                            scan_scalar(value, prefix, column)
+                        if isinstance(value, (str, int, float, bool)):
+                            pseudo[column] = value
+                    if pseudo:
+                        scan(pseudo, f"{database.name}:{table}[{index}]")
+        except sqlite3.Error:
+            pass
+        finally:
+            connection.close()
+
+    for name in ("data", "state", "home"):
+        base = root / name
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.name.startswith("opencode.db"):
+                continue
+            if path.suffix not in (".jsonl", ".ndjson", ".json", ".log"):
+                continue
+            try:
+                if path.stat().st_size > 2_000_000:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            relative = str(path.relative_to(root))
+            if path.suffix == ".json":
+                try:
+                    scan(json.loads(text), relative)
+                except ValueError:
+                    pass
+                continue
+            for number, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                location = f"{relative}:{number}"
+                if stripped.startswith(("{", "[")):
+                    try:
+                        parsed = json.loads(stripped)
+                    except ValueError:
+                        parsed = None
+                    if parsed is not None:
+                        scan(parsed, location)
+                        continue
+                scan_scalar(stripped, location)
+
+    return list(dict.fromkeys(rejections)), list(dict.fromkeys(interruptions))
+
+
+def scenario_mini_external_request(binary, gateway, root, repo):
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    outside_file = sibling / "outside-mini.txt"
+    rules = base_rules()
+    config_path = write_config(root / "mini", gateway, make_config(gateway, rules))
+    mini_root = root / "mini"
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (mini_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(mini_root, config_path, gateway)
+    env["TERM"] = "xterm-256color"
+    set_scenario(gateway, {"kind": "mini", "mini_outside_file": str(outside_file)})
+    command = [
+        str(binary), "mini", "--standalone", "--agent", "build",
+        "--prompt", MINI_RUN + "\nWrite the fixture file outside the workspace.",
+    ]
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+        process = subprocess.Popen(
+            command, cwd=allowed, env=env, stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True,
+        )
+    finally:
+        os.close(slave)
+    raw = bytearray()
+    screen = _StyledMiniScreen()
+    cursor_scan = 0
+    prompt_seen = False
+    state = "waiting_initial"
+    previous_choice = None
+    sent_revision = None
+    visited_choices = set()
+    reject_arrows = []
+    reject_submitted = False
+    confirm_sent = False
+    fail_closed = None
+    last_observation = _mini_choice_observation(screen)
+    action_sent_at = None
+    deadline = time.monotonic() + 45
+
+    def rejection_evidence_ready():
+        if not (reject_submitted and confirm_sent):
+            return False
+        if _mini_denial_records(gateway):
+            return True
+        native_rejections, native_interruptions = _native_permission_evidence(
+            mini_root, outside_file,
+        )
+        return bool(native_rejections or native_interruptions)
+
+    try:
+        while time.monotonic() < deadline:
+            if not select.select([master], [], [], 0.2)[0]:
+                if process.poll() is not None:
+                    break
+                if rejection_evidence_ready():
+                    break
+                if action_sent_at and time.monotonic() - action_sent_at > 5:
+                    if state == "await_nav":
+                        fail_closed = "highlighted_choice_did_not_change"
+                    elif state == "await_confirm":
+                        fail_closed = "confirmation_not_observed"
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            raw.extend(chunk)
+            while True:
+                request = raw.find(CURSOR_QUERY, cursor_scan)
+                if request < 0:
+                    break
+                os.write(master, CURSOR_RESPONSE)
+                cursor_scan = request + len(CURSOR_QUERY)
+            screen.feed(chunk)
+            now = time.monotonic()
+            if rejection_evidence_ready():
+                break
+            if state == "await_evidence":
+                continue
+            if state == "waiting_initial":
+                if not _mini_external_prompt(screen, sibling):
+                    continue
+                prompt_seen = True
+                action, observation = _mini_reject_key(screen, sibling)
+                last_observation = observation
+                if action is None:
+                    if observation["reason"] in (
+                        "frame_not_ready", "stale_frame",
+                        "no_choices_visible", "incomplete_choices",
+                        "no_highlighted_choice",
+                    ):
+                        continue
+                    fail_closed = observation["reason"]
+                    break
+                kind, payload = action
+                if kind == "submit_reject":
+                    os.write(master, payload)
+                    reject_submitted = True
+                    sent_revision = screen.revision
+                    previous_choice = "Reject"
+                    state = "await_confirm"
+                    action_sent_at = now
+                else:
+                    selected = observation["selected"]
+                    visited_choices.add(selected)
+                    previous_choice = selected
+                    os.write(master, payload)
+                    reject_arrows.append(payload)
+                    sent_revision = screen.revision
+                    state = "await_nav"
+                    action_sent_at = now
+                continue
+            if state == "await_nav":
+                if not screen.ready or screen.revision <= sent_revision:
+                    continue
+                action, observation = _mini_reject_key(
+                    screen, sibling, previous=previous_choice,
+                    sent_revision=sent_revision,
+                )
+                last_observation = observation
+                if action is None:
+                    if observation["reason"] in (
+                        "frame_not_ready", "stale_frame", "selection_unchanged",
+                        "intended_dialog_not_visible", "no_choices_visible",
+                        "incomplete_choices", "no_highlighted_choice",
+                    ):
+                        continue
+                    fail_closed = observation["reason"]
+                    break
+                kind, payload = action
+                if kind == "submit_reject":
+                    os.write(master, payload)
+                    reject_submitted = True
+                    sent_revision = screen.revision
+                    previous_choice = "Reject"
+                    state = "await_confirm"
+                    action_sent_at = now
+                else:
+                    selected = observation["selected"]
+                    if selected in visited_choices:
+                        last_observation = observation
+                        fail_closed = "choice_cycle_without_reject"
+                        break
+                    visited_choices.add(selected)
+                    previous_choice = selected
+                    os.write(master, payload)
+                    reject_arrows.append(payload)
+                    sent_revision = screen.revision
+                    action_sent_at = now
+                continue
+            if state == "await_confirm":
+                key, reason = _mini_confirm_key(
+                    screen, sibling, sent_revision=sent_revision,
+                )
+                if key is not None:
+                    os.write(master, key)
+                    confirm_sent = True
+                    sent_revision = screen.revision
+                    state = "await_evidence"
+                    action_sent_at = now
+                elif reason not in (
+                    "frame_not_ready", "stale_frame",
+                    "confirmation_not_visible", "permission_dialog_still_visible",
+                ):
+                    fail_closed = reason
+                    break
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        os.close(master)
+    current_observation = _mini_choice_observation(screen)
+    observation_report = {
+        "observable": bool(last_observation.get("observable")),
+        "selected": last_observation.get("selected"),
+        "choices": list(last_observation.get("choices", [])),
+        "layout": last_observation.get("layout"),
+        "reason": fail_closed or last_observation.get("reason"),
+        "redacted": True,
+        "current": {
+            "observable": bool(current_observation.get("observable")),
+            "selected": current_observation.get("selected"),
+            "choices": list(current_observation.get("choices", [])),
+            "layout": current_observation.get("layout"),
+            "reason": current_observation.get("reason"),
+            "frame_ready": current_observation.get("frame_ready"),
+            "revision": current_observation.get("revision"),
+            "redacted": True,
+        },
+    }
+    input_state = {
+        "state": state,
+        "reject_arrows": reject_arrows,
+        "reject_submitted": reject_submitted,
+        "confirm_sent": confirm_sent,
+        "fail_closed": fail_closed,
+        "observation": observation_report,
+    }
+    assert not outside_file.exists(), "Rejected external write reached disk"
+    assert prompt_seen, (
+        "External-directory permission prompt was not shown",
+        input_state,
+    )
+    if fail_closed is not None:
+        raise AssertionError((
+            "Refused to submit the Mini permission dialog without positively "
+            "observing the current highlighted choice on a fresh intended dialog",
+            input_state,
+        ))
+    assert not reject_submitted or last_observation.get("selected") == "Reject", input_state
+    assert not confirm_sent or reject_submitted, input_state
+    assert reject_submitted, (
+        "Could not positively observe and select the Reject choice in the Mini "
+        "permission prompt; guessed counts, sleeps, stale frames and Escape are not used",
+        input_state,
+    )
+    assert confirm_sent, (
+        "Mini Reject confirmation was not positively observed and submitted",
+        input_state,
+    )
+    evidence = _mini_interactive_evidence(
+        gateway, mini_root, outside_file,
+        rejection_confirmed=bool(reject_submitted and confirm_sent),
+    )
+    records = evidence["records"]
+    provider_denials = evidence["provider_denials"]
+    assert not outside_file.exists(), "Rejected external write reached disk"
+    outcome = evidence["outcome"]
+    accepted = (
+        "native_permission_rejection",
+        "interrupted_after_confirmed_rejection",
+    )
+    if outcome == "interrupted_without_confirmed_rejection":
+        gap = (
+            "Native Mini recorded a session/step interruption without a confirmed "
+            "Reject selection; standalone interruption is not accepted as denial."
+        )
+    elif outcome not in accepted:
+        gap = (
+            "Native Mini recorded neither a native per-tool permission rejection "
+            "nor an explicit interruption after the confirmed Reject selection."
+        )
+    else:
+        gap = None
+    assert outcome in accepted, (gap, input_state, evidence)
+    assert not any(record.get("content") == "mini-allowed" for record in records), records
+    if provider_denials:
+        assert any(record.get("content") == "mini-denied" for record in provider_denials), provider_denials
+    if outcome == "native_permission_rejection":
+        outcome_report = (
+            "native per-tool permission rejection recorded separately from session interruption"
+        )
+    else:
+        outcome_report = (
+            "session interruption (Step interrupted) recorded after confirmed Reject "
+            "confirmation, reported as interruption only and not as policy denial"
+        )
+    print(
+        "Verified Mini/TUI requested outside-workspace file access, observed the "
+        "highlighted Reject choice on a fresh dialog, submitted and confirmed the "
+        "rejection, left the sibling unchanged with no successful write; "
+        + outcome_report + "."
+    )
+
+
+def scenario_mini_policy_denial(binary, gateway, root, repo):
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    outside_file = sibling / "outside-mini.txt"
+    assert not outside_file.exists(), "Sibling destination existed before policy probe"
+    rules = base_rules(external_ask=False, extra=[
+        {"action": "external_directory", "resource": str(sibling / "*"), "effect": "deny"},
+        {"action": "write", "resource": str(outside_file), "effect": "deny"},
+    ])
+    policy_root = root / "mini-policy"
+    config_path = write_config(policy_root, gateway, make_config(gateway, rules))
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (policy_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(policy_root, config_path, gateway)
+    set_scenario(gateway, {
+        "kind": "mini_policy",
+        "mini_outside_file": str(outside_file),
+    })
+    _, texts, _ = run_cli(
+        binary, allowed, env,
+        MINI_POLICY_RUN + "\nWrite the fixture file outside the workspace.",
+    )
+    assert not outside_file.exists(), "Denied policy probe external write reached disk"
+    records = events_for(gateway, "mini_policy")
+    provider_denials = _mini_denial_records(gateway, "mini_policy")
+    assert records, "No policy denial fixture request recorded"
+    assert any("write" in record.get("call_names", []) for record in records), records
+    assert not any(record.get("content") == "mini-allowed" for record in records), records
+    assert provider_denials, (
+        "Policy probe expected an actual per-tool denial result", records,
+    )
+    assert any(record.get("content") == "mini-denied" for record in provider_denials), provider_denials
+    assert texts and texts[-1] == "mini-denied", texts
+    native_rejections, native_interruptions = _native_permission_evidence(
+        policy_root, outside_file,
+    )
+    status = _mini_rejection_status(
+        native_rejections, native_interruptions, provider_denials,
+    )
+    assert status == "permission_rejected", (
+        "Policy probe required strict denial evidence, not interruption",
+        status, native_rejections, native_interruptions, provider_denials,
+    )
+    print(
+        "Verified enforced-policy per-tool denial for the same sibling destination: "
+        "write returned actual denial evidence and left no file."
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        default=os.environ.get("OPENCODE_TEST_BINARY") or shutil.which("opencode"),
+    )
+    args = parser.parse_args(argv)
+    if not args.binary:
+        parser.error("Supply --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
+    binary = Path(args.binary).absolute()
+    if not binary.is_file():
+        parser.error(f"OpenCode binary not found: {binary}")
+    with tempfile.TemporaryDirectory(prefix="opencode-containment-") as tmp:
+        # Keep configured permission resources canonical with the paths native
+        # OpenCode resolves for the worktree on platforms with symlinked tempdirs.
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        with gateway_session(ContainmentProvider) as gateway, blocked_endpoint() as blocked, fixture_mcp() as mcp:
+            fixture_log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "containment-events.jsonl"
+            fixture_log.write_text("")
+            scenario_git_worktree_and_preflight(binary, gateway, root, repo)
+            scenario_blocked_endpoint(binary, gateway, root, repo, blocked)
+            scenario_shell(binary, gateway, root, repo)
+            scenario_mcp(binary, gateway, root, repo, mcp)
+            scenario_mini_external_request(binary, gateway, root, repo)
+            scenario_mini_policy_denial(binary, gateway, root, repo)
+        print("Exercised binary:", binary)
+        print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable; extension process host write observed; shell allowed host write observed and shell denial observed; MCP denial and allowed control call observed; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state.")
+
+
+if __name__ == "__main__":
+    main()

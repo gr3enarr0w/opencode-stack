@@ -1,0 +1,909 @@
+"""#442: probe native OpenCode jobs and TUI reconnect against local fixtures only."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import errno
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+from threading import Thread
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+if __package__:
+    from .mini_screen import COLUMNS, ROWS, MiniScreen
+else:
+    from mini_screen import COLUMNS, ROWS, MiniScreen
+
+HERE = Path(__file__).resolve().parent
+SUPERVISOR = HERE.parent / "background_jobs.py"
+BASELINE = "2.6.7"
+SESSION_ID = re.compile(r"ses_[\w-]+")
+PARENT_KEYS = ("parentID", "parentId", "parentSessionID", "parentSessionId")
+LABELS = ("build", "sibling", "completed")
+SUPERVISED_LABELS = ("sup-build", "sup-sibling", "sup-complete", "sup-timeout")
+OWNERS = tuple(f"442 {label} owner" for label in LABELS)
+ROOT_PROMPTS = tuple(f"442-delegate-{label}" for label in LABELS)
+CHILD_PROMPTS = tuple(f"442-run-{label}" for label in LABELS)
+# All commands issued by the scripted provider are assembled here, not from input.
+WORKER = '''\
+from pathlib import Path
+import os
+import select
+import sys
+import time
+
+label = sys.argv[1]
+if label == "pty":
+    print("442-PTY-REPLAY", flush=True)
+    for _ in range(180):
+        if (Path(__file__).resolve().parent / "pty.finish").exists():
+            break
+        ready, _, _ = select.select([sys.stdin], [], [], .5)
+        if ready:
+            if sys.stdin.readline().strip() == "fixture-input":
+                print("442-PTY-INPUT:fixture-input", flush=True)
+            break
+    raise SystemExit
+assert label in ("build", "sibling", "completed", "timeout",
+                 "sup-build", "sup-sibling", "sup-complete", "sup-timeout")
+root = Path(__file__).resolve().parent
+with (root / f"{label}.starts").open("a") as starts:
+    starts.write(f"{os.getpid()}\\n")
+print(f"442-RECENT-{label}", flush=True)
+for tick in range(240):
+    sample = root / f"{label}.{os.getpid()}.tick"
+    sample.write_text(str(tick))
+    sample.replace(root / f"{label}.heartbeat")
+    if (root / f"{label}.finish").exists():
+        print(f"442-DONE-{label}", flush=True)
+        (root / f"{label}.finished").touch()
+        break
+    time.sleep(.5)
+'''
+
+
+def report(probe, outcome, **details):
+    print("JOBS_442 " + json.dumps(dict(probe=probe, outcome=outcome, **details), sort_keys=True), flush=True)
+
+
+def canonical_version(value):
+    # Strip only the known CLI banner, not an arbitrary version-looking substring.
+    return value.strip().removeprefix("opencode ").removeprefix("v")
+
+
+def response_data(value):
+    # The native V2 API wraps collections (and some objects) in data.
+    while isinstance(value, dict) and "data" in value:
+        value = value["data"]
+    return value
+
+
+def require(condition, reason):
+    if not condition:
+        raise AssertionError(reason)
+
+
+def wait_for(check, reason, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            if result := check():
+                return result
+        except (URLError, FileNotFoundError):
+            pass
+        time.sleep(.1)
+    raise AssertionError(reason)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class LocalAPI:
+    def __init__(self, port, password):
+        self.url = f"http://127.0.0.1:{port}"
+        self.password = password
+        self.auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def request(self, path, *, method="GET", body=None, seconds=4, authenticated=True):
+        headers = {"Content-Type": "application/json"}
+        if authenticated:
+            headers["Authorization"] = self.auth
+        req = Request(self.url + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                      headers=headers)
+        try:
+            with self.opener.open(req, timeout=seconds) as response:
+                if response.headers.get_content_type() == "application/json":
+                    return response.status, json.loads(response.read())
+                return response.status, None
+        except HTTPError as error:
+            error.close()
+            return error.code, None
+
+    def json(self, path, body=None):
+        status, value = self.request(path, method="GET" if body is None else "POST", body=body)
+        require(200 <= status < 300 and value is not None, f"No JSON from {path} (HTTP {status})")
+        return value
+
+    def prompt(self, session, text):
+        status, _ = self.request(f"/api/session/{session}/prompt", method="POST", body={"text": text})
+        require(200 <= status < 300, f"Fixture prompt rejected (HTTP {status})")
+
+
+class ScriptedModel(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer fixture-442":
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if data.get("model") != "work":
+            return self.send_error(400)
+        messages = data.get("messages", [])
+        tools = {row["function"]["name"]: row["function"].get("parameters", {}).get("properties", {})
+                 for row in data.get("tools", [])}
+
+        def text(content):
+            if isinstance(content, list):
+                return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            return content if isinstance(content, str) else ""
+
+        users = [text(m.get("content")) for m in messages if m.get("role") == "user"]
+        last_prompt = max((i for i, m in enumerate(messages) if m.get("role") == "user"
+                           and not text(m.get("content")).lstrip().startswith("<background-result")), default=-1)
+        tools_used = any(m.get("tool_calls") or m.get("role") == "tool" for m in messages[last_prompt + 1:])
+        tool, args = None, None
+        answer = "442 fixture reply" if tools else "442 fixture"
+        if tools:
+            self.server.tool_names.update(tools)
+        if "shell" in tools:
+            self.server.shell_fields.update(tools["shell"])
+        user_lines = {line.strip() for value in users for line in value.splitlines()}
+        for label, parent, child in zip(LABELS, ROOT_PROMPTS, CHILD_PROMPTS):
+            if child in user_lines and "shell" in tools:
+                if not tools_used:
+                    tool, args = "shell", {"command": self.server.commands[label]}
+                    if "description" in tools["shell"]:
+                        args["description"] = "Run 442 local fixture " + label
+                else:
+                    answer = "442-CHILD-RESULT-" + label
+                    # Report only markers the native shell actually returned to
+                    # the model. This is separate from raw tool output recovery.
+                    markers = (f"442-RECENT-{label}", f"442-DONE-{label}")
+                    outputs = [text(m.get("content")) for m in messages[last_prompt + 1:]
+                               if m.get("role") == "tool"]
+                    received = [marker for marker in markers if any(marker in output for output in outputs)]
+                    if received:
+                        self.server.shell_results[label] = received
+                break
+            if parent in users and "subagent" in tools:
+                if not tools_used and not any(value.startswith("<background-result") for value in users):
+                    tool, args = "subagent", {"agent": "general", "prompt": child,
+                                               "description": "442 child " + label}
+                else:
+                    answer = "442-PARENT-RESULT-" + label
+                break
+        if "442-timeout" in users and "shell" in tools and not tools_used:
+            properties = tools["shell"]
+            self.server.timeout_fields = sorted(k for k in properties if "timeout" in k.lower())
+            field = next((k for k in ("timeout", "timeoutMs") if k in properties), None)
+            if field and properties[field].get("type") in ("number", "integer"):
+                # Only exercise a field with a known milliseconds contract.
+                description = properties[field].get("description", "").lower()
+                if field == "timeoutMs" or "millisecond" in description:
+                    tool, args = "shell", {"command": self.server.commands["timeout"], field: 2000}
+                    if "description" in properties:
+                        args["description"] = "Run 442 timeout fixture"
+                    self.server.timeout_requested = True
+        if tool:
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function", "id": "call_442",
+                     "function": {"name": tool, "arguments": json.dumps(args)}}]}
+        else:
+            delta = {"role": "assistant", "content": answer}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        meta = dict(id="chatcmpl-442", object="chat.completion.chunk", created=1, model=data["model"])
+        for chunk in ({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                      {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool else "stop"}]},
+                      {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}}):
+            self.wfile.write(("data: " + json.dumps({**meta, **chunk}) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def fixture_profile(root, port, password):
+    for name in ("home", "config/opencode", "data", "cache", "state", "project", "tmp"):
+        (root / name).mkdir(parents=True)
+    config = json.loads((HERE / "opencode.json").read_text())
+    # Keep the tracked agent/permission defaults; redirect the only provider and
+    # never load repository or personal plugins, instructions, or memory.
+    for key in ("$schema", "plugins", "instructions", "mcp"):
+        config.pop(key, None)
+    config["model"] = config["small_model"] = "local-gateway/work"
+    config["enabled_providers"] = ["local-gateway"]
+    for agent in config["agents"].values():
+        if "model" in agent:
+            agent["model"] = config["model"]
+    provider = config["providers"]["local-gateway"]
+    provider["models"] = {"work": dict(provider["models"]["work"], name="442 Fixture Model")}
+    provider["settings"] = {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "fixture-442"}
+    config_path = root / "config/opencode/opencode.json"
+    config_path.write_text(json.dumps(config))
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
+           "TERM": "xterm-256color", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh",
+           "OPENCODE_CONFIG": str(config_path), "OPENCODE_PASSWORD": password,
+           "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1",
+           "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+           "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_SHARE": "1",
+           "OTEL_SDK_DISABLED": "true", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    env.update({f"XDG_{name.upper()}_HOME": str(root / name) for name in ("config", "data", "cache", "state")})
+    return config, env
+
+
+@contextmanager
+def process(command, *, cwd, env, stdin=None, stdout=None, own_session=True):
+    child = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, stdout=stdout,
+                             stderr=subprocess.STDOUT, start_new_session=own_session)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=4)
+
+
+class Terminal:
+    def __init__(self, master, child):
+        self.master, self.child = master, child
+        self.screen = MiniScreen()
+        self.raw = b""
+        self.cursor_tail = b""
+        self.eof = False
+
+    def send(self, keys):
+        os.write(self.master, keys)
+
+    def pump(self, stop_after, marker=None):
+        deadline = time.monotonic() + stop_after
+        painted = False
+        # A failed client can exit before the first read; drain its diagnostic.
+        while not self.eof and time.monotonic() < deadline:
+            if not select.select([self.master], [], [], min(.1, max(0, deadline - time.monotonic())))[0]:
+                continue
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if not chunk:
+                self.eof = True
+                break
+            self.raw = (self.raw + chunk)[-262144:]
+            painted |= self.screen.feed(chunk, marker)
+            query = b"\x1b[6n"
+            joined = self.cursor_tail + chunk
+            for _ in range(joined.count(query)):
+                if self.child.poll() is None:
+                    try:
+                        self.send(f"\x1b[{min(self.screen.row + 1, ROWS)};{min(self.screen.column + 1, COLUMNS)}R".encode())
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+            self.cursor_tail = joined[-(len(query) - 1):]
+        return painted
+
+    def see(self, marker, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not self.eof and time.monotonic() < deadline:
+            if self.pump(.2, marker) and not self.eof and self.child.poll() is None:
+                return True
+        return False
+
+    def diagnostic(self, api):
+        text = diagnostic_text(self.raw.decode(errors="replace"), api)
+        return text[-1200:]
+
+    def observed_controls(self):
+        # Labels indicate rendered text, not a working or supported action.
+        screen = "\n".join("".join(line) for line in self.screen.lines)
+        return sorted({match.group(0).strip() for match in re.finditer(
+            r"(?im)^[^\n]*\b(?:job|terminal|child|subagent|background|cancel)\w*\b[^\n]*$", screen)
+                       if match.group(0).strip()})[:16]
+
+
+def diagnostic_text(text, api):
+    text = text.replace(api.auth, "Basic [redacted]").replace(api.password, "[redacted]")
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+
+
+def attach_command(binary, api, session):
+    # OpenCode 2.6.7 connects from the root TUI command; auth stays in the fixture env.
+    return [binary, "--server", api.url, "--session", session]
+
+
+@contextmanager
+def tui(binary, api, session, project, env):
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+        # setsid alone does not make an inherited slave the controlling tty.
+        # Set it in the exec helper, not in a preexec_fn in the threaded parent.
+        launcher = ("import fcntl, os, sys, termios; "
+                    "fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])")
+        with process([sys.executable, "-c", launcher, *attach_command(binary, api, session)],
+                     cwd=project, env=env, stdin=slave, stdout=slave) as child:
+            os.close(slave)
+            slave = None
+            yield Terminal(master, child)
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+
+
+def inventory(api):
+    paths = {}
+    for target in ("/doc", "/api/doc", "/openapi.json", "/api/openapi.json", "/api/openapi"):
+        code, value = api.request(target)
+        value = response_data(value)
+        if code == 200 and isinstance(value, dict) and isinstance(value.get("paths"), dict):
+            paths = value["paths"]
+            report("api_spec", "observed", path=target)
+            break
+    else:
+        report("api_spec", "not_found_at_probed_paths")
+    for name, pattern in (("jobs", r"\bjobs?\b"), ("terminal_pty", r"\b(?:terminal|pty)\b"),
+                          ("child_controls", r"\b(?:children|child|subagent|abort|interrupt)\b")):
+        operations = []
+        for path, methods in paths.items():
+            for method, operation in methods.items():
+                if method not in ("get", "post", "delete", "patch", "put") or not isinstance(operation, dict):
+                    continue
+                operation_id = operation.get("operationId", "")
+                if re.search(pattern, f"{path} {operation_id}", re.I):
+                    operations.append([method.upper(), path, operation_id])
+        report(name + "_api", "advertised" if operations else "not_discovered", operations=operations)
+    for target in ("/api/job", "/api/jobs", "/job", "/jobs", "/api/pty", "/pty", "/api/terminal",
+                   "/api/session/status"):
+        code, value = api.request(target)
+        report("read_only_route", "response", path=target, http=code,
+               shape=type(value).__name__ if value is not None else None)
+    code, effective = api.request("/api/config")
+    effective = response_data(effective)
+    if isinstance(effective, dict):
+        bindings = effective.get("keybinds")
+        report("effective_profile", "observed", http=code, model=effective.get("model"),
+               default_agent=effective.get("default_agent"),
+               relevant_bindings={name: value for name, value in bindings.items()
+                                  if re.search(r"terminal|leader|job|child|background", name, re.I)}
+               if isinstance(bindings, dict) else None)
+    else:
+        report("effective_profile", "not_read_from_api", http=code)
+    # Prefer the native spec's session-scoped operation, never a guessed
+    # mutation on an unrelated resource. Keep the original abort probe when
+    # no matching operation is advertised.
+    for operation in ("abort", "interrupt"):
+        for path, methods in paths.items():
+            if (re.fullmatch(rf"/api/session/\{{(?:sessionID|sessionId|id)\}}/{operation}", path)
+                    and isinstance(methods.get("post"), dict)):
+                return path
+    return "/api/session/{sessionID}/abort"
+
+
+def optional_snapshot(api, owner_ids, phase):
+    for session in owner_ids:
+        for suffix in ("children", "job", "jobs"):
+            path = f"/api/session/{session}/{suffix}"
+            status, payload = api.request(path)
+            payload = response_data(payload)
+            details = {}
+            if isinstance(payload, list):
+                details["rows"] = [{key: row[key] for key in
+                                    ("id", "sessionID", "parentID", "ownerID", "status", "state", "consumed")
+                                    if key in row and isinstance(row[key], (str, bool, int))}
+                                   for row in payload if isinstance(row, dict)][:12]
+            report("session_snapshot", "response", phase=phase, session=session, scope=suffix, http=status, **details)
+    status, payload = api.request("/api/session/status")
+    payload = response_data(payload)
+    if isinstance(payload, dict):
+        rows = {session: payload[session] for session in owner_ids if session in payload}
+        report("session_status", "response", phase=phase, http=status, rows=rows)
+    else:
+        report("session_status", "response", phase=phase, http=status)
+
+
+def heartbeat(project, label):
+    try:
+        return int((project / f"{label}.heartbeat").read_text())
+    except (ValueError, FileNotFoundError):
+        return -1
+
+
+def starts(project, label):
+    file = project / f"{label}.starts"
+    return len(file.read_text().splitlines()) if file.exists() else 0
+
+
+def history(api, session):
+    code, value = api.request(f"/api/session/{session}/message")
+    rows = response_data(value)
+    return rows if code == 200 and isinstance(rows, list) else None
+
+
+def result_text(api, session):
+    return json.dumps(history(api, session), ensure_ascii=False)
+
+
+def completed_turn(rows, label):
+    # Native V2 returns the newest event first. The worker's exit marker alone
+    # does not show that OpenCode has finished handling the child turn.
+    if not rows or not isinstance(rows[0], dict):
+        return False
+    if rows[0].get("type") != "idle" or rows[0].get("outcome") != "succeeded":
+        return False
+    return any(isinstance(row, dict) and row.get("type") == "assistant"
+               and row.get("finish") == "stop" and (row.get("time") or {}).get("completed")
+               and any(isinstance(part, dict) and part.get("text") == f"442-CHILD-RESULT-{label}"
+                       for part in row.get("content", [])) for row in rows)
+
+
+def session_id(row):
+    if isinstance(row, dict):
+        identifier = row.get("id")
+        if isinstance(identifier, str) and SESSION_ID.fullmatch(identifier):
+            return identifier
+    return None
+
+
+def has_parent(row, owner):
+    return isinstance(row, dict) and {row[k] for k in PARENT_KEYS if isinstance(row.get(k), str)} == {owner}
+
+
+def child_id(api, owner):
+    # The scoped listing supplies candidates; the global listing can expose
+    # children even when there is no scoped children route.
+    candidates = set()
+    for path, scoped in ((f"/api/session/{owner}/children", True), ("/api/session", False)):
+        code, listing = api.request(path)
+        listing = response_data(listing)
+        if code == 200 and isinstance(listing, list):
+            for row in listing:
+                if (identifier := session_id(row)) and (scoped or has_parent(row, owner)):
+                    candidates.add(identifier)
+    text = result_text(api, owner)
+    candidates.update(SESSION_ID.findall(text))
+    children = []
+    for candidate in sorted(candidates - {owner}):
+        status, row = api.request(f"/api/session/{candidate}")
+        row = response_data(row)
+        if status == 200 and session_id(row) == candidate and has_parent(row, owner):
+            children.append(candidate)
+    return children[0] if len(children) == 1 else None
+
+
+def create_session(api, title):
+    owner = session_id(response_data(api.json("/api/session", {"title": title})))
+    require(owner, "Fixture session creation did not return a session ID")
+    return owner
+
+
+def timeout_probe(api, project, model):
+    owner = create_session(api, "442 timeout owner")
+    api.prompt(owner, "442-timeout")
+    wait_for(lambda: model.timeout_requested or "442 fixture reply" in result_text(api, owner),
+             "Timeout fixture did not reach the native session")
+    if not model.timeout_requested:
+        report("shell_timeout", "not_exercised", schema_fields=model.timeout_fields)
+        return False
+    wait_for(lambda: heartbeat(project, "timeout") >= 0, "Timeout fixture never started")
+    def timeout_in_history():
+        transcript = result_text(api, owner).lower()
+        return any(word in transcript for word in ("timed out", "timeout exceeded"))
+
+    try:
+        wait_for(timeout_in_history, "No timeout marker in native session history", seconds=8)
+    except AssertionError:
+        report("shell_timeout", "timeout_not_observed", owner=owner, retry_issued=False)
+        return False
+    # Start the progress sample only after the timeout appears in history.
+    first = heartbeat(project, "timeout")
+    time.sleep(.9)
+    active = heartbeat(project, "timeout") > first
+    require(starts(project, "timeout") == 1, "Native timeout fixture started more than once")
+    report("shell_timeout", "sampled", owner=owner, heartbeat_advancing=active,
+           process_status="active" if active else "unknown",
+           timeout_word_in_transcript=True, retry_issued=False)
+    return True
+
+
+def supervised_scenario(owner_ids, project):
+    """Exercise the explicit owner-scoped fallback when native controls are absent."""
+    state = project / "background-jobs-state"
+    worker = project / "fixture_build.py"
+    prefix = [sys.executable, "-B", str(SUPERVISOR), "--state-dir", str(state)]
+
+    def cli(*args, ok=True):
+        result = subprocess.run([*prefix, *map(str, args)], cwd=project, capture_output=True,
+                                text=True, timeout=15)
+        if ok:
+            require(result.returncode == 0,
+                    f"background_jobs {' '.join(map(str, args))} failed: {result.stderr.strip()}")
+        return result
+
+    def start(owner, label, *extra):
+        result = cli("start", "--owner", owner, "--label", label, *extra, "--",
+                     sys.executable, str(worker), label)
+        return json.loads(result.stdout)
+
+    def status(owner, job):
+        return json.loads(cli("status", "--owner", owner, "--job", job).stdout)
+
+    def wait_status(owner, job, check, reason, seconds=8):
+        deadline = time.monotonic() + seconds
+        last = None
+        while time.monotonic() < deadline:
+            last = status(owner, job)
+            if check(last):
+                return last
+            time.sleep(.1)
+        raise AssertionError(f"{reason}; last={last}")
+
+    jobs = []
+    try:
+        build = start(owner_ids[0], "sup-build")
+        jobs.append((owner_ids[0], build["job"]))
+        sibling = start(owner_ids[1], "sup-sibling")
+        jobs.append((owner_ids[1], sibling["job"]))
+        complete = start(owner_ids[2], "sup-complete")
+        jobs.append((owner_ids[2], complete["job"]))
+        timed = start(owner_ids[0], "sup-timeout", "--timeout", "0.4")
+        jobs.append((owner_ids[0], timed["job"]))
+        for label in ("sup-build", "sup-sibling", "sup-timeout"):
+            wait_for(lambda label=label: heartbeat(project, label) >= 0,
+                     f"Supervised {label} did not start")
+        owner_zero = json.loads(cli("list", "--owner", owner_ids[0]).stdout)["jobs"]
+        owner_one = json.loads(cli("list", "--owner", owner_ids[1]).stdout)["jobs"]
+        zero_ids = {row["job"] for row in owner_zero}
+        require({build["job"], timed["job"]} <= zero_ids and sibling["job"] not in zero_ids,
+                "Supervised owner listing missed or leaked jobs")
+        require({row["job"] for row in owner_one} == {sibling["job"]},
+                "Supervised sibling owner listing was not scoped")
+        report("supervisor_owner_scope", "observed", owner_zero_count=len(owner_zero),
+               owner_one_count=len(owner_one))
+
+        denied = cli("cancel", "--owner", owner_ids[1], "--job", build["job"], ok=False)
+        require(denied.returncode != 0 and status(owner_ids[0], build["job"])["active"],
+                "Supervised cross-owner cancellation was not denied")
+        report("supervisor_cross_owner_denied", "observed", exit=denied.returncode,
+               target_active=True)
+
+        recovered = json.loads(cli("output", "--owner", owner_ids[0], "--job",
+                                   build["job"], "--tail", "4096").stdout)
+        require("442-RECENT-sup-build" in recovered["output"],
+                "Supervised recent output was not recovered")
+        report("supervisor_output_recovery", "observed", owner=owner_ids[0], job=build["job"],
+               tail_chars=len(recovered["output"]), truncated=recovered["truncated"])
+
+        before_sibling = heartbeat(project, "sup-sibling")
+        cancelled = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
+                                   build["job"], "--grace", "1").stdout)
+        require(cancelled["outcome"] == "cancelled" and cancelled["signalled"]
+                and not cancelled["restarted"], "Supervised build cancellation failed")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > before_sibling,
+                 "Supervised build cancellation interrupted sibling")
+        require(starts(project, "sup-build") == 1, "Supervised build restarted on cancellation")
+        report("supervisor_cancel_scope", "observed", job=build["job"], sibling=sibling["job"],
+               cancel_outcome=cancelled["outcome"], escalated=cancelled["escalated"],
+               sibling_progressed=True)
+
+        (project / "sup-complete.finish").touch()
+        wait_for(lambda: (project / "sup-complete.finished").exists(),
+                 "Supervised completed fixture did not exit")
+        completed = wait_status(owner_ids[2], complete["job"],
+                                lambda row: row["state"] == "completed" and not row["active"],
+                                "Supervised completed job did not report completion")
+        before_sibling = heartbeat(project, "sup-sibling")
+        completed_cancel = json.loads(cli("cancel", "--owner", owner_ids[2], "--job",
+                                          complete["job"]).stdout)
+        require(completed_cancel["outcome"] == "already_terminal"
+                and not completed_cancel["signalled"] and not completed_cancel["restarted"],
+                "Supervised completed cancellation was not a no-op")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > before_sibling,
+                 "Supervised completed cancellation interrupted sibling")
+        require(starts(project, "sup-complete") == 1,
+                "Supervised completed job restarted on cancellation")
+        report("supervisor_completed_cancel", "observed", job=complete["job"],
+               cancel_outcome=completed_cancel["outcome"], exit_code=completed["exit_code"],
+               restarted=False, sibling_progressed=True)
+
+        timed_status = wait_status(
+            owner_ids[0], timed["job"],
+            lambda row: row["state"] == "timed_out" and row["active"],
+            "Supervised timeout did not report an active process")
+        require(not timed_status["retry_allowed"],
+                "Supervised timeout allowed retry while process remained active")
+        before_timeout = heartbeat(project, "sup-timeout")
+        wait_for(lambda: heartbeat(project, "sup-timeout") > before_timeout,
+                 "Supervised timeout fixture did not remain active")
+        report("supervisor_timeout_status", "observed", job=timed["job"],
+               state=timed_status["state"], active=timed_status["active"],
+               timed_out=timed_status["timed_out"], retry_allowed=timed_status["retry_allowed"],
+               heartbeat_advancing=True)
+        timed_cancel = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
+                                      timed["job"], "--grace", "1").stdout)
+        require(timed_cancel["outcome"] == "cancelled", "Supervised timeout cancellation failed")
+        after_timeout = status(owner_ids[0], timed["job"])
+        require(not after_timeout["active"] and after_timeout["retry_allowed"]
+                and starts(project, "sup-timeout") == 1,
+                "Supervised timeout did not stop cleanly without a blind retry")
+        report("supervisor_timeout_cancel", "observed", job=timed["job"],
+               cancel_outcome=timed_cancel["outcome"], active=after_timeout["active"],
+               retry_allowed=after_timeout["retry_allowed"], restarted=False)
+    finally:
+        for owner, job in jobs:
+            cli("cancel", "--owner", owner, "--job", job, "--grace", "0.5", ok=False)
+        for label in SUPERVISED_LABELS:
+            (project / f"{label}.finish").touch()
+
+
+def exercise(binary, api, project, env, model, abort_path):
+    owner_ids = [create_session(api, title) for title in OWNERS]
+    require(len(set(owner_ids)) == len(owner_ids), "Fixture owners collapsed into one session")
+    gaps = []
+
+    def abort_child(child):
+        path = re.sub(r"\{[^}]+\}", child, abort_path)
+        code, _ = api.request(path, method="POST")
+        return code, path
+
+    def observe_owner(term, probe, index):
+        visible = term.see(OWNERS[index])
+        code = term.child.poll()
+        report(probe, "rendered" if visible else "client_exited" if code is not None else "owner_not_seen",
+               owner=owner_ids[index], exit=code, terminal_tail=None if visible else term.diagnostic(api))
+        if not visible:
+            gaps.append(probe)
+        return visible
+
+    def start(index):
+        label = LABELS[index]
+        api.prompt(owner_ids[index], ROOT_PROMPTS[index])
+        wait_for(lambda: heartbeat(project, label) >= 0, f"Native {label} descendant did not start")
+
+    with tui(binary, api, owner_ids[0], project, env) as term:
+        attached = observe_owner(term, "tui_attach", 0)
+        if attached:
+            for keys, name in ((b"\x02", "ctrl_b"), (b"\x1b", "escape"), (b"\x10", "ctrl_p")):
+                try:
+                    term.send(keys)
+                    term.pump(1.2)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    report(name, "tui_closed")
+                    break
+                report(name, "screen_sample", labels=term.observed_controls())
+        start(0)
+    with tui(binary, api, owner_ids[1], project, env) as term:
+        observe_owner(term, "tui_sibling_attach", 1)
+        start(1)
+        start(2)
+    optional_snapshot(api, owner_ids, "started")
+    (project / "completed.finish").touch()
+    wait_for(lambda: (project / "completed.finished").exists(), "Completed fixture did not reach its exit marker")
+    before = {label: heartbeat(project, label) for label in LABELS[:2]}
+    with tui(binary, api, owner_ids[0], project, env) as term:
+        visible = observe_owner(term, "tui_reconnect", 0)
+        wait_for(lambda: all(heartbeat(project, label) > before[label] for label in LABELS[:2]),
+                 "An active fixture descendant did not continue after client disconnect")
+        report("client_disconnect", "both_processes_still_progressing", owners=owner_ids[:2],
+               tui_owner_rendered=visible)
+        children = [child_id(api, owner) for owner in owner_ids]
+        bound = all(children) and len(set(children)) == len(children) and not set(children) & set(owner_ids)
+        report("descendant_binding", "observed" if bound else "incomplete", owners=owner_ids, children=children)
+        if not bound:
+            gaps.append("descendant_binding")
+        optional_snapshot(api, [*owner_ids, *(child for child in children if child)], "reattached")
+        build, sibling, completed = children
+        for label, owner, child in zip(LABELS[:2], owner_ids, children):
+            transcript = history(api, child) if child else None
+            after_snapshot = heartbeat(project, label)
+            wait_for(lambda: heartbeat(project, label) > after_snapshot,
+                     f"Native {label} did not progress after the active output snapshot", seconds=4)
+            recent_seen = transcript is not None and f"442-RECENT-{label}" in json.dumps(transcript)
+            report("recent_output_snapshot", "observed" if recent_seen else "not_observed", label=label,
+                   owner=owner, child=child, history_readable=transcript is not None,
+                   heartbeat_progressed_after_snapshot=True)
+            if not recent_seen:
+                gaps.append(f"active_output_{label}")
+        turn_done = False
+        if bound:
+            try:
+                wait_for(lambda: completed_turn(history(api, completed), "completed"),
+                         "No successful idle child turn", seconds=8)
+                turn_done = True
+            except AssertionError:
+                pass
+        transcript = history(api, completed) if completed else None
+        text = json.dumps(transcript)
+        recent_seen = "442-RECENT-completed" in text
+        done_seen = "442-DONE-completed" in text
+        report("result_recovery", "observed" if recent_seen and done_seen else "not_observed",
+               owner=owner_ids[2], child=completed, history_readable=transcript is not None,
+               recent_output_in_child=recent_seen, done_output_in_child=done_seen, child_turn_completed=turn_done,
+               markers_returned_to_model=model.shell_results.get("completed", []))
+        if not (recent_seen and done_seen):
+            gaps.append("result_recovery")
+        optional_snapshot(api, owner_ids, "completed_fixture")
+        # Never abort a parent or guess a child. Missing output is not evidence
+        # that a bound child is still running (or that it finished).
+        if bound and turn_done:
+            code, path = abort_child(completed)
+            before = {label: heartbeat(project, label) for label in LABELS[:2]}
+            wait_for(lambda: all(heartbeat(project, label) > before[label] for label in before),
+                     "Completed abort interrupted an active fixture")
+            require(all(starts(project, label) == 1 for label in LABELS),
+                    "Completed abort caused duplicate fixture starts")
+            report("completed_child_abort", "sampled" if 200 <= code < 300 else "rejected_or_unavailable",
+                   http=code, path=path, child=completed, active_fixtures_progressed=True, no_restart_sample=True)
+            if not 200 <= code < 300:
+                gaps.append("completed_child_abort_http")
+        else:
+            report("completed_child_abort", "not_exercised", reason="no verified completed child",
+                   child=completed, binding_verified=bound)
+            gaps.append("completed_child_abort")
+        if bound:
+            before = {label: heartbeat(project, label) for label in LABELS[:2]}
+            wait_for(lambda: all(heartbeat(project, label) > before[label] for label in before),
+                     "Active fixtures did not both progress before abort")
+            code, path = abort_child(build)
+            time.sleep(1)
+            last = {label: heartbeat(project, label) for label in LABELS[:2]}
+            wait_for(lambda: heartbeat(project, "sibling") > last["sibling"], "Active build abort interrupted sibling")
+            time.sleep(1.2)
+            advancing = heartbeat(project, "build") > last["build"]
+            report("active_child_abort", "rejected_or_unavailable" if not 200 <= code < 300 else
+                   "target_still_progressing" if advancing else "target_progress_stopped_in_sample",
+                   http=code, path=path, child=build, sibling=sibling, sibling_progressed=True,
+                   target_heartbeat_advancing=advancing)
+            if advancing or not 200 <= code < 300:
+                gaps.append("active_child_abort")
+        else:
+            report("active_child_abort", "not_exercised", reason="no unique verified owner binding")
+            gaps.append("active_child_abort")
+    supervised_scenario(owner_ids, project)
+    if not timeout_probe(api, project, model):
+        gaps.append("shell_timeout")
+    require(all(starts(project, label) == 1 for label in LABELS), "Fixture descendant started more than once")
+    report("workflow", "gaps_observed" if gaps else "automated_checks_observed", gaps=gaps,
+           not_exercised=["per_job_cancel", "unconsumed_job_state", "terminal_selector_action", "pty_replay", "pty_input",
+                          "approval_control", "server_restart", "older_server_presentation"])
+    require(not any(probe.startswith("tui_") for probe in gaps), "Native TUI attach/reconnect was not verified")
+    return gaps
+
+
+def manual_tui(binary, api, project, env, model):
+    owner_ids = [create_session(api, title) for title in OWNERS]
+    print("Use the #442 manual steps in docs/background_jobs.md. Fixture workspace:", project, flush=True)
+    for index, (owner, title, prompt, label) in enumerate(zip(owner_ids, OWNERS, ROOT_PROMPTS, LABELS), 1):
+        print(f"{index}: {title} ({owner}); chat prompt: {prompt}; terminal command: {model.commands[label]}", flush=True)
+    print("For terminal replay and input, run this once in a separate fixture pane:", model.commands["pty"], flush=True)
+    current = 0
+    while True:
+        with process(attach_command(binary, api, owner_ids[current]),
+                     cwd=project, env=env, own_session=False) as child:
+            code = child.wait()
+        report("manual_tui_exit", "observed", owner=owner_ids[current], exit=code)
+        choice = input("Enter: reattach same session; 1/2/3: attach selected fixture; q: finish: ").strip().lower()
+        if choice == "q":
+            return
+        if choice in ("1", "2", "3"):
+            current = int(choice) - 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default=os.environ.get("OPENCODE_TEST_BINARY") or shutil.which("opencode"))
+    parser.add_argument("--expect-version", default=BASELINE, help="Exact baseline version; use 'any' for comparisons")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inventory-only", action="store_true", help="Read capabilities without starting workers")
+    mode.add_argument("--manual-tui", action="store_true", help="Attach the real TUI to your terminal; see the operator guide")
+    mode.add_argument("--suite", action="store_true", help="Run 2.6.7 baseline; inventory other versions only")
+    parser.add_argument("--temp-parent", type=Path,
+                        default=Path(os.environ.get("OPENCODE_442_TEMP_PARENT", "/tmp")),
+                        help="Existing disposable parent outside the repository and personal profile")
+    args = parser.parse_args()
+    if not args.binary:
+        parser.error("Supply --binary /path/to/opencode")
+    binary = str(Path(args.binary).absolute())
+    # Do not honor an inherited TMPDIR inside a repository or user profile.
+    with tempfile.TemporaryDirectory(prefix="opencode-442-", dir=args.temp_parent) as tmp, \
+            ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
+        root = Path(tmp).resolve()
+        project = root / "project"
+        password = secrets.token_urlsafe(24)
+        config, env = fixture_profile(root, model.server_port, password)
+        result = subprocess.run([binary, "--version"], cwd=project, env=env, capture_output=True,
+                                text=True, check=True, timeout=15)
+        banner = result.stdout.strip()
+        version = canonical_version(banner)
+        report("binary", "observed", binary=binary, version=version, version_banner=banner, model=config["model"],
+               services=["isolated loopback OpenCode serve", "scripted loopback OpenAI-compatible provider"])
+        require(args.suite or args.expect_version == "any" or canonical_version(args.expect_version) == version,
+                f"Expected OpenCode {args.expect_version}; found {banner}")
+        inventory_only = args.inventory_only or (args.suite and version != BASELINE)
+        if args.suite and inventory_only:
+            report("workflow", "not_exercised_outside_baseline_version", version=version)
+        worker = project / "fixture_build.py"
+        worker.write_text(WORKER)
+        model.commands = {label: shlex.join([sys.executable, str(worker), label])
+                          for label in (*LABELS, "timeout", "pty")}
+        model.tool_names, model.shell_fields = set(), set()
+        model.shell_results = {}
+        model.timeout_fields, model.timeout_requested = [], False
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        api = LocalAPI(port, password)
+        model_thread = Thread(target=model.serve_forever, daemon=True)
+        model_thread.start()
+        try:
+            with (root / "server.log").open("wb") as log, process(
+                [binary, "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=log,
+            ) as server:
+                try:
+                    wait_for(lambda: api.request("/api/session")[0] == 200, "OpenCode session API did not become ready")
+                    abort_path = inventory(api)
+                    unauthorized_code, _ = api.request("/api/session", authenticated=False)
+                    report("unauthenticated_read", "response", http=unauthorized_code)
+                    require(unauthorized_code in (401, 403), "Fixture session API did not deny unauthenticated access")
+                    if args.manual_tui:
+                        manual_tui(binary, api, project, env, model)
+                    elif not inventory_only:
+                        gaps = exercise(binary, api, project, env, model, abort_path)
+                        report("scenario", "finished_with_native_gaps" if gaps else "finished_with_observations",
+                               provider_tools=sorted(model.tool_names), shell_fields=sorted(model.shell_fields))
+                except (AssertionError, URLError, TimeoutError) as error:
+                    report("scenario", "failed", reason=str(error), server_exit=server.poll(),
+                           provider_tools=sorted(model.tool_names),
+                           fixture_starts={label: starts(project, label)
+                                           for label in (*LABELS, "timeout", *SUPERVISED_LABELS)})
+                    raise
+                finally:
+                    # Release only this fixture's own bounded workers, including on failed checks.
+                    for label in (*LABELS, "timeout", "pty", *SUPERVISED_LABELS):
+                        (project / f"{label}.finish").touch()
+                    time.sleep(.6)
+        finally:
+            model.shutdown()
+            model_thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    main()
