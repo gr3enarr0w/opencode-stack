@@ -96,6 +96,28 @@ The candidate plugin lives at `gateway/opencode/plugins/prompt-preparation/` and
 
 The executable may also be supplied through `OPENCODE_PROMPT_PREPARATION_EXECUTABLE`, with optional `OPENCODE_PROMPT_PREPARATION_STATE_DIR` and `OPENCODE_PROMPT_PREPARATION_TIMEOUT_MS`; explicit plugin options take precedence. The configured executable receives exactly one request JSON object on stdin, with no conversation history or repository contents, and writes exactly one result JSON object on stdout with exit status 0. The plugin passes the configured `cwd` or the session project directory as the child working directory, bounds stdout/stderr size and timeout, and never forwards arbitrary command output to the model.
 
+### Graph runner for #399
+
+To call the real #399 `agent-prompt` preparation package, configure the candidate plugin to launch the shipped bridge with an explicitly selected isolated graph Python environment that contains `agent_prompt`. There is no ambient, production or system-Python default:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/gateway/opencode/plugins/prompt-preparation",
+      "options": {
+        "executable": "/absolute/path/to/isolated-agent-prompt-venv/bin/python",
+        "arguments": ["-I", "/absolute/path/to/gateway/prompt_preparation_bridge.py"],
+        "stateDir": "/absolute/path/to/isolated/candidate/state",
+        "timeoutMs": 120000
+      }
+    }
+  ]
+}
+```
+
+Set `timeoutMs` above the runner's 95-second graph session bound. [`gateway/prompt_preparation_bridge.py`](../../gateway/prompt_preparation_bridge.py) reads one bounded request JSON object from stdin and calls `from agent_prompt.core.preparation import PreparationSession; result = PreparationSession(timeout_seconds=95).prepare(request)`. It writes only the validated `result.response` JSON object on stdout for status `prepared` or `clarify`, preserving the request ID. Other statuses, malformed or duplicate-key input, invalid or mismatched responses, graph errors and any graph logging or output fail closed with a fixed non-secret error on stderr and no stdout. The runner removes working-directory and script-directory imports, rejects command-line arguments, disables dotenv and tracing, isolates HOME/XDG/memory paths and logging under a disposable directory, and never dispatches, edits, grants permission or weakens the plugin validator.
+
 The tool result preserves `original` (the exact request) alongside the candidate decision. Outcomes are:
 
 | Outcome | Meaning |
@@ -111,11 +133,11 @@ A private candidate state directory stores one durable receipt per opaque task r
 
 ### Candidate verification and current gaps
 
-Offline checks in [`gateway/test_prompt_preparation.py`](../../gateway/test_prompt_preparation.py) run a deterministic local executable fixture (`gateway/prompt_preparation_fixture.py`) and the Node plugin contract suite (`gateway/opencode/plugins/prompt-preparation/index.test.ts`). They cover the request/result schema, exact permissions and grounding, scope/override preservation, clarifying revisions, duplicate and concurrent delivery, contradictory/invalid/timeout fallback, late-reply rejection, cancellation, blocked clarification, durable receipts and interrupted-write reconciliation.
+Offline checks in [`gateway/test_prompt_preparation.py`](../../gateway/test_prompt_preparation.py) run a deterministic local executable fixture (`gateway/prompt_preparation_fixture.py`) and the Node plugin contract suite (`gateway/opencode/plugins/prompt-preparation/index.test.ts`). They cover the request/result schema, exact permissions and grounding, scope/override preservation, clarifying revisions, duplicate and concurrent delivery, contradictory/invalid/timeout fallback, late-reply rejection, cancellation, blocked clarification, durable receipts and interrupted-write reconciliation. [`gateway/test_prompt_preparation_bridge.py`](../../gateway/test_prompt_preparation_bridge.py) exercises the graph runner with a fixture `agent_prompt` module only: accepted statuses, strict stdin/result validation, duplicate keys and size bounds, fixed non-secret failures, rejected graph output/logging, cwd import exclusion, and isolated paths, dotenv, tracing, memory and environment flags.
 
-The standalone CLI fixture [`gateway/prompt_preparation_cli.py`](../../gateway/prompt_preparation_cli.py) uses a disposable HOME/config/state and synthetic loopback provider to observe real OpenCode `run` turns. It keeps separate unscored controls: an ordinary profile that exposes no tool and never invokes the executable, and an isolated candidate profile that invokes the configured executable through `prepare_prompt`. It also asserts duplicate delivery calls the executable once, contradictory/invalid/timeout results fall back with no leaked instructions, clarification pauses, a denied write leaves no file, exactly one write occurs for one permitted revision, and a killed pending run returns `reconcile` on retry without resubmission.
+The CLI fixture [`gateway/prompt_preparation_cli.py`](../../gateway/prompt_preparation_cli.py) uses a disposable HOME/config/state and synthetic loopback provider to observe real OpenCode `run` turns. It keeps separate unscored controls: an ordinary profile that exposes no tool and never invokes the executable, and an isolated candidate profile that invokes the configured executable through `prepare_prompt`. It also asserts duplicate delivery calls the executable once, contradictory/invalid/timeout results fall back with no leaked instructions, clarification pauses, a denied write leaves no file, exactly one write occurs for one permitted revision, and a killed pending run returns `reconcile` on retry without resubmission. It is wired into `gateway/opencode/cli_regressions.py` and runs under `./test.sh --cli`.
 
-Current gaps: this repository does not contain the real #399 graph preparation executable, so the fixtures use the local executable stand-in supplied here; configure the candidate option to the genuine #399 executable to establish a genuine graph invocation, and record graph-vs-bypass unscored controls only when that executable is available. The standalone CLI fixture is not yet wired into `gateway/opencode/cli_regressions.py` because that file is outside the #400 allowed edit paths; run `python3 -B gateway/prompt_preparation_cli.py --binary /path/to/opencode` directly until wired. These checks establish no model quality, hosted traffic, installed acceptance evidence or live #385 decision. The full installed delegation and one-child acceptance check described above remains proposed.
+Current gaps: this repository does not vendor the real #399 `agent-prompt` package, so bridge tests use a fixture module and the CLI fixture uses the local executable stand-in. Configure the candidate plugin to the isolated operator-configured graph Python environment and bridge path above to establish a genuine graph invocation, and record graph-vs-bypass unscored controls only when that executable is available. These checks establish no model quality, hosted traffic, installed acceptance evidence or live #385 decision. The full installed delegation and one-child acceptance check described above remains proposed.
 
 ## Executable contract examples
 
