@@ -293,11 +293,17 @@ class PreviewTest(unittest.TestCase):
             backup = config / '.opencode-stack-migration.json'
             backup.write_text(json.dumps({'existed': True, 'profile': 'a' * 64,
                 'before': base64.b64encode(b'{"phase":"before"}').decode(), 'after': base64.b64encode(b'{"phase":"after"}').decode()}))
+            lock = config / '.opencode-stack-migration.lock'
+            lock.write_bytes(b'')
             def run():
                 return subprocess.run([sys.executable, SCRIPT, '--home', tmp], capture_output=True, text=True)
             result = run()
             self.assertEqual(result.returncode, 0)
-            self.assertEqual(json.loads(result.stdout)['managed_candidates'], ['.config/opencode/opencode.json'])
+            report = json.loads(result.stdout)
+            self.assertEqual(report['managed_candidates'], ['.config/opencode/opencode.json'])
+            retained = {entry['path'] for entry in report['retained_unverified']}
+            self.assertNotIn('.config/opencode/.opencode-stack-migration.json', retained)
+            self.assertNotIn('.config/opencode/.opencode-stack-migration.lock', retained)
             self.assertEqual(target.read_bytes(), b'{"phase":"after"}')
             target.write_bytes(b'changed')
             result = run()
