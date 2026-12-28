@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Coordinate isolated writer worktrees with explicit file ownership.
+
+The helper uses native Git worktrees alongside native OpenCode worktree
+sessions. It does not rewrite Git history, touch the original checkout's dirty
+files, or silently resolve integration conflicts. It records ownership, reviews
+a worktree's diff and optional checks before integration, leaves conflicts in
+place for resolution, and compares configured host write and network controls
+across worktrees using the read-only containment preflight.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+try:
+    from . import containment
+except ImportError:
+    import containment
+
+
+class WorktreeIsolationError(RuntimeError):
+    """Raised when an isolation precondition or safety check fails."""
+
+
+def _run_git(repo, args, *, env=None, check=True):
+    command = ["git", "-C", str(repo), *map(str, args)]
+    result = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "git command failed"
+        raise WorktreeIsolationError(detail)
+    return result
+
+
+def _git_root(repo, *, env=None):
+    result = _run_git(repo, ["rev-parse", "--show-toplevel"], env=env)
+    return Path(result.stdout.strip()).resolve()
+
+
+def _resolve_commit(repo, ref, *, env=None):
+    result = _run_git(
+        repo, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], env=env,
+    )
+    return result.stdout.strip()
+
+
+def _status_lines(repo, *, env=None):
+    result = _run_git(
+        repo, ["status", "--porcelain", "--untracked-files=all"], env=env,
+    )
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+def _has_conflicts(status_lines):
+    for line in status_lines:
+        code = line[:2]
+        if "U" in code or code in ("AA", "DD"):
+            return True
+    return False
+
+
+def normalize_owned(paths):
+    """Return concrete workspace-relative ownership paths, rejecting unsafe forms."""
+    if paths is None:
+        return None
+    if isinstance(paths, str):
+        paths = [paths]
+    owned = []
+    seen = set()
+    for raw in paths:
+        if not isinstance(raw, str) or not raw or raw != raw.strip():
+            raise ValueError("owned paths must be non-empty relative file paths")
+        if "\x00" in raw or "\\" in raw:
+            raise ValueError(f"unsupported owned path: {raw!r}")
+        if any(char in raw for char in "*?[]"):
+            raise ValueError(f"owned paths must not contain wildcards: {raw!r}")
+        parts = raw.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"owned paths must be normalized relative paths: {raw!r}")
+        if parts[0] == ".git":
+            raise ValueError("owned paths must not refer to Git metadata")
+        normalized = "/".join(parts)
+        if normalized not in seen:
+            seen.add(normalized)
+            owned.append(normalized)
+    return owned
+
+
+def list_worktrees(repo, *, env=None):
+    """Parse ``git worktree list --porcelain`` into path-keyed records."""
+    root = _git_root(repo, env=env)
+    result = _run_git(root, ["worktree", "list", "--porcelain"], env=env)
+    entries = {}
+    current = {}
+
+    def flush():
+        if "path" in current:
+            entries[Path(current["path"]).resolve()] = dict(current)
+        current.clear()
+
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            flush()
+        elif line.startswith("worktree "):
+            current["path"] = line[len("worktree "):]
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):]
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch "):]
+        elif line == "detached":
+            current["detached"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            current["prunable"] = True
+    flush()
+    return entries
+
+
+def create_writer_worktree(repo, destination, *, writer, owned=(), branch=None,
+                           base="HEAD", env=None):
+    """Create one designated writer worktree without touching the source checkout."""
+    if not isinstance(writer, str) or not writer.strip():
+        raise ValueError("writer must be a non-empty name")
+    root = _git_root(repo, env=env)
+    destination = Path(destination).expanduser().absolute()
+    destination = destination.parent.resolve() / destination.name
+    try:
+        destination.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("writer worktree destination must be outside the original checkout")
+    if os.path.lexists(destination):
+        raise WorktreeIsolationError(f"writer worktree destination already exists: {destination}")
+    owned_paths = normalize_owned(owned)
+    if owned_paths is None:
+        owned_paths = []
+    base_commit = _resolve_commit(root, base, env=env)
+    if branch is not None:
+        if (not isinstance(branch, str) or not branch or branch.startswith("-")
+                or any(char in branch for char in "\r\n\x00")):
+            raise ValueError("branch must be a valid branch name")
+        check = _run_git(root, ["check-ref-format", "--branch", branch], env=env, check=False)
+        if check.returncode != 0:
+            raise ValueError(f"invalid branch name: {branch!r}")
+    before_status = _status_lines(root, env=env)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if branch is None:
+        args = ["worktree", "add", "--detach", str(destination), base_commit]
+    else:
+        args = ["worktree", "add", "-b", branch, str(destination), base_commit]
+    _run_git(root, args, env=env)
+    after_status = _status_lines(root, env=env)
+    if after_status != before_status:
+        _run_git(root, ["worktree", "remove", "--force", str(destination)], env=env, check=False)
+        raise WorktreeIsolationError("original checkout status changed while creating a worktree")
+    worktrees = list_worktrees(root, env=env)
+    resolved = destination.resolve()
+    info = worktrees.get(resolved)
+    if info is None:
+        raise WorktreeIsolationError("new worktree was not reported by git worktree list")
+    return {
+        "writer": writer.strip(),
+        "path": str(resolved),
+        "branch": branch,
+        "detached": branch is None,
+        "base_commit": base_commit,
+        "head": info.get("head", base_commit),
+        "owned_paths": owned_paths,
+        "original_checkout": str(root),
+        "original_status": after_status,
+    }
+
+
+def _review_state(worktree, base_commit, *, env=None):
+    status_lines = _status_lines(worktree, env=env)
+    tracked = _run_git(
+        worktree, ["diff", "--name-only", "-z", base_commit], env=env,
+    ).stdout.split("\0")
+    untracked = _run_git(
+        worktree, ["ls-files", "--others", "--exclude-standard", "-z"], env=env,
+    ).stdout.split("\0")
+    unmerged = _run_git(
+        worktree, ["diff", "--name-only", "--diff-filter=U", "-z"], env=env,
+    ).stdout.split("\0")
+    changed = sorted({path for path in tracked + untracked if path})
+    unmerged = sorted({path for path in unmerged if path})
+    diff = _run_git(
+        worktree, ["diff", "--no-ext-diff", "--no-textconv", base_commit, "--"], env=env,
+    ).stdout
+    return {
+        "status_lines": status_lines,
+        "changed_paths": changed,
+        "unmerged_paths": unmerged,
+        "diff": diff,
+        "conflicted": _has_conflicts(status_lines) or bool(unmerged),
+    }
+
+
+def review_worktree(worktree, *, owned=None, base="HEAD", checks=(), env=None, timeout=120):
+    """Review the diff and optional argument-list checks before integration."""
+    root = _git_root(worktree, env=env)
+    base_commit = _resolve_commit(root, base, env=env)
+    owned_paths = normalize_owned(owned)
+    state = _review_state(root, base_commit, env=env)
+    unexpected = []
+    if owned_paths is not None:
+        unexpected = sorted(set(state["changed_paths"]) - set(owned_paths))
+    check_env = dict(os.environ if env is None else env)
+    check_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    results = []
+    for check in checks:
+        command = shlex.split(check) if isinstance(check, str) else list(check)
+        if not command:
+            raise ValueError("check command must not be empty")
+        try:
+            done = subprocess.run(
+                command, cwd=root, env=check_env, capture_output=True, text=True,
+                timeout=timeout, stdin=subprocess.DEVNULL,
+            )
+            results.append({
+                "command": command,
+                "returncode": done.returncode,
+                "stdout": done.stdout,
+                "stderr": done.stderr,
+                "error": None,
+            })
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            results.append({
+                "command": command,
+                "returncode": None,
+                "stdout": "",
+                "stderr": "",
+                "error": f"{type(error).__name__}: {error}",
+            })
+    after = _review_state(root, base_commit, env=env)
+    unchanged = (
+        after["status_lines"] == state["status_lines"]
+        and after["changed_paths"] == state["changed_paths"]
+        and after["diff"] == state["diff"]
+    )
+    issues = []
+    if state["conflicted"]:
+        issues.append("conflict_present")
+    if not state["changed_paths"]:
+        issues.append("no_changes")
+    if unexpected:
+        issues.append("unexpected_paths")
+    if not unchanged:
+        issues.append("worktree_mutated")
+    if any(result["returncode"] != 0 for result in results):
+        issues.append("check_failed")
+    return {
+        "worktree": str(root),
+        "base": base_commit,
+        "head": _resolve_commit(root, "HEAD", env=env),
+        "status": state["status_lines"],
+        "changed_paths": state["changed_paths"],
+        "unmerged_paths": state["unmerged_paths"],
+        "owned_paths": owned_paths,
+        "unexpected_paths": unexpected,
+        "diff": state["diff"],
+        "conflicted": state["conflicted"],
+        "checks": results,
+        "worktree_unchanged": unchanged,
+        "issues": issues,
+        "ok": not issues,
+    }
+
+
+def commit_reviewed(worktree, message, *, owned=None, base="HEAD", env=None):
+    """Stage and commit only a reviewed, ownership-checked writer change."""
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("commit message must not be empty")
+    review = review_worktree(worktree, owned=owned, base=base, env=env)
+    if review["conflicted"]:
+        raise WorktreeIsolationError("cannot commit a conflicted worktree")
+    if review["unexpected_paths"]:
+        raise WorktreeIsolationError(
+            "refusing to commit changes outside ownership: "
+            + ", ".join(review["unexpected_paths"]))
+    if not review["changed_paths"]:
+        raise WorktreeIsolationError("worktree has no reviewed changes to commit")
+    if not review["status"]:
+        return {
+            "worktree": review["worktree"],
+            "commit": review["head"],
+            "created": False,
+            "changed_paths": review["changed_paths"],
+        }
+    root = Path(review["worktree"])
+    _run_git(root, ["add", "-A", "--", *review["changed_paths"]], env=env)
+    _run_git(
+        root,
+        ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+         "-c", "user.name=Worktree Isolation",
+         "-c", "user.email=worktree-isolation@example.invalid",
+         "commit", "-m", message],
+        env=env,
+    )
+    if _status_lines(root, env=env):
+        raise WorktreeIsolationError("worktree is still dirty after reviewed commit")
+    return {
+        "worktree": review["worktree"],
+        "commit": _resolve_commit(root, "HEAD", env=env),
+        "created": True,
+        "changed_paths": review["changed_paths"],
+    }
+
+
+def _conflict_markers(integration, unmerged_paths):
+    markers = {}
+    for name in unmerged_paths:
+        path = integration / name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            markers[name] = False
+            continue
+        markers[name] = all(marker in text for marker in ("<<<<<<<", "=======", ">>>>>>>"))
+    return markers
+
+
+def integrate_commits(repo, destination, commits, *, base, messages=None, env=None):
+    """Integrate reviewed commits in a disposable worktree, preserving conflicts."""
+    root = _git_root(repo, env=env)
+    destination = Path(destination).expanduser().absolute()
+    destination = destination.parent.resolve() / destination.name
+    try:
+        destination.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("integration worktree destination must be outside the original checkout")
+    if os.path.lexists(destination):
+        raise WorktreeIsolationError(f"integration worktree destination already exists: {destination}")
+    base_commit = _resolve_commit(root, base, env=env)
+    commit_list = [str(commit) for commit in commits]
+    if not commit_list:
+        raise ValueError("at least one commit is required")
+    if messages is not None and len(messages) != len(commit_list):
+        raise ValueError("messages must match commits")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _run_git(root, ["worktree", "add", "--detach", str(destination), base_commit], env=env)
+    integration = destination.resolve()
+    merged = []
+    for index, spec in enumerate(commit_list):
+        commit = _resolve_commit(integration, spec, env=env)
+        if _status_lines(integration, env=env):
+            raise WorktreeIsolationError("integration worktree is dirty before merge")
+        if _run_git(integration, ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                    env=env, check=False).returncode == 0:
+            raise WorktreeIsolationError("integration worktree already has a merge in progress")
+        head_before = _resolve_commit(integration, "HEAD", env=env)
+        merge = _run_git(
+            integration,
+            ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+             "merge", "--no-ff", "--no-commit", commit],
+            env=env, check=False,
+        )
+        if merge.returncode != 0:
+            unmerged_paths = [
+                path for path in _run_git(
+                    integration, ["diff", "--name-only", "--diff-filter=U", "-z"], env=env,
+                ).stdout.split("\0") if path
+            ]
+            status = _status_lines(integration, env=env)
+            if not unmerged_paths and not _has_conflicts(status):
+                detail = merge.stderr.strip() or merge.stdout.strip() or "merge failed"
+                raise WorktreeIsolationError(detail)
+            head_after = _resolve_commit(integration, "HEAD", env=env)
+            merge_head_result = _run_git(
+                integration, ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                env=env, check=False,
+            )
+            merge_head = (
+                merge_head_result.stdout.strip()
+                if merge_head_result.returncode == 0 else None
+            )
+            stages = [
+                line for line in _run_git(
+                    integration, ["ls-files", "-u"], env=env,
+                ).stdout.splitlines() if line.strip()
+            ]
+            markers = _conflict_markers(integration, unmerged_paths)
+            visible = (
+                bool(unmerged_paths)
+                and _has_conflicts(status)
+                and head_after == head_before
+                and merge_head == commit
+                and all(markers.values())
+            )
+            return {
+                "status": "conflict",
+                "integration_worktree": str(integration),
+                "base": base_commit,
+                "merged": merged,
+                "conflict_commit": commit,
+                "head": head_after,
+                "head_before_conflict": head_before,
+                "head_unchanged": head_after == head_before,
+                "merge_head": merge_head,
+                "merge_head_matches": merge_head == commit,
+                "status_lines": status,
+                "unmerged_paths": unmerged_paths,
+                "unmerged_stage_count": len(stages),
+                "conflict_markers": markers,
+                "conflict_visible": visible,
+                "left_in_progress": True,
+            }
+        merge_head_check = _run_git(
+            integration, ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+            env=env, check=False,
+        )
+        if merge_head_check.returncode == 0 or _status_lines(integration, env=env):
+            message = (
+                messages[index] if messages is not None else f"Integrate {commit[:12]}"
+            )
+            _run_git(
+                integration,
+                ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                 "-c", "user.name=Worktree Isolation",
+                 "-c", "user.email=worktree-isolation@example.invalid",
+                 "commit", "-m", message],
+                env=env,
+            )
+            merged.append({
+                "commit": commit,
+                "merge_commit": _resolve_commit(integration, "HEAD", env=env),
+                "message": message,
+            })
+        else:
+            merged.append({
+                "commit": commit,
+                "merge_commit": None,
+                "message": None,
+                "already_integrated": True,
+            })
+    if _status_lines(integration, env=env):
+        raise WorktreeIsolationError("integration worktree is dirty after clean merges")
+    return {
+        "status": "merged",
+        "integration_worktree": str(integration),
+        "base": base_commit,
+        "head": _resolve_commit(integration, "HEAD", env=env),
+        "merged": merged,
+    }
+
+
+def _control_parts(report):
+    outside = report["outside_workspace_file_access"]
+    network = report["network_policy"]
+    controls = report["independent_controls"]
+    return {
+        "host_write": {
+            "configured_permissions": report["configured_permissions"],
+            "configured_permissions_complete": report["configured_permissions_complete"],
+            "write_roots_complete": report["write_roots_complete"],
+            "outside_workspace_file_access": {
+                "status": outside["status"],
+                "requires_request_configured": outside["requires_request_configured"],
+                "configured_external_rules": outside["configured_external_rules"],
+            },
+            "file_tools": controls["file_tools"],
+            "shell": controls["shell"],
+        },
+        "network": {
+            "native_webfetch": network["native_webfetch"],
+            "provider_endpoints": network["provider_endpoints"],
+            "configured_provider_policy": network["configured_provider_policy"],
+            "mcp_servers": network["mcp_servers"],
+            "host_network_isolation": network["host_network_isolation"],
+            "configured_provider_policy_complete": network["configured_provider_policy_complete"],
+            "configured_mcp_complete": network["configured_mcp_complete"],
+            "network_control": controls["network"],
+            "mcp_control": controls["mcp"],
+        },
+    }
+
+
+def verify_controls(original, worktrees, *, env=None):
+    """Compare configured host write and network controls across worktrees."""
+    original_path = Path(original)
+    original_report = containment.inspect(original_path, env)
+    original_parts = _control_parts(original_report)
+    original_worktree = original_report["worktree"]
+    original_root = original_worktree["root"]
+    original_main = original_worktree["main_checkout_root"]
+    original_common = original_worktree["common_git_dir"]
+    entries = {}
+    for item in worktrees:
+        path = Path(item)
+        key = str(path.resolve()) if path.exists() else str(path)
+        try:
+            report = containment.inspect(path, env)
+        except Exception as error:  # keep an explicit failure entry
+            entries[key] = {
+                "linked": False,
+                "worktree_status": "error",
+                "main_checkout_root": None,
+                "expected_main_checkout_root": original_main or original_root,
+                "main_checkout_matches": False,
+                "common_git_dir": None,
+                "expected_common_git_dir": original_common,
+                "common_git_dir_matches": False,
+                "host_write_controls_persist": False,
+                "network_controls_persist": False,
+                "controls_persist": False,
+                "error": f"{type(error).__name__}: {error}",
+            }
+            continue
+        worktree = report["worktree"]
+        parts = _control_parts(report)
+        linked = worktree["status"] == "linked-worktree" and worktree["linked"] is True
+        common_matches = worktree["common_git_dir"] == original_common
+        main_matches = (
+            original_main is None
+            or worktree["main_checkout_root"] == original_main
+        )
+        host_match = parts["host_write"] == original_parts["host_write"]
+        network_match = parts["network"] == original_parts["network"]
+        persisted = linked and common_matches and main_matches and host_match and network_match
+        entries[key] = {
+            "linked": linked,
+            "worktree_status": worktree["status"],
+            "main_checkout_root": worktree["main_checkout_root"],
+            "expected_main_checkout_root": original_main or original_root,
+            "main_checkout_matches": main_matches,
+            "common_git_dir": worktree["common_git_dir"],
+            "expected_common_git_dir": original_common,
+            "common_git_dir_matches": common_matches,
+            "host_write_controls_persist": host_match,
+            "network_controls_persist": network_match,
+            "controls_persist": persisted,
+            "outside_workspace_status": report["outside_workspace_file_access"]["status"],
+            "native_webfetch_status": report["network_policy"]["native_webfetch"]["status"],
+        }
+    all_persisted = bool(entries) and all(
+        entry["controls_persist"] for entry in entries.values()
+    )
+    return {
+        "mode": "worktree-isolation-controls",
+        "read_only": True,
+        "original_workspace": original_root,
+        "main_checkout_root": original_main,
+        "common_git_dir": original_common,
+        "worktrees": entries,
+        "all_persisted": all_persisted,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    create = subparsers.add_parser("create", help="create a designated writer worktree")
+    create.add_argument("--repo", type=Path, required=True)
+    create.add_argument("--path", type=Path, required=True)
+    create.add_argument("--writer", required=True)
+    create.add_argument("--owned", action="append", default=[])
+    create.add_argument("--branch")
+    create.add_argument("--base", default="HEAD")
+
+    review = subparsers.add_parser("review", help="review a worktree diff and checks")
+    review.add_argument("--worktree", type=Path, required=True)
+    review.add_argument("--base", default="HEAD")
+    review.add_argument("--owned", action="append", default=None)
+    review.add_argument("--check", action="append", default=[])
+    review.add_argument("--timeout", type=int, default=120)
+
+    integrate = subparsers.add_parser("integrate", help="integrate reviewed commits")
+    integrate.add_argument("--repo", type=Path, required=True)
+    integrate.add_argument("--path", type=Path, required=True)
+    integrate.add_argument("--base", required=True)
+    integrate.add_argument("--commit", action="append", required=True)
+    integrate.add_argument("--message", action="append")
+
+    controls = subparsers.add_parser("controls", help="compare configured worktree controls")
+    controls.add_argument("--original", type=Path, required=True)
+    controls.add_argument("--worktree", action="append", required=True)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "create":
+            report = create_writer_worktree(
+                args.repo, args.path, writer=args.writer, owned=args.owned,
+                branch=args.branch, base=args.base,
+            )
+            code = 0
+        elif args.command == "review":
+            report = review_worktree(
+                args.worktree, owned=args.owned, base=args.base,
+                checks=args.check, timeout=args.timeout,
+            )
+            code = 0 if report["ok"] else 1
+        elif args.command == "integrate":
+            report = integrate_commits(
+                args.repo, args.path, args.commit, base=args.base,
+                messages=args.message,
+            )
+            code = 0 if report["status"] == "merged" else 2
+        else:
+            report = verify_controls(args.original, args.worktree)
+            code = 0 if report["all_persisted"] else 1
+    except (WorktreeIsolationError, ValueError, OSError) as error:
+        print(json.dumps({"status": "error", "error": str(error)}, sort_keys=True))
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

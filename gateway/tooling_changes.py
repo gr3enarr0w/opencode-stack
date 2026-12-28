@@ -32,6 +32,7 @@ GATEWAY_FILES = {
     "tracker_updates.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
     "containment.py",
+    "worktree_isolation.py", "test_worktree_isolation.py",
     "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
@@ -43,7 +44,7 @@ GATEWAY_FILES = {
 
 
 def affects_cli(path):
-    return (path in {"test.sh", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
+    return (path in {"test.sh", "docs/background_jobs.md", "docs/worktree_isolation.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 

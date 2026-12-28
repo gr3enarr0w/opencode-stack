@@ -1,0 +1,269 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from worktree_isolation import (
+    WorktreeIsolationError,
+    commit_reviewed,
+    create_writer_worktree,
+    integrate_commits,
+    list_worktrees,
+    main,
+    normalize_owned,
+    review_worktree,
+    verify_controls,
+)
+
+
+class WorktreeIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        home = self.root / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text(
+            "[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n"
+            "[commit]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n"
+            "[init]\n\tdefaultBranch = main\n"
+        )
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+        }
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        (self.repo / "tests").mkdir()
+        (self.repo / "shared.txt").write_text("base\n")
+        (self.repo / "dirty.txt").write_text("clean\n")
+        (self.repo / "tests/check.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "actual = Path('shared.txt').read_text()\n"
+            "if actual != sys.argv[1]:\n"
+            "    raise SystemExit(1)\n"
+            "print('fixture check passed')\n"
+        )
+        self.git("init", "-q")
+        self.git("add", "shared.txt", "dirty.txt", "tests/check.py")
+        self.git("commit", "-qm", "fixture base")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        (self.repo / "dirty.txt").write_text("dirty tracked change\n")
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes/untracked.txt").write_text("untracked content\n")
+
+    def git(self, *args, cwd=None, check=True):
+        result = subprocess.run(
+            ["git", "-C", str(cwd or self.repo), *args],
+            env=self.env, capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+        if check and result.returncode != 0:
+            self.fail(f"git {args} failed: {result.stderr}")
+        return result
+
+    def test_owned_paths_are_concrete_relative_files(self):
+        self.assertEqual(
+            normalize_owned(["shared.txt", "tests/check.py", "shared.txt"]),
+            ["shared.txt", "tests/check.py"],
+        )
+        for unsafe in ("../escape.txt", "/absolute.txt", "*.txt", "dir//file",
+                       ".git/config", "./shared.txt", "dir/"):
+            with self.subTest(path=unsafe), self.assertRaises(ValueError):
+                normalize_owned([unsafe])
+
+    def test_two_writers_review_conflict_and_original_checkout_survives(self):
+        original_status = self.git("status", "--porcelain", "--untracked-files=all").stdout
+        wt_a = self.root / "wt-a"
+        wt_b = self.root / "wt-b"
+        record_a = create_writer_worktree(
+            self.repo, wt_a, writer="writer-a", owned=["shared.txt"],
+            branch="writer-a", base=self.base, env=self.env,
+        )
+        record_b = create_writer_worktree(
+            self.repo, wt_b, writer="writer-b", owned=["shared.txt"],
+            branch="writer-b", base=self.base, env=self.env,
+        )
+        self.assertEqual(record_a["owned_paths"], ["shared.txt"])
+        self.assertEqual(record_b["owned_paths"], ["shared.txt"])
+        entries = list_worktrees(self.repo, env=self.env)
+        self.assertEqual(len(entries), 3)
+        self.assertIn(wt_a.resolve(), entries)
+        self.assertIn(wt_b.resolve(), entries)
+        self.assertEqual((wt_a / "dirty.txt").read_text(), "clean\n")
+        self.assertFalse((wt_a / "notes/untracked.txt").exists())
+        self.assertEqual(
+            self.git("status", "--porcelain", "--untracked-files=all").stdout,
+            original_status,
+        )
+        with self.assertRaises(WorktreeIsolationError):
+            create_writer_worktree(
+                self.repo, wt_a, writer="duplicate", owned=["shared.txt"], env=self.env,
+            )
+
+        expected_a = "writer-a\n"
+        expected_b = "writer-b\n"
+        (wt_a / "shared.txt").write_text(expected_a)
+        (wt_b / "shared.txt").write_text(expected_b)
+        good = review_worktree(
+            wt_a, owned=["shared.txt"], base=self.base,
+            checks=[[sys.executable, "-B", "tests/check.py", expected_a]],
+            env=self.env,
+        )
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(good["changed_paths"], ["shared.txt"])
+        self.assertEqual(good["unexpected_paths"], [])
+        self.assertEqual(good["checks"][0]["returncode"], 0)
+        self.assertTrue(good["worktree_unchanged"])
+        bad = review_worktree(
+            wt_a, owned=["shared.txt"], base=self.base,
+            checks=[[sys.executable, "-B", "tests/check.py", "wrong\n"]],
+            env=self.env,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertIn("check_failed", bad["issues"])
+        self.assertTrue(bad["worktree_unchanged"])
+
+        (wt_a / "extra.txt").write_text("not owned\n")
+        escaped = review_worktree(wt_a, owned=["shared.txt"], base=self.base, env=self.env)
+        self.assertFalse(escaped["ok"])
+        self.assertEqual(escaped["unexpected_paths"], ["extra.txt"])
+        with self.assertRaises(WorktreeIsolationError):
+            commit_reviewed(wt_a, "unexpected edit", owned=["shared.txt"], base=self.base,
+                            env=self.env)
+        (wt_a / "extra.txt").unlink()
+
+        commit_a = commit_reviewed(
+            wt_a, "writer a", owned=["shared.txt"], base=self.base, env=self.env,
+        )["commit"]
+        commit_b = commit_reviewed(
+            wt_b, "writer b", owned=["shared.txt"], base=self.base, env=self.env,
+        )["commit"]
+        self.assertNotEqual(commit_a, self.base)
+        self.assertNotEqual(commit_b, self.base)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all").stdout,
+                         original_status)
+        self.assertEqual((self.repo / "shared.txt").read_text(), "base\n")
+
+        integration = self.root / "integration"
+        result = integrate_commits(
+            self.repo, integration, [commit_a, commit_b], base=self.base, env=self.env,
+        )
+        self.assertEqual(result["status"], "conflict", result)
+        self.assertTrue(result["conflict_visible"], result)
+        self.assertTrue(result["head_unchanged"])
+        self.assertEqual(result["merge_head"], commit_b)
+        self.assertEqual(result["unmerged_paths"], ["shared.txt"])
+        self.assertEqual(result["unmerged_stage_count"], 3)
+        self.assertIn("UU shared.txt", result["status_lines"])
+        self.assertEqual(result["conflict_markers"], {"shared.txt": True})
+        conflicted = (integration / "shared.txt").read_text()
+        for marker in ("<<<<<<<", "=======", ">>>>>>>"):
+            self.assertIn(marker, conflicted)
+        self.assertIn(expected_a.strip(), conflicted)
+        self.assertIn(expected_b.strip(), conflicted)
+        self.assertEqual(result["merged"][0]["commit"], commit_a)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all").stdout,
+                         original_status)
+        self.assertEqual((self.repo / "dirty.txt").read_text(), "dirty tracked change\n")
+        self.assertEqual((self.repo / "notes/untracked.txt").read_text(), "untracked content\n")
+
+    def test_controls_persist_in_each_designated_worktree(self):
+        wt_a = self.root / "controls-a"
+        wt_b = self.root / "controls-b"
+        create_writer_worktree(
+            self.repo, wt_a, writer="controls-a", owned=["shared.txt"], env=self.env,
+        )
+        create_writer_worktree(
+            self.repo, wt_b, writer="controls-b", owned=["shared.txt"], env=self.env,
+        )
+        config = self.root / "opencode.json"
+        config.write_text(json.dumps({
+            "providers": {
+                "local-gateway": {
+                    "settings": {"baseURL": "http://127.0.0.1:4321/v1"},
+                },
+            },
+            "permissions": [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "edit", "resource": "shared.txt", "effect": "allow"},
+                {"action": "external_directory", "resource": "*", "effect": "ask"},
+                {"action": "webfetch", "resource": "*", "effect": "deny"},
+                {"action": "shell", "resource": "*", "effect": "deny"},
+            ],
+        }))
+        env = {
+            **self.env,
+            "OPENCODE_CONFIG": str(config),
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        }
+        report = verify_controls(self.repo, [wt_a, wt_b], env=env)
+        self.assertTrue(report["all_persisted"], report)
+        self.assertEqual(len(report["worktrees"]), 2)
+        for entry in report["worktrees"].values():
+            self.assertTrue(entry["linked"])
+            self.assertTrue(entry["main_checkout_matches"])
+            self.assertTrue(entry["common_git_dir_matches"])
+            self.assertTrue(entry["host_write_controls_persist"])
+            self.assertTrue(entry["network_controls_persist"])
+            self.assertEqual(entry["outside_workspace_status"], "configured_request")
+            self.assertEqual(entry["native_webfetch_status"], "configured_deny")
+
+        # A narrower worktree-local override is detected rather than assumed to persist.
+        override_dir = wt_a / ".opencode"
+        override_dir.mkdir()
+        (override_dir / "opencode.json").write_text(json.dumps({
+            "permissions": [
+                {"action": "webfetch", "resource": "*", "effect": "allow"},
+            ],
+        }))
+        wider_env = {key: value for key, value in env.items()
+                     if key != "OPENCODE_DISABLE_PROJECT_CONFIG"}
+        changed = verify_controls(self.repo, [wt_a], env=wider_env)
+        self.assertFalse(changed["all_persisted"])
+        entry = changed["worktrees"][str(wt_a.resolve())]
+        self.assertFalse(entry["host_write_controls_persist"])
+        self.assertFalse(entry["network_controls_persist"])
+
+    def test_cli_review_reports_unexpected_changes(self):
+        wt = self.root / "cli-wt"
+        create_writer_worktree(
+            self.repo, wt, writer="cli-writer", owned=["shared.txt"],
+            base=self.base, env=self.env,
+        )
+        (wt / "shared.txt").write_text("cli change\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main([
+                "review", "--worktree", str(wt), "--base", self.base,
+                "--owned", "shared.txt",
+            ])
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["changed_paths"], ["shared.txt"])
+
+        (wt / "unexpected.txt").write_text("outside ownership\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main([
+                "review", "--worktree", str(wt), "--base", self.base,
+                "--owned", "shared.txt",
+            ])
+        self.assertEqual(code, 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["unexpected_paths"], ["unexpected.txt"])
+
+
+if __name__ == "__main__":
+    unittest.main()
