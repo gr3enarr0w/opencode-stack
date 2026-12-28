@@ -28,6 +28,7 @@ GATEWAY_FILES = {
     "go_allowance.py",
     "prompt_preparation_bridge.py", "prompt_preparation_cli.py", "prompt_preparation_fixture.py",
     "test_prompt_preparation.py", "test_prompt_preparation_bridge.py",
+    "code_mode.py", "test_code_mode.py",
 }
 
 
