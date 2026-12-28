@@ -69,6 +69,53 @@ class RestoreBlocked(RollbackError):
         self.preview = preview
 
 
+class StalePreview(RollbackError):
+    """The confirmation token is missing or does not match the current preview."""
+
+    def __init__(self, message: str, preview: "RestorePreview"):
+        super().__init__(message)
+        self.preview = preview
+
+
+class RestoreFailed(RollbackError):
+    """Restore failed partway through; diagnostics report recovery results."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        preview: "RestorePreview",
+        failed_path: str,
+        failed_action: str,
+        failed_error: str,
+        restored_before_failure: Sequence[str],
+        recovered: Sequence[str],
+        unrecovered: Sequence[str],
+        recovery_errors: Sequence[str],
+    ):
+        super().__init__(message)
+        self.preview = preview
+        self.failed_path = failed_path
+        self.failed_action = failed_action
+        self.failed_error = failed_error
+        self.restored_before_failure = tuple(restored_before_failure)
+        self.recovered = tuple(recovered)
+        self.unrecovered = tuple(unrecovered)
+        self.recovery_errors = tuple(recovery_errors)
+
+    def as_dict(self) -> dict:
+        return {
+            "failed_path": self.failed_path,
+            "failed_action": self.failed_action,
+            "failed_error": self.failed_error,
+            "restored_before_failure": list(self.restored_before_failure),
+            "recovered": list(self.recovered),
+            "unrecovered": list(self.unrecovered),
+            "recovery_errors": list(self.recovery_errors),
+            "preview": self.preview.as_dict(),
+        }
+
+
 @dataclass(frozen=True)
 class PathPreview:
     path: str
@@ -90,6 +137,7 @@ class RestorePreview:
     errors: tuple[str, ...]
     requires_force: bool
     can_restore: bool
+    token: str
 
     def as_dict(self) -> dict:
         return {
@@ -100,6 +148,7 @@ class RestorePreview:
             "errors": list(self.errors),
             "requires_force": self.requires_force,
             "can_restore": self.can_restore,
+            "token": self.token,
         }
 
 
@@ -512,10 +561,9 @@ def _read_object(store_raw: str, digest: str, size: int) -> tuple[str, bytes | N
     return "ok", bytes(data)
 
 
-def preview_restore(
+def _build_preview(
     root: str | os.PathLike[str], store: str | os.PathLike[str]
-) -> RestorePreview:
-    """Show what restore would do, including drift and missing capture."""
+) -> tuple[RestorePreview, dict[str, tuple[str, bytes | None, int | None]]]:
     root_raw = _root_path(root)
     store_raw = _validate_store(store)
     manifest = load_checkpoint(store_raw)
@@ -524,6 +572,8 @@ def preview_restore(
     items: list[PathPreview] = []
     warnings: list[str] = []
     errors: list[str] = []
+    current_states: dict[str, tuple[str, bytes | None, int | None]] = {}
+    current_fingerprints: dict[str, tuple[str | None, int | None]] = {}
     with _open_root(root_raw) as root_fd:
         for entry in manifest["paths"]:
             path = entry["path"]
@@ -537,8 +587,20 @@ def preview_restore(
             current_state, current, current_mode, current_error = _read_current(
                 root_fd, path
             )
+            if (
+                current_state == "present"
+                and current is not None
+                and current_mode is not None
+            ):
+                current_states[path] = ("present", current, current_mode)
+                current_fingerprints[path] = (
+                    hashlib.sha256(current).hexdigest(),
+                    current_mode,
+                )
+            else:
+                current_states[path] = (current_state, None, None)
+                current_fingerprints[path] = (None, None)
             if current_state == "unsafe":
-                current_state = "unsafe"
                 warning = f"unsafe current path: {current_error or path}"
                 errors.append(warning)
                 items.append(
@@ -610,7 +672,37 @@ def preview_restore(
                 )
     requires_force = any(item.drift for item in items)
     can_restore = not errors
-    return RestorePreview(
+    records = []
+    for item in items:
+        current_digest, current_mode = current_fingerprints[item.path]
+        records.append(
+            {
+                "path": item.path,
+                "checkpoint_state": item.checkpoint_state,
+                "current_state": item.current_state,
+                "current_sha256": current_digest,
+                "current_mode": current_mode,
+                "capture_state": item.capture_state,
+                "status": item.status,
+                "action": item.action,
+                "drift": item.drift,
+                "warning": item.warning,
+            }
+        )
+    token = _manifest_digest(
+        {
+            "format": FORMAT,
+            "root": root_raw,
+            "checkpoint_root": manifest["root"],
+            "manifest_sha256": manifest["manifest_sha256"],
+            "paths": records,
+            "warnings": warnings,
+            "errors": errors,
+            "requires_force": requires_force,
+            "can_restore": can_restore,
+        }
+    )
+    preview = RestorePreview(
         root=root_raw,
         checkpoint_created=str(manifest["created_at"]),
         paths=tuple(items),
@@ -618,7 +710,16 @@ def preview_restore(
         errors=tuple(errors),
         requires_force=requires_force,
         can_restore=can_restore,
+        token=token,
     )
+    return preview, current_states
+
+
+def preview_restore(
+    root: str | os.PathLike[str], store: str | os.PathLike[str]
+) -> RestorePreview:
+    """Show what restore would do, including drift and missing capture."""
+    return _build_preview(root, store)[0]
 
 
 def _open_parent(root_fd: int, path: str, *, create: bool) -> tuple[int, str]:
@@ -706,16 +807,38 @@ def restore_checkpoint(
     *,
     confirm: bool = False,
     force: bool = False,
+    token: str | None = None,
 ) -> RestoreResult:
-    """Restore after preview; drift needs confirm+force, missing capture blocks."""
+    """Restore after preview; confirmation token binds the reviewed state.
+
+    Drift needs the reviewed token plus force. Missing capture or an unsafe
+    current path blocks restoration. If a write fails partway through, paths
+    already changed are rolled back and the failure reports the recovery result.
+    """
     if type(confirm) is not bool or type(force) is not bool:
         raise RollbackError("invalid confirmation mode")
-    if not confirm:
-        raise ConfirmationRequired(preview_restore(root, store))
+    if token is not None and not isinstance(token, str):
+        raise RollbackError("invalid confirmation token")
     store_raw = _validate_store(store)
-    preview = preview_restore(root, store_raw)
+    preview, current_states = _build_preview(root, store_raw)
+    if not confirm:
+        raise ConfirmationRequired(preview)
     if not preview.can_restore:
         raise RestoreBlocked("checkpoint capture is incomplete or unsafe", preview)
+    modifies = any(item.action in ("write", "remove") for item in preview.paths)
+    if modifies:
+        if not token:
+            raise StalePreview(
+                "confirmation token is required to modify files; "
+                "preview again before confirming",
+                preview,
+            )
+        if token != preview.token:
+            raise StalePreview(
+                "restore preview is stale; files or checkpoint changed since "
+                "preview; preview again before confirming",
+                preview,
+            )
     if preview.requires_force and not force:
         raise DriftDetected(preview)
     manifest = load_checkpoint(store_raw)
@@ -727,20 +850,88 @@ def restore_checkpoint(
                 raise CheckpointError(f"missing capture for {entry['path']}")
             objects[entry["sha256"]] = data
     actions = {item.path: item for item in preview.paths}
+    snapshots = {
+        item.path: current_states[item.path]
+        for item in preview.paths
+        if item.action in ("write", "remove")
+    }
     restored: list[str] = []
+    completed: list[tuple[str, str, tuple[str, bytes | None, int | None]]] = []
     with _open_root(root) as root_fd:
         for entry in manifest["paths"]:
             path = entry["path"]
             action = actions[path].action
-            if action == "write":
-                assert entry["state"] == "regular"
-                _write_restored(
-                    root_fd, path, objects[entry["sha256"]], entry["mode"]
-                )
-                restored.append(path)
-            elif action == "remove":
-                _remove_restored(root_fd, path)
-                restored.append(path)
+            if action not in ("write", "remove"):
+                continue
+            snapshot = snapshots[path]
+            try:
+                if action == "write":
+                    assert entry["state"] == "regular"
+                    _write_restored(
+                        root_fd, path, objects[entry["sha256"]], entry["mode"]
+                    )
+                else:
+                    _remove_restored(root_fd, path)
+            except (RollbackError, OSError) as exc:
+                failed_error = str(exc) or exc.__class__.__name__
+                recovered: list[str] = []
+                unrecovered: list[str] = []
+                recovery_errors: list[str] = []
+                for done_path, _done_action, done_snapshot in reversed(completed):
+                    state, data, mode = done_snapshot
+                    try:
+                        if state == "present":
+                            assert data is not None and mode is not None
+                            _write_restored(root_fd, done_path, data, mode)
+                        elif state == "missing":
+                            _remove_restored(root_fd, done_path)
+                        else:
+                            raise RollbackError(
+                                f"unsupported recovery state for {done_path}"
+                            )
+                        recovered.append(done_path)
+                    except (RollbackError, OSError) as recovery_exc:
+                        unrecovered.append(done_path)
+                        recovery_errors.append(f"{done_path}: {recovery_exc}")
+                message = f"restore {action} failed for {path}: {failed_error}"
+                if not completed:
+                    message += "; no files were changed"
+                elif not unrecovered:
+                    message += (
+                        f"; rolled back {len(recovered)} previously restored "
+                        f"path(s): {', '.join(recovered)}; checkout unchanged"
+                    )
+                else:
+                    message += (
+                        f"; partial restore: rolled back {len(recovered)} path(s)"
+                    )
+                    if recovered:
+                        message += f": {', '.join(recovered)}"
+                    message += (
+                        f"; could not roll back {len(unrecovered)} path(s): "
+                        f"{', '.join(unrecovered)}"
+                    )
+                    if recovery_errors:
+                        message += (
+                            f"; recovery errors: {'; '.join(recovery_errors)}"
+                        )
+                    message += (
+                        "; inspect the affected paths and preview again before "
+                        "retrying"
+                    )
+                raise RestoreFailed(
+                    message,
+                    preview=preview,
+                    failed_path=path,
+                    failed_action=action,
+                    failed_error=failed_error,
+                    restored_before_failure=[done for done, _, _ in completed],
+                    recovered=recovered,
+                    unrecovered=unrecovered,
+                    recovery_errors=recovery_errors,
+                ) from exc
+            completed.append((path, action, snapshot))
+            restored.append(path)
     return RestoreResult(
         root=_root_path(root), restored=tuple(restored), warnings=preview.warnings
     )
@@ -784,6 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     restore.add_argument("--store", required=True, type=Path)
     restore.add_argument("--confirm", action="store_true")
     restore.add_argument("--force", action="store_true")
+    restore.add_argument("--token")
     args = parser.parse_args(argv)
     root = Path(os.path.abspath(str(args.root)))
     store = Path(os.path.abspath(str(args.store)))
@@ -803,11 +995,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(verify_checkpoint(root, store))
         else:
             result = restore_checkpoint(
-                root, store, confirm=args.confirm, force=args.force
+                root,
+                store,
+                confirm=args.confirm,
+                force=args.force,
+                token=args.token,
             )
             _print_json(result.as_dict())
         return 0
-    except (ConfirmationRequired, DriftDetected, RestoreBlocked) as exc:
+    except RestoreFailed as exc:
+        _print_json(exc.as_dict())
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (ConfirmationRequired, DriftDetected, RestoreBlocked, StalePreview) as exc:
         _print_json(exc.preview.as_dict())
         print(f"error: {exc}", file=sys.stderr)
         return 2

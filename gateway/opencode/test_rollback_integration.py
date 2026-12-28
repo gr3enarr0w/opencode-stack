@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import stat
 import struct
@@ -268,6 +269,9 @@ class TuiSession:
     def visible_text(self):
         return ANSI.sub(b"", bytes(self.raw)).decode(errors="replace")
 
+    def raw_text_from(self, offset):
+        return ANSI.sub(b"", bytes(self.raw[offset:])).decode(errors="replace")
+
     def screen_text(self, limit=80):
         lines = []
         for row in self.screen.lines:
@@ -402,6 +406,126 @@ def file_state(project, names=("tracked.txt", "user-untracked.txt")):
     return result
 
 
+def mentions_path(text, name):
+    """Match an exact path token, so tracked.txt is not found in user-untracked.txt."""
+    pattern = rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])"
+    return re.search(pattern, text) is not None
+
+
+def _snapshot_repositories(root):
+    repositories = []
+    seen = set()
+    for base in (root / "data", root / "state", root / "cache", root / "home"):
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            current = Path(dirpath)
+            repo = None
+            if ".git" in dirnames:
+                repo = current / ".git"
+                dirnames.remove(".git")
+            elif "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+                repo = current
+                dirnames[:] = []
+            if repo is None:
+                continue
+            try:
+                key = str(repo.resolve())
+            except OSError:
+                key = str(repo)
+            if key not in seen:
+                seen.add(key)
+                repositories.append(repo)
+    return repositories
+
+
+def _snapshot_commits(repo):
+    result = subprocess.run(
+        [
+            "git",
+            f"--git-dir={repo}",
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode == 0:
+        commits = [
+            line.split()[0]
+            for line in result.stdout.splitlines()
+            if line.endswith(" commit")
+        ]
+        if commits:
+            return commits
+    fallback = subprocess.run(
+        ["git", f"--git-dir={repo}", "rev-list", "--all"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if fallback.returncode != 0:
+        return []
+    return [line.strip() for line in fallback.stdout.splitlines() if line.strip()]
+
+
+def snapshot_evidence(root, path, expected):
+    """Look for actual snapshot commits in disposable state and check their content."""
+    repositories = []
+    total_commits = 0
+    original_found = False
+    for repo in _snapshot_repositories(root):
+        try:
+            relative = repo.relative_to(root).as_posix()
+        except ValueError:
+            relative = str(repo)
+        commits = _snapshot_commits(repo)
+        total_commits += len(commits)
+        original_commit = None
+        for commit in commits:
+            try:
+                shown = subprocess.run(
+                    ["git", f"--git-dir={repo}", "show", f"{commit}:{path}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if shown.returncode == 0 and shown.stdout == expected:
+                original_commit = commit
+                original_found = True
+                break
+        repositories.append(
+            {
+                "path": relative,
+                "commit_count": len(commits),
+                "commits": commits[:10],
+                "contains_expected_original": original_commit is not None,
+                "original_commit": original_commit,
+            }
+        )
+    snapshot_named_paths = []
+    data_dir = root / "data"
+    if data_dir.is_dir():
+        for item in data_dir.rglob("*"):
+            if "snapshot" in item.name.lower():
+                try:
+                    snapshot_named_paths.append(item.relative_to(root).as_posix())
+                except ValueError:
+                    snapshot_named_paths.append(str(item))
+                if len(snapshot_named_paths) >= 20:
+                    break
+    return {
+        "repositories": repositories,
+        "total_commits": total_commits,
+        "original_found": original_found,
+        "snapshot_named_paths": snapshot_named_paths,
+    }
+
+
 def screen_excerpt(session):
     lines = [line for line in session.screen_text().splitlines() if line.strip()]
     if lines:
@@ -452,7 +576,7 @@ def palette_probe(session, terms):
                 word in line.lower()
                 for word in (
                     term, "undo", "redo", "restore", "diff", "review", "snapshot",
-                    "conversation", "code",
+                    "conversation", "code", "combined", "rewind", "revert",
                 )
             )
         ]
@@ -465,10 +589,113 @@ def palette_probe(session, terms):
     return report
 
 
-def review_probe(session):
+def palette_search(session, term):
+    """Search the palette and return only lines that appeared with the results."""
+    session.clear_input()
+    before = screen_excerpt(session)
+    session.send_key(b"\x10")
+    session.wait_quiet(0.5, 3.0)
+    opened = screen_excerpt(session)
+    if opened == before:
+        session.send_key(b"\x1b")
+        session.wait_quiet(0.3, 2.0)
+        return {"opened": False, "fresh_lines": [], "screen_lines": opened[:20]}
+    session.send_key(term.encode())
+    session.wait_quiet(0.5, 3.0)
+    lines = screen_excerpt(session)
+    fresh = [line for line in lines if line not in before]
+    session.send_key(b"\x1b")
+    session.wait_quiet(0.3, 2.0)
+    return {"opened": True, "fresh_lines": fresh[:20], "screen_lines": lines[:20]}
+
+
+def restore_scope_probe(session):
+    """Identify explicit code-only, conversation-only and combined restore controls."""
+    query_terms = (
+        "restore", "undo", "redo", "code", "conversation", "combined",
+        "rewind", "revert",
+    )
+    queries = {}
+    candidates = []
+    seen = set()
+    for term in query_terms:
+        result = palette_search(session, term)
+        queries[term] = result
+        for line in result["fresh_lines"]:
+            normalized = line.strip().lstrip(">").strip().lower()
+            if normalized in query_terms or line in seen:
+                continue
+            seen.add(line)
+            candidates.append((term, line))
+    action = re.compile(r"\b(restore[sd]?|restoring|undo|redo|revert|rewind|checkpoint)\b", re.I)
+    code = re.compile(r"\b(code|file|files|workspace|working tree|edit|edits)\b", re.I)
+    conversation = re.compile(r"\b(conversation|chat|messages?|session|history)\b", re.I)
+    combined = re.compile(r"\b(combined|both|everything|all)\b", re.I)
+    scope_matches = {
+        "code_only": [],
+        "conversation_only": [],
+        "combined": [],
+    }
+    unscoped = []
+    action_lines = []
+    for _, line in candidates:
+        if not action.search(line):
+            continue
+        action_lines.append(line)
+        has_code = bool(code.search(line))
+        has_conversation = bool(conversation.search(line))
+        if combined.search(line) or (has_code and has_conversation):
+            scope_matches["combined"].append(line)
+        elif has_code:
+            scope_matches["code_only"].append(line)
+        elif has_conversation:
+            scope_matches["conversation_only"].append(line)
+        else:
+            unscoped.append(line)
+    labels = {
+        "code_only": "code/file changes only",
+        "conversation_only": "conversation only",
+        "combined": "combined code and conversation",
+    }
+    scopes = {}
+    gaps = []
+    unsupported = []
+    for name, label in labels.items():
+        matches = sorted(set(scope_matches[name]))
+        supported = bool(matches)
+        if not supported:
+            unsupported.append(name)
+            gaps.append(
+                f"no explicit {label} restore control was observed in the probed palette"
+            )
+        scopes[name] = {
+            "label": label,
+            "supported": supported,
+            "status": "observed" if supported else "not_observed",
+            "matches": matches,
+            "gap": None if supported else gaps[-1],
+        }
+    return {
+        "queries": queries,
+        "action_lines": sorted(set(action_lines))[:40],
+        "scopes": scopes,
+        "unscoped_action_lines": sorted(set(unscoped))[:20],
+        "unsupported_controls": unsupported,
+        "gaps": gaps,
+        "note": "Palette inspection only; no restore-scope command was executed.",
+    }
+
+
+def review_probe(session, command_sources=None):
     """Open a matching native review or diff palette entry and record coverage."""
     report = {}
     blocked_words = ("undo", "redo", "restore", "delete", "remove", "share", "export")
+    command_names = set()
+    if command_sources:
+        command_names.update(command_sources.get("config_commands", []))
+        for key in ("project_command_files", "global_command_files"):
+            for relative in command_sources.get(key, []):
+                command_names.add(Path(relative).stem)
     for term in ("review", "diff"):
         session.clear_input()
         before = screen_excerpt(session)
@@ -490,14 +717,34 @@ def review_probe(session):
         ]
         report[term]["matches"] = matches[:20]
         if matches:
+            selected = matches[0]
+            source_name = next(
+                (
+                    name for name in sorted(command_names)
+                    if name and name.lower() in selected.lower()
+                ),
+                None,
+            )
+            report[term]["selected_line"] = selected
+            report[term]["command_source"] = (
+                f"configured command: {source_name}"
+                if source_name
+                else "not in configured/project/global command inventory (native or plugin)"
+            )
+            viewer_offset = len(session.raw)
             session.send_key(b"\r")
             session.wait_quiet(1.0, 5.0)
             viewer = screen_excerpt(session)
-            visible = session.visible_text()
+            fresh_viewer = session.raw_text_from(viewer_offset)
             report[term]["viewer_screen"] = viewer
-            report[term]["viewer_mentions_tracked"] = "tracked.txt" in visible
-            report[term]["viewer_mentions_untracked"] = "user-untracked.txt" in visible
-            report[term]["viewer_mentions_agent_edit"] = "agent edit" in visible
+            report[term]["viewer_fresh_characters"] = len(fresh_viewer)
+            report[term]["viewer_mentions_tracked"] = mentions_path(
+                fresh_viewer, "tracked.txt"
+            )
+            report[term]["viewer_mentions_untracked"] = mentions_path(
+                fresh_viewer, "user-untracked.txt"
+            )
+            report[term]["viewer_mentions_agent_edit"] = "agent edit" in fresh_viewer
             session.send_key(b"\x1b")
             session.wait_quiet(0.3, 2.0)
             session.send_key(b"\x1b")
@@ -534,12 +781,14 @@ def probe_main(binary, base, port):
         "user-untracked.txt": USER_UNTRACKED_ORIGINAL,
     }
     side_effect = root / "side-effect.txt"
+    snapshot_before = snapshot_evidence(root, "tracked.txt", USER_TRACKED_ORIGINAL)
     report = {
         "scenario": "git-dirty-tracked-and-untracked",
         "binary": str(binary),
         "git_backed_snapshot_fixture": True,
         "before": before,
         "checkpoint_captured": True,
+        "snapshot_before_agent": snapshot_before,
     }
     session = TuiSession(binary, project, env, label="main", prompt=MAIN_PROMPT)
     try:
@@ -555,15 +804,29 @@ def probe_main(binary, base, port):
         assert side_effect.is_file(), "Scripted shell side effect did not run"
         report["after_agent"] = file_state(project)
         report["side_effect_after_agent"] = side_effect.read_text(encoding="utf-8")
+        snapshot_after = snapshot_evidence(root, "tracked.txt", USER_TRACKED_ORIGINAL)
+        report["snapshot_after_agent"] = snapshot_after
+        report["actual_snapshot_observed"] = (
+            snapshot_after["total_commits"] > snapshot_before["total_commits"]
+        )
+        report["snapshot_original_preserved"] = snapshot_after["original_found"]
         report["command_sources"] = command_inventory(root, project)
         visible_after_edit = session.visible_text()
-        report["native_edit_mentions_tracked"] = "tracked.txt" in visible_after_edit
-        report["native_edit_mentions_untracked"] = "user-untracked.txt" in visible_after_edit
+        report["native_edit_mentions_tracked"] = mentions_path(
+            visible_after_edit, "tracked.txt"
+        )
+        report["native_edit_mentions_untracked"] = mentions_path(
+            visible_after_edit, "user-untracked.txt"
+        )
         report["native_edit_screen"] = screen_excerpt(session)
         report["palette"] = palette_probe(
             session,
-            ["undo", "redo", "restore", "diff", "review", "snapshot", "code", "conversation"],
+            [
+                "undo", "redo", "restore", "diff", "review", "snapshot",
+                "code", "conversation", "combined", "rewind", "revert",
+            ],
         )
+        report["restore_scopes"] = restore_scope_probe(session)
         changed, undo_screen = run_history_command(
             session,
             "/undo",
@@ -594,9 +857,22 @@ def probe_main(binary, base, port):
             report["after_undo"]["tracked.txt"] == USER_TRACKED_ORIGINAL
             and report["after_undo"]["user-untracked.txt"] == USER_UNTRACKED_ORIGINAL
         )
-        report["native_review"] = review_probe(session)
+        report["native_review"] = review_probe(session, report["command_sources"])
     finally:
         session.close()
+
+    report["native_control_gaps"] = list(
+        report.get("restore_scopes", {}).get("gaps", [])
+    )
+    if not report.get("actual_snapshot_observed"):
+        report["native_control_gaps"].append(
+            "no snapshot commit change was observed under disposable XDG state"
+        )
+    for term, entry in report.get("native_review", {}).items():
+        if entry.get("palette_opened") and not entry.get("matches"):
+            report["native_control_gaps"].append(
+                f"no native {term} palette action was observed"
+            )
 
     # A post-capture manual edit must be visible as drift before restoring.
     manual = "post-capture manual edit\n"
@@ -608,12 +884,21 @@ def probe_main(binary, base, port):
     assert any(item.path == "tracked.txt" and item.status == "modified" for item in preview.paths)
     assert any("drift" in warning for warning in preview.warnings)
     try:
-        rollback.restore_checkpoint(project, checkpoint, confirm=True)
+        rollback.restore_checkpoint(
+            project, checkpoint, confirm=True, token=preview.token
+        )
         raise AssertionError("drift restore unexpectedly succeeded without --force")
     except rollback.DriftDetected:
         pass
     assert (project / "tracked.txt").read_text(encoding="utf-8") == manual
-    restored = rollback.restore_checkpoint(project, checkpoint, confirm=True, force=True)
+    forced_preview = rollback.preview_restore(project, checkpoint)
+    restored = rollback.restore_checkpoint(
+        project,
+        checkpoint,
+        confirm=True,
+        force=True,
+        token=forced_preview.token,
+    )
     report["local_restore"] = restored.as_dict()
     assert file_state(project) == before
     report["after_local_restore"] = file_state(project)
@@ -635,7 +920,13 @@ def probe_main(binary, base, port):
     assert missing_preview.paths[0].status == "missing_capture"
     assert any("missing capture" in warning for warning in missing_preview.warnings)
     try:
-        rollback.restore_checkpoint(project, missing_store, confirm=True, force=True)
+        rollback.restore_checkpoint(
+            project,
+            missing_store,
+            confirm=True,
+            force=True,
+            token=missing_preview.token,
+        )
         raise AssertionError("missing capture restore unexpectedly succeeded")
     except rollback.RestoreBlocked:
         pass
@@ -651,10 +942,12 @@ def probe_nongit(binary, base, port):
         project, checkpoint, ["tracked.txt", "user-untracked.txt"]
     )
     before = file_state(project)
+    snapshot_before = snapshot_evidence(root, "tracked.txt", USER_TRACKED_ORIGINAL)
     report = {
         "scenario": "non-git-fixture",
         "git_backed_snapshot_fixture": False,
         "before": before,
+        "snapshot_before_agent": snapshot_before,
     }
     session = TuiSession(binary, project, env, label="non-git", prompt=NONGIT_PROMPT)
     try:
@@ -667,6 +960,12 @@ def probe_nongit(binary, base, port):
         assert report["agent_completed"], "Non-Git fixture did not complete scripted edit"
         assert (project / "tracked.txt").read_text(encoding="utf-8") == AGENT_EDIT
         report["after_agent"] = file_state(project)
+        snapshot_after = snapshot_evidence(root, "tracked.txt", USER_TRACKED_ORIGINAL)
+        report["snapshot_after_agent"] = snapshot_after
+        report["actual_snapshot_observed"] = (
+            snapshot_after["total_commits"] > snapshot_before["total_commits"]
+        )
+        report["snapshot_original_preserved"] = snapshot_after["original_found"]
         report["native_edit_screen"] = screen_excerpt(session)
         changed, undo_screen = run_history_command(
             session,
@@ -692,12 +991,20 @@ def probe_nongit(binary, base, port):
     finally:
         session.close()
 
+    report["native_control_gaps"] = []
+    if not report.get("actual_snapshot_observed"):
+        report["native_control_gaps"].append(
+            "no snapshot commit change was observed under disposable XDG state"
+        )
+
     if read_text_or_none(project / "tracked.txt") == USER_TRACKED_ORIGINAL:
         (project / "tracked.txt").write_text("post-native drift\n", encoding="utf-8")
     preview = rollback.preview_restore(project, checkpoint)
     report["preview_before_restore"] = preview.as_dict()
     assert preview.requires_force
-    rollback.restore_checkpoint(project, checkpoint, confirm=True, force=True)
+    rollback.restore_checkpoint(
+        project, checkpoint, confirm=True, force=True, token=preview.token
+    )
     assert file_state(project) == before
     report["after_local_restore"] = file_state(project)
     return report
@@ -728,7 +1035,31 @@ def probe_capture_failure(binary, base, port):
     unreadable.write_text("fixture unreadable\n", encoding="utf-8")
     original_mode = unreadable.stat().st_mode
     unreadable.chmod(0)
+    unreadable_readable = True
+    try:
+        with open(unreadable, "rb"):
+            pass
+    except OSError:
+        unreadable_readable = False
+    report["unreadable_fixture_readable"] = unreadable_readable
+    if not unreadable_readable:
+        local_unreadable_store = root / "local-unreadable-capture"
+        try:
+            rollback.create_checkpoint(
+                project, local_unreadable_store, ["unreadable.txt"]
+            )
+            raise AssertionError("local capture accepted an unreadable file")
+        except rollback.CaptureError as exc:
+            report["local_unreadable_capture_failure"] = str(exc)
+        assert not local_unreadable_store.exists()
+    else:
+        report["local_unreadable_capture_failure"] = (
+            "unverified: mode-000 fixture file is still readable by this process"
+        )
+    snapshot_before = snapshot_evidence(root, "safe.txt", "safe original\n")
+    report["snapshot_before_agent"] = snapshot_before
     session = None
+    capture_status = "unverified: TUI did not start"
     try:
         session = TuiSession(
             binary, project, env, label="capture-failure", prompt=CAPTURE_PROMPT
@@ -743,37 +1074,84 @@ def probe_capture_failure(binary, base, port):
             session.wait_quiet(0.8, 4.0)
             report["after_agent"] = file_state(project, tracked_names)
             report["native_edit_screen"] = screen_excerpt(session)
-            previous_safe = read_text_or_none(project / "safe.txt")
-            _, undo_screen = run_history_command(
-                session,
-                "/undo",
-                lambda: read_text_or_none(project / "safe.txt") != previous_safe,
+            snapshot_after = snapshot_evidence(root, "safe.txt", "safe original\n")
+            report["snapshot_after_agent"] = snapshot_after
+            snapshot_change = (
+                snapshot_after["total_commits"] > snapshot_before["total_commits"]
             )
-            report["undo_screen"] = undo_screen
-            report["after_undo"] = file_state(project, tracked_names)
-            report["native_undo_restored_safe"] = (
-                report["after_undo"]["safe.txt"] == "safe original\n"
-            )
-            report["after_undo_preserved_user_work"] = (
-                report["after_undo"]["tracked.txt"] == USER_TRACKED_ORIGINAL
-                and report["after_undo"]["user-untracked.txt"] == USER_UNTRACKED_ORIGINAL
-            )
+            report["snapshot_commit_change_observed"] = snapshot_change
             visible = session.visible_text().lower()
             report["native_failure_terms"] = [
-                word for word in ("snapshot", "error", "failed", "denied", "unreadable")
+                word
+                for word in (
+                    "snapshot", "error", "failed", "failure", "denied",
+                    "unreadable", "permission",
+                )
                 if word in visible
             ]
+            failure_indicators = [
+                word
+                for word in ("error", "failed", "failure", "denied", "unreadable", "permission")
+                if word in visible
+            ]
+            report["native_capture_failure_indicators"] = failure_indicators
+            if report["agent_completed"]:
+                previous_safe = read_text_or_none(project / "safe.txt")
+                changed, undo_screen = run_history_command(
+                    session,
+                    "/undo",
+                    lambda: read_text_or_none(project / "safe.txt") != previous_safe,
+                )
+                report["native_undo_changed_file"] = changed
+                report["undo_screen"] = undo_screen
+                report["after_undo"] = file_state(project, tracked_names)
+                report["native_undo_restored_safe"] = (
+                    report["after_undo"]["safe.txt"] == "safe original\n"
+                )
+                report["after_undo_preserved_user_work"] = (
+                    report["after_undo"]["tracked.txt"] == USER_TRACKED_ORIGINAL
+                    and report["after_undo"]["user-untracked.txt"]
+                    == USER_UNTRACKED_ORIGINAL
+                )
+            else:
+                report["native_undo_unverified"] = (
+                    "scripted agent edit did not complete"
+                )
+            if unreadable_readable:
+                capture_status = (
+                    "unverified: mode-000 fixture file remained readable by this process"
+                )
+            elif failure_indicators:
+                capture_status = "observed"
+            elif not snapshot_change:
+                capture_status = (
+                    "not_observed: no snapshot commit change or explicit failure "
+                    "indicator appeared in bounded TUI output"
+                )
+            else:
+                capture_status = (
+                    "not_observed: snapshot changed but no explicit failure "
+                    "indicator appeared in bounded TUI output"
+                )
     except Exception as exc:  # Report the native limitation rather than masking it.
         report["native_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+        capture_status = f"unavailable: {type(exc).__name__}"
     finally:
         if session is not None:
             session.close()
         unreadable.chmod(stat.S_IMODE(original_mode) or 0o600)
+    report["native_capture_failure_status"] = capture_status
+    report["native_capture_failure_observed"] = capture_status == "observed"
+    report["unreadable_fixture_preserved"] = (
+        read_text_or_none(unreadable) == "fixture unreadable\n"
+    )
 
     preview = rollback.preview_restore(project, checkpoint)
     report["preview_before_local_restore"] = preview.as_dict()
     assert preview.can_restore
-    rollback.restore_checkpoint(project, checkpoint, confirm=True, force=True)
+    rollback.restore_checkpoint(
+        project, checkpoint, confirm=True, force=True, token=preview.token
+    )
     assert file_state(project, tracked_names) == before
     report["after_local_restore"] = file_state(project, tracked_names)
     return report
@@ -810,6 +1188,31 @@ def main():
         actions = list(provider.actions)
         assert any(action["tool"] == "write" for action in actions), actions
         assert any(action["tool"] in ("shell", "bash") for action in actions), actions
+        unverified = [
+            "hosted model behavior, provider billing or production services",
+            "native behavior outside the terminal TUI or on a different OpenCode version",
+            "native controls unavailable through the probed palette/keybindings; see observed rows",
+        ]
+        if not main_report.get("actual_snapshot_observed"):
+            unverified.append(
+                "no snapshot commit change was detected under disposable XDG state "
+                "for the Git-backed fixture"
+            )
+        if not non_git_report.get("actual_snapshot_observed"):
+            unverified.append(
+                "no snapshot commit change was detected under disposable XDG state "
+                "for the non-Git fixture"
+            )
+        if not capture_report.get("native_capture_failure_observed"):
+            unverified.append(
+                "native snapshot capture failure was not observed: "
+                + str(capture_report.get("native_capture_failure_status", "unknown"))
+            )
+        restore_scopes = main_report.get("restore_scopes", {})
+        for scope in restore_scopes.get("unsupported_controls", []):
+            unverified.append(
+                f"native {scope} restore control was not observed in the probed palette"
+            )
         print(
             "ROLLBACK_REPORT "
             + json.dumps(
@@ -833,11 +1236,14 @@ def main():
                         "./test.sh --changed main",
                         "./test.sh --cli",
                     ],
-                    "unverified": [
-                        "hosted model behavior, provider billing or production services",
-                        "native behavior outside the terminal TUI or on a different OpenCode version",
-                        "native controls unavailable through the probed palette/keybindings; see observed rows",
-                    ],
+                    "native_control_gaps": {
+                        "main": main_report.get("native_control_gaps", []),
+                        "non_git": non_git_report.get("native_control_gaps", []),
+                        "capture_failure_status": capture_report.get(
+                            "native_capture_failure_status"
+                        ),
+                    },
+                    "unverified": unverified,
                     "actions": actions,
                     "main": main_report,
                     "non_git": non_git_report,
