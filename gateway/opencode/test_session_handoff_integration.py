@@ -44,6 +44,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
+import session_handoff
 from mini_screen import COLUMNS, ROWS, MiniScreen
 if __package__:
     from .mini_screen import COLUMNS, ROWS, MiniScreen
@@ -65,10 +66,11 @@ class FixtureTest(unittest.TestCase):
 TEST_OLD = TEST_FILE.replace("self.assertEqual(value(), 2)", "self.assertEqual(value(), 1)")
 TEST_MARKER = "test_fixture_handoff_marker"
 SHELL_TEST = "python3 -B -m unittest -v test_app.py"
+APPROVAL_QUESTION = "Approve the fixture handoff?"
 QARGS = {
     "questions": [{
         "header": "Handoff approval",
-        "question": "Approve the fixture handoff?",
+        "question": APPROVAL_QUESTION,
         "options": [
             {"label": "Approve", "description": "allow the fixture action"},
             {"label": "Deny", "description": "leave the action pending"},
@@ -82,6 +84,15 @@ class PrerequisiteError(RuntimeError):
 
 
 BASELINE_VERSION = "2.6.7"
+# Leave time for server and fixture cleanup before the CLI runner's 240s cap.
+SUMMARY_BUDGET_SECONDS = 210
+
+
+def suite_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PrerequisiteError("session handoff suite exceeded its fixture time budget")
+    return remaining
 
 
 def canonical_version(value):
@@ -312,13 +323,13 @@ def all_session_ids(value):
     return set(re.findall(r"\bses_[A-Za-z0-9_-]+", text))
 
 
-def api_request(port, auth, method, path, body=None):
+def api_request(port, auth, method, path, body=None, *, timeout=10):
     opener = build_opener(ProxyHandler({}))
     headers = {"Authorization": auth, "Content-Type": "application/json"}
     payload = None if body is None else json.dumps(body).encode()
     request = Request(f"http://127.0.0.1:{port}" + path, payload, headers, method=method)
     try:
-        with opener.open(request, timeout=10) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read()
             try:
                 return response.status, json.loads(raw) if raw else {}
@@ -341,12 +352,20 @@ def free_port():
 
 
 @contextmanager
-def opencode_server(binary, base_env, cwd, log_path):
+def opencode_server(binary, base_env, cwd, log_path, *, deadline=None):
+    if deadline is not None:
+        suite_time_left(deadline)
     port = free_port()
     password = secrets.token_hex(24)
     env = dict(base_env, OPENCODE_PASSWORD=password, TERM="dumb")
     auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
-    api = lambda method, path, body=None: api_request(port, auth, method, path, body)
+
+    def api(method, path, body=None):
+        timeout = 10
+        if deadline is not None:
+            timeout = min(4 if method == "GET" else 10, suite_time_left(deadline))
+        return api_request(port, auth, method, path, body, timeout=timeout)
+
     stopped = False
     with log_path.open("w") as log:
         process = subprocess.Popen(
@@ -359,26 +378,41 @@ def opencode_server(binary, base_env, cwd, log_path):
             nonlocal stopped
             if stopped:
                 return
-            stopped = True
             if process.poll() is not None:
-                return
+                stopped = True
+                return "already_exited"
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except OSError:
-                process.terminate()
+            except ProcessLookupError:
+                process.wait(timeout=5)
+                stopped = True
+                return "already_exited"
             try:
                 process.wait(timeout=5)
+                stopped = True
+                return "SIGTERM"
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    process.kill()
-                process.wait()
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=4)
+                stopped = True
+                return "SIGKILL"
 
         try:
-            if not poll(lambda: api("GET", "/api/session")[0] is not None, 20):
+            def ready():
+                if process.poll() is not None:
+                    raise PrerequisiteError(f"isolated OpenCode server exited ({process.returncode})")
+                status, data = api("GET", "/api/session")
+                if deadline is None:
+                    # The native capability collector also reports unsupported APIs.
+                    return status is not None
+                return status == 200 and isinstance(data, (list, dict))
+
+            if not poll(ready, 20):
                 raise PrerequisiteError(
-                    f"isolated OpenCode server did not become ready (exit {process.poll()})")
+                    f"isolated OpenCode session API did not become ready (exit {process.poll()})")
             yield {"process": process, "api": api, "port": port, "stop": stop}
         finally:
             stop()
@@ -435,10 +469,10 @@ def git_env(root):
     }
 
 
-def run_git(git, env, cwd, *args, check=True):
+def run_git(git, env, cwd, *args, check=True, timeout=30):
     result = subprocess.run(
         [str(git), *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=timeout,
     )
     if check and result.returncode != 0:
         raise PrerequisiteError(f"temporary git fixture failed: git {' '.join(args)}")
@@ -728,9 +762,15 @@ def observe_tui(binary, env, cwd, titles, scenario, server):
     return observation
 
 
-def worktree_observation(git, git_env_values, project, worktree, root, worktree_provider):
-    status = run_git(git, git_env_values, worktree, "status", "--porcelain", check=False)
-    diff = run_git(git, git_env_values, worktree, "diff", "--name-only", check=False)
+def worktree_observation(git, git_env_values, project, worktree, root, worktree_provider,
+                         *, deadline=None):
+    def timeout():
+        return 30 if deadline is None else min(30, suite_time_left(deadline))
+
+    status = run_git(git, git_env_values, worktree, "status", "--porcelain",
+                     check=False, timeout=timeout())
+    diff = run_git(git, git_env_values, worktree, "diff", "--name-only",
+                   check=False, timeout=timeout())
     changed = sorted({
         line[3:].strip() for line in status.stdout.splitlines()
         if len(line) > 3 and line[3:].strip()
@@ -743,7 +783,7 @@ def worktree_observation(git, git_env_values, project, worktree, root, worktree_
         tests = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "-v", "test_app.py"],
             cwd=worktree, env=test_env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=timeout(),
         )
         test_output = tests.stdout + tests.stderr
         test_result = {
@@ -819,6 +859,98 @@ def pending_form(api, session):
     if status != 200:
         return None
     return find_id(data, "form_") or find_id(data, "frm_")
+
+
+def is_form_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"(?:form|frm)_[A-Za-z0-9_-]+", value))
+
+
+def form_records(value):
+    if isinstance(value, dict):
+        if is_form_id(value.get("id")):
+            yield value
+            return
+        value = value.values()
+    elif not isinstance(value, list):
+        return
+    for item in value:
+        yield from form_records(item)
+
+
+def contains_approval_question(value):
+    if isinstance(value, list):
+        return any(contains_approval_question(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if any(value.get(key) == APPROVAL_QUESTION
+           for key in ("title", "description", "question", "label")):
+        return True
+    return any(contains_approval_question(value.get(key))
+               for key in ("form", "schema", "fields", "questions"))
+
+
+def approval_snapshot(api, session, expected_id=None):
+    status, data = api("GET", f"/api/session/{session}/form")
+    rows = list(form_records(data)) if status == 200 else []
+
+    def pending(row):
+        # The list endpoint exposes pending forms. If it includes a state,
+        # an explicitly terminal form is not evidence of a pending approval.
+        state = row.get("state")
+        status = state.get("status") if isinstance(state, dict) else state
+        return status in (None, "pending")
+
+    pending_rows = [row for row in rows if pending(row)]
+    matching = [row for row in pending_rows
+                if expected_id is None or row["id"] == expected_id]
+    questions = [row for row in matching if contains_approval_question(row)]
+
+    def digests(selected):
+        found = set()
+        for row in selected:
+            try:
+                found.add(session_handoff.approval_digest(row, owner=session))
+            except ValueError:
+                continue
+        return sorted(found)
+
+    return {
+        "http_status": status,
+        "forms_listed": len(rows),
+        "approval_pending": bool(matching),
+        "approval_question_listed": len(questions) == 1,
+        "confirmed_id": questions[0]["id"] if len(questions) == 1 else None,
+        "matched_digests": digests(questions),
+        "pending_digests": digests(pending_rows),
+    }
+
+
+def wait_for_approval(api, session, seconds, *, expected_id=None):
+    # Keep both assertions tied to one response; a second GET could see a
+    # different form or no longer see the form at all.
+    last = {}
+
+    def confirmed():
+        nonlocal last
+        last = approval_snapshot(api, session, expected_id)
+        return last if last["confirmed_id"] else None
+
+    return poll(confirmed, seconds) or last
+
+
+def disconnect_with_approval(server, session, *, seconds=35):
+    before = wait_for_approval(server["api"], session, seconds)
+    form_id = before.pop("confirmed_id", None)
+    if not form_id:
+        raise PrerequisiteError(
+            "worktree approval not confirmed before restart; "
+            f"no prompt was retried (last form observation: {json.dumps(before, sort_keys=True)})")
+    before["shutdown"] = server["stop"]()
+    if before["shutdown"] != "SIGTERM":
+        raise PrerequisiteError(
+            "worktree approval confirmed, but server did not stop on SIGTERM "
+            f"(observation: {json.dumps(before, sort_keys=True)}); no prompt was retried")
+    return form_id, before
 
 
 def message_digest(api, session):
@@ -1230,6 +1362,7 @@ def summary_scenario(binary):
     import background_jobs
     import session_handoff
 
+    deadline = time.monotonic() + SUMMARY_BUDGET_SECONDS
     binary = binary.expanduser().resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise PrerequisiteError(f"not an executable OpenCode binary: {binary}")
@@ -1271,7 +1404,9 @@ def summary_scenario(binary):
                 version_done.stdout + version_done.stderr, version_done.returncode)
 
             source = worktree_session = None
-            with opencode_server(binary, env, project, root / "summary-a.log") as server_a:
+            with opencode_server(
+                binary, env, project, root / "summary-a.log", deadline=deadline,
+            ) as server_a:
                 api_a = server_a["api"]
                 _, source = api_session(api_a, "Handoff summary source")
                 if source:
@@ -1284,7 +1419,9 @@ def summary_scenario(binary):
                         wait_session_message(api_a, source, reply)
 
             retained_markers = {}
-            with opencode_server(binary, env, project, root / "summary-b.log") as server_b:
+            with opencode_server(
+                binary, env, project, root / "summary-b.log", deadline=deadline,
+            ) as server_b:
                 api_b = server_b["api"]
                 list_status, _ = api_b("GET", "/api/session")
                 native_review_recap = {
@@ -1312,16 +1449,35 @@ def summary_scenario(binary):
                 native_review_recap["retained_markers_preserved"] = bool(
                     retained_markers and all(retained_markers.values()))
 
-            with opencode_server(binary, env, worktree, root / "summary-c.log") as server_c:
+            with opencode_server(
+                binary, env, worktree, root / "summary-c.log", deadline=deadline,
+            ) as server_c:
                 api_c = server_c["api"]
-                _, worktree_session = api_session(api_c, "Handoff summary worktree")
-                if worktree_session:
-                    api_c("POST", f"/api/session/{worktree_session}/prompt",
-                          {"text": scenario.worktree_prompt})
-                    poll(lambda: pending_form(api_c, worktree_session), 35)
-                    wait_session_message(api_c, worktree_session, TEST_MARKER, 8)
+                session_status, worktree_session = api_session(api_c, "Handoff summary worktree")
+                if not worktree_session or session_status is None or not 200 <= session_status < 300:
+                    raise PrerequisiteError(f"worktree session creation failed (HTTP {session_status})")
+                prompt_status, _ = api_c("POST", f"/api/session/{worktree_session}/prompt",
+                                         {"text": scenario.worktree_prompt})
+                if prompt_status is None or not 200 <= prompt_status < 300:
+                    raise PrerequisiteError(
+                        f"worktree prompt not acknowledged (HTTP {prompt_status}); not retried")
+                test_before = bool(wait_session_message(api_c, worktree_session, TEST_MARKER, 8))
+                try:
+                    approval_id, approval_before = disconnect_with_approval(server_c, worktree_session)
+                except PrerequisiteError as error:
+                    rows = [row for row in provider_requests(provider) if row["label"] == "worktree"]
+                    question_turn_seen = any(row["tool_calls_so_far"] == 3
+                                             and row["tool_flags"]["question"] for row in rows)
+                    raise PrerequisiteError(
+                        f"{error}; test_in_session={test_before}, "
+                        f"provider_question_turn_seen={question_turn_seen}") from error
+                approval_before["prompt_http_status"] = prompt_status
+                approval_before["test_in_session"] = test_before
 
             owner = worktree_session
+            # Reserve the launcher's two 10s waits before starting detached work.
+            if suite_time_left(deadline) <= 20:
+                raise PrerequisiteError("insufficient suite budget to start the fixture job")
             if owner:
                 worker = root / "fixture_summary_job.py"
                 worker.write_text(
@@ -1344,6 +1500,7 @@ def summary_scenario(binary):
                         ),
                     }],
                     expected_jobs=[started_job["job"], "job_0123456789abcdef"],
+                    approvals=approval_before.get("matched_digests"),
                 )
             else:
                 summary = None
@@ -1360,28 +1517,34 @@ def summary_scenario(binary):
             native_worktree = {}
             brief = None
             final_summary = None
-            with opencode_server(binary, env, worktree, root / "summary-d.log") as server_d:
+            cli_brief = None
+            cli_stdout = ""
+            cli_exit = None
+            with opencode_server(
+                binary, env, worktree, root / "summary-d.log", deadline=deadline,
+            ) as server_d:
                 api_d = server_d["api"]
-                test_after = bool(
-                    owner and wait_session_message(api_d, owner, TEST_MARKER, 8))
-                form_after = None
-                question_after = False
-                if owner:
-                    form_after = poll(lambda: pending_form(api_d, owner), 8)
-                    if form_after:
-                        status_after, form_data_after = api_d(
-                            "GET", f"/api/session/{owner}/form")
-                        question_after = bool(
-                            status_after == 200 and form_data_after is not None
-                            and "Approve the fixture handoff?" in json.dumps(form_data_after))
+                test_after = bool(wait_session_message(api_d, owner, TEST_MARKER, 8))
+                approval_after = wait_for_approval(api_d, owner, 8, expected_id=approval_id)
+                same_approval = approval_after.pop("confirmed_id", None) == approval_id
+                approval_pending = approval_after.get("approval_pending", False)
+                question_after = approval_after.get("approval_question_listed", False)
+                native_approval_preserved = bool(
+                    approval_before["approval_pending"]
+                    and approval_before["approval_question_listed"]
+                    and approval_pending and question_after and same_approval)
                 files_after = worktree_observation(
-                    git, git_env_values, project, worktree, root, provider)
+                    git, git_env_values, project, worktree, root, provider, deadline=deadline)
                 native_worktree = {
                     "changed_files": files_after["changed_files"],
                     "independent_test_exit": files_after["independent_test"].get("exit"),
                     "test_in_session": test_after,
-                    "approval_pending": bool(form_after),
+                    "approval_pending": approval_pending,
                     "approval_question_listed": question_after,
+                    "same_approval_confirmed": same_approval,
+                    "native_approval_preserved": native_approval_preserved,
+                    "approval_before_restart": approval_before,
+                    "approval_after_restart": approval_after,
                 }
                 if owner and summary is not None:
                     refreshed = session_handoff.refresh_summary(
@@ -1400,8 +1563,9 @@ def summary_scenario(binary):
                             "independent_exit": files_after["independent_test"].get("exit"),
                         },
                         "open_approvals": {
-                            "pending": bool(form_after),
+                            "pending": approval_pending,
                             "question_listed": question_after,
+                            "pending_digests": approval_after.get("pending_digests", []),
                         },
                         "review": ({"findings": [retained_review]}
                                    if retained_review else None),
@@ -1417,6 +1581,26 @@ def summary_scenario(binary):
                             job_state, owner, started_job["job"], grace=0.5)
                     final_summary = session_handoff.refresh_summary(
                         owner, state_dir=summary_state, job_state_dir=job_state)
+                    cli_native = root / "summary-native-approval.json"
+                    cli_native.write_text(json.dumps({
+                        "open_approvals": native["open_approvals"],
+                    }))
+                    cli_timeout = max(1, min(15, suite_time_left(deadline)))
+                    cli_done = subprocess.run(
+                        [sys.executable, "-B", str(Path(session_handoff.__file__).resolve()),
+                         "--state-dir", str(summary_state),
+                         "--job-state-dir", str(job_state),
+                         "reconnect", "--session", owner, "--native", str(cli_native)],
+                        cwd=root, env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=cli_timeout,
+                    )
+                    cli_exit = cli_done.returncode
+                    cli_stdout = cli_done.stdout
+                    if cli_done.returncode == 0:
+                        try:
+                            cli_brief = json.loads(cli_done.stdout).get("brief")
+                        except ValueError:
+                            cli_brief = None
 
             job_id = started_job["job"] if started_job else None
             initial_job = next((row for row in initial_rows if row["job"] == job_id), None)
@@ -1431,6 +1615,17 @@ def summary_scenario(binary):
                 scenario.recap_prompt, scenario.recap_reply,
                 TEST_MARKER, "Approve the fixture handoff?", APP_NEW,
             )
+            approval_recovery = brief.get("approval_recovery") if brief else None
+            cli_approval = cli_brief.get("approval_recovery") if cli_brief else None
+            pending_after_digests = approval_after.get("pending_digests", [])
+            if native_worktree.get("native_approval_preserved"):
+                expected_approval_status = "exact_pending"
+            elif not pending_after_digests and not approval_pending and not question_after:
+                expected_approval_status = "lost"
+            elif pending_after_digests:
+                expected_approval_status = "changed"
+            else:
+                expected_approval_status = "unverified"
             checks = {
                 "isolation": all(isolation.values()),
                 "native_review_recap_preserved": all(native_review_recap.values()),
@@ -1440,9 +1635,52 @@ def summary_scenario(binary):
                 "native_test_preserved": bool(
                     native_worktree.get("test_in_session")
                     and native_worktree.get("independent_test_exit") == 0),
-                "native_approval_preserved": bool(
-                    native_worktree.get("approval_pending")
-                    and native_worktree.get("approval_question_listed")),
+                "native_approval_exact_before_restart": bool(
+                    approval_before["approval_pending"]
+                    and approval_before["approval_question_listed"]
+                    and approval_before.get("matched_digests")),
+                "native_approval_observation_recorded_separately": bool(
+                    isinstance(native_worktree.get("native_approval_preserved"), bool)
+                    and native_worktree.get("native_approval_preserved")
+                    is native_approval_preserved
+                    and native_worktree.get("approval_pending") == approval_pending
+                    and native_worktree.get("approval_question_listed") == question_after),
+                "approval_recovery_matches_native_observation": bool(
+                    approval_recovery
+                    and approval_recovery.get("status") == expected_approval_status
+                    and approval_recovery.get("exact_pending_actionable")
+                    is (expected_approval_status == "exact_pending")
+                    and approval_recovery.get("manual_fresh_approval_required")
+                    is (expected_approval_status != "exact_pending")
+                    and approval_recovery.get("automatic_retry_allowed") is False
+                    and approval_recovery.get("automatic_grant_performed") is False
+                    and (
+                        expected_approval_status == "exact_pending"
+                        or (
+                            "fresh manual approval"
+                            in approval_recovery.get("instruction", "")
+                            and any(entry.get("kind") == "pending_approval"
+                                    for entry in brief.get("recovery_paths", []))
+                            and approval_recovery.get("instruction")
+                            in brief.get("recovery_instructions", [])
+                        )
+                    )),
+                "cli_reconnect_renders_approval_recovery_instructions": bool(
+                    cli_exit == 0 and cli_approval
+                    and cli_approval.get("status") == expected_approval_status
+                    and cli_approval.get("exact_pending_actionable")
+                    is (expected_approval_status == "exact_pending")
+                    and cli_approval.get("manual_fresh_approval_required")
+                    is (expected_approval_status != "exact_pending")
+                    and cli_approval.get("automatic_retry_allowed") is False
+                    and cli_approval.get("automatic_grant_performed") is False
+                    and cli_approval.get("instruction")
+                    and cli_approval.get("instruction") in cli_stdout
+                    and (
+                        expected_approval_status == "exact_pending"
+                        or any(entry.get("kind") == "pending_approval"
+                               for entry in (cli_brief or {}).get("recovery_paths", []))
+                    )),
                 "summary_is_private_lost_state_only": bool(
                     summary_path and stat.S_IMODE(summary_path.stat().st_mode) == 0o600
                     and not any(marker in summary_text for marker in summary_markers)),
@@ -1465,6 +1703,12 @@ def summary_scenario(binary):
                         brief["before_retry"]["changed_files"])
                     and brief["before_retry"]["test_results"]["in_session"]
                     and brief["before_retry"]["open_approvals"]["pending"]
+                    == approval_pending
+                    and brief["before_retry"]["open_approvals"]["question_listed"]
+                    == question_after
+                    and brief["approval_recovery"]["native_observed"] is True
+                    and brief["approval_recovery"]["native_observation"]["pending"]
+                    == approval_pending
                     and scenario.review_reply in json.dumps(
                         brief["review_and_recap"]["findings"])
                     and scenario.recap_reply in json.dumps(
@@ -1499,6 +1743,16 @@ def summary_scenario(binary):
                 "native_observations": {
                     "review_recap": native_review_recap,
                     "worktree": native_worktree,
+                    "approval": {
+                        "native_approval_preserved": native_worktree.get(
+                            "native_approval_preserved"),
+                        "recovery_status": approval_recovery.get("status")
+                        if approval_recovery else None,
+                        "manual_fresh_approval_required": approval_recovery.get(
+                            "manual_fresh_approval_required")
+                        if approval_recovery else None,
+                        "cli_exit": cli_exit,
+                    },
                 },
                 "lost_state": {
                     "background_jobs": {
@@ -1510,6 +1764,10 @@ def summary_scenario(binary):
                     },
                     "unavailable_service_count": sum(
                         1 for row in service_rows if not row["available"]),
+                    "pending_approval_digest_count": len(
+                        summary.get("lost_state", {}).get(
+                            "pending_approvals", {}).get("digests", []))
+                    if summary else None,
                 },
                 "not_exercised": [
                     "live shared OpenCode service",

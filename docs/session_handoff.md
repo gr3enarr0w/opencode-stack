@@ -8,16 +8,26 @@ after a disconnect. Native controls remain the primary recovery path:
   its history.
 - Native history carries review findings, recap notes, decisions and
   unfinished tasks through a reconnect.
-- The worktree keeps changed files; native session history retains test
-  results and pending question approvals.
+- The worktree keeps changed files and native session history retains test
+  results. Pending approvals can still be lost when the session API restarts:
+  a pre-restart exact pending form may not exist after reconnect. Inspect
+  pending approvals in OpenCode; transcript text alone does not prove that an
+  approval is still actionable.
 - A native fork, where advertised by the installed binary, leaves the source
   conversation intact and opens the branch. Unsupported or unadvertised fork
   paths remain reported gaps rather than assumed behavior.
 
 The local summary does **not** copy those native values. It records only
 owner-scoped supervised background-job state from
-[`gateway/background_jobs.py`](../gateway/background_jobs.py) and unavailable
-local service or job recovery paths. Reports are private JSON files under
+[`gateway/background_jobs.py`](../gateway/background_jobs.py), unavailable
+local service or job recovery paths, and minimal pending-approval presence.
+For a recorded pending approval it stores only an opaque owner-scoped SHA-256
+digest, never the form identifier, question text, fields, or any
+authorization. On reconnect the brief compares native pending-form digests and
+reports whether the exact approval is still actionable, was lost, or changed.
+Lost, changed or unverified approvals block retry guidance and require an
+explicit fresh manual approval in OpenCode; no automatic retry or grant is
+performed. Reports are private JSON files under
 `${XDG_STATE_HOME:-~/.local/state}/opencode/session-handoffs/<session>.json`.
 The existing sprint-handoff Markdown under `opencode/sprint-handoffs/` is
 unchanged.
@@ -118,26 +128,42 @@ terminal bytes and credentials.
   prompt and records whether the provider saw the configured model and the
   reply became visible.
 - **Local lost-state summary (`--suite`):** reconnects fixture sessions to
-  carry review/recap history and to recover worktree changes, test evidence and
-  a pending approval; starts an owner-scoped supervised fixture job; writes a local
-  summary containing only lost job/service state; checks that the file is
-  private and excludes native review, recap, worktree, test and approval
-  values; supplies an expected missing job and an unavailable fixture service;
-  builds a reconnect brief combining native observations with live local job
-  state; and cancels and refreshes the job to a terminal state with an explicit
-  retry guidance path.
+  carry review/recap history and recover worktree changes and test evidence.
+  Before requesting shutdown, it requires one native form response to confirm
+  the exact fixture question on a pending form and records only its opaque
+  owner-scoped digest in the local summary. After the old process exits and
+  the new session API is ready, it observes the native form state again,
+  preserving that native observation separately even when the approval was
+  lost. The suite accepts an exact matching native form as actionable pending
+  and, when the native form is genuinely absent, requires blocked manual-review
+  recovery rather than labeling the missing form preserved. A missing
+  pre-restart form fails fixture setup; a replacement or changed form is
+  reported as changed. Neither path resubmits the prompt or answers the form.
+  The report records the before/after form status and match evidence without
+  exposing the ID or approval content, and checks both the reconnect brief and
+  the CLI-rendered manual fresh approval recovery instruction. The suite
+  budgets 210 seconds for fixture work, leaving cleanup time under the
+  240-second CLI limit. It also starts an owner-scoped supervised fixture job,
+  writes a local summary containing only lost job/service state and approval
+  digests, and checks that the file is private and excludes native review,
+  recap, worktree, test and approval content; supplies an expected missing job
+  and an unavailable fixture service; builds a reconnect brief combining
+  native observations with live local job state; and cancels and refreshes the
+  job to a terminal state with an explicit retry guidance path.
 
 ## Local lost-state summary CLI
 
 Use the summary only for state the native workflow loses. Native review,
-recap, decisions, unfinished tasks, worktree changes, tests and approvals stay
-in OpenCode and are not duplicated.
+recap, decisions, unfinished tasks, worktree changes and tests stay in OpenCode
+and are not duplicated. Pending approval content and authorization are never
+recorded; only presence and an opaque owner-scoped digest may be stored so a
+reconnect can detect loss or change.
 
 ```sh
 python3 -B gateway/session_handoff.py \
   --state-dir /disposable/summaries --job-state-dir /disposable/jobs \
   write --session ses_owner --service gateway=unavailable \
-  --expect-job job_0123456789abcdef
+  --expect-job job_0123456789abcdef --approval-digest sha256:...
 
 python3 -B gateway/session_handoff.py \
   --state-dir /disposable/summaries show --session ses_owner
@@ -157,10 +183,16 @@ scope, 4 means the selected session's summary was not found and includes a
 visible recovery path, and 1 means a storage or safety error. `write` and
 `refresh` create private `0600` files in a `0700` directory
 and refuse symlinked or non-independent targets. `refresh` rechecks
-owner-scoped live job status; a missing job or unavailable service includes an
-explicit recovery instruction and command rather than silently disappearing.
-The module never cancels jobs, calls a provider or writes outside its selected
-handoff and background-job state directories.
+owner-scoped live job status and preserves recorded approval digests; a
+missing job or unavailable service includes an explicit recovery instruction
+and command rather than silently disappearing. `reconnect` preserves the raw
+native `open_approvals` observation separately, including `false`, reports
+`approval_recovery.status` as `exact_pending`, `lost`, `changed` or
+`unverified`, and includes explicit manual fresh approval instructions in
+`approval_recovery`, `recovery_paths` and `recovery_instructions` whenever the
+approval is not exact and actionable. It always reports no automatic retry or
+grant. The module never cancels jobs, calls a provider or writes outside its
+selected handoff and background-job state directories.
 
 Offline regressions cover summaries, owner scoping, refresh, symlink/path
 refusal, CLI round trips and the lost-state-only boundary:
@@ -174,8 +206,10 @@ python3 -B -m unittest discover -s gateway -p 'test_session_handoff.py'
 These controls were observed in fixture form and do not need a local summary
 duplication: session listing, `--continue`, explicit `--session` selection,
 history retrieval for review/recap findings and decisions, worktree changes,
-retained test evidence, pending approvals and source-preserving fork where
-available.
+retained test evidence, and source-preserving fork where available. Pending
+approvals are not assumed to survive a restart: the local summary stores only
+their opaque digest presence to distinguish an exact actionable pending form
+from a lost or changed form and to require fresh manual approval before retry.
 
 The following remain unverified or explicitly limited:
 

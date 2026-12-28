@@ -2,10 +2,12 @@
 """Local handoff summary for state native OpenCode reconnect demonstrably loses.
 
 Native OpenCode keeps session history (including fixture review and recap),
-worktree files, test evidence and pending approvals across a disconnect. This
-module intentionally does not copy those values into local handoff state. It
-persists only owner-scoped supervised background job state and unavailable
-local service/job recovery paths. Summary files are private JSON under
+worktree files and test evidence across a disconnect, but pending approval forms
+can be lost after a restart. This module intentionally does not copy native
+values into local handoff state. It persists only owner-scoped supervised
+background job state, unavailable local service/job recovery paths, and
+minimal pending-approval presence as opaque owner-scoped digests (never approval
+content or authorization). Summary files are private JSON under
 ``$XDG_STATE_HOME/opencode/session-handoffs/<session>.json``.
 
 The module never calls a model provider, changes OpenCode configuration, or
@@ -18,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,12 +37,44 @@ except ModuleNotFoundError:  # Imported as gateway.session_handoff.
 VERSION = 1
 SESSION_PATTERN = re.compile(r"ses_[A-Za-z0-9_-]{1,128}\Z")
 JOB_ID_PATTERN = re.compile(r"job_[0-9a-f]{16}\Z")
+APPROVAL_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
+APPROVAL_ID_KEYS = ("id", "form_id", "formId", "form")
+APPROVAL_CONTENT_KEYS = (
+    "title", "description", "question", "header", "label", "fields",
+    "questions", "options", "schema", "content", "prompt", "text", "message",
+)
+APPROVAL_INSTRUCTIONS = {
+    "exact_pending": (
+        "The exact pending approval is still actionable in native OpenCode. Review it "
+        "in the session before retrying; no automatic retry or grant is performed."
+    ),
+    "lost": (
+        "The previously pending approval is missing after reconnect. Do not retry the "
+        "gated action. Request a fresh manual approval in native OpenCode and review it "
+        "before retrying; no automatic retry or grant is performed."
+    ),
+    "changed": (
+        "The pending approval changed after reconnect and no longer matches the recorded "
+        "exact approval. Do not retry the gated action. Review native OpenCode and obtain "
+        "a fresh manual approval before retrying; no automatic retry or grant is performed."
+    ),
+    "unverified": (
+        "The recorded pending approval could not be matched to an exact actionable native "
+        "form. Do not retry the gated action. Inspect native OpenCode and obtain a fresh "
+        "manual approval before retrying; no automatic retry or grant is performed."
+    ),
+    "not_recorded": (
+        "No pending approval digest was recorded for this session. Inspect native OpenCode "
+        "approvals before retrying; no automatic retry or grant is performed."
+    ),
+}
 BEFORE_RETRY_FIELDS = ("worktree", "changed_files", "test_results", "open_approvals")
 REVIEW_FIELDS = ("review", "recap", "findings", "decisions", "unfinished_tasks")
 ALLOWED_TOP_LEVEL = {
     "version", "session_id", "native_controls", "lost_state", "recovery_paths",
 }
-ALLOWED_LOST_STATE = {"background_jobs", "services"}
+ALLOWED_LOST_STATE = {"background_jobs", "services", "pending_approvals"}
+ALLOWED_PENDING_APPROVALS = {"present", "digests"}
 ALLOWED_NATIVE_CONTROLS = {"source", "duplicated_here", "inspect_natively"}
 ALLOWED_BACKGROUND_JOBS = {
     "source", "state_dir", "available", "error", "jobs", "unavailable_jobs",
@@ -57,7 +92,7 @@ ALLOWED_RECOVERY_ENTRY = {
 }
 REQUIRED_JOB_ROW = ALLOWED_JOB_ROW - {"reason"}
 REQUIRED_TOP_LEVEL = ALLOWED_TOP_LEVEL
-REQUIRED_LOST_STATE = ALLOWED_LOST_STATE
+REQUIRED_LOST_STATE = {"background_jobs", "services"}
 
 
 class HandoffError(Exception):
@@ -74,6 +109,118 @@ def _validate_job(job_id):
     if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
         raise ValueError("job must match job_[0-9a-f]{16}")
     return job_id
+
+
+def _canonical_approval_value(value):
+    if isinstance(value, Mapping):
+        return {
+            str(key): _canonical_approval_value(value[key])
+            for key in sorted(value, key=str)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_approval_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _approval_payload(value):
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError("pending approval content must not be empty")
+        return {"content": {"text": value}}
+    if not isinstance(value, Mapping):
+        raise ValueError("pending approval descriptor must be an object or string")
+    payload = {}
+    for key in APPROVAL_ID_KEYS:
+        if key in value and value[key] is not None:
+            payload["id"] = _canonical_approval_value(value[key])
+            break
+    content = {}
+    for key in APPROVAL_CONTENT_KEYS:
+        if key in value and value[key] is not None:
+            content[key] = _canonical_approval_value(value[key])
+    if content:
+        payload["content"] = content
+    if not payload:
+        raise ValueError("pending approval descriptor has no identifying fields")
+    return payload
+
+
+def approval_digest(value, *, owner=None):
+    """Return an opaque owner-scoped digest for a pending approval descriptor.
+
+    The descriptor may contain native approval content, but only the digest is
+    returned. No question text, form identifier or authorization is persisted.
+    """
+    payload = _approval_payload(value)
+    if owner is not None:
+        payload = {"owner": _validate_session(owner), **payload}
+    canonical = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _approval_digest_value(value, owner):
+    if isinstance(value, str) and APPROVAL_DIGEST_PATTERN.fullmatch(value):
+        return value
+    return approval_digest(value, owner=owner)
+
+
+def _normalize_pending_approvals(value, owner):
+    if isinstance(value, Mapping) and set(value) <= ALLOWED_PENDING_APPROVALS and (
+            "present" in value or "digests" in value):
+        present = value.get("present")
+        raw_digests = value.get("digests")
+        if not isinstance(raw_digests, (list, tuple)):
+            raise ValueError("pending approval digests must be a list")
+        digests = []
+        for item in raw_digests:
+            if not isinstance(item, str) or not APPROVAL_DIGEST_PATTERN.fullmatch(item):
+                raise ValueError("pending approval digest must be an opaque sha256 digest")
+            if item not in digests:
+                digests.append(item)
+        digests.sort()
+        if present is None:
+            present = bool(digests)
+        if type(present) is not bool or present != bool(digests):
+            raise ValueError("pending approval presence must match its opaque digests")
+        return {"present": present, "digests": digests}
+    if isinstance(value, Mapping):
+        entries = [value]
+    elif isinstance(value, (list, tuple, set)):
+        entries = list(value)
+    else:
+        raise ValueError("pending approvals must be a list or object")
+    digests = []
+    for entry in entries:
+        digest = _approval_digest_value(entry, owner)
+        if digest not in digests:
+            digests.append(digest)
+    digests.sort()
+    return {"present": bool(digests), "digests": digests}
+
+
+def _validate_pending_approvals(value):
+    row = _require_mapping(
+        value, "pending approvals", ALLOWED_PENDING_APPROVALS,
+        ALLOWED_PENDING_APPROVALS,
+    )
+    if type(row["present"]) is not bool:
+        raise ValueError("pending approvals present must be boolean")
+    if not isinstance(row["digests"], list):
+        raise ValueError("pending approval digests must be a list")
+    seen = set()
+    for item in row["digests"]:
+        if not isinstance(item, str) or not APPROVAL_DIGEST_PATTERN.fullmatch(item):
+            raise ValueError("pending approval digest must be an opaque sha256 digest")
+        if item in seen:
+            raise ValueError("pending approval digests must be unique")
+        seen.add(item)
+    if row["digests"] != sorted(row["digests"]):
+        raise ValueError("pending approval digests must be sorted")
+    if row["present"] != bool(row["digests"]):
+        raise ValueError("pending approvals presence must match opaque digests")
 
 
 def _safe_text(value, limit=300):
@@ -278,13 +425,16 @@ def _validate_summary(value, session):
             if "recovery_path" not in row:
                 raise ValueError("unavailable service requires a recovery path")
             _validate_service_recovery(row["recovery_path"])
+    if "pending_approvals" in lost:
+        _validate_pending_approvals(lost["pending_approvals"])
     paths = summary["recovery_paths"]
     if not isinstance(paths, list):
         raise ValueError("recovery_paths must be a list")
     for entry in paths:
         path = _require_mapping(entry, "recovery path", ALLOWED_RECOVERY_ENTRY)
         if path.get("kind") not in (
-                "background_job", "unavailable_job", "unavailable_service"):
+                "background_job", "unavailable_job", "unavailable_service",
+                "pending_approval"):
             raise ValueError("recovery path kind is not lost local state")
         if not isinstance(path.get("instruction"), str) or not path["instruction"]:
             raise ValueError("recovery path instruction is required")
@@ -520,8 +670,9 @@ def _recovery_paths(lost):
     return paths
 
 
-def build_summary(session, *, job_state_dir=None, services=None, expected_jobs=()):
-    """Build a summary containing only lost local job/service state."""
+def build_summary(session, *, job_state_dir=None, services=None, expected_jobs=(),
+                  approvals=None):
+    """Build a summary containing only lost local state and approval digests."""
     session = _validate_session(session)
     job_state = Path(job_state_dir) if job_state_dir is not None else Path(
         background_jobs.default_state_dir())
@@ -529,6 +680,8 @@ def build_summary(session, *, job_state_dir=None, services=None, expected_jobs=(
         "background_jobs": _collect_jobs(session, job_state, expected_jobs),
         "services": _normalize_services(services),
     }
+    if approvals is not None:
+        lost["pending_approvals"] = _normalize_pending_approvals(approvals, session)
     return {
         "version": VERSION,
         "session_id": session,
@@ -546,13 +699,13 @@ def build_summary(session, *, job_state_dir=None, services=None, expected_jobs=(
 
 
 def write_summary(session, *, state_dir=None, path=None, job_state_dir=None,
-                  services=None, expected_jobs=()):
+                  services=None, expected_jobs=(), approvals=None):
     """Write the small lost-state summary to a private atomic JSON file."""
     session = _validate_session(session)
     target = Path(path) if path is not None else summary_path(session, state_dir)
     summary = build_summary(
         session, job_state_dir=job_state_dir, services=services,
-        expected_jobs=expected_jobs,
+        expected_jobs=expected_jobs, approvals=approvals,
     )
     _ensure_private_dir(target.parent)
     _write_json_atomic(target, summary)
@@ -601,6 +754,7 @@ def refresh_summary(session, *, state_dir=None, path=None, job_state_dir=None,
         session, state_dir=state_dir, path=path,
         job_state_dir=target_state, services=service_rows,
         expected_jobs=expected,
+        approvals=lost.get("pending_approvals"),
     )
 
 
@@ -609,8 +763,9 @@ def _missing_summary_recovery(session, state_dir, action):
     return {
         "instruction": (
             "No local handoff summary exists for this session. Native session "
-            "history and the worktree remain the source for review, recap, "
-            "tests and approvals; write a summary only for lost local job or service state."
+            "history and the worktree remain the source for review, recap and "
+            "tests; write a summary only for lost local job/service state or "
+            "opaque pending-approval presence digests."
         ),
         "command": [
             "python3", "-B", str(Path(__file__).resolve()),
@@ -619,6 +774,113 @@ def _missing_summary_recovery(session, state_dir, action):
         ],
         "path": str(target),
         "action": action,
+    }
+
+
+def _native_approval_state(raw, owner):
+    """Extract native approval digests and presence indicators safely."""
+    candidates = None
+    indicators = []
+    if isinstance(raw, Mapping):
+        for key in ("pending_digests", "digests", "approvals", "forms", "data"):
+            if key in raw and isinstance(raw[key], (list, tuple)):
+                candidates = []
+                for item in raw[key]:
+                    try:
+                        digest = _approval_digest_value(item, owner)
+                    except ValueError:
+                        continue
+                    if digest not in candidates:
+                        candidates.append(digest)
+                break
+        if candidates is None and any(
+                key in raw for key in APPROVAL_ID_KEYS + APPROVAL_CONTENT_KEYS):
+            try:
+                candidates = [approval_digest(raw, owner=owner)]
+            except ValueError:
+                candidates = None
+        for key in ("pending", "approval_pending", "present", "question_listed",
+                    "forms_listed", "count"):
+            if key in raw:
+                value = raw[key]
+                if isinstance(value, bool):
+                    indicators.append(value)
+                elif type(value) is int:
+                    indicators.append(value > 0)
+    elif isinstance(raw, (list, tuple)):
+        candidates = []
+        for item in raw:
+            try:
+                digest = _approval_digest_value(item, owner)
+            except ValueError:
+                continue
+            if digest not in candidates:
+                candidates.append(digest)
+    elif isinstance(raw, bool):
+        indicators.append(raw)
+    elif raw is None:
+        return None, None
+    if indicators:
+        indicator = any(indicators)
+    else:
+        indicator = None
+    return candidates, indicator
+
+
+def _approval_recovery(lost, native, session):
+    recorded = lost.get("pending_approvals")
+    recorded_present = bool(recorded and recorded.get("present"))
+    recorded_digests = list(recorded.get("digests", [])) if recorded_present else []
+    has_native = "open_approvals" in native and native["open_approvals"] is not None
+    raw = native.get("open_approvals") if "open_approvals" in native else None
+    matched = 0
+    native_present = None
+    if not has_native:
+        status = "unverified" if recorded_present else "not_recorded"
+    else:
+        candidates, indicator = _native_approval_state(raw, session)
+        if candidates is not None:
+            candidate_set = set(candidates)
+            matched = sum(1 for digest in recorded_digests if digest in candidate_set)
+            if recorded_present and matched == len(recorded_digests):
+                status = "exact_pending"
+                native_present = True
+            elif candidates:
+                status = "changed" if recorded_present else "not_recorded"
+                native_present = True
+            elif indicator is True:
+                status = "unverified" if recorded_present else "not_recorded"
+                native_present = True
+            else:
+                status = "lost" if recorded_present else "not_recorded"
+                native_present = False
+        elif indicator is False:
+            status = "lost" if recorded_present else "not_recorded"
+            native_present = False
+        elif indicator is True:
+            status = "unverified" if recorded_present else "not_recorded"
+            native_present = True
+        elif isinstance(raw, Mapping) and not raw:
+            status = "lost" if recorded_present else "not_recorded"
+            native_present = False
+        else:
+            status = "unverified" if recorded_present else "not_recorded"
+            native_present = False
+    manual = status in ("lost", "changed", "unverified")
+    instruction = APPROVAL_INSTRUCTIONS[status]
+    return {
+        "status": status,
+        "recorded_present": recorded_present,
+        "recorded_digest_count": len(recorded_digests),
+        "native_observation": raw if has_native else None,
+        "native_observed": has_native,
+        "native_pending": native_present,
+        "matched_digest_count": matched,
+        "exact_pending_actionable": status == "exact_pending",
+        "manual_fresh_approval_required": manual,
+        "automatic_retry_allowed": False,
+        "automatic_grant_performed": False,
+        "instruction": instruction,
     }
 
 
@@ -646,7 +908,25 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
             "field": field,
             "instruction": f"Re-read {field} from the native session or worktree before retrying.",
         })
+    approval = _approval_recovery(lost, native, session)
+    if approval["manual_fresh_approval_required"]:
+        recovery.append({
+            "kind": "pending_approval",
+            "field": "open_approvals",
+            "state": approval["status"],
+            "instruction": approval["instruction"],
+        })
     active = any(row.get("active") is True for row in jobs)
+    if approval["manual_fresh_approval_required"]:
+        retry_guidance = (
+            "Do not retry the gated action: " + approval["instruction"]
+        )
+    elif active:
+        retry_guidance = "Do not retry an active job; inspect its status and recent output."
+    else:
+        retry_guidance = (
+            "Inspect native worktree, tests and approvals plus local recovery paths before retrying."
+        )
     return {
         "version": VERSION,
         "session_id": session,
@@ -658,12 +938,12 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
         "missing_native": missing,
         "inspection_complete": not missing,
         "active_jobs": active,
+        "approval_recovery": approval,
         "recovery_paths": recovery,
-        "retry_guidance": (
-            "Do not retry an active job; inspect its status and recent output."
-            if active else
-            "Inspect native worktree, tests and approvals plus local recovery paths before retrying."
-        ),
+        "recovery_instructions": [
+            entry["instruction"] for entry in recovery if entry.get("instruction")
+        ],
+        "retry_guidance": retry_guidance,
     }
 
 
@@ -696,6 +976,10 @@ def main(argv=None):
     write.add_argument("--service", action="append", default=[], metavar="NAME=available|unavailable")
     write.add_argument("--unavailable-service", action="append", default=[])
     write.add_argument("--expect-job", action="append", default=[])
+    write.add_argument(
+        "--approval-digest", action="append", default=[],
+        help="Opaque sha256 digest of a pending native approval (never content)",
+    )
 
     show = commands.add_parser("show", help="Read the persisted lost-state summary")
     show.add_argument("--session", required=True)
@@ -715,9 +999,15 @@ def main(argv=None):
             _validate_session(session)
         if args.action == "write":
             services = _parse_services(args, parser)
+            for digest in args.approval_digest:
+                if not APPROVAL_DIGEST_PATTERN.fullmatch(digest):
+                    raise ValueError(
+                        "--approval-digest must be an opaque sha256 digest")
+            approvals = args.approval_digest or None
             summary = write_summary(
                 session, state_dir=args.state_dir, job_state_dir=args.job_state_dir,
                 services=services, expected_jobs=args.expect_job,
+                approvals=approvals,
             )
             target = summary_path(session, args.state_dir)
             _print({"action": "write", "available": True, "session_id": session,

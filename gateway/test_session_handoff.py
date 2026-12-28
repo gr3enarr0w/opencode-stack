@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, call, patch
 
 try:
     import background_jobs
@@ -18,6 +19,14 @@ except ModuleNotFoundError:
 
 SCRIPT = Path(__file__).with_name("session_handoff.py").resolve()
 MISSING_JOB = "job_0123456789abcdef"
+
+
+def load_handoff_integration():
+    path = Path(__file__).with_name("opencode") / "test_session_handoff_integration.py"
+    spec = importlib.util.spec_from_file_location("test_session_handoff_integration", path)
+    integration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(integration)
+    return integration
 
 
 class SessionHandoffSummaryTests(unittest.TestCase):
@@ -283,12 +292,7 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertIn("invalid", invalid.stderr)
 
     def test_prerequisite_normalizes_only_known_banner_and_requires_exact_version(self):
-        integration_path = (
-            Path(__file__).with_name("opencode") / "test_session_handoff_integration.py")
-        spec = importlib.util.spec_from_file_location(
-            "test_session_handoff_integration", integration_path)
-        integration = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(integration)
+        integration = load_handoff_integration()
 
         for banner, canonical in (
             ("2.6.7\n", "2.6.7"),
@@ -322,6 +326,294 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         with self.assertRaises(integration.PrerequisiteError) as raised:
             integration.require_baseline_version("opencode v2.6.8\n", 0)
         self.assertIn("observed opencode v2.6.8", str(raised.exception))
+
+    def test_summary_server_waits_for_a_successful_session_list(self):
+        integration = load_handoff_integration()
+        with patch.object(integration.subprocess, "Popen") as spawn, \
+                patch.object(integration, "free_port", return_value=12345), \
+                patch.object(integration, "api_request", side_effect=[
+                    (503, {}), (200, None), (200, []),
+                ]) as api, patch.object(integration.time, "sleep"), \
+                patch.object(integration.os, "killpg"):
+            spawn.return_value.poll.return_value = None
+            with integration.opencode_server(
+                Path("fixture-binary"), {}, self.root, self.root / "serve.log",
+                deadline=time.monotonic() + 10,
+            ):
+                self.assertEqual(api.call_count, 3)
+                self.assertTrue(all(request.args[2:4] == ("GET", "/api/session")
+                                    for request in api.call_args_list))
+
+    def test_disconnect_waits_for_the_exact_pending_approval(self):
+        integration = load_handoff_integration()
+        question = integration.APPROVAL_QUESTION
+        approval = {"id": "frm_fixture", "state": {"status": "pending"},
+                    "fields": [{"description": question}]}
+        api = Mock(side_effect=[
+            (200, {"data": [{"id": "form_other", "title": "Other approval"}],
+                   "unrelated": {"title": question}}),
+            (200, {"data": [dict(approval, fields=[{"description": question + " Extra"}])]}),
+            (200, {"data": [dict(approval, state={"status": "cancelled"})]}),
+            (200, {"data": [approval]}),
+        ])
+        stop = Mock(return_value="SIGTERM")
+        events = Mock()
+        events.attach_mock(api, "api")
+        events.attach_mock(stop, "stop")
+        with patch.object(integration.time, "sleep"):
+            form_id, before = integration.disconnect_with_approval(
+                {"api": api, "stop": stop}, self.owner)
+        self.assertEqual(form_id, approval["id"])
+        self.assertTrue(before["approval_pending"])
+        self.assertTrue(before["approval_question_listed"])
+        self.assertEqual(events.mock_calls, [
+            call.api("GET", f"/api/session/{self.owner}/form"),
+        ] * 4 + [call.stop()])
+
+        with self.assertRaisesRegex(integration.PrerequisiteError, "did not stop on SIGTERM"):
+            integration.disconnect_with_approval({
+                "api": Mock(return_value=(200, [approval])),
+                "stop": Mock(return_value="SIGKILL"),
+            }, self.owner)
+
+    def test_missing_approval_blocks_restart_and_replacement_is_not_preservation(self):
+        integration = load_handoff_integration()
+        api = Mock(return_value=(200, {"data": []}))
+        stop = Mock()
+        with patch.object(integration.time, "monotonic", side_effect=[0, 0, 2]), \
+                patch.object(integration.time, "sleep"):
+            with self.assertRaisesRegex(integration.PrerequisiteError,
+                                        "approval not confirmed before restart"):
+                integration.disconnect_with_approval({"api": api, "stop": stop}, self.owner,
+                                                     seconds=1)
+        api.assert_called_once_with("GET", f"/api/session/{self.owner}/form")
+        stop.assert_not_called()
+
+        approval = {"id": "frm_fixture", "title": integration.APPROVAL_QUESTION}
+        for rows, pending, confirmed in (
+            ([], False, False),
+            ([dict(approval, id="frm_replacement")], False, False),
+            ([dict(approval, title="Other approval"), dict(approval, id="frm_replacement")],
+             True, False),
+            ([approval], True, True),
+        ):
+            with self.subTest(rows=rows):
+                api = Mock(return_value=(200, {"data": rows}))
+                snapshot = integration.approval_snapshot(api, self.owner, "frm_fixture")
+                self.assertEqual(snapshot["approval_pending"], pending)
+                self.assertEqual(snapshot["approval_question_listed"], confirmed)
+                self.assertEqual(snapshot["confirmed_id"], "frm_fixture" if confirmed else None)
+                api.assert_called_once_with("GET", f"/api/session/{self.owner}/form")
+
+    def test_summary_records_only_pending_approval_presence_and_opaque_digests(self):
+        descriptor = {
+            "id": "frm_SECRET_ID",
+            "question": "APPROVAL_SECRET_QUESTION",
+            "fields": [{"description": "APPROVAL_SECRET_QUESTION"}],
+            "authorization": "GRANT_SECRET_AUTHORIZATION",
+        }
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        other_digest = session_handoff.approval_digest(descriptor, owner=self.other)
+        self.assertNotEqual(digest, other_digest)
+
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        pending = summary["lost_state"]["pending_approvals"]
+        self.assertEqual(pending, {"present": True, "digests": [digest]})
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        text = path.read_text()
+        for marker in ("frm_SECRET_ID", "APPROVAL_SECRET_QUESTION",
+                       "GRANT_SECRET_AUTHORIZATION", "authorization", "question"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, text)
+
+        other = session_handoff.write_summary(
+            self.other, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        self.assertEqual(
+            other["lost_state"]["pending_approvals"]["digests"], [other_digest])
+        self.assertNotEqual(
+            other["lost_state"]["pending_approvals"]["digests"], pending["digests"])
+
+        refreshed = session_handoff.refresh_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        self.assertEqual(refreshed["lost_state"]["pending_approvals"], pending)
+        self.assertEqual(session_handoff.read_summary(
+            self.owner, state_dir=self.summaries), refreshed)
+
+        tampered = json.loads(path.read_text())
+        tampered["lost_state"]["pending_approvals"]["digests"] = ["APPROVAL_SECRET_QUESTION"]
+        path.write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+        tampered = json.loads(json.dumps(refreshed))
+        tampered["lost_state"]["pending_approvals"]["question"] = "APPROVAL_SECRET_QUESTION"
+        path.write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+    def test_reconnect_distinguishes_exact_pending_from_lost_or_changed_approvals(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        replacement = {"id": "frm_replacement", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        replacement_digest = session_handoff.approval_digest(
+            replacement, owner=self.owner)
+        self.assertNotEqual(digest, replacement_digest)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        stored = path.read_text()
+
+        exact_native = {"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}
+        exact = session_handoff.reconnect_brief(
+            self.owner, exact_native, summary=summary)
+        exact_recovery = exact["approval_recovery"]
+        self.assertEqual(exact_recovery["status"], "exact_pending")
+        self.assertTrue(exact_recovery["exact_pending_actionable"])
+        self.assertFalse(exact_recovery["manual_fresh_approval_required"])
+        self.assertFalse(exact_recovery["automatic_retry_allowed"])
+        self.assertFalse(exact_recovery["automatic_grant_performed"])
+        self.assertTrue(exact_recovery["native_observed"])
+        self.assertEqual(exact_recovery["matched_digest_count"], 1)
+        self.assertEqual(
+            exact["before_retry"]["open_approvals"], exact_native["open_approvals"])
+        self.assertFalse(any(
+            entry.get("kind") == "pending_approval"
+            for entry in exact["recovery_paths"]))
+
+        lost_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}
+        lost = session_handoff.reconnect_brief(
+            self.owner, lost_native, summary=summary)
+        lost_recovery = lost["approval_recovery"]
+        self.assertEqual(lost_recovery["status"], "lost")
+        self.assertFalse(lost_recovery["exact_pending_actionable"])
+        self.assertTrue(lost_recovery["manual_fresh_approval_required"])
+        self.assertFalse(lost_recovery["automatic_retry_allowed"])
+        self.assertFalse(lost_recovery["automatic_grant_performed"])
+        self.assertTrue(lost_recovery["native_observed"])
+        self.assertEqual(
+            lost_recovery["native_observation"], lost_native["open_approvals"])
+        self.assertEqual(
+            lost["before_retry"]["open_approvals"], lost_native["open_approvals"])
+        self.assertIn("fresh manual approval", lost_recovery["instruction"])
+        self.assertIn("Do not retry", lost_recovery["instruction"])
+        lost_path = next(
+            entry for entry in lost["recovery_paths"]
+            if entry.get("kind") == "pending_approval")
+        self.assertEqual(lost_path["state"], "lost")
+        self.assertEqual(lost_path["instruction"], lost_recovery["instruction"])
+        self.assertIn(lost_recovery["instruction"], lost["recovery_instructions"])
+        self.assertIn("Do not retry the gated action", lost["retry_guidance"])
+        self.assertEqual(path.read_text(), stored)
+
+        false_native = {"open_approvals": False}
+        false_brief = session_handoff.reconnect_brief(
+            self.owner, false_native, summary=summary)
+        self.assertEqual(false_brief["approval_recovery"]["status"], "lost")
+        self.assertTrue(false_brief["approval_recovery"]["native_observed"])
+        self.assertIs(false_brief["approval_recovery"]["native_observation"], False)
+        self.assertIs(false_brief["before_retry"]["open_approvals"], False)
+        self.assertNotIn("open_approvals", false_brief["missing_native"])
+        self.assertTrue(false_brief["approval_recovery"]["manual_fresh_approval_required"])
+
+        changed_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [replacement_digest],
+        }}
+        changed = session_handoff.reconnect_brief(
+            self.owner, changed_native, summary=summary)
+        self.assertEqual(changed["approval_recovery"]["status"], "changed")
+        self.assertFalse(changed["approval_recovery"]["exact_pending_actionable"])
+        self.assertTrue(changed["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertIn("fresh manual approval", changed["approval_recovery"]["instruction"])
+        self.assertTrue(any(
+            entry.get("kind") == "pending_approval"
+            and entry.get("state") == "changed"
+            for entry in changed["recovery_paths"]))
+
+        unverified = session_handoff.reconnect_brief(
+            self.owner,
+            {"open_approvals": {"pending": True, "question_listed": True}},
+            summary=summary,
+        )
+        self.assertEqual(unverified["approval_recovery"]["status"], "unverified")
+        self.assertFalse(unverified["approval_recovery"]["exact_pending_actionable"])
+        self.assertTrue(unverified["approval_recovery"]["manual_fresh_approval_required"])
+
+    def test_cli_reconnect_renders_manual_fresh_approval_recovery_when_lost(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        written = self.cli(
+            "write", "--session", self.owner, "--approval-digest", digest)
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.assertEqual(
+            json.loads(written.stdout)["summary"]["lost_state"][
+                "pending_approvals"]["digests"],
+            [digest],
+        )
+
+        lost_file = self.root / "native-lost.json"
+        lost_file.write_text(json.dumps({"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}))
+        lost = self.cli(
+            "reconnect", "--session", self.owner, "--native", lost_file)
+        self.assertEqual(lost.returncode, 0, lost.stderr)
+        lost_brief = json.loads(lost.stdout)["brief"]
+        self.assertEqual(lost_brief["approval_recovery"]["status"], "lost")
+        self.assertTrue(lost_brief["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertFalse(lost_brief["approval_recovery"]["exact_pending_actionable"])
+        self.assertFalse(lost_brief["approval_recovery"]["automatic_retry_allowed"])
+        self.assertFalse(lost_brief["approval_recovery"]["automatic_grant_performed"])
+        self.assertIn(
+            "fresh manual approval", lost_brief["approval_recovery"]["instruction"])
+        self.assertIn(lost_brief["approval_recovery"]["instruction"], lost.stdout)
+        self.assertTrue(any(
+            entry.get("kind") == "pending_approval"
+            and entry.get("state") == "lost"
+            for entry in lost_brief["recovery_paths"]))
+        self.assertIs(lost_brief["before_retry"]["open_approvals"]["pending"], False)
+
+        exact_file = self.root / "native-exact.json"
+        exact_file.write_text(json.dumps({"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}))
+        exact = self.cli(
+            "reconnect", "--session", self.owner, "--native", exact_file)
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        exact_brief = json.loads(exact.stdout)["brief"]
+        self.assertEqual(exact_brief["approval_recovery"]["status"], "exact_pending")
+        self.assertTrue(exact_brief["approval_recovery"]["exact_pending_actionable"])
+        self.assertFalse(exact_brief["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertFalse(any(
+            entry.get("kind") == "pending_approval"
+            for entry in exact_brief["recovery_paths"]))
+
+        invalid = self.cli(
+            "write", "--session", self.owner, "--approval-digest", "plaintext")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("invalid", invalid.stderr)
 
     def test_changed_paths_select_cli_regressions(self):
         for path in (
