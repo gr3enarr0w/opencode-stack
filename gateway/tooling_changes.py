@@ -22,6 +22,7 @@ GATEWAY_FILES = {
     "review_after_merge.py", "verification_record.py", "check_merge_queue.py", "reconcile_tracker.py",
     "tracker_updates.py",
     "test_review_after_merge.py",  # Shared disposable tracker transport used by the native CLI scenario.
+    "containment.py",
     "test_allowance_admission.py", "test_work_routing.py", "test_delivery_accounting.py",
     "audit_task_evidence.py", "delivery_accounting.py", "account_usage.py", "delivery_recovery.py",
     "claude_quota.py", "codex_quota.py", "go_quota.py", "effort_comparison.py",
