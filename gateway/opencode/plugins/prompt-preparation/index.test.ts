@@ -219,6 +219,18 @@ test("candidate exposure makes bypass an explicit conditional choice before any 
   await assert.rejects(readdir(h.stateDir), { code: "ENOENT" })
 })
 
+test("explicit prepare_prompt request overrides routine bypass unless skipped or not permitted", async (t) => {
+  const h = await setup(t)
+  const description = h.tool.description
+  assert.ok(description.includes(
+    "If permitted, an explicit user request to use prepare_prompt takes precedence over the routine bypass conditions below; an explicit user request to skip preparation remains respected."),
+  "explicit use must take precedence when permitted while explicit skip remains respected")
+  assert.ok(description.includes(
+    "Ordinary requests without an explicit request to use prepare_prompt, and incidental mention of prompting, still bypass preparation."),
+  "ordinary requests and incidental mention must still bypass")
+  assert.deepEqual(await h.calls(), [], "describing the precedence must not invoke preparation")
+})
+
 test("explicit candidate tool invokes the local executable once and preserves advice and original", async (t) => {
   const h = await setup(t)
   assert.equal(h.tool.name, "prepare_prompt")
