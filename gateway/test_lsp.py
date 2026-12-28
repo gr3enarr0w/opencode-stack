@@ -37,8 +37,17 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 OMIT_VERSION = "--omit-version" in sys.argv
+DEFER_CHANGE_DIAGNOSTICS = "--defer-change-diagnostics" in sys.argv
+PUBLISH_AFTER_NAVIGATION = "--publish-after-navigation" in sys.argv
+REPLAY_STALE_DIAGNOSTICS = "--replay-stale-diagnostics" in sys.argv
+SKIP_DIAGNOSTICS = "--skip-diagnostics" in sys.argv
+REJECT_INITIALIZE = "--reject-initialize" in sys.argv
+OMIT_CAPABILITIES = "--omit-capabilities" in sys.argv
+FALSE_CAPABILITIES = "--false-capabilities" in sys.argv
 ROOT = Path(os.getcwd()).resolve()
 DOCUMENTS = {}
+PENDING_PUBLISH = []
+PUBLISHED = {}
 OUT = sys.stdout.buffer
 
 
@@ -82,6 +91,8 @@ def path_uri(path):
 
 
 def publish(uri, text, version):
+    if SKIP_DIAGNOSTICS:
+        return
     diagnostics = []
     try:
         ast.parse(text)
@@ -100,6 +111,8 @@ def publish(uri, text, version):
     params = {"uri": uri, "diagnostics": diagnostics}
     if not OMIT_VERSION:
         params["version"] = version
+    if isinstance(version, int):
+        PUBLISHED[version] = params
     send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
 
 
@@ -197,12 +210,12 @@ def document_text(uri):
 
 def handle_request(method, params):
     if method == "initialize":
+        capabilities = {"textDocumentSync": 1}
+        if not OMIT_CAPABILITIES:
+            capabilities["definitionProvider"] = not FALSE_CAPABILITIES
+            capabilities["referencesProvider"] = not FALSE_CAPABILITIES
         return {
-            "capabilities": {
-                "textDocumentSync": 1,
-                "definitionProvider": True,
-                "referencesProvider": True,
-            },
+            "capabilities": capabilities,
             "serverInfo": {"name": "fixture-python", "version": "1"},
         }
     if method == "shutdown":
@@ -253,14 +266,50 @@ def main():
             if changes:
                 text = changes[-1].get("text", "")
                 DOCUMENTS[uri] = {"text": text, "version": version}
-                publish(uri, text, version)
+                if DEFER_CHANGE_DIAGNOSTICS:
+                    PENDING_PUBLISH.append((uri, text, version))
+                else:
+                    publish(uri, text, version)
             continue
         if method == "textDocument/didClose":
             DOCUMENTS.pop(params.get("textDocument", {}).get("uri"), None)
             continue
+        if method == "initialize" and REJECT_INITIALIZE:
+            if "id" in message:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {
+                        "code": -32603,
+                        "message": "fixture initialize rejected",
+                    },
+                })
+            continue
         result = handle_request(method, params)
         if "id" in message:
+            navigation = method in (
+                "textDocument/definition",
+                "textDocument/references",
+            )
+            if navigation and REPLAY_STALE_DIAGNOSTICS:
+                versions = sorted(
+                    version for version in PUBLISHED if isinstance(version, int)
+                )
+                if versions:
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": PUBLISHED[versions[0]],
+                    })
             send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+            if navigation and PUBLISH_AFTER_NAVIGATION:
+                uri = params.get("textDocument", {}).get("uri")
+                document = DOCUMENTS.get(uri)
+                if document is not None:
+                    publish(uri, document["text"], document["version"])
+            while PENDING_PUBLISH:
+                uri, text, version = PENDING_PUBLISH.pop(0)
+                publish(uri, text, version)
 
 
 if __name__ == "__main__":
@@ -273,13 +322,14 @@ GOOD_APP = "from library import helper\n\ndef run():\n    return helper(1)\n"
 LIBRARY = "def helper(value):\n    return value\n"
 
 
-def write_fixture_server(path: Path, *, omit_version: bool = False):
+def write_fixture_server(path: Path, *, omit_version: bool = False, flags=()):
     script = Path(path)
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(FIXTURE_LSP, encoding="utf-8")
     command = [sys.executable, "-u", str(script)]
     if omit_version:
         command.append("--omit-version")
+    command.extend(flags)
     return command
 
 
@@ -443,6 +493,105 @@ class BridgeTests(unittest.TestCase):
             finally:
                 bridge.close()
 
+    def test_unversioned_navigation_sync_refreshes_queued_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, _ = fixture_workspace(base)
+            command = write_fixture_server(
+                base / "tools" / "fixture_lsp.py",
+                omit_version=True,
+                flags=["--defer-change-diagnostics"],
+            )
+            bridge = lsp.LspBridge(root, command, timeout=5)
+            try:
+                broken = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(broken["count"], 1, broken)
+                (root / "app.py").write_text(GOOD_APP, encoding="utf-8")
+                navigated = bridge.call_tool(
+                    "definition", {"path": "app.py", "line": 4, "character": 14}
+                )
+                self.assertEqual(navigated["status"], "ok", navigated)
+                cleared = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(cleared["status"], "ok", cleared)
+                self.assertEqual(cleared["count"], 0, cleared)
+                self.assertTrue(cleared["clear"])
+            finally:
+                bridge.close()
+
+    def test_unversioned_prechange_notification_is_not_treated_as_fresh(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, _ = fixture_workspace(base)
+            command = write_fixture_server(
+                base / "tools" / "fixture_lsp.py",
+                omit_version=True,
+                flags=["--publish-after-navigation"],
+            )
+            bridge = lsp.LspBridge(root, command, timeout=5)
+            try:
+                broken = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(broken["count"], 1, broken)
+                navigated = bridge.call_tool(
+                    "definition", {"path": "app.py", "line": 4, "character": 14}
+                )
+                self.assertEqual(navigated["status"], "ok", navigated)
+                deadline = time.monotonic() + 2
+                while bridge.queue.empty() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(bridge.queue.empty())
+                (root / "app.py").write_text(GOOD_APP, encoding="utf-8")
+                cleared = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(cleared["status"], "ok", cleared)
+                self.assertEqual(cleared["count"], 0, cleared)
+                self.assertTrue(cleared["clear"])
+            finally:
+                bridge.close()
+
+    def test_out_of_order_versioned_diagnostics_keep_newer_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, _ = fixture_workspace(base)
+            command = write_fixture_server(
+                base / "tools" / "fixture_lsp.py",
+                flags=["--replay-stale-diagnostics"],
+            )
+            bridge = lsp.LspBridge(root, command, timeout=1)
+            try:
+                broken = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(broken["count"], 1, broken)
+                (root / "app.py").write_text(GOOD_APP, encoding="utf-8")
+                cleared = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(cleared["status"], "ok", cleared)
+                self.assertEqual(cleared["count"], 0, cleared)
+                navigated = bridge.call_tool(
+                    "definition", {"path": "app.py", "line": 4, "character": 14}
+                )
+                self.assertEqual(navigated["status"], "ok", navigated)
+                unchanged = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(unchanged["status"], "ok", unchanged)
+                self.assertEqual(unchanged["count"], 0, unchanged)
+                self.assertTrue(unchanged["clear"])
+            finally:
+                bridge.close()
+
+    def test_status_reports_only_declared_capabilities(self):
+        for flag in ("--omit-capabilities", "--false-capabilities"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                root, _ = fixture_workspace(base)
+                command = write_fixture_server(
+                    base / "tools" / "fixture_lsp.py", flags=[flag]
+                )
+                bridge = lsp.LspBridge(root, command, timeout=5)
+                try:
+                    status = bridge.call_tool("status", {})
+                    self.assertEqual(status["status"], "ready", status)
+                    self.assertFalse(status["capabilities"]["definition"], status)
+                    self.assertFalse(status["capabilities"]["references"], status)
+                    self.assertTrue(status["capabilities"]["diagnostics"], status)
+                finally:
+                    bridge.close()
+
     def test_argument_and_scope_errors_are_reported_with_fallback_note(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -493,6 +642,50 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(status["status"], "unavailable", status)
                 self.assertEqual(status["reason"], "language_server_failed")
                 self.assertIn("status 7", status["message"])
+                definition = bridge.call_tool(
+                    "definition", {"path": "app.py", "line": 4, "character": 14}
+                )
+                self.assertEqual(definition["status"], "unavailable")
+                self.assertEqual(definition["reason"], "language_server_failed")
+                self.assertIn("grep", definition["fallback"])
+            finally:
+                bridge.close()
+
+    def test_hung_diagnostics_report_timeout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, _ = fixture_workspace(base)
+            command = write_fixture_server(
+                base / "tools" / "fixture_lsp.py",
+                flags=["--skip-diagnostics"],
+            )
+            bridge = lsp.LspBridge(root, command, timeout=0.3)
+            try:
+                outcome = bridge.call_tool("diagnostics", {"path": "app.py"})
+                self.assertEqual(outcome["status"], "unavailable", outcome)
+                self.assertEqual(outcome["reason"], "language_server_timeout", outcome)
+                self.assertIn("Timed out", outcome["message"])
+                self.assertIn("grep", outcome["fallback"])
+                followup = bridge.call_tool("status", {})
+                self.assertEqual(followup["status"], "unavailable", followup)
+                self.assertEqual(followup["reason"], "language_server_timeout")
+            finally:
+                bridge.close()
+
+    def test_initialize_rejection_reports_request_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, _ = fixture_workspace(base)
+            command = write_fixture_server(
+                base / "tools" / "fixture_lsp.py",
+                flags=["--reject-initialize"],
+            )
+            bridge = lsp.LspBridge(root, command, timeout=2)
+            try:
+                status = bridge.call_tool("status", {})
+                self.assertEqual(status["status"], "unavailable", status)
+                self.assertEqual(status["reason"], "language_server_failed")
+                self.assertIn("fixture initialize rejected", status["message"])
                 definition = bridge.call_tool(
                     "definition", {"path": "app.py", "line": 4, "character": 14}
                 )

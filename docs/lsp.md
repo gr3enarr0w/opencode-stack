@@ -68,12 +68,12 @@ The bridge is read-only, binds a loopback address (`127.0.0.1` for `serve`), res
 
 The bridge exposes four MCP tools, visible to OpenCode as `lsp_status`, `lsp_diagnostics`, `lsp_definition`, and `lsp_references`.
 
-1. Call `lsp_status` and confirm `status` is `ready` for the intended workspace and server command.
+1. Call `lsp_status` and confirm `status` is `ready` for the intended workspace and server command. Capabilities reflect what the server declares: omitted or false `definitionProvider`/`referencesProvider` entries are reported as `false`.
 2. Call `lsp_diagnostics` with a workspace-relative Python path, for example `{"path": "app.py"}`. A syntax or language error appears under `diagnostics` with 1-based line and character positions; `clear` is `false`.
 3. Call `lsp_definition` or `lsp_references` with `path`, 1-based `line`, and 1-based `character` on a symbol. Definition and reference results report workspace-relative paths and 1-based positions; `include_declaration` defaults to `true` for references.
 4. Correct the file on disk and call `lsp_diagnostics` for the same path again. The changed document is sent to the server and the result should report `count: 0` and `clear: true`.
 
-The fixture checks assert the same sequence: a broken Python file yields a diagnostic, a use of a helper resolves to its definition and references, correcting the file clears the diagnostic, and a subsequent unchanged check also returns clear. The bridge uses the file's current on-disk contents when a tool is called; it does not subscribe the TUI to background editor diagnostics.
+The fixture checks assert the same sequence: a broken Python file yields a diagnostic, a use of a helper resolves to its definition and references, correcting the file clears the diagnostic, and a subsequent unchanged check also returns clear. Versionless diagnostics refresh after navigation-triggered synchronization without accepting pre-change notifications, out-of-order older versioned notifications are ignored, and omitted/false server capabilities are reported as unsupported. The bridge uses the file's current on-disk contents when a tool is called; it does not subscribe the TUI to background editor diagnostics.
 
 ## Missing or failing server behavior
 
@@ -88,7 +88,7 @@ When no server is detected or configured, `lsp_status` and the operation tools r
 }
 ```
 
-A server that exits, rejects startup, closes its input, or times out reports `language_server_failed` or `language_server_timeout` with a bounded message. The loopback MCP server keeps answering, so OpenCode's ordinary `read`, `grep`, and `glob` tools continue to work in the same session. The probe exercises missing and failing server cases in CLI sessions and asserts that text search still finds a known workspace marker; the TUI session covers working diagnostics, navigation, and clearing.
+A server that exits, rejects startup, closes its input, or times out reports `language_server_failed` or `language_server_timeout` with a bounded message. Focused fixtures cover initialize rejection and a hung diagnostics request timing out, while the probe exercises missing and failing server cases in CLI sessions and asserts that text search still finds a known workspace marker; the TUI session covers working diagnostics, navigation, and clearing. The loopback MCP server keeps answering, so OpenCode's ordinary `read`, `grep`, and `glob` tools continue to work in the same session.
 
 Recovery:
 

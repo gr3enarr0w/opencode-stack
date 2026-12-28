@@ -462,6 +462,17 @@ class LspBridge:
             self._handle_notification(message)
         return True
 
+    def _drain_incoming(self):
+        while True:
+            try:
+                message = self.queue.get_nowait()
+            except queue.Empty:
+                return
+            if message is None:
+                self.queue.put(None)
+                return
+            self._continue_incoming(message)
+
     def _answer_server_request(self, message):
         method = message["method"]
         params = message.get("params")
@@ -506,10 +517,21 @@ class LspBridge:
         items = params.get("diagnostics")
         if not isinstance(items, list):
             items = []
+        version = params.get("version")
+        if type(version) is not int:
+            version = None
+        stored = self.diagnostics.get(uri)
+        stored_version = stored.get("version") if stored is not None else None
+        if (
+            version is not None
+            and isinstance(stored_version, int)
+            and version < stored_version
+        ):
+            return
         self.sequence += 1
         self.diagnostics[uri] = {
             "diagnostics": items,
-            "version": params.get("version"),
+            "version": version,
             "seq": self.sequence,
         }
 
@@ -528,17 +550,15 @@ class LspBridge:
                 )
             return message.get("result")
 
-    def _wait_diagnostics(self, uri, version, changed, start_seq, deadline):
+    def _wait_diagnostics(self, uri, version, start_seq, deadline):
         while True:
             stored = self.diagnostics.get(uri)
             if stored is not None:
                 stored_version = stored.get("version")
-                versioned = isinstance(stored_version, int) and stored_version >= version
-                unversioned_fresh = stored_version is None and stored["seq"] > start_seq
-                if not changed:
-                    if stored_version is None or versioned:
+                if stored_version is None:
+                    if stored["seq"] > start_seq:
                         return stored
-                elif versioned or unversioned_fresh:
+                elif stored_version >= version:
                     return stored
             message = self._next_message(deadline)
             if self._continue_incoming(message):
@@ -553,6 +573,7 @@ class LspBridge:
                 "The workspace file could not be read as UTF-8 text.",
             )
         uri = path.resolve().as_uri()
+        self._drain_incoming()
         previous = self.documents.get(uri)
         start_seq = self.sequence
         if previous is None:
@@ -568,7 +589,11 @@ class LspBridge:
                     }
                 },
             )
-            self.documents[uri] = {"version": version, "text": text}
+            self.documents[uri] = {
+                "version": version,
+                "text": text,
+                "synced_seq": start_seq,
+            }
             return uri, version, True, start_seq
         if previous["text"] != text:
             version = previous["version"] + 1
@@ -579,9 +604,18 @@ class LspBridge:
                     "contentChanges": [{"text": text}],
                 },
             )
-            self.documents[uri] = {"version": version, "text": text}
+            self.documents[uri] = {
+                "version": version,
+                "text": text,
+                "synced_seq": start_seq,
+            }
             return uri, version, True, start_seq
-        return uri, previous["version"], False, start_seq
+        return (
+            uri,
+            previous["version"],
+            False,
+            previous.get("synced_seq", start_seq),
+        )
 
     def _normalize_diagnostics(self, items):
         normalized = []
@@ -728,18 +762,18 @@ class LspBridge:
                 "capabilities": {
                     "diagnostics": True,
                     "definition": bool(
-                        self.capabilities.get("definitionProvider", True)
+                        self.capabilities.get("definitionProvider", False)
                     ),
                     "references": bool(
-                        self.capabilities.get("referencesProvider", True)
+                        self.capabilities.get("referencesProvider", False)
                     ),
                 },
             }
 
     def diagnostics_for(self, path: Path, relative: str):
-        uri, version, changed, start_seq = self._sync_document(path)
+        uri, version, _changed, start_seq = self._sync_document(path)
         deadline = time.monotonic() + self.timeout
-        stored = self._wait_diagnostics(uri, version, changed, start_seq, deadline)
+        stored = self._wait_diagnostics(uri, version, start_seq, deadline)
         diagnostics = self._normalize_diagnostics(stored["diagnostics"])
         return {
             "status": "ok",
