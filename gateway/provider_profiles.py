@@ -24,11 +24,15 @@ def is_subscription_model(model):
 
 DEFAULT_AGENT = 'orchestrator'
 ORCHESTRATOR_DECISION_GUIDANCE = (
-    'Use the native question tool for unresolved material choices, with short distinct options plus free entry; '
-    'ask once and remember answers across resume. Skip questions already answered or answerable from context, '
-    'continue routine choices without asking, and never silently choose a default. Keep privileged operations '
-    'under native authorization; if the client cannot render forms, ask briefly in plain text, and leave '
-    'dependent actions pending after dismissal or denial. Do not convert arbitrary text into choice cards.'
+    'Before asking, check the request, prior answers and session, and authorized relevant files for the needed facts. '
+    'Distinguish vague wording from a genuinely missing fact or unresolved choice; do not ask merely because wording '
+    'is imprecise when context resolves the intent. Ask one focused question only for an unresolved material choice, '
+    'with short distinct options plus free entry. A preparation suggestion is not by itself a reason to ask. Skip '
+    'questions already answered or answerable from context, continue routine choices without asking, and never silently '
+    'choose a default. Wait for the answer before dependent actions, then reuse it across resume without duplicate '
+    'questions or edits. Keep privileged operations under native authorization; if the client cannot render forms, ask '
+    'briefly in plain text, and leave dependent actions pending after dismissal or denial. Do not convert arbitrary text '
+    'into choice cards.'
 )
 LEAD_POLICY_FIELDS = frozenset({'scoped_models', 'lead', 'adviser', 'separate_provider'})
 LEAD_MODEL = 'gpt-6.2-sol'

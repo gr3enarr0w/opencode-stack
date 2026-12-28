@@ -19,6 +19,7 @@ from provider_profiles import EFFORTS, ORCHESTRATOR_AGENT, VARIANT_ORDER
 PRIOR_ORCHESTRATOR_SYSTEM_SHA256 = (
     "c7bbfbc7548035ea066615963aaf126758430f2febd60519ef628122d6159e36",
     "f89790c2b248d898c18a0803d0064bccafe878587b4fbbf2a8e1a74fd2230aa5",
+    "5abaf2ac6fb4fb96fb2b5468a3c437079b01cfc73c244268bd7b2be9d5c21337",
 )
 
 _LOCAL_ROUTING = re.compile(r"(?:^|[/@])local-routing(?:$|[/@])")

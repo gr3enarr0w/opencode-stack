@@ -618,10 +618,19 @@ class ProviderProfilesTest(unittest.TestCase):
         self.assertEqual(ORCHESTRATOR_AGENT, template['agents']['orchestrator'])
 
     def test_orchestrator_guidance(self):
+        template = json.loads(Path(__file__).with_name('opencode').joinpath('opencode.json').read_text())
+        guidance = ORCHESTRATOR_AGENT['system'].split('Before asking, check the request, prior answers and session,', 1)[1]
+        static = template['agents']['orchestrator']['system'].split(
+            'Before asking, check the request, prior answers and session,', 1)[1]
+        self.assertEqual(guidance, static)
         _, generated = generate(self.profiles, self.routes, {'text': ['work']}, self.env)
         system = generated['agents']['orchestrator']['system']
-        for phrase in ('native question tool', 'short distinct options plus free entry',
-                       'ask once and remember answers across resume',
+        for phrase in ('check the request, prior answers and session, and authorized relevant files',
+                       'Distinguish vague wording from a genuinely missing fact',
+                       'Ask one focused question only for an unresolved material choice',
+                       'A preparation suggestion is not by itself a reason to ask',
+                       'Wait for the answer before dependent actions',
+                       'reuse it across resume without duplicate questions or edits',
                        'leave dependent actions pending after dismissal or denial',
                        'Do not convert arbitrary text into choice cards'):
             self.assertIn(phrase, system)
