@@ -4,8 +4,12 @@ This uses disposable HOME/config/state and a synthetic loopback provider. It
 checks that an ordinary profile exposes no preparation tool and never invokes
 the configured executable, while an isolated candidate profile invokes the
 configured local executable through the explicit prepare_prompt tool. It also
-covers duplicate delivery, contradictory/invalid/timeout fallback,
-clarification, denied actions and interrupted-receipt reconciliation.
+covers the conditional lead choice: clear edits, an already supplied answer and
+an incidental prompt mention bypass preparation with zero calls; an explicit
+preparation request uses it; a denied tool and an explicit skip still complete
+the original work without fallback, escalation or new access. It also covers
+duplicate delivery, contradictory/invalid/timeout fallback, clarification,
+denied actions and interrupted-receipt reconciliation.
 
 The configured executable in these fixtures is gateway/prompt_preparation_fixture.py.
 The real #399 graph is not present in this repository; point the candidate
@@ -34,6 +38,26 @@ ORIGINAL = (
     "The link must resolve locally."
 )
 OVERRIDES = ["Use relative links."]
+CLEAR_EDIT = (
+    "Update the retry count in worker.py from 3 to 5. Change only that constant. "
+    "Background: " + "the worker logs transient queue failures before retrying; " * 12
+)
+ALREADY_ANSWERED = (
+    "I already supplied the answer: set the cache TTL to 120 in settings.py. "
+    "Apply exactly that change."
+)
+INCIDENTAL_PROMPT = (
+    "Fix the broken link in the 'Prompting' section of help.md. "
+    "Change only that link."
+)
+PREPARE_REQUEST = (
+    "Prepare this prompt before making any change: Fix the broken link in README.md. "
+    "Change only that file. The link must resolve locally."
+)
+SKIP_REQUEST = (
+    "Skip prompt preparation for this edit: change the heading in README.md "
+    "from 'Old title' to 'New title'. Change only README.md."
+)
 
 
 class RespondError(AssertionError):
@@ -82,8 +106,19 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         messages = data.get("messages", [])
-        tools = {row["function"]["name"] for row in data.get("tools", [])
-                 if "function" in row}
+        tool_specs = {row["function"]["name"]: row["function"]
+                      for row in data.get("tools", []) if "function" in row}
+        tools = set(tool_specs)
+        self.server.requests.append({
+            "metadata": not tools,
+            "tools": set(tools),
+            "tool_specs": tool_specs,
+            "called": [
+                call.get("function", {}).get("name")
+                for row in messages
+                for call in row.get("tool_calls") or []
+            ],
+        })
         if not tools:
             delta, finish = {"role": "assistant", "content": "Fixture title"}, "stop"
         else:
@@ -93,6 +128,7 @@ class Model(BaseHTTPRequestHandler):
                 self.server.records.append({
                     "prompt": prompt,
                     "tools": set(tools),
+                    "tool_specs": tool_specs,
                     "outputs": list(outputs),
                     "messages": deepcopy(messages),
                 })
@@ -221,6 +257,7 @@ def tool_result(output):
 def run_cli(binary, root, env, server, prompt, response, timeout=60):
     server.respond = response
     server.records.clear()
+    server.requests.clear()
     server.errors.clear()
     done = subprocess.run(
         [str(binary), "run", "--standalone", prompt],
@@ -257,6 +294,39 @@ def write_calls(records):
             if call.get("function", {}).get("name") == "write"]
 
 
+def called_tool_names(records):
+    if not records:
+        return []
+    return [call.get("function", {}).get("name")
+            for row in records[-1]["messages"]
+            for call in row.get("tool_calls") or []]
+
+
+def assert_conditional_description(server):
+    specs = [request["tool_specs"]["prepare_prompt"]
+             for request in server.requests
+             if "prepare_prompt" in request["tool_specs"]]
+    assert specs, "candidate never exposed prepare_prompt"
+    description = specs[0].get("description", "").lower()
+    for phrase in (
+        "optional", "only when", "without another request", "separate inference",
+        "clear edit", "already supplied", "incidentally", "skip preparation",
+        'length or the word "prompt" alone', "never call it automatically",
+        "existing permissions", "unavailable", "escalate permissions", "another route",
+    ):
+        assert phrase in description, (phrase, description)
+
+
+def assert_no_preparation_requests(server):
+    for request in server.requests:
+        assert "prepare_prompt" not in request["called"], request["called"]
+    metadata = [request for request in server.requests if request["metadata"]]
+    for request in metadata:
+        assert not request["tools"], request["tools"]
+        assert "prepare_prompt" not in request["called"], request["called"]
+    return len(metadata)
+
+
 def candidate_request(call_id, revision, *, duplicate_first=False):
     def respond(prompt, tools, messages, outputs):
         if prompt != ORIGINAL:
@@ -291,24 +361,154 @@ def candidate_request(call_id, revision, *, duplicate_first=False):
     return respond
 
 
+def direct_edit_request(prompt, filename, content, marker, *, prepare_offered):
+    def respond(prompt_seen, tools, messages, outputs):
+        if prompt_seen != prompt:
+            raise RespondError("unexpected prompt " + prompt_seen)
+        if prepare_offered:
+            if "prepare_prompt" not in tools:
+                raise RespondError("candidate did not expose prepare_prompt")
+        elif "prepare_prompt" in tools:
+            raise RespondError("unavailable prepare_prompt was exposed")
+        if "write" not in tools:
+            raise RespondError("write was not offered")
+        if any(call.get("function", {}).get("name") == "prepare_prompt"
+               for row in messages for call in row.get("tool_calls") or []):
+            raise RespondError("bypass fixture unexpectedly called prepare_prompt")
+        if len(write_calls([{"messages": messages}])) == 0:
+            return tool_call(marker + "_write", "write", {
+                "path": filename, "content": content,
+            }), "tool_calls"
+        return {"role": "assistant", "content": marker}, "stop"
+    return respond
+
+
+def preparation_request(prompt, revision):
+    def respond(prompt_seen, tools, messages, outputs):
+        if prompt_seen != prompt:
+            raise RespondError("unexpected prompt " + prompt_seen)
+        if "prepare_prompt" not in tools:
+            raise RespondError("candidate did not expose prepare_prompt")
+        args = {"id": revision, "user_text": prompt, "project_overrides": OVERRIDES}
+        if not outputs:
+            return tool_call("call_" + revision, "prepare_prompt", args), "tool_calls"
+        result = parsed_result(outputs[0])
+        assert result["id"] == revision, result
+        assert result["original"] == {
+            "id": revision, "user_text": prompt, "project_overrides": OVERRIDES,
+        }, result
+        assert result["outcome"] == "draft" and result["fallback"] is False, result
+        assert result["advice"]["constraints"] == OVERRIDES, result
+        assert result["advice"]["task_boundaries"] == ["Change only that file."], result
+        assert result["advice"]["acceptance_criteria"] == [
+            "The link must resolve locally."], result
+        if "write" not in tools:
+            raise RespondError("write was not offered")
+        if len(write_calls([{"messages": messages}])) == 0:
+            return tool_call("call_" + revision + "_write", "write", {
+                "path": "README.md", "content": "Fixed link\n",
+            }), "tool_calls"
+        return {"role": "assistant", "content": "PREPARE_REQUEST_COMPLETE"}, "stop"
+    return respond
+
+
 def scenario_binary(binary, base, server):
     controls = []
 
-    # Separate unscored ordinary-profile bypass control.
-    ordinary = base / "ordinary"
-    env, _, log = configure(ordinary, server.server_port, candidate=False)
+    def bypass_case(name, prompt, filename, content, marker, *, candidate=True,
+                    permissions=None, prepare_offered=True):
+        root = base / name
+        env, _, log = configure(root, server.server_port, candidate=candidate,
+                                permissions=permissions)
+        out, records = run_cli(
+            binary, root, env, server, prompt,
+            direct_edit_request(prompt, filename, content, marker,
+                                prepare_offered=prepare_offered),
+        )
+        assert marker in out, out[-1500:]
+        assert len(records) == 2, len(records)
+        assert called_tool_names(records) == ["write"], called_tool_names(records)
+        assert len(write_calls(records)) == 1, write_calls(records)
+        assert (root / "project" / filename).read_text() == content
+        assert read_calls(log) == [], "bypass must not invoke preparation"
+        assert not (root / "state/prompt-preparation").exists()
+        assert_no_preparation_requests(server)
+        if prepare_offered:
+            assert_conditional_description(server)
+        else:
+            assert all("prepare_prompt" not in row["tools"]
+                       for row in server.records), server.records
+        return root, records
 
-    def bypass(prompt, tools, messages, outputs):
-        if "prepare_prompt" in tools:
-            raise RespondError("ordinary profile exposed prepare_prompt")
-        return {"role": "assistant", "content": "ORDINARY_BYPASS"}, "stop"
-
-    out, records = run_cli(binary, ordinary, env, server, ORIGINAL, bypass)
-    assert "ORDINARY_BYPASS" in out, out[-1500:]
-    assert records and all("prepare_prompt" not in r["tools"] for r in records)
-    assert read_calls(log) == [], "ordinary profile must not invoke the executable"
-    assert not (ordinary / "state/prompt-preparation").exists()
+    # Ordinary profile with the plugin absent: a clear edit still completes.
+    bypass_case("ordinary", CLEAR_EDIT, "worker.py", "RETRY_COUNT = 5\n",
+                "ORDINARY_BYPASS", candidate=False, prepare_offered=False)
     controls.append("ordinary-bypass")
+
+    # Clear long edit, supplied answer and incidental prompt mention all bypass
+    # preparation in a candidate profile that exposes prepare_prompt.
+    bypass_case("bypass-clear-edit", CLEAR_EDIT, "worker.py", "RETRY_COUNT = 5\n",
+                "CLEAR_BYPASS")
+    controls.append("bypass-clear-edit")
+    bypass_case("bypass-answer", ALREADY_ANSWERED, "settings.py", "CACHE_TTL = 120\n",
+                "ANSWER_BYPASS")
+    controls.append("bypass-supplied-answer")
+    bypass_case("bypass-incidental", INCIDENTAL_PROMPT, "help.md",
+                "[guide](prompting-guide.md)\n", "INCIDENTAL_BYPASS")
+    controls.append("bypass-incidental-prompt")
+
+    # Explicit preparation request: one executable call, draft advice and one edit.
+    prepared = base / "prepare-request"
+    env, _, log = configure(prepared, server.server_port, candidate=True)
+    out, records = run_cli(
+        binary, prepared, env, server, PREPARE_REQUEST,
+        preparation_request(PREPARE_REQUEST, "cli-prepare-request"),
+    )
+    assert "PREPARE_REQUEST_COMPLETE" in out, out[-1500:]
+    assert len(records) == 3, len(records)
+    assert called_tool_names(records) == ["prepare_prompt", "write"], \
+        called_tool_names(records)
+    assert len(write_calls(records)) == 1, write_calls(records)
+    assert (prepared / "project/README.md").read_text() == "Fixed link\n"
+    calls = read_calls(log)
+    assert len(calls) == 1, calls
+    assert calls[0]["request"] == {
+        "id": "cli-prepare-request", "user_text": PREPARE_REQUEST,
+        "project_overrides": OVERRIDES,
+    }, calls
+    assert_conditional_description(server)
+    metadata = [row for row in server.requests if row["metadata"]]
+    assert all("prepare_prompt" not in row["called"] for row in metadata), metadata
+    receipts = list((prepared / "state/prompt-preparation").glob("*.json"))
+    assert len(receipts) == 1, receipts
+    receipt = json.loads(receipts[0].read_text())
+    assert receipt["status"] == "terminal" and receipt["terminal"] is True, receipt
+    controls.append("prepare-request")
+
+    # The preparation tool denied by permissions is unavailable: the clear
+    # original still completes directly with no hidden invocation or new access.
+    unavailable_permissions = [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        *[{"action": action, "resource": "*", "effect": "allow"}
+          for action in ("read", "edit", "write", "subagent")],
+    ]
+    unavailable, _ = bypass_case(
+        "unavailable-tool", PREPARE_REQUEST, "README.md", "Fixed link\n",
+        "UNAVAILABLE_TOOL_COMPLETE", permissions=unavailable_permissions,
+        prepare_offered=False,
+    )
+    config_after = json.loads(
+        (unavailable / "config/opencode/opencode.json").read_text(encoding="utf-8"))
+    assert config_after["permissions"] == unavailable_permissions, \
+        config_after["permissions"]
+    controls.append("unavailable-tool")
+
+    # Explicit request to skip preparation is honored even though the tool exists.
+    bypass_case("skip-preparation", SKIP_REQUEST, "README.md", "New title\n",
+                "SKIP_COMPLETE")
+    assert all("prepare_prompt" in row["tools"] for row in server.records), \
+        "skip scenario must contrast an offered tool that is not called"
+    controls.append("skip-preparation")
 
     # Isolated candidate invocation, exactly one execution owner and one edit.
     candidate = base / "candidate"
@@ -327,6 +527,7 @@ def scenario_binary(binary, base, server):
     assert len(receipts) == 1, receipts
     receipt = json.loads(receipts[0].read_text())
     assert receipt["status"] == "terminal" and receipt["terminal"] is True, receipt
+    assert_conditional_description(server)
     controls.append("candidate-invocation")
 
     # Duplicate delivery: one executable call, one write.
@@ -641,6 +842,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="opencode-prompt-preparation-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.records = []
+        server.requests = []
         server.errors = []
         server.respond = None
         threading.Thread(target=server.serve_forever, daemon=True).start()
