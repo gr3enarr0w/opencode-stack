@@ -29,13 +29,17 @@ if str(GATEWAY) not in sys.path:
 
 from prompt_preparation_cli import (  # noqa: E402
     BRIDGE_FIXTURE_MODULE,
+    DEPENDENCY_PROMPT,
     EXAMPLE_PROMPT,
     OVERRIDES,
 )
 from prompt_selection import (  # noqa: E402
+    LEAD_SELECTION_GUIDANCE,
+    LEAD_SELECTION_MARKER,
     OUTCOME_CODES,
     RedactedOutcomeLog,
     SelectionHandoff,
+    decide_selection,
     disable_selection,
     is_selection_active,
     rollback_selection,
@@ -212,6 +216,8 @@ def main():
         assert activation.metadata["opt_in"] is True
         assert activation.metadata["provider"] == "local-gateway"
         assert activation.metadata["credential_env"] == "OPENCODE_GATEWAY_KEY"
+        assert activation.metadata["lead_agent"] == "orchestrator"
+        assert activation.metadata["lead_guidance_injected"] is True
         entry = activation.config["plugins"][-1]
         assert activation.config["plugins"][:-1] == base_config()["plugins"]
         assert entry["package"] == str(PLUGIN), entry
@@ -223,8 +229,35 @@ def main():
         }, entry["options"]
         assert activation.config["providers"] == base_config()["providers"]
         assert activation.config["permissions"] == base_config()["permissions"]
-        assert activation.config["agents"] == base_config()["agents"]
-        controls.append("activation")
+        assert activation.config["instructions"] == base_config()["instructions"]
+        assert activation.config["agents"]["orchestrator"]["system"] == (
+            "custom lead\n\n" + LEAD_SELECTION_MARKER + "\n"
+            + LEAD_SELECTION_GUIDANCE
+        ), activation.config["agents"]["orchestrator"]
+        assert activation.config["agents"]["orchestrator"]["mode"] == "primary"
+        assert activation.config["agents"]["custom"] == (
+            base_config()["agents"]["custom"])
+        guidance = LEAD_SELECTION_GUIDANCE.lower()
+        for phrase in (
+            "dependent parts in dependency order",
+            "formatting a report using a supplied example",
+            "bypass clear edits or direct requests",
+            "skip preparation always wins",
+            "without another request or separate inference step",
+            "never call prepare_prompt automatically",
+        ):
+            assert phrase in guidance, phrase
+        for prompt in (DEPENDENCY_PROMPT, EXAMPLE_PROMPT):
+            decision = decide_selection(prompt)
+            assert (decision.action, decision.reason) == (
+                "prepare", "material_implicit"), (prompt, decision)
+        assert decide_selection(
+            "Skip preparation. " + EXAMPLE_PROMPT).reason == "explicit_skip"
+        assert decide_selection(EXAMPLE_PROMPT + " Skip preparation.").reason == (
+            "explicit_skip")
+        assert decide_selection(
+            "Set the cache TTL to 120 in settings.py.").action == "bypass"
+        controls.append("activation-lead-guidance")
 
         try:
             selection_activation(

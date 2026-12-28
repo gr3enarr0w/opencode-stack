@@ -30,6 +30,8 @@ try:
         OVERRIDES,
     )
     from gateway.prompt_selection import (
+        LEAD_SELECTION_GUIDANCE,
+        LEAD_SELECTION_MARKER,
         OUTCOME_CODES,
         RedactedOutcomeLog,
         SelectionHandoff,
@@ -56,6 +58,8 @@ except ModuleNotFoundError:
         OVERRIDES,
     )
     from prompt_selection import (
+        LEAD_SELECTION_GUIDANCE,
+        LEAD_SELECTION_MARKER,
         OUTCOME_CODES,
         RedactedOutcomeLog,
         SelectionHandoff,
@@ -1561,6 +1565,144 @@ class PromptSelectionModuleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger.dispatch(other, lambda handoff: None)
 
+    def test_opt_in_lead_guidance_covers_observed_implicit_drift_and_skip_wins(self):
+        base = {
+            "default_agent": "orchestrator",
+            "providers": {
+                "local-gateway": {
+                    "name": "Local Gateway",
+                    "env": ["OPENCODE_GATEWAY_KEY"],
+                    "settings": {
+                        "baseURL": "http://127.0.0.1:4412/v1",
+                        "apiKey": "{env:OPENCODE_GATEWAY_KEY}",
+                    },
+                },
+            },
+            "plugins": [{"package": "./plugins/local-routing"}],
+            "permissions": [
+                {"action": "read", "resource": "*", "effect": "allow"},
+            ],
+            "agents": {
+                "orchestrator": {
+                    "mode": "primary",
+                    "system": "custom lead instructions",
+                },
+                "custom": {
+                    "mode": "subagent",
+                    "model": "local-gateway/custom",
+                    "system": "custom worker instructions",
+                },
+            },
+            "instructions": ["./sprint-instructions.md"],
+        }
+        original = deepcopy(base)
+        activation = selection_activation(
+            base,
+            graph_python=sys.executable,
+            state_dir=self.root / "state",
+            bridge=BRIDGE,
+            plugin=PLUGIN,
+        )
+        self.assertEqual(base, original)
+        self.assertEqual(activation.baseline, original)
+        system = activation.config["agents"]["orchestrator"]["system"]
+        self.assertEqual(
+            system,
+            "custom lead instructions\n\n" + LEAD_SELECTION_MARKER + "\n"
+            + LEAD_SELECTION_GUIDANCE,
+        )
+        lower = LEAD_SELECTION_GUIDANCE.lower()
+        for phrase in (
+            "prompt preparation is optional",
+            "without another request or separate inference step",
+            "preparation would materially help a complex request",
+            "dependent parts in dependency order",
+            "formatting a report using a supplied example",
+            "bypass clear edits or direct requests",
+            "answer or plan is already supplied",
+            "incidental mentions of prompting",
+            "skip preparation always wins",
+            "unavailable, denied or not offered",
+            "without retry, alternate route or permission escalation",
+            "never call prepare_prompt automatically",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, lower)
+        self.assertLess(len(LEAD_SELECTION_GUIDANCE), 1400)
+        self.assertEqual(activation.config["agents"]["custom"],
+                         original["agents"]["custom"])
+        self.assertEqual(activation.config["instructions"],
+                         original["instructions"])
+        self.assertEqual(activation.metadata["lead_agent"], "orchestrator")
+
+        # Offline policy and injected guidance agree on the observed drift cases.
+        for text in (
+            "Plan the dependent parts in dependency order",
+            "Format the report using the supplied example",
+        ):
+            with self.subTest(text=text):
+                decision = decide_selection(text)
+                self.assertEqual((decision.action, decision.reason),
+                                 ("prepare", "material_implicit"))
+        self.assertEqual(
+            decide_selection(
+                "Skip preparation. Format the report using the supplied example."
+            ).reason,
+            "explicit_skip",
+        )
+        self.assertEqual(decide_selection(ORIGINAL).reason, "clear_edit")
+
+        # Disable is exact both with and without the saved baseline.
+        self.assertEqual(disable_selection(activation.config), original)
+        self.assertEqual(
+            disable_selection(activation.config, baseline=activation.baseline),
+            original,
+        )
+
+        # A custom default lead is targeted while other agents stay untouched.
+        custom_lead = deepcopy(base)
+        custom_lead["default_agent"] = "lead"
+        custom_lead["agents"]["lead"] = {
+            "mode": "primary",
+            "system": "custom alternate lead",
+        }
+        custom_original = deepcopy(custom_lead)
+        custom_activation = selection_activation(
+            custom_lead,
+            graph_python=sys.executable,
+            state_dir=self.root / "state",
+            bridge=BRIDGE,
+            plugin=PLUGIN,
+        )
+        self.assertEqual(custom_lead, custom_original)
+        self.assertEqual(custom_activation.metadata["lead_agent"], "lead")
+        self.assertEqual(
+            custom_activation.config["agents"]["lead"]["system"],
+            "custom alternate lead\n\n" + LEAD_SELECTION_MARKER + "\n"
+            + LEAD_SELECTION_GUIDANCE,
+        )
+        self.assertEqual(
+            custom_activation.config["agents"]["orchestrator"],
+            custom_original["agents"]["orchestrator"],
+        )
+        self.assertEqual(
+            disable_selection(custom_activation.config), custom_original)
+
+        # Activation never silently proceeds without a lead configuration.
+        no_lead = deepcopy(base)
+        no_lead.pop("agents")
+        no_lead.pop("default_agent")
+        with self.assertRaises(ValueError):
+            selection_activation(
+                no_lead,
+                graph_python=sys.executable,
+                state_dir=self.root / "state",
+                bridge=BRIDGE,
+                plugin=PLUGIN,
+            )
+        self.assertEqual(no_lead, {k: v for k, v in base.items()
+                                   if k not in ("agents", "default_agent")})
+
     def test_activation_and_rollback_preserve_unrelated_settings_and_credentials(self):
         base = {
             "providers": {
@@ -1599,11 +1741,25 @@ class PromptSelectionModuleTest(unittest.TestCase):
         self.assertIs(activation.metadata["opt_in"], True)
         self.assertEqual(activation.metadata["provider"], "local-gateway")
         self.assertEqual(activation.metadata["credential_env"], "OPENCODE_GATEWAY_KEY")
+        self.assertEqual(activation.metadata["lead_agent"], "orchestrator")
+        self.assertIs(activation.metadata["lead_guidance_injected"], True)
         self.assertFalse(is_selection_active(base))
         self.assertTrue(is_selection_active(activation.config))
         for key in original:
-            if key != "plugins":
+            if key not in ("plugins", "agents"):
                 self.assertEqual(activation.config[key], original[key])
+        lead_system = activation.config["agents"]["orchestrator"]["system"]
+        self.assertEqual(
+            lead_system,
+            "custom lead\n\n" + LEAD_SELECTION_MARKER + "\n"
+            + LEAD_SELECTION_GUIDANCE,
+        )
+        self.assertEqual(activation.config["agents"]["orchestrator"]["mode"],
+                         "primary")
+        self.assertEqual(activation.config["agents"]["custom"],
+                         original["agents"]["custom"])
+        self.assertEqual(activation.config["instructions"],
+                         original["instructions"])
         plugins = activation.config["plugins"]
         self.assertEqual(plugins[:-1], original["plugins"])
         entry = plugins[-1]

@@ -6,8 +6,11 @@ and offline: it never invokes a model, reads credentials, changes the tracked
 ordinary profile, escalates permissions or performs a live handoff.
 
 Activation is an explicit, reversible operation on a supplied isolated config
-mapping. Every unrelated setting (providers, permissions, agents, existing
-plugins and instructions) is preserved byte-for-byte at the JSON value level.
+mapping. It adds the opt-in plugin and appends a concise marked selection
+guidance block to the selected lead agent's system instructions without another
+inference call. Every other setting (providers, permissions, custom agent text,
+existing plugins and instructions) is preserved at the JSON value level and the
+exact suffix is removed by reversible disablement.
 """
 from __future__ import annotations
 
@@ -45,6 +48,21 @@ GATEWAY_DIR = Path(__file__).resolve().parent
 DEFAULT_BRIDGE = GATEWAY_DIR / "prompt_preparation_bridge.py"
 DEFAULT_PLUGIN = GATEWAY_DIR / "opencode/plugins/prompt-preparation"
 DEFAULT_CREDENTIAL_ENV = "OPENCODE_GATEWAY_KEY"
+
+LEAD_SELECTION_MARKER = "[prompt-selection-guidance]"
+LEAD_SELECTION_GUIDANCE = (
+    "Prompt preparation is optional; decide from the current user text "
+    "without another request or separate inference step. Call prepare_prompt "
+    "only when the user explicitly asks for prompt preparation, or when "
+    "preparation would materially help a complex request, such as planning "
+    "dependent parts in dependency order or formatting a report using a "
+    "supplied example. Bypass clear edits or direct requests, requests whose "
+    "answer or plan is already supplied, and incidental mentions of prompting. "
+    "An explicit user request to skip preparation always wins. If preparation "
+    "is unavailable, denied or not offered, bypass without retry, alternate "
+    "route or permission escalation. Never call prepare_prompt automatically "
+    "or merely because the task is long or mentions prompting."
+)
 
 _MUST_RE = re.compile(r"\bmust\b", re.IGNORECASE)
 _ONLY_RE = re.compile(r"\bonly\b", re.IGNORECASE)
@@ -637,6 +655,76 @@ def _is_preparation_plugin(entry):
     )
 
 
+def _lead_guidance_block():
+    return LEAD_SELECTION_MARKER + "\n" + LEAD_SELECTION_GUIDANCE
+
+
+def _lead_agent(config):
+    agents = config.get("agents")
+    if not isinstance(agents, Mapping):
+        return None
+    candidate = config.get("default_agent")
+    if isinstance(candidate, str) and candidate in agents:
+        return candidate
+    if "orchestrator" in agents:
+        return "orchestrator"
+    primaries = [
+        name for name, agent in agents.items()
+        if isinstance(agent, Mapping) and agent.get("mode") == "primary"
+    ]
+    if len(primaries) == 1:
+        return primaries[0]
+    return None
+
+
+def _with_lead_guidance(config):
+    lead_name = _lead_agent(config)
+    if lead_name is None:
+        raise ValueError("lead agent configuration required for opt-in selection")
+    lead = config["agents"][lead_name]
+    if not isinstance(lead, Mapping):
+        raise ValueError("invalid lead agent configuration")
+    block = _lead_guidance_block()
+    updated = deepcopy(dict(lead))
+    existing = updated.get("system")
+    if existing is None:
+        updated["system"] = block
+    elif isinstance(existing, str):
+        updated["system"] = existing + "\n\n" + block
+    else:
+        raise ValueError("invalid lead agent system instructions")
+    activated = deepcopy(config)
+    activated["agents"][lead_name] = updated
+    return activated, lead_name
+
+
+def _strip_lead_guidance(config):
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a JSON object")
+    clean = deepcopy(dict(config))
+    lead_name = _lead_agent(clean)
+    if lead_name is None:
+        return clean
+    lead = clean["agents"][lead_name]
+    if not isinstance(lead, Mapping):
+        return clean
+    system = lead.get("system")
+    if not isinstance(system, str):
+        return clean
+    block = _lead_guidance_block()
+    suffix = "\n\n" + block
+    updated = deepcopy(dict(lead))
+    if system == block:
+        updated.pop("system", None)
+    elif system.endswith(suffix):
+        updated["system"] = system[:-len(suffix)]
+    else:
+        return clean
+    clean["agents"] = deepcopy(dict(clean["agents"]))
+    clean["agents"][lead_name] = updated
+    return clean
+
+
 def is_selection_active(config):
     if not isinstance(config, Mapping):
         raise ValueError("config must be a JSON object")
@@ -661,8 +749,8 @@ def _without_preparation_plugins(config):
 
 
 def _settings_match_without_plugins(left, right):
-    left_clean = _without_preparation_plugins(left)
-    right_clean = _without_preparation_plugins(right)
+    left_clean = _strip_lead_guidance(_without_preparation_plugins(left))
+    right_clean = _strip_lead_guidance(_without_preparation_plugins(right))
     left_plugins = left_clean.pop("plugins", [])
     right_plugins = right_clean.pop("plugins", [])
     return left_clean == right_clean and left_plugins == right_plugins
@@ -749,9 +837,19 @@ def selection_activation(
     }
     activated = deepcopy(baseline)
     activated["plugins"] = [*baseline.get("plugins", []), entry]
+    activated, lead_agent = _with_lead_guidance(activated)
     for key in set(baseline) | set(activated):
-        if key != "plugins" and baseline.get(key) != activated.get(key):
+        if key in ("plugins", "agents"):
+            continue
+        if baseline.get(key) != activated.get(key):
             raise AssertionError("activation changed unrelated settings")
+    restored_check = _strip_lead_guidance(
+        _without_preparation_plugins(activated))
+    baseline_check = deepcopy(baseline)
+    restored_check.pop("plugins", None)
+    baseline_check.pop("plugins", None)
+    if restored_check != baseline_check:
+        raise AssertionError("activation changed custom agent instructions")
     metadata = {
         "opt_in": True,
         "plugin": entry["package"],
@@ -759,6 +857,8 @@ def selection_activation(
         "bridge": str(bridge_path),
         "credential_env": credential_env,
         "provider": provider,
+        "lead_agent": lead_agent,
+        "lead_guidance_injected": True,
         "permissions_preserved": True,
         "custom_choices_preserved": True,
     }
@@ -772,9 +872,10 @@ def activate_selection(config, **kwargs):
 
 def disable_selection(config, *, baseline=None):
     """Remove only prompt selection from an isolated config; verify baseline."""
-    restored = _without_preparation_plugins(config)
+    restored = _strip_lead_guidance(_without_preparation_plugins(config))
     if baseline is not None:
-        expected = _without_preparation_plugins(baseline)
+        expected = _strip_lead_guidance(
+            _without_preparation_plugins(baseline))
         if not _settings_match_without_plugins(restored, expected):
             raise ValueError(
                 "workspace settings differ from the saved baseline; refusing to disable"
