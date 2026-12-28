@@ -75,4 +75,4 @@ No pass result is recorded in this page. The following remain open until indepen
 - The probe fails as a blocker if OpenCode 2.6.7 does not advertise or honor `--worktree`, does not leave a persistent worktree for review, changes tools or limits in the worktree session, leaks original dirty or untracked content, or fails any permission, diff, test, or conflict assertion.
 - Network controls are checked through exposed tools, permission rejection, and a loopback sentinel only. Host write controls use a sentinel outside the fixture. This is not a general sandbox audit, and context-limit enforcement beyond the requested output limit is not verified.
 
-See [verification](../reference/verification.md) for the repository's wider distinction between fixture evidence, live checks, and activation readiness.
+See [verification](reference/verification.md) for the repository's wider distinction between fixture evidence, live checks, and activation readiness.
