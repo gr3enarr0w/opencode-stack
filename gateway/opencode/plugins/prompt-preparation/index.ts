@@ -12,10 +12,72 @@ export const RESULT_KEYS = [
   "assumptions", "task_boundaries", "acceptance_criteria",
 ] as const
 const LIST_FIELDS = RESULT_KEYS.slice(2)
+const GUIDANCE_VERSION = "1"
+const GUIDANCE_KEYS = [
+  "version", "technique", "techniques", "goal", "overrides",
+  "request_digest", "format_guidance", "sequencing_guidance",
+  "guidance_digest",
+] as const
+const TECHNIQUES = new Set([
+  "zero_shot", "few_shot", "chain_of_thought", "decomposition",
+  "rag_via_delegation", "react_plan_execute",
+])
 const MAX_TEXT = 200_000
 const MAX_ITEMS = 128
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 15_000
+const MAX_GUIDANCE_ITEMS = 8
+const MAX_GUIDANCE_ITEM_CHARS = 200
+const MAX_GUIDANCE_TOTAL_CHARS = 2400
+const MAX_TECHNIQUE_STACK = 4
+const MAX_GOAL_CHARS = 8000
+const MAX_OVERRIDE_ITEMS = 32
+const MAX_OVERRIDE_ITEM_CHARS = 2000
+const MAX_OVERRIDES_TOTAL_CHARS = 16000
+const MAX_TEMPLATE_COUNT = 99
+const MAX_LENGTH_COUNT = 9999
+const SAFE_OUTPUT_FORMATS = new Set([
+  "markdown", "json", "yaml", "csv", "tsv", "html", "xml", "text",
+  "plain text", "freeform text", "structured json", "code", "table",
+  "list", "bullet list", "bullet points", "numbered list", "prose",
+  "report", "outline", "summary",
+])
+const SAFE_LENGTH_HINTS = new Set([
+  "short", "brief", "concise", "detailed", "comprehensive", "one line",
+  "one paragraph", "one page",
+])
+const FORMAT_STATIC_ADVICE = new Set([
+  "Match the requested output schema in the final result.",
+  "Deliver the result in the requested output format.",
+  "Respect the requested length constraint.",
+  "State the result directly and completely, without unrequested padding.",
+  "Mirror the structure and tone of the supplied examples before adding new content.",
+  "Keep every section aligned with the supplied example pattern.",
+  "Describe the target style or pattern explicitly and state the expected output shape.",
+  "Name the concrete example needed to mirror the requested format.",
+  "State the final conclusion clearly at the end while keeping the output in the requested format.",
+  "Answer each sub-question separately, then provide one synthesized result.",
+  "Keep each sub-question's answer clearly distinguishable before the synthesis.",
+  "Split the request into explicit parts and answer each part separately before synthesizing.",
+  "Keep each part's boundary clear in the final result.",
+  "Ground every factual claim in retrieved sources and include citations in the requested format.",
+  "Present a short ordered plan, then the observed results and final answer in the requested format.",
+])
+const SEQUENCING_STATIC_ADVICE = new Set([
+  "Complete the deliverable in a single pass and call out any blocking gap explicitly.",
+  "Review the supplied examples first, extract their format, then apply that format to the current request.",
+  "Obtain or request a concrete example before mirroring its format; do not invent one.",
+  "Resolve the request in logical intermediate steps, check each step, then commit to the final conclusion.",
+  "Work through the sub-questions in the order given and preserve their dependency order.",
+  "Synthesize the sub-results only after every sub-question is addressed.",
+  "Identify the independent parts and their order or dependencies before answering, then synthesize the results.",
+  "Retrieve current or external evidence first, then compose the answer from the cited findings.",
+  "Run one evidence-gathering step at a time, re-plan when findings change, and stop once the answer is supported.",
+])
+const LENGTH_HINT_RE = /^(?:(up to|at most|under|no more than|max|maximum)\s+)?([1-9]\d{0,3})\s+(words?|sentences?|paragraphs?|bullets?|items?|pages?|lines?|tokens?)$/
+const LENGTH_RANGE_RE = /^([1-9]\d{0,3})\s*-\s*([1-9]\d{0,3})\s+(words?|sentences?|paragraphs?|bullets?|items?|pages?|lines?|tokens?)$/
+const DECOMP_FORMAT_COUNT_RE = /^Answer each of the ([1-9]\d*) sub-questions separately, then provide one synthesized result\.$/
+const DECOMP_SEQUENCING_COUNT_RE = /^Work through the ([1-9]\d*) sub-questions in the order given and preserve their dependency order\.$/
 const UNAVAILABLE_GUIDANCE = "Use the unchanged original only if it is independently clear and authorized; otherwise clarify or stop. Never substitute a draft, widen scope, dispatch from this tool or retry through another route."
 
 type Request = {
@@ -32,6 +94,24 @@ type Result = {
   task_boundaries: string[]
   acceptance_criteria: string[]
 }
+type Guidance = {
+  version: string
+  technique: string
+  techniques: string[]
+  goal: string
+  overrides: string[]
+  request_digest: string
+  format_guidance: string[]
+  sequencing_guidance: string[]
+  guidance_digest: string
+}
+type DeliverableGuidance = {
+  version: string
+  goal: string
+  overrides: string[]
+  format_guidance: string[]
+  sequencing_guidance: string[]
+}
 type Outcome = "draft" | "clarify" | "fallback-original" | "cancelled"
 type Entry = {
   id: string
@@ -41,6 +121,7 @@ type Entry = {
   terminal: boolean
   outcome?: Outcome
   advice?: Result
+  structured_guidance?: Guidance
   reason?: string
   updated: string
 }
@@ -106,6 +187,227 @@ export function validateResult(value: unknown, request: Request): Result {
   const result: Record<string, unknown> = { id: request.id, intent: value.intent }
   for (const field of LIST_FIELDS) result[field] = stringList(value[field], field)
   return result as Result
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]"
+  if (isRecord(value)) {
+    return "{" + Object.keys(value).sort()
+      .map((key) => JSON.stringify(key) + ":" + canonicalJson(value[key]))
+      .join(",") + "}"
+  }
+  return JSON.stringify(value) ?? "null"
+}
+
+function sha256Digest(value: unknown): string {
+  return "sha256:" + createHash("sha256").update(canonicalJson(value), "utf8").digest("hex")
+}
+
+export function requestDigest(request: Request): string {
+  validateRequest(request)
+  return sha256Digest({
+    id: request.id,
+    project_overrides: [...request.project_overrides],
+    user_text: request.user_text,
+  })
+}
+
+function guidanceDigest(guidance: Record<string, unknown>): string {
+  const content: Record<string, unknown> = {}
+  for (const key of [...GUIDANCE_KEYS].sort()) {
+    if (key !== "guidance_digest") content[key] = guidance[key]
+  }
+  return sha256Digest(content)
+}
+
+function safeLengthHint(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\x00-\x1f]/.test(value)) return undefined
+  const candidate = value.split(/\s+/).filter(Boolean).join(" ").toLowerCase()
+  if (!candidate || candidate.length > 60) return undefined
+  if (SAFE_LENGTH_HINTS.has(candidate)) return candidate
+  const range = LENGTH_RANGE_RE.exec(candidate)
+  if (range) {
+    const low = Number(range[1])
+    const high = Number(range[2])
+    const unit = range[3]
+    if (1 <= low && low < high && high <= MAX_LENGTH_COUNT && unit.endsWith("s")) {
+      return `${low}-${high} ${unit}`
+    }
+    return undefined
+  }
+  const hint = LENGTH_HINT_RE.exec(candidate)
+  if (hint) {
+    const directive = hint[1]
+    const count = Number(hint[2])
+    const unit = hint[3]
+    if (!(1 <= count && count <= MAX_LENGTH_COUNT)) return undefined
+    if (count === 1 && unit.endsWith("s")) return undefined
+    if (count > 1 && !unit.endsWith("s")) return undefined
+    return `${directive ? directive + " " : ""}${count} ${unit}`
+  }
+  return undefined
+}
+
+function formatAdviceAllowed(text: string): boolean {
+  const formatPrefix = "Deliver the result in the requested "
+  if (text.startsWith(formatPrefix) && text.endsWith(" format.")) {
+    return SAFE_OUTPUT_FORMATS.has(text.slice(formatPrefix.length, -" format.".length))
+  }
+  const lengthPrefix = "Respect the requested length hint: "
+  if (text.startsWith(lengthPrefix) && text.endsWith(".")) {
+    const hint = text.slice(lengthPrefix.length, -1)
+    return safeLengthHint(hint) === hint
+  }
+  const match = DECOMP_FORMAT_COUNT_RE.exec(text)
+  if (match) {
+    const count = Number(match[1])
+    return 2 <= count && count <= MAX_TEMPLATE_COUNT
+  }
+  return false
+}
+
+function sequencingAdviceAllowed(text: string): boolean {
+  const match = DECOMP_SEQUENCING_COUNT_RE.exec(text)
+  if (match) {
+    const count = Number(match[1])
+    return 2 <= count && count <= MAX_TEMPLATE_COUNT
+  }
+  return false
+}
+
+function validateGuidanceAdvice(value: unknown, field: string): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_GUIDANCE_ITEMS) {
+    throw new ContractViolation(`${field} must be a bounded array of advice strings`)
+  }
+  const clean: string[] = []
+  for (const item of value) {
+    if (!nonempty(item) || item.length > MAX_GUIDANCE_ITEM_CHARS ||
+        /[\x00-\x1f]/.test(item)) {
+      throw new ContractViolation(`${field} contains invalid advice text`)
+    }
+    const allowed = field === "format_guidance"
+      ? FORMAT_STATIC_ADVICE.has(item) || formatAdviceAllowed(item)
+      : SEQUENCING_STATIC_ADVICE.has(item) || sequencingAdviceAllowed(item)
+    if (!allowed) {
+      throw new ContractViolation(`${field} contains unsupported advice`)
+    }
+    clean.push(item)
+  }
+  return clean
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value)
+}
+
+export function validateGuidance(value: unknown, request: Request, result: Result): Guidance {
+  validateRequest(request)
+  validateResult(result, request)
+  if (!isRecord(value) || Object.keys(value).length !== GUIDANCE_KEYS.length ||
+      !GUIDANCE_KEYS.every((key) => Object.hasOwn(value, key))) {
+    throw new ContractViolation("guidance must have exactly the shown fields")
+  }
+  if (value.version !== GUIDANCE_VERSION) {
+    throw new ContractViolation("unsupported or stale guidance version")
+  }
+  if (!nonempty(value.technique) || !TECHNIQUES.has(value.technique)) {
+    throw new ContractViolation("invalid guidance technique")
+  }
+  if (!Array.isArray(value.techniques) || value.techniques.length === 0 ||
+      value.techniques.length > MAX_TECHNIQUE_STACK) {
+    throw new ContractViolation("invalid guidance techniques")
+  }
+  const techniques: string[] = []
+  for (const item of value.techniques) {
+    if (!nonempty(item) || !TECHNIQUES.has(item) || techniques.includes(item)) {
+      throw new ContractViolation("invalid guidance techniques")
+    }
+    techniques.push(item)
+  }
+  if (techniques[0] !== value.technique) {
+    throw new ContractViolation("invalid guidance technique order")
+  }
+  if (!nonempty(value.goal) || value.goal.length > MAX_GOAL_CHARS ||
+      value.goal !== result.intent) {
+    throw new ContractViolation("guidance goal must match response intent")
+  }
+  if (!Array.isArray(value.overrides) || value.overrides.length > MAX_OVERRIDE_ITEMS) {
+    throw new ContractViolation("invalid guidance overrides")
+  }
+  const overrides: string[] = []
+  let totalOverrides = 0
+  for (const item of value.overrides) {
+    if (!nonempty(item) || item.length > MAX_OVERRIDE_ITEM_CHARS) {
+      throw new ContractViolation("invalid guidance overrides")
+    }
+    totalOverrides += item.length
+    overrides.push(item)
+  }
+  if (totalOverrides > MAX_OVERRIDES_TOTAL_CHARS ||
+      overrides.length !== request.project_overrides.length ||
+      overrides.some((item, index) => item !== request.project_overrides[index])) {
+    throw new ContractViolation("guidance overrides must match request overrides")
+  }
+  if (!isDigest(value.request_digest) || value.request_digest !== requestDigest(request)) {
+    throw new ContractViolation("stale or mismatched guidance request digest")
+  }
+  const formatGuidance = validateGuidanceAdvice(value.format_guidance, "format_guidance")
+  const sequencingGuidance = validateGuidanceAdvice(
+    value.sequencing_guidance, "sequencing_guidance")
+  const totalAdvice = [...formatGuidance, ...sequencingGuidance]
+    .reduce((total, item) => total + item.length, 0)
+  if (totalAdvice > MAX_GUIDANCE_TOTAL_CHARS) {
+    throw new ContractViolation("guidance advice exceeds the size limit")
+  }
+  if (!isDigest(value.guidance_digest)) {
+    throw new ContractViolation("invalid guidance digest")
+  }
+  const normalized: Record<string, unknown> = {
+    version: value.version,
+    technique: value.technique,
+    techniques,
+    goal: value.goal,
+    overrides,
+    request_digest: value.request_digest,
+    format_guidance: formatGuidance,
+    sequencing_guidance: sequencingGuidance,
+    guidance_digest: value.guidance_digest,
+  }
+  if (value.guidance_digest !== guidanceDigest(normalized)) {
+    throw new ContractViolation("stale or mismatched guidance digest")
+  }
+  return normalized as Guidance
+}
+
+function validatePreparedResponse(value: unknown, request: Request): {
+  result: Result
+  guidance?: Guidance
+} {
+  if (!isRecord(value)) throw new ContractViolation("result must be an object")
+  const hasGuidance = Object.hasOwn(value, "guidance")
+  const base: Record<string, unknown> = { ...value }
+  let guidanceValue: unknown
+  if (hasGuidance) {
+    guidanceValue = value.guidance
+    delete base.guidance
+  }
+  const result = validateResult(base, request)
+  if (!hasGuidance) return { result }
+  const guidance = validateGuidance(guidanceValue, request, result)
+  if (result.material_missing_information.length) {
+    throw new ContractViolation("clarification result must not include guidance")
+  }
+  return { result, guidance }
+}
+
+function deliverableGuidance(guidance: Guidance): DeliverableGuidance {
+  return {
+    version: guidance.version,
+    goal: guidance.goal,
+    overrides: [...guidance.overrides],
+    format_guidance: [...guidance.format_guidance],
+    sequencing_guidance: [...guidance.sequencing_guidance],
+  }
 }
 
 export function authorityViolations(request: Request, result: Result): string[] {
@@ -255,7 +557,8 @@ function entryPath(config: Config, id: string): string {
   return join(config.stateDir, key + ".json")
 }
 
-function validateEntry(value: unknown, id: string, digest: string): Entry {
+function validateEntry(value: unknown, request: Request, digest: string): Entry {
+  const id = request.id
   if (!isRecord(value) || value.id !== id ||
       typeof value.session_digest !== "string" || !/^[a-f0-9]{64}$/.test(value.session_digest) ||
       value.input_digest !== digest || !/^[a-f0-9]{64}$/.test(digest) ||
@@ -265,7 +568,8 @@ function validateEntry(value: unknown, id: string, digest: string): Entry {
     throw new ContractViolation("preparation receipt is invalid or incomplete")
   }
   if (value.status === "pending" &&
-      (value.outcome !== undefined || value.advice !== undefined || value.reason !== undefined)) {
+      (value.outcome !== undefined || value.advice !== undefined ||
+       value.structured_guidance !== undefined || value.reason !== undefined)) {
     throw new ContractViolation("pending preparation receipt is invalid")
   }
   if (value.status === "terminal") {
@@ -292,7 +596,12 @@ function validateEntry(value: unknown, id: string, digest: string): Entry {
       if (outcome === "clarify" ? missing.length === 0 : missing.length > 0) {
         throw new ContractViolation("terminal preparation outcome does not match missing information")
       }
-    } else if (value.advice !== undefined) {
+      if (outcome === "draft" && value.structured_guidance !== undefined) {
+        validateGuidance(value.structured_guidance, request, advice as unknown as Result)
+      } else if (outcome === "clarify" && value.structured_guidance !== undefined) {
+        throw new ContractViolation("clarification receipt must not retain guidance")
+      }
+    } else if (value.advice !== undefined || value.structured_guidance !== undefined) {
       throw new ContractViolation("terminal fallback or cancellation must not retain advice")
     }
   }
@@ -480,7 +789,13 @@ function responseFor(entry: Entry, request: Request, duplicate = false): Record<
     }
   }
   if (entry.outcome === "draft") {
-    return { ...base, outcome: "draft", fallback: false, advice: entry.advice }
+    const response: Record<string, unknown> = {
+      ...base, outcome: "draft", fallback: false, advice: entry.advice,
+    }
+    if (entry.structured_guidance) {
+      response.structured_guidance = deliverableGuidance(entry.structured_guidance)
+    }
+    return response
   }
   if (entry.outcome === "clarify") {
     return {
@@ -564,7 +879,7 @@ export function createPromptPreparation(
       }
       if (existing !== undefined) {
         try {
-          existing = validateEntry(existing, request.id, digest)
+          existing = validateEntry(existing, request, digest)
         } catch {
           if (isRecord(existing) && existing.id === request.id && existing.input_digest !== digest) {
             return {
@@ -611,6 +926,7 @@ export function createPromptPreparation(
 
       let outcome: Outcome
       let advice: Result | undefined
+      let structuredGuidance: Guidance | undefined
       let reason: string | undefined
       try {
         const run = await runExecutable(config, request, options.projectDirectory, context.signal)
@@ -624,7 +940,8 @@ export function createPromptPreparation(
           }
         } else {
           try {
-            const result = validateResult(run.value, request)
+            const prepared = validatePreparedResponse(run.value, request)
+            const result = prepared.result
             const violations = authorityViolations(request, result)
             if (result.material_missing_information.length) {
               outcome = "clarify"
@@ -633,6 +950,7 @@ export function createPromptPreparation(
               if (violations.length) throw new ContractViolation(violations.join("; "))
               outcome = "draft"
               advice = result
+              structuredGuidance = prepared.guidance
             }
           } catch (error) {
             outcome = "fallback-original"
@@ -650,6 +968,7 @@ export function createPromptPreparation(
         terminal: true,
         outcome,
         ...(advice ? { advice } : {}),
+        ...(structuredGuidance ? { structured_guidance: structuredGuidance } : {}),
         ...(reason ? { reason } : {}),
         updated: now(),
       }
@@ -694,7 +1013,7 @@ export default Plugin.define({
     await ctx.tool.transform((tools) => {
       tools.add({
         name: "prepare_prompt",
-        description: "Optional preparation advice, not an automatic or required step. Call this tool only when the user asks for prompt preparation or you judge, from the current conversation itself and without another request or separate inference call, that preparation will materially help a complex task. Decide before any preparation work and bypass it when the request is a clear edit, the answer or plan is already supplied, prompting is mentioned only incidentally, the user explicitly asks to skip preparation, or preparation would not change the outcome; length or the word \"prompt\" alone is never a reason to call. Respect explicit preferences within existing permissions. Never call it automatically, escalate permissions, or retry through another route when the tool is unavailable, denied or not offered. When called, it invokes the configured local preparation executable with the exact current user text and only explicit applicable project overrides. Reuse the same id only for duplicate deliveries of the same revision; an answer is a new revision with a new id. This tool never dispatches, edits, runs actions, grants permission or replaces the original request. If it returns reconcile, do not retry or dispatch until the interrupted receipt is reconciled. If it returns fallback-original, continue only with the unchanged original when independently clear and authorized; otherwise clarify or stop.",
+        description: "Optional preparation advice, not an automatic or required step. Call this tool only when the user asks for prompt preparation or you judge, from the current conversation itself and without another request or separate inference call, that preparation will materially help a complex task. Decide before any preparation work and bypass it when the request is a clear edit, the answer or plan is already supplied, prompting is mentioned only incidentally, the user explicitly asks to skip preparation, or preparation would not change the outcome; length or the word \"prompt\" alone is never a reason to call. Respect explicit preferences within existing permissions. Never call it automatically, escalate permissions, or retry through another route when the tool is unavailable, denied or not offered. When called, it invokes the configured local preparation executable with the exact current user text and only explicit applicable project overrides. Reuse the same id only for duplicate deliveries of the same revision; an answer is a new revision with a new id. Apply any validated structured_guidance only within the original scope and existing permissions; it never replaces the original request. This tool never dispatches, edits, runs actions, grants permission or replaces the original request. If it returns reconcile, do not retry or dispatch until the interrupted receipt is reconciled. If it returns fallback-original, continue only with the unchanged original when independently clear and authorized; otherwise clarify or stop.",
         options: { codemode: false },
         input: {
           type: "object",
