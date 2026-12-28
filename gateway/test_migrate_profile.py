@@ -496,7 +496,7 @@ class ProfileMigrationTest(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), original)
 
     def test_orchestrator_default_upgrade_preserves_explicit_agent_choices(self):
-        from provider_profiles import generate
+        from provider_profiles import ORCHESTRATOR_DECISION_GUIDANCE, generate
 
         _, client = generate(
             [dict(id="local", operator="local", account="test", connected=True,
@@ -554,15 +554,28 @@ class ProfileMigrationTest(unittest.TestCase):
                 self.assertEqual(self.target.read_bytes(), original)
         current = client["agents"]["orchestrator"]["system"]
         previous = current.replace(
+            ORCHESTRATOR_DECISION_GUIDANCE,
+            "Use the native question tool for unresolved material choices, "
+            "with short distinct options plus free entry; ask once and remember "
+            "answers across resume. Skip questions already answered or answerable "
+            "from context, continue routine choices without asking, and never "
+            "silently choose a default. Keep privileged operations under native "
+            "authorization; if the client cannot render forms, ask briefly in plain "
+            "text, and leave dependent actions pending after dismissal or denial. "
+            "Do not convert arbitrary text into choice cards.",
+        )
+        self.assertNotEqual(previous, current)
+        earlier = previous.replace(
             "if a response is required while waiting for the worker, "
             "give one brief visible progress update rather than an empty reply; "
             "never poll, repeat assignments, or report completion until the worker returns.",
             "wait silently for its final result before giving the final response.",
         )
-        self.assertNotEqual(previous, current)
-        old = previous.split(" Use the native question tool", 1)[0]
+        self.assertNotEqual(earlier, previous)
+        old = earlier.split(" Use the native question tool", 1)[0]
+        self.assertNotEqual(old, earlier)
         deny = [{"action": "question", "resource": "*", "effect": "deny"}]
-        for prior in (old, previous):
+        for prior in (old, earlier, previous):
             with self.subTest(prior=prior):
                 existing = {"agents": {"orchestrator": {"system": prior, "permissions": deny}}}
                 original = json.dumps(existing).encode()
@@ -582,8 +595,10 @@ class ProfileMigrationTest(unittest.TestCase):
             (current, custom, custom),
             (current, custom_prior, custom_prior),
             (current, old, current),
+            (current, earlier, current),
             (current, previous, current),
             ("different generated default", old, old),
+            ("different generated default", earlier, earlier),
             ("different generated default", previous, previous),
         ):
             defaults["agents"]["orchestrator"]["system"] = profile_system
