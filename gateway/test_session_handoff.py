@@ -1,0 +1,630 @@
+import importlib.util
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, call, patch
+
+try:
+    import background_jobs
+    import session_handoff
+    from tooling_changes import affects_cli
+except ModuleNotFoundError:
+    from gateway import background_jobs, session_handoff
+    from gateway.tooling_changes import affects_cli
+
+SCRIPT = Path(__file__).with_name("session_handoff.py").resolve()
+MISSING_JOB = "job_0123456789abcdef"
+
+
+def load_handoff_integration():
+    path = Path(__file__).with_name("opencode") / "test_session_handoff_integration.py"
+    spec = importlib.util.spec_from_file_location("test_session_handoff_integration", path)
+    integration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(integration)
+    return integration
+
+
+class SessionHandoffSummaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.summaries = self.root / "summaries"
+        self.jobs = self.root / "jobs"
+        self.owner = "ses_fixture_handoff_owner"
+        self.other = "ses_fixture_other_owner"
+        self.started = []
+        self.addCleanup(self.cancel_started)
+
+    def cancel_started(self):
+        for owner, job in reversed(self.started):
+            try:
+                background_jobs.cancel_job(self.jobs, owner, job, grace=0.2)
+            except Exception:
+                pass
+
+    def start_sleep_job(self, owner, label):
+        row = background_jobs.start_job(
+            self.jobs, owner,
+            [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            label=label, cwd=self.root,
+        )
+        self.started.append((owner, row["job"]))
+        return row
+
+    def wait_running(self, owner, job):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            row = background_jobs._refresh_job(self.jobs, owner, job)
+            if row["state"] == "running":
+                return row
+            time.sleep(.05)
+        self.fail(f"fixture job did not reach running: {row}")
+
+    def test_summary_is_private_and_contains_only_lost_state(self):
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            services=[{"name": "gateway", "available": False,
+                       "detail": "fixture service unavailable"}],
+            expected_jobs=[MISSING_JOB],
+        )
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        self.assertEqual(summary["session_id"], self.owner)
+        self.assertFalse(summary["native_controls"]["duplicated_here"])
+        self.assertEqual(set(summary["lost_state"]), {"background_jobs", "services"})
+        missing = summary["lost_state"]["background_jobs"]["unavailable_jobs"]
+        self.assertEqual([row["job"] for row in missing], [MISSING_JOB])
+        self.assertEqual(missing[0]["state"], "unavailable")
+        self.assertIn("status_command", missing[0]["recovery_path"])
+        self.assertIn(MISSING_JOB, missing[0]["recovery_path"]["status_command"])
+        service = summary["lost_state"]["services"][0]
+        self.assertFalse(service["available"])
+        self.assertIn("instruction", service["recovery_path"])
+        self.assertTrue(service["recovery_path"]["instruction"])
+        kinds = {entry["kind"] for entry in summary["recovery_paths"]}
+        self.assertEqual(kinds, {"unavailable_job", "unavailable_service"})
+        self.assertEqual(session_handoff.read_summary(
+            self.owner, state_dir=self.summaries), summary)
+        stored_text = path.read_text()
+        for native_field in (
+            "worktree", "changed_files", "test_results", "open_approvals",
+            "review", "recap", "findings", "decisions", "unfinished_tasks",
+        ):
+            with self.subTest(native_field=native_field):
+                self.assertNotIn(native_field, stored_text)
+
+    def test_live_owned_job_state_refreshes_without_leaking_other_owners(self):
+        owned = self.start_sleep_job(self.owner, "fixture-build")
+        self.wait_running(self.owner, owned["job"])
+        other = background_jobs.start_job(
+            self.jobs, self.other,
+            [sys.executable, "-B", "-c", "pass"], label="other", cwd=self.root,
+        )
+        self.started.append((self.other, other["job"]))
+
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            expected_jobs=[owned["job"]],
+        )
+        rows = summary["lost_state"]["background_jobs"]["jobs"]
+        self.assertEqual([row["job"] for row in rows], [owned["job"]])
+        self.assertTrue(rows[0]["active"])
+        self.assertIn("status_command", rows[0]["recovery_path"])
+        self.assertIn("output_command", rows[0]["recovery_path"])
+        self.assertIn("cancel_command", rows[0]["recovery_path"])
+        self.assertNotIn(other["job"], json.dumps(summary))
+
+        background_jobs.cancel_job(self.jobs, self.owner, owned["job"], grace=0.5)
+        refreshed = session_handoff.refresh_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        row = refreshed["lost_state"]["background_jobs"]["jobs"][0]
+        self.assertEqual(row["state"], "cancelled")
+        self.assertFalse(row["active"])
+        self.assertTrue(row["retry_allowed"])
+        self.assertNotIn("cancel_command", row["recovery_path"])
+        self.assertEqual(session_handoff.read_summary(
+            self.owner, state_dir=self.summaries), refreshed)
+
+    def test_reconnect_brief_identifies_native_state_without_persisting_it(self):
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            expected_jobs=[MISSING_JOB],
+        )
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        before = path.read_text()
+        native = {
+            "worktree": "/fixture/worktree",
+            "changed_files": ["app.py", "test_app.py"],
+            "test_results": {"exit": 0, "marker": "TEST_FINDING"},
+            "open_approvals": {"pending": 1, "question": "APPROVAL_FINDING"},
+            "review": {"findings": ["REVIEW_FINDING"]},
+            "recap": "RECAP_FINDING",
+            "findings": ["FINDING_VALUE"],
+            "decisions": ["DECISION_VALUE"],
+            "unfinished_tasks": ["UNFINISHED_VALUE"],
+        }
+        brief = session_handoff.reconnect_brief(self.owner, native, summary=summary)
+        self.assertTrue(brief["inspection_complete"])
+        self.assertEqual(brief["missing_native"], [])
+        self.assertEqual(brief["before_retry"]["worktree"], "/fixture/worktree")
+        self.assertEqual(brief["before_retry"]["changed_files"], ["app.py", "test_app.py"])
+        self.assertEqual(brief["review_and_recap"]["recap"], "RECAP_FINDING")
+        self.assertEqual(brief["review_and_recap"]["decisions"], ["DECISION_VALUE"])
+        self.assertEqual(brief["unavailable_jobs"][0]["job"], MISSING_JOB)
+        self.assertFalse(brief["active_jobs"])
+        self.assertEqual(path.read_text(), before)
+        serialized = json.dumps(summary)
+        for marker in ("/fixture/worktree", "TEST_FINDING", "APPROVAL_FINDING",
+                       "REVIEW_FINDING", "RECAP_FINDING", "DECISION_VALUE",
+                       "UNFINISHED_VALUE"):
+            self.assertNotIn(marker, serialized)
+
+        incomplete = session_handoff.reconnect_brief(self.owner, {}, summary=summary)
+        self.assertFalse(incomplete["inspection_complete"])
+        self.assertIn("worktree", incomplete["missing_native"])
+        self.assertTrue(any(entry["kind"] == "native_recheck"
+                            for entry in incomplete["recovery_paths"]))
+
+    def test_rejects_symlinks_traversal_and_non_lost_fields(self):
+        with self.assertRaises(ValueError):
+            session_handoff.summary_path("../outside", self.summaries)
+        with self.assertRaises(ValueError):
+            session_handoff.build_summary("not-a-session")
+        with self.assertRaises(ValueError):
+            session_handoff._expected_jobs(["../job"])
+
+        self.summaries.mkdir()
+        target = self.summaries / f"{self.owner}.json"
+        real = self.root / "real.json"
+        real.write_text(json.dumps({
+            "version": 1, "session_id": self.owner,
+            "lost_state": {"background_jobs": {"jobs": []}, "services": []},
+            "worktree": "/fixture/not-lost",
+        }))
+        target.symlink_to(real)
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+        with self.assertRaises(ValueError):
+            session_handoff.write_summary(
+                self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+
+        target.unlink()
+        target.write_text(real.read_text())
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+        session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        tampered = json.loads(target.read_text())
+        tampered["lost_state"]["background_jobs"]["jobs"] = [{
+            "job": MISSING_JOB,
+            "label": None,
+            "state": "running",
+            "active": True,
+            "timed_out": False,
+            "retry_allowed": False,
+            "exit_code": None,
+            "output_available": False,
+            "recap": "native state must not be accepted here",
+            "recovery_path": {
+                "instruction": "inspect",
+                "status_command": ["python3", "background_jobs.py"],
+                "output_command": ["python3", "background_jobs.py"],
+            },
+        }]
+        target.write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+        bad_dir = self.root / "bad-dir"
+        bad_dir.mkdir()
+        link_dir = self.root / "link-dir"
+        link_dir.symlink_to(bad_dir, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            session_handoff.write_summary(
+                self.owner, state_dir=link_dir, job_state_dir=self.jobs)
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT),
+             "--state-dir", str(self.summaries),
+             "--job-state-dir", str(self.jobs), *map(str, args)],
+            cwd=self.root, capture_output=True, text=True, timeout=15,
+        )
+
+    def test_cli_round_trip_and_missing_summary_recovery(self):
+        missing = self.cli("show", "--session", self.owner)
+        self.assertEqual(missing.returncode, 4, missing.stderr)
+        missing_report = json.loads(missing.stdout)
+        self.assertFalse(missing_report["available"])
+        self.assertIn("instruction", missing_report["recovery_path"])
+        self.assertIn("command", missing_report["recovery_path"])
+
+        written = self.cli(
+            "write", "--session", self.owner,
+            "--service", "gateway=unavailable",
+            "--unavailable-service", "engram",
+            "--expect-job", MISSING_JOB,
+        )
+        self.assertEqual(written.returncode, 0, written.stderr)
+        write_report = json.loads(written.stdout)
+        self.assertTrue(write_report["available"])
+        self.assertEqual(write_report["session_id"], self.owner)
+        summary = write_report["summary"]
+        self.assertEqual(
+            [row["name"] for row in summary["lost_state"]["services"]],
+            ["engram", "gateway"])
+        self.assertTrue(all(not row["available"] for row in summary["lost_state"]["services"]))
+
+        shown = self.cli("show", "--session", self.owner)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(json.loads(shown.stdout)["summary"], summary)
+
+        native_file = self.root / "native.json"
+        native_file.write_text(json.dumps({
+            "worktree": "/fixture/worktree",
+            "changed_files": ["app.py"],
+            "test_results": {"ok": True},
+            "open_approvals": {"pending": 0},
+            "review": {"findings": ["fixture finding"]},
+            "recap": "fixture recap",
+            "findings": ["fixture finding"],
+            "decisions": ["fixture decision"],
+            "unfinished_tasks": ["fixture task"],
+        }))
+        reconnect = self.cli(
+            "reconnect", "--session", self.owner, "--native", native_file)
+        self.assertEqual(reconnect.returncode, 0, reconnect.stderr)
+        brief = json.loads(reconnect.stdout)["brief"]
+        self.assertTrue(brief["inspection_complete"])
+        self.assertEqual(brief["review_and_recap"]["recap"], "fixture recap")
+        self.assertEqual(brief["before_retry"]["worktree"], "/fixture/worktree")
+
+        invalid = self.cli("show", "--session", "../bad")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("invalid", invalid.stderr)
+
+    def test_prerequisite_normalizes_only_known_banner_and_requires_exact_version(self):
+        integration = load_handoff_integration()
+
+        for banner, canonical in (
+            ("2.6.7\n", "2.6.7"),
+            ("v2.6.7\n", "2.6.7"),
+            ("opencode 2.6.7\n", "2.6.7"),
+            ("opencode v2.6.7\n", "2.6.7"),
+        ):
+            with self.subTest(banner=banner):
+                self.assertEqual(integration.canonical_version(banner), canonical)
+                self.assertEqual(
+                    integration.require_baseline_version(banner, 0),
+                    banner.strip(),
+                )
+
+        for banner in (
+            "", "2.6.70", "v2.6.70", "opencode v2.6.70", "12.6.7",
+            "2.6.7-beta", "2.6.7.1", "opencode v2.6.8", "2.6.6",
+            "opencode vv2.6.7", "OpenCode v2.6.7", "opencode v2.6.7 extra",
+            "prefix opencode v2.6.7",
+        ):
+            with self.subTest(banner=banner):
+                with self.assertRaises(integration.PrerequisiteError) as raised:
+                    integration.require_baseline_version(banner, 0)
+                self.assertIn("requires OpenCode 2.6.7", str(raised.exception))
+                self.assertIn("observed ", str(raised.exception))
+
+        with self.assertRaises(integration.PrerequisiteError) as raised:
+            integration.require_baseline_version("opencode v2.6.7\n", 1)
+        self.assertIn("observed opencode v2.6.7", str(raised.exception))
+
+        with self.assertRaises(integration.PrerequisiteError) as raised:
+            integration.require_baseline_version("opencode v2.6.8\n", 0)
+        self.assertIn("observed opencode v2.6.8", str(raised.exception))
+
+    def test_summary_server_waits_for_a_successful_session_list(self):
+        integration = load_handoff_integration()
+        with patch.object(integration.subprocess, "Popen") as spawn, \
+                patch.object(integration, "free_port", return_value=12345), \
+                patch.object(integration, "api_request", side_effect=[
+                    (503, {}), (200, None), (200, []),
+                ]) as api, patch.object(integration.time, "sleep"), \
+                patch.object(integration.os, "killpg"):
+            spawn.return_value.poll.return_value = None
+            with integration.opencode_server(
+                Path("fixture-binary"), {}, self.root, self.root / "serve.log",
+                deadline=time.monotonic() + 10,
+            ):
+                self.assertEqual(api.call_count, 3)
+                self.assertTrue(all(request.args[2:4] == ("GET", "/api/session")
+                                    for request in api.call_args_list))
+
+    def test_disconnect_waits_for_the_exact_pending_approval(self):
+        integration = load_handoff_integration()
+        question = integration.APPROVAL_QUESTION
+        approval = {"id": "frm_fixture", "state": {"status": "pending"},
+                    "fields": [{"description": question}]}
+        api = Mock(side_effect=[
+            (200, {"data": [{"id": "form_other", "title": "Other approval"}],
+                   "unrelated": {"title": question}}),
+            (200, {"data": [dict(approval, fields=[{"description": question + " Extra"}])]}),
+            (200, {"data": [dict(approval, state={"status": "cancelled"})]}),
+            (200, {"data": [approval]}),
+        ])
+        stop = Mock(return_value="SIGTERM")
+        events = Mock()
+        events.attach_mock(api, "api")
+        events.attach_mock(stop, "stop")
+        with patch.object(integration.time, "sleep"):
+            form_id, before = integration.disconnect_with_approval(
+                {"api": api, "stop": stop}, self.owner)
+        self.assertEqual(form_id, approval["id"])
+        self.assertTrue(before["approval_pending"])
+        self.assertTrue(before["approval_question_listed"])
+        self.assertEqual(events.mock_calls, [
+            call.api("GET", f"/api/session/{self.owner}/form"),
+        ] * 4 + [call.stop()])
+
+        with self.assertRaisesRegex(integration.PrerequisiteError, "did not stop on SIGTERM"):
+            integration.disconnect_with_approval({
+                "api": Mock(return_value=(200, [approval])),
+                "stop": Mock(return_value="SIGKILL"),
+            }, self.owner)
+
+    def test_missing_approval_blocks_restart_and_replacement_is_not_preservation(self):
+        integration = load_handoff_integration()
+        api = Mock(return_value=(200, {"data": []}))
+        stop = Mock()
+        with patch.object(integration.time, "monotonic", side_effect=[0, 0, 2]), \
+                patch.object(integration.time, "sleep"):
+            with self.assertRaisesRegex(integration.PrerequisiteError,
+                                        "approval not confirmed before restart"):
+                integration.disconnect_with_approval({"api": api, "stop": stop}, self.owner,
+                                                     seconds=1)
+        api.assert_called_once_with("GET", f"/api/session/{self.owner}/form")
+        stop.assert_not_called()
+
+        approval = {"id": "frm_fixture", "title": integration.APPROVAL_QUESTION}
+        for rows, pending, confirmed in (
+            ([], False, False),
+            ([dict(approval, id="frm_replacement")], False, False),
+            ([dict(approval, title="Other approval"), dict(approval, id="frm_replacement")],
+             True, False),
+            ([approval], True, True),
+        ):
+            with self.subTest(rows=rows):
+                api = Mock(return_value=(200, {"data": rows}))
+                snapshot = integration.approval_snapshot(api, self.owner, "frm_fixture")
+                self.assertEqual(snapshot["approval_pending"], pending)
+                self.assertEqual(snapshot["approval_question_listed"], confirmed)
+                self.assertEqual(snapshot["confirmed_id"], "frm_fixture" if confirmed else None)
+                api.assert_called_once_with("GET", f"/api/session/{self.owner}/form")
+
+    def test_summary_records_only_pending_approval_presence_and_opaque_digests(self):
+        descriptor = {
+            "id": "frm_SECRET_ID",
+            "question": "APPROVAL_SECRET_QUESTION",
+            "fields": [{"description": "APPROVAL_SECRET_QUESTION"}],
+            "authorization": "GRANT_SECRET_AUTHORIZATION",
+        }
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        other_digest = session_handoff.approval_digest(descriptor, owner=self.other)
+        self.assertNotEqual(digest, other_digest)
+
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        pending = summary["lost_state"]["pending_approvals"]
+        self.assertEqual(pending, {"present": True, "digests": [digest]})
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        text = path.read_text()
+        for marker in ("frm_SECRET_ID", "APPROVAL_SECRET_QUESTION",
+                       "GRANT_SECRET_AUTHORIZATION", "authorization", "question"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, text)
+
+        other = session_handoff.write_summary(
+            self.other, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        self.assertEqual(
+            other["lost_state"]["pending_approvals"]["digests"], [other_digest])
+        self.assertNotEqual(
+            other["lost_state"]["pending_approvals"]["digests"], pending["digests"])
+
+        refreshed = session_handoff.refresh_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        self.assertEqual(refreshed["lost_state"]["pending_approvals"], pending)
+        self.assertEqual(session_handoff.read_summary(
+            self.owner, state_dir=self.summaries), refreshed)
+
+        tampered = json.loads(path.read_text())
+        tampered["lost_state"]["pending_approvals"]["digests"] = ["APPROVAL_SECRET_QUESTION"]
+        path.write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+        tampered = json.loads(json.dumps(refreshed))
+        tampered["lost_state"]["pending_approvals"]["question"] = "APPROVAL_SECRET_QUESTION"
+        path.write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            session_handoff.read_summary(self.owner, state_dir=self.summaries)
+
+    def test_reconnect_distinguishes_exact_pending_from_lost_or_changed_approvals(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        replacement = {"id": "frm_replacement", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        replacement_digest = session_handoff.approval_digest(
+            replacement, owner=self.owner)
+        self.assertNotEqual(digest, replacement_digest)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        stored = path.read_text()
+
+        exact_native = {"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}
+        exact = session_handoff.reconnect_brief(
+            self.owner, exact_native, summary=summary)
+        exact_recovery = exact["approval_recovery"]
+        self.assertEqual(exact_recovery["status"], "exact_pending")
+        self.assertTrue(exact_recovery["exact_pending_actionable"])
+        self.assertFalse(exact_recovery["manual_fresh_approval_required"])
+        self.assertFalse(exact_recovery["automatic_retry_allowed"])
+        self.assertFalse(exact_recovery["automatic_grant_performed"])
+        self.assertTrue(exact_recovery["native_observed"])
+        self.assertEqual(exact_recovery["matched_digest_count"], 1)
+        self.assertEqual(
+            exact["before_retry"]["open_approvals"], exact_native["open_approvals"])
+        self.assertFalse(any(
+            entry.get("kind") == "pending_approval"
+            for entry in exact["recovery_paths"]))
+
+        lost_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}
+        lost = session_handoff.reconnect_brief(
+            self.owner, lost_native, summary=summary)
+        lost_recovery = lost["approval_recovery"]
+        self.assertEqual(lost_recovery["status"], "lost")
+        self.assertFalse(lost_recovery["exact_pending_actionable"])
+        self.assertTrue(lost_recovery["manual_fresh_approval_required"])
+        self.assertFalse(lost_recovery["automatic_retry_allowed"])
+        self.assertFalse(lost_recovery["automatic_grant_performed"])
+        self.assertTrue(lost_recovery["native_observed"])
+        self.assertEqual(
+            lost_recovery["native_observation"], lost_native["open_approvals"])
+        self.assertEqual(
+            lost["before_retry"]["open_approvals"], lost_native["open_approvals"])
+        self.assertIn("fresh manual approval", lost_recovery["instruction"])
+        self.assertIn("Do not retry", lost_recovery["instruction"])
+        lost_path = next(
+            entry for entry in lost["recovery_paths"]
+            if entry.get("kind") == "pending_approval")
+        self.assertEqual(lost_path["state"], "lost")
+        self.assertEqual(lost_path["instruction"], lost_recovery["instruction"])
+        self.assertIn(lost_recovery["instruction"], lost["recovery_instructions"])
+        self.assertIn("Do not retry the gated action", lost["retry_guidance"])
+        self.assertEqual(path.read_text(), stored)
+
+        false_native = {"open_approvals": False}
+        false_brief = session_handoff.reconnect_brief(
+            self.owner, false_native, summary=summary)
+        self.assertEqual(false_brief["approval_recovery"]["status"], "lost")
+        self.assertTrue(false_brief["approval_recovery"]["native_observed"])
+        self.assertIs(false_brief["approval_recovery"]["native_observation"], False)
+        self.assertIs(false_brief["before_retry"]["open_approvals"], False)
+        self.assertNotIn("open_approvals", false_brief["missing_native"])
+        self.assertTrue(false_brief["approval_recovery"]["manual_fresh_approval_required"])
+
+        changed_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [replacement_digest],
+        }}
+        changed = session_handoff.reconnect_brief(
+            self.owner, changed_native, summary=summary)
+        self.assertEqual(changed["approval_recovery"]["status"], "changed")
+        self.assertFalse(changed["approval_recovery"]["exact_pending_actionable"])
+        self.assertTrue(changed["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertIn("fresh manual approval", changed["approval_recovery"]["instruction"])
+        self.assertTrue(any(
+            entry.get("kind") == "pending_approval"
+            and entry.get("state") == "changed"
+            for entry in changed["recovery_paths"]))
+
+        unverified = session_handoff.reconnect_brief(
+            self.owner,
+            {"open_approvals": {"pending": True, "question_listed": True}},
+            summary=summary,
+        )
+        self.assertEqual(unverified["approval_recovery"]["status"], "unverified")
+        self.assertFalse(unverified["approval_recovery"]["exact_pending_actionable"])
+        self.assertTrue(unverified["approval_recovery"]["manual_fresh_approval_required"])
+
+    def test_cli_reconnect_renders_manual_fresh_approval_recovery_when_lost(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        written = self.cli(
+            "write", "--session", self.owner, "--approval-digest", digest)
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.assertEqual(
+            json.loads(written.stdout)["summary"]["lost_state"][
+                "pending_approvals"]["digests"],
+            [digest],
+        )
+
+        lost_file = self.root / "native-lost.json"
+        lost_file.write_text(json.dumps({"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}))
+        lost = self.cli(
+            "reconnect", "--session", self.owner, "--native", lost_file)
+        self.assertEqual(lost.returncode, 0, lost.stderr)
+        lost_brief = json.loads(lost.stdout)["brief"]
+        self.assertEqual(lost_brief["approval_recovery"]["status"], "lost")
+        self.assertTrue(lost_brief["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertFalse(lost_brief["approval_recovery"]["exact_pending_actionable"])
+        self.assertFalse(lost_brief["approval_recovery"]["automatic_retry_allowed"])
+        self.assertFalse(lost_brief["approval_recovery"]["automatic_grant_performed"])
+        self.assertIn(
+            "fresh manual approval", lost_brief["approval_recovery"]["instruction"])
+        self.assertIn(lost_brief["approval_recovery"]["instruction"], lost.stdout)
+        self.assertTrue(any(
+            entry.get("kind") == "pending_approval"
+            and entry.get("state") == "lost"
+            for entry in lost_brief["recovery_paths"]))
+        self.assertIs(lost_brief["before_retry"]["open_approvals"]["pending"], False)
+
+        exact_file = self.root / "native-exact.json"
+        exact_file.write_text(json.dumps({"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}))
+        exact = self.cli(
+            "reconnect", "--session", self.owner, "--native", exact_file)
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        exact_brief = json.loads(exact.stdout)["brief"]
+        self.assertEqual(exact_brief["approval_recovery"]["status"], "exact_pending")
+        self.assertTrue(exact_brief["approval_recovery"]["exact_pending_actionable"])
+        self.assertFalse(exact_brief["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertFalse(any(
+            entry.get("kind") == "pending_approval"
+            for entry in exact_brief["recovery_paths"]))
+
+        invalid = self.cli(
+            "write", "--session", self.owner, "--approval-digest", "plaintext")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("invalid", invalid.stderr)
+
+    def test_changed_paths_select_cli_regressions(self):
+        for path in (
+            "gateway/session_handoff.py",
+            "gateway/test_session_handoff.py",
+            "gateway/opencode/test_session_handoff_integration.py",
+            "docs/session_handoff.md",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
+
+if __name__ == "__main__":
+    unittest.main()
