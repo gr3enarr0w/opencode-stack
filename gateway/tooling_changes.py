@@ -4,14 +4,17 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "attention.py", "test_attention.py",
+    "linux_services.py", "test_linux_services.py",
+    "ssh_stage.py", "test_ssh_stage.py",
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
-    "attention.py", "test_attention.py",
     "background_jobs.py", "test_background_jobs.py",
     "steering.py", "test_steering.py",
     "credential_guard.py", "test_secrets.py",
     "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
     "gsd_install.py", "test_gsd_install.py",
+    "gsd_intake.py", "gsd_intake_cli.py", "test_gsd_intake.py",
     "rollback.py", "test_rollback.py",
     "lsp.py", "test_lsp.py",
     "deployments.json", "ranking-policy.json", "rankings.py", "broker.py",
