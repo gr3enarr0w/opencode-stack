@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "prompt_selection.py", "test_prompt_selection.py",
     "test_transcript_export.py", "transcript_export.py",
     "index_comparison.py", "test_index_comparison.py",
     "test_worktree_isolation.py", "worktree_isolation.py",
@@ -50,7 +51,7 @@ GATEWAY_FILES = {
 
 
 def affects_cli(path):
-    return (path in {"test.sh", "docs/worktree_isolation.md", "docs/transcript_export.md", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
+    return (path in {"test.sh", "docs/worktree_isolation.md", "docs/transcript_export.md", "docs/prompt_selection.md", "docs/background_jobs.md"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 
