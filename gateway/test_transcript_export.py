@@ -1,0 +1,313 @@
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+if __package__:
+    from . import transcript_export as exporter
+else:
+    import transcript_export as exporter
+
+
+TOKEN = secrets.token_hex(4)
+FAKE_CREDENTIAL = "sk-proj-FAKE" + TOKEN + "000000000000000000000000000000"
+USER_CODE = "fixture_user_code_" + TOKEN
+FINAL_CODE = "fixture_final_code_" + TOKEN
+TOOL_READ = "TOOL-READ-" + TOKEN
+TOOL_WRITE = "TOOL-WRITE-" + TOKEN
+CHILD_BRIEF = "CHILD-BRIEF-" + TOKEN
+CHILD_REPLY = "CHILD-REPLY-" + TOKEN
+
+
+def fixture_transcript():
+    return {
+        "session": {"id": "ses_parent", "title": "Transcript export fixture"},
+        "messages": [
+            {
+                "role": "user",
+                "parts": [{
+                    "type": "text",
+                    "text": (
+                        "Build " + CHILD_BRIEF + "\n\n"
+                        "```python\nprint('" + USER_CODE + "')\n```\n\n"
+                        "Fixture credential: " + FAKE_CREDENTIAL
+                    ),
+                }],
+            },
+            {
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "fixture-input.txt"},
+                        "output": (
+                            TOOL_READ + "\ncredential=" + FAKE_CREDENTIAL
+                            + "\n```sh\necho fixture-tool-code\n```\n"
+                        ),
+                    },
+                }, {
+                    "type": "tool",
+                    "tool": "write",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "filePath": "exported-note.txt",
+                            "content": TOOL_WRITE,
+                        },
+                        "output": "Wrote file",
+                    },
+                }],
+            },
+            {
+                "role": "assistant",
+                "parts": [{
+                    "type": "text",
+                    "text": (
+                        "Parent summary\n\n```python\nprint('" + FINAL_CODE + "')\n```\n"
+                        "Fixture credential: " + FAKE_CREDENTIAL
+                    ),
+                }],
+            },
+        ],
+        "children": [{
+            "session": {"id": "ses_child", "parentID": "ses_parent", "title": "Helper"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "text",
+                    "text": CHILD_REPLY + " credential=" + FAKE_CREDENTIAL,
+                }],
+            }],
+        }],
+    }
+
+
+class RenderTests(unittest.TestCase):
+    def test_markdown_preserves_code_tool_output_and_child_activity(self):
+        rendered = exporter.render_markdown(fixture_transcript())
+        for marker in (
+            USER_CODE, FINAL_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF,
+            CHILD_REPLY, FAKE_CREDENTIAL,
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, rendered)
+        self.assertIn("```python", rendered)
+        self.assertIn("print('" + USER_CODE + "')", rendered)
+        self.assertIn("echo fixture-tool-code", rendered)
+        self.assertIn("ses_child", rendered)
+        self.assertIn("Child Session", rendered)
+        self.assertIn("credential=" + FAKE_CREDENTIAL, rendered)
+
+    def test_old_info_parts_shape_and_nested_fence_survive(self):
+        nested = {"type": "text", "text": "```js\nconsole.log('" + FINAL_CODE + "')\n```"}
+        rendered = exporter.render_markdown({
+            "info": {"id": "ses_old", "title": "Old shape"},
+            "messages": [{
+                "info": {"role": "assistant"},
+                "parts": [nested, {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "output": "```sh\necho " + TOOL_READ + "\n```",
+                    },
+                }],
+            }],
+        })
+        self.assertIn("ses_old", rendered)
+        self.assertIn(FINAL_CODE, rendered)
+        self.assertIn(TOOL_READ, rendered)
+        # The outer fence is longer than the inner triple backticks.
+        self.assertIn("````", rendered)
+
+    def test_json_output_is_valid_and_jsonl_input_is_accepted(self):
+        rows = [
+            {"role": "user", "content": "hello " + TOOL_READ},
+            {"role": "assistant", "content": "reply"},
+        ]
+        data = exporter.parse_transcript(
+            "\n".join(json.dumps(row) for row in rows)
+        )
+        self.assertEqual(data, rows)
+        rendered = exporter.render(data, format="json")
+        self.assertEqual(json.loads(rendered), rows)
+
+    def test_raw_markdown_passthrough_keeps_content(self):
+        raw = "# Notes\n\n```python\nprint('" + USER_CODE + "')\n```\n"
+        self.assertEqual(exporter.render_markdown(raw), raw)
+        self.assertIn(exporter.REDACTED, exporter.render_markdown(
+            raw + "\ncredential=" + FAKE_CREDENTIAL, sanitize=True,
+        ))
+
+
+class SanitizationTests(unittest.TestCase):
+    def test_sanitize_removes_credential_in_all_surfaces_but_keeps_details(self):
+        original = exporter.render_markdown(fixture_transcript())
+        sanitized = exporter.render_markdown(fixture_transcript(), sanitize=True)
+        self.assertEqual(original.count(FAKE_CREDENTIAL), 4)
+        self.assertNotIn(FAKE_CREDENTIAL, sanitized)
+        self.assertNotIn("sk-proj-FAKE", sanitized)
+        self.assertIn(exporter.REDACTED, sanitized)
+        for marker in (
+            USER_CODE, FINAL_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF,
+            CHILD_REPLY, "echo fixture-tool-code",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, sanitized)
+        self.assertEqual(sanitized.count("```"), original.count("```"))
+
+    def test_redact_text_covers_common_credential_shapes(self):
+        values = [
+            FAKE_CREDENTIAL,
+            "ghp_" + "a" * 20,
+            "AKIA" + "B" * 16,
+            "Bearer " + "tok" + "en" * 4,
+            "password: fixture-password",
+            "authorization: Basic dXNlcjpwYXNz",
+        ]
+        for value in values:
+            with self.subTest(value=value[:20]):
+                redacted = exporter.redact_text("before " + value + " after")
+                self.assertIn("before ", redacted)
+                self.assertIn(" after", redacted)
+                self.assertNotIn(value, redacted)
+        pem = "-----BEGIN PRIVATE KEY-----\nfixture-body\n-----END PRIVATE KEY-----"
+        self.assertNotIn("fixture-body", exporter.redact_text(pem))
+
+    def test_structured_sensitive_fields_redacted_without_dropping_structure(self):
+        cleaned = exporter.sanitize_data({
+            "apiKey": FAKE_CREDENTIAL,
+            "authorization": "Bearer " + FAKE_CREDENTIAL,
+            "messages": [{"text": "keep " + FINAL_CODE}],
+            "token_count": 42,
+        })
+        self.assertEqual(cleaned["apiKey"], exporter.REDACTED)
+        self.assertEqual(cleaned["authorization"], exporter.REDACTED)
+        self.assertEqual(cleaned["token_count"], 42)
+        self.assertIn(FINAL_CODE, cleaned["messages"][0]["text"])
+        self.assertNotIn(FAKE_CREDENTIAL, json.dumps(cleaned))
+
+
+class WriteTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_existing_destination_is_blocked_until_force(self):
+        destination = self.root / "transcript.md"
+        sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        with self.assertRaises(exporter.OverwriteBlocked) as caught:
+            exporter.export_transcript(
+                fixture_transcript(), destination, format="markdown",
+            )
+        self.assertIn("already exists", str(caught.exception))
+        self.assertEqual(destination.read_bytes(), sentinel)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+
+        result = exporter.export_transcript(
+            fixture_transcript(), destination, format="markdown",
+            sanitize=True, force=True,
+        )
+        self.assertEqual(result, str(destination))
+        written = destination.read_text()
+        self.assertIn(FINAL_CODE, written)
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+
+    def test_new_destination_is_private_and_fresh_export_is_not_replaced(self):
+        destination = self.root / "fresh.md"
+        exporter.export_transcript(fixture_transcript(), destination)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        first = destination.read_bytes()
+        with self.assertRaises(exporter.OverwriteBlocked):
+            exporter.export_transcript(fixture_transcript(), destination)
+        self.assertEqual(destination.read_bytes(), first)
+
+    def test_confirm_alias_allows_overwrite_and_symlink_is_refused(self):
+        target = self.root / "target.md"
+        target.write_text("old\n")
+        exporter.write_export(target, "new\n", confirm=True)
+        self.assertEqual(target.read_text(), "new\n")
+        link = self.root / "link.md"
+        link.symlink_to(target)
+        target.write_text("keep\n")
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.write_export(link, "bad\n", force=True)
+        self.assertEqual(target.read_text(), "keep\n")
+        self.assertTrue(link.is_symlink())
+
+    def test_no_destination_returns_rendered_text(self):
+        rendered = exporter.export_transcript(fixture_transcript(), format="json")
+        self.assertEqual(json.loads(rendered)["session"]["id"], "ses_parent")
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "fixture.json"
+        self.source.write_text(json.dumps(fixture_transcript()))
+
+    def run_cli(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = exporter.main(list(args))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_exports_sanitized_markdown_and_json_to_stdout(self):
+        code, stdout, stderr = self.run_cli(
+            str(self.source), "--format", "markdown", "--sanitize",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(FINAL_CODE, stdout)
+        self.assertIn(CHILD_REPLY, stdout)
+        self.assertNotIn(FAKE_CREDENTIAL, stdout)
+        code, stdout, stderr = self.run_cli(
+            "export", str(self.source), "--format", "json", "--sanitize",
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["session"]["id"], "ses_parent")
+        self.assertNotIn(FAKE_CREDENTIAL, stdout)
+
+    def test_cli_refuses_existing_destination_and_force_recovers(self):
+        destination = self.root / "existing.md"
+        sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        code, stdout, stderr = self.run_cli(
+            str(self.source), str(destination), "--sanitize",
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("already exists", stderr)
+        self.assertIn("--force", stderr)
+        self.assertEqual(destination.read_bytes(), sentinel)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(stdout, "")
+
+        code, _, stderr = self.run_cli(
+            str(self.source), "--output", str(destination), "--force",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertIn(TOOL_READ, destination.read_text())
+
+    def test_cli_reports_missing_input_without_traceback(self):
+        code, _, stderr = self.run_cli(str(self.root / "missing.json"))
+        self.assertEqual(code, 2)
+        self.assertIn("transcript-export:", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
