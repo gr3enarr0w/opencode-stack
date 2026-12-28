@@ -25,11 +25,11 @@ Apply requires the same `--profile` and exported credentials. Activation require
 python3 -B gateway/provision_mac.py --profile "$HOME/.config/rex/providers.json" --apply
 ```
 
-Apply records profile-digest ownership, copies clean source to the stable home, provisions the runtime, stages configs and LaunchAgent templates, applies managed jobs and private service inputs, migrates the OpenCode profile, activates LaunchAgents, and checks health. Health validates the client alias and loopback roster through `GET /v1/models` only (up to 10 attempts, 0.5 seconds apart); no inference is sent.
+Apply records profile-digest ownership, copies clean source to the stable home, provisions the runtime, stages configs and LaunchAgent templates, applies managed jobs and private service inputs, migrates the OpenCode profile, activates LaunchAgents, and checks health. Health validates the client alias and loopback roster through `GET /v1/models` only; no inference is sent. It waits up to about 120 seconds for cold startup and migrations, starting at 0.5-second intervals with capped exponential backoff (8 seconds maximum), and returns as soon as the roster verifies.
 
 Planned runs print a JSON report. Exit 0 means `ready`/`planned`/`applied`; exit 1 means `blocked`/`failed` or an input error; argparse uses exit 2 for invalid arguments. A failed report includes completed `steps` and a safe `error`; some input errors are stderr-only.
 
-Rerun the same apply command to repeat or resume an interrupted installation. The profile digest must match the ownership record; roll back before changing profiles. Runtime and migration steps skip already-applied work. If post-activation health fails, setup remains applied: wait for services and rerun apply, or roll back.
+Rerun the same apply command to repeat or resume an interrupted installation. The profile digest must match the ownership record; roll back before changing profiles. Runtime and migration steps skip already-applied work. If post-activation health still fails after the bounded wait, setup remains applied: check the activated services and scoped keys, then rerun apply or roll back.
 
 ## Runtime CLI
 

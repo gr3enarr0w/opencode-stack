@@ -232,7 +232,8 @@ class ProvisionMacTest(unittest.TestCase):
                              ('failed', 'applied', 'applied'))
             self.assertIn('rerun apply', failed['error'])
             self.assertNotIn('health', failed['steps'])
-            self.assertEqual(len(sleeps), provision_mac.HEALTH_ATTEMPTS - 1)
+            self.assertEqual(sum(sleeps), provision_mac.HEALTH_WAIT_LIMIT)
+            self.assertLessEqual(max(sleeps), provision_mac.HEALTH_MAX_INTERVAL)
             self.assertTrue(launchctl.loaded_paths)
 
             healthy['ok'] = True
@@ -399,6 +400,40 @@ class ProvisionMacTest(unittest.TestCase):
                 self.assertNotIn(stage, temporary.parents)
                 self.assertFalse(temporary.exists())
                 self.assertFalse(temporary.parent.exists())
+
+    def test_health_retry_covers_cold_start_and_exhausts_without_unbounded_wait(self):
+        sleeps, attempts = [], []
+
+        def cold(home, env):
+            attempts.append(1)
+            if len(attempts) <= 12:
+                raise provision_mac.ProvisionError(
+                    'Cannot verify the local gateway roster.')
+            return 'local roster verified without inference'
+
+        result = provision_mac._health_with_retry(
+            self.home, self.env, cold, sleeps.append)
+        self.assertEqual(result, 'local roster verified without inference')
+        self.assertEqual((len(attempts), len(sleeps)), (13, 12))
+        self.assertGreater(sum(sleeps), 4.5)
+        self.assertLess(sum(sleeps), provision_mac.HEALTH_WAIT_LIMIT)
+        self.assertLessEqual(max(sleeps), provision_mac.HEALTH_MAX_INTERVAL)
+
+        sleeps, attempts = [], []
+
+        def never(home, env):
+            attempts.append(1)
+            raise OSError('private detail that must not leak')
+
+        with self.assertRaises(provision_mac.ProvisionError) as raised:
+            provision_mac._health_with_retry(
+                self.home, self.env, never, sleeps.append)
+        self.assertEqual(
+            str(raised.exception),
+            'Cannot verify the local gateway roster. Check the activated service and scoped keys.')
+        self.assertEqual(sum(sleeps), provision_mac.HEALTH_WAIT_LIMIT)
+        self.assertEqual(len(attempts), len(sleeps) + 1)
+        self.assertLessEqual(max(sleeps), provision_mac.HEALTH_MAX_INTERVAL)
 
     def test_rollback_retains_runtime_and_unrelated_entries(self):
         launchctl = FakeLaunchctl()

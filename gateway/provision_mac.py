@@ -52,8 +52,9 @@ CLIENT_REL = '.config/opencode/opencode.json'
 MIGRATION_REL = '.config/opencode/.opencode-stack-migration.json'
 LIFECYCLE_REL = 'Library/LaunchAgents/.opencode-stack-service-lifecycle.json'
 MANAGED_BACKUP_REL = 'Library/LaunchAgents/.opencode-stack-managed-jobs'
-HEALTH_ATTEMPTS = 10
+HEALTH_WAIT_LIMIT = 120.0
 HEALTH_INTERVAL = 0.5
+HEALTH_MAX_INTERVAL = 8.0
 DCP_NAME = '@tarquinen/opencode-dcp'
 DCP_REL = 'runtime/dcp/node_modules/@tarquinen/opencode-dcp'
 
@@ -1085,19 +1086,24 @@ def verify_health(home, env):
 
 def _health_with_retry(home, env, health_check, sleep):
     last = None
-    for attempt in range(HEALTH_ATTEMPTS):
+    waited = 0.0
+    interval = HEALTH_INTERVAL
+    while True:
         try:
             return health_check(home, env)
         except ProvisionError as exc:
             last = exc
-            if attempt + 1 < HEALTH_ATTEMPTS:
-                sleep(HEALTH_INTERVAL)
         except (OSError, HTTPException, ValueError, TypeError, RecursionError):
             last = ProvisionError(
                 'Cannot verify the local gateway roster. Check the activated service and scoped keys.'
             )
-            if attempt + 1 < HEALTH_ATTEMPTS:
-                sleep(HEALTH_INTERVAL)
+        remaining = HEALTH_WAIT_LIMIT - waited
+        if remaining <= 0:
+            break
+        delay = min(interval, remaining)
+        sleep(delay)
+        waited += delay
+        interval = min(interval * 2, HEALTH_MAX_INTERVAL)
     raise last or ProvisionError('Cannot verify the local gateway roster.')
 
 
