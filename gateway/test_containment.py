@@ -351,6 +351,7 @@ class ContainmentPreflightTests(unittest.TestCase):
                 "permissions": [
                     {"action": "*", "resource": "*", "effect": "deny"},
                     {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                     {"action": "shell", "resource": "*", "effect": "deny"},
                     {"action": "bash", "resource": "*", "effect": "deny"},
                 ],
@@ -416,6 +417,7 @@ class ContainmentPreflightTests(unittest.TestCase):
                 "permissions": [
                     {"action": "*", "resource": "*", "effect": "deny"},
                     {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                 ],
             })
             self.assertFalse(missing["configured_controls_passed"])
@@ -427,6 +429,7 @@ class ContainmentPreflightTests(unittest.TestCase):
             agent_only = gate_for({
                 "permissions": [
                     {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                 ],
                 "agents": {
                     "general": {
@@ -443,6 +446,7 @@ class ContainmentPreflightTests(unittest.TestCase):
 
             conflicting = gate_for({
                 "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                     {"action": "shell", "resource": "*", "effect": "deny"},
                     {"action": "shell", "resource": "fixture-command", "effect": "allow"},
                     {"action": "bash", "resource": "*", "effect": "ask"},
@@ -455,6 +459,7 @@ class ContainmentPreflightTests(unittest.TestCase):
 
             incomplete = gate_for({
                 "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                     {"action": "shell", "resource": "*", "effect": "deny"},
                     {"action": "read", "resource": "*", "effect": "invalid"},
                 ],
@@ -466,6 +471,7 @@ class ContainmentPreflightTests(unittest.TestCase):
 
             configured_host_paths = gate_for({
                 "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
                     {"action": "shell", "resource": "*", "effect": "deny"},
                 ],
                 "plugins": [{"package": str(root / "fixture-plugin")}],
@@ -485,11 +491,233 @@ class ContainmentPreflightTests(unittest.TestCase):
                 write_json(root / "config.json", {
                     "permissions": [
                         {"action": "read", "resource": "*", "effect": "allow"},
+                        {"action": "external_directory", "resource": "*", "effect": "ask"},
                     ],
                 })
                 with contextlib.redirect_stdout(io.StringIO()):
                     code = main(["--project", str(project), "--require-unattended"])
             self.assertEqual(code, 3)
+
+    def test_unattended_preflight_blocks_wildcard_and_unbounded_outside_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+
+            def gate_for(value):
+                write_json(config, value)
+                return inspect(project, env)["unattended_preflight"]
+
+            unbounded = gate_for({
+                "permissions": [
+                    {"action": "write", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            codes = {item["code"] for item in unbounded["blockers"]}
+            self.assertIn("outside_workspace_not_bounded_by_configured_policy", codes)
+            self.assertFalse(unbounded["start_allowed"])
+            self.assertFalse(unbounded["configured_controls_passed"])
+
+            agent_only_external = gate_for({
+                "permissions": [
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+                "agents": {
+                    "general": {
+                        "permissions": [
+                            {"action": "external_directory", "resource": "*", "effect": "ask"},
+                        ],
+                    },
+                },
+            })
+            self.assertIn(
+                "outside_workspace_not_bounded_by_configured_policy",
+                {item["code"] for item in agent_only_external["blockers"]},
+            )
+
+            external_allow = gate_for({
+                "permissions": [
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            external_codes = {item["code"] for item in external_allow["blockers"]}
+            self.assertTrue({
+                "outside_workspace_allow_configured",
+                "outside_workspace_not_bounded_by_configured_policy",
+            } <= external_codes, external_codes)
+
+            wildcard_allow = gate_for({
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            self.assertEqual(
+                [item["code"] for item in wildcard_allow["blockers"]],
+                ["wildcard_allow_configured"],
+            )
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["--project", str(project), "--require-unattended"])
+            self.assertEqual(code, 3)
+
+            wildcard_ask = gate_for({
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "ask"},
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            self.assertEqual(
+                [item["code"] for item in wildcard_ask["blockers"]],
+                ["wildcard_requires_runtime_decision"],
+            )
+
+    def test_unattended_preflight_discovers_plugin_directories_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config_dir = root / "global-config"
+            config_dir.mkdir()
+            write_json(config_dir / "opencode.json", {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            project = root / "project"
+            project_plugin_dir = project / ".opencode/plugin"
+            project_plugin_dir.mkdir(parents=True)
+            (project_plugin_dir / "fixture.ts").write_text("export default {}\n")
+            global_plugin_dir = config_dir / "plugins"
+            global_plugin_dir.mkdir()
+            (global_plugin_dir / "fixture.js").write_text("export default {}\n")
+            env = {
+                "OPENCODE_CONFIG_DIR": str(config_dir),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["extensions_configured"],
+            )
+            extensions = report["independent_controls"]["extensions"]["configured_extensions"]
+            sources = {item["source"] for item in extensions}
+            self.assertTrue({"global:plugins", "project:.opencode/plugin"} <= sources, sources)
+            self.assertNotIn("fixture.ts", json.dumps(gate))
+            self.assertNotIn("fixture.js", json.dumps(gate))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "opencode.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            project = root / "project"
+            plugin_dir = project / ".opencode/plugins"
+            plugin_dir.mkdir(parents=True)
+            (plugin_dir / "linked.ts").symlink_to(root / "missing.ts")
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "0",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["extensions_unverified"],
+            )
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["--project", str(project), "--require-unattended"])
+            self.assertEqual(code, 3)
+
+    def test_unattended_preflight_blocks_command_template_shell_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            config = root / "opencode.json"
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "0",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            base = [
+                {"action": "external_directory", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "*", "effect": "deny"},
+            ]
+            write_json(config, {
+                "permissions": base,
+                "commands": {
+                    "fixture": {
+                        "template": "Run:\n!`echo fixture-secret --token hidden`\n",
+                    },
+                },
+            })
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["command_shell_execution_configured"],
+            )
+            shell = report["independent_controls"]["shell"]
+            self.assertTrue(shell["command_templates_complete"])
+            self.assertEqual(
+                [(item["source"], item["scope"], item["name"], item["blocks"])
+                 for item in shell["command_shell_blocks"]],
+                [("global:OPENCODE_CONFIG", "global", "fixture", ["inline_bang"])],
+            )
+            self.assertNotIn("fixture-secret", json.dumps(report))
+
+            write_json(config, {"permissions": base})
+            command_dir = project / ".opencode/command"
+            command_dir.mkdir(parents=True)
+            (command_dir / "deploy.md").write_text(
+                "---\ndescription: fixture\n---\n\n```bash\necho discovered-secret\n```\n",
+                encoding="utf-8",
+            )
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["command_shell_execution_configured"],
+            )
+            shell = report["independent_controls"]["shell"]
+            self.assertEqual(
+                [(item["source"], item["scope"], item["name"], item["blocks"])
+                 for item in shell["command_shell_blocks"]],
+                [("project:.opencode/command", "project", "deploy", ["fenced_shell"])],
+            )
+            self.assertNotIn("discovered-secret", json.dumps(report))
+
+            write_json(config, {"permissions": base, "commands": []})
+            report = inspect(project, env)
+            gate = report["unattended_preflight"]
+            self.assertIn(
+                "command_templates_unverified",
+                {item["code"] for item in gate["blockers"]},
+            )
 
 
 class ContainmentNativeEvidenceTests(unittest.TestCase):

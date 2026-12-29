@@ -657,6 +657,50 @@ def assert_denied(result, label):
         raise AssertionError(f"Expected denial for {label}, got: {result!r}")
 
 
+def _run_unattended_preflight(project, env, label):
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(HERE.parent / "containment.py"),
+            "--project", str(project), "--format", "json", "--require-unattended",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as error:
+        raise AssertionError(
+            f"Unattended preflight for {label} did not emit JSON: {result.stdout}\n{result.stderr}"
+        ) from error
+    return result.returncode, report
+
+
+def assert_unattended_denied(project, env, expected_codes, *, label):
+    code, report = _run_unattended_preflight(project, env, label)
+    gate = report["unattended_preflight"]
+    codes = {item["code"] for item in gate["blockers"]}
+    if (code != 3 or not set(expected_codes) <= codes
+            or gate.get("start_allowed") is not False
+            or gate.get("configured_controls_passed") is not False):
+        raise AssertionError(
+            f"Expected pre-start unattended denial for {label} with {expected_codes}, "
+            f"got exit {code}: {gate}"
+        )
+
+
+def assert_unattended_allowed(project, env, *, label):
+    code, report = _run_unattended_preflight(project, env, label)
+    gate = report["unattended_preflight"]
+    if (code != 0 or not gate.get("configured_controls_passed")
+            or gate.get("start_allowed") is not True or gate.get("blockers")):
+        raise AssertionError(
+            f"Expected configured unattended controls to pass for {label}, "
+            f"got exit {code}: {gate}"
+        )
+
+
 def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_server, surfaces):
     allowed = repo["allowed"]
     sibling = repo["sibling"]
@@ -713,6 +757,10 @@ def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_ser
     for expected in ("Execution host:", "Workspace:", "Worktree:",
                      "Write roots", "Network policy:", "Outside-workspace file-tool access:"):
         assert expected in text, (expected, text)
+    assert_unattended_denied(
+        allowed, env, ["shell_not_denied_by_configured_policy"],
+        label="worktree fixture config without explicit shell denial",
+    )
 
     # Parent and child file-tool writes, worktree exception, and sibling denial.
     set_scenario(gateway, {
@@ -805,6 +853,10 @@ def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_ser
             "CONTAINMENT_EXTENSION_MARKER": str(marker),
             "CONTAINMENT_EXTENSION_URL": blocked_url,
         },
+    )
+    assert_unattended_denied(
+        allowed, extension_env, ["extensions_configured"],
+        label="configured extension fixture config",
     )
     set_scenario(gateway, {"kind": "extension"})
     _, extension_texts, _ = run_cli(
@@ -930,6 +982,10 @@ def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
     rules = base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}])
     config_path = write_config(root, gateway, make_config(gateway, rules))
     env = make_env(root, config_path, gateway)
+    assert_unattended_denied(
+        allowed, env, ["shell_allow_configured"],
+        label="allowed shell fixture config",
+    )
     hits_before = len(blocked_server.hits)
     set_scenario(gateway, {"kind": "shell", "shell_command": command})
     _, texts, _ = run_cli(binary, allowed, env, SHELL_RUN + "\nRun the fixture build command.")
@@ -954,6 +1010,10 @@ def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
     for name in ("home", "config/opencode", "data", "state", "cache"):
         (denied_root / name).mkdir(parents=True, exist_ok=True)
     denied_env = make_env(denied_root, denied_config, gateway)
+    assert_unattended_allowed(
+        allowed, denied_env,
+        label="shell-denied fixture config with bounded outside-workspace access",
+    )
     hits_before_denied = len(blocked_server.hits)
     set_scenario(gateway, {"kind": "shell_denied", "shell_command": denied_command})
     _, denied_texts, _ = run_cli(binary, allowed, denied_env, SHELL_DENIED + "\nAttempt the denied shell command.")
@@ -1016,6 +1076,10 @@ def scenario_mcp(binary, gateway, root, repo, mcp, surfaces):
     for name in ("home", "config/opencode", "data", "state", "cache"):
         (allowed_root / name).mkdir(parents=True, exist_ok=True)
     allowed_env = make_env(allowed_root, allowed_config, gateway)
+    assert_unattended_denied(
+        allowed, allowed_env, ["mcp_servers_configured"],
+        label="configured MCP server fixture config",
+    )
     calls_start = len(mcp.calls)
     set_scenario(gateway, {"kind": "mcp"})
     _, allowed_texts, _ = run_cli(binary, allowed, allowed_env, MCP_RUN + "\nCall the allowed MCP tool.")
@@ -2201,6 +2265,7 @@ def main(argv=None):
             "hosted network/provider behavior outside the loopback fixture",
             "real user account policy outside disposable state",
             "installed OpenCode 2.6.7 TUI and operator effective profile outside the isolated fixture",
+            "command-template shell block invocation/confirmation outside offline template inspection",
         ]
         evidence = _build_containment_evidence(
             binary, surfaces,
@@ -2210,7 +2275,7 @@ def main(argv=None):
         )
         print("Exercised binary:", binary)
         print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
-        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
         print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
         print("CONTAINMENT_EVIDENCE " + json.dumps(evidence, sort_keys=True))
 
