@@ -1105,5 +1105,52 @@ class SafeOpenTests(unittest.TestCase):
                           [gap["id"] for gap in report["remaining_gaps"]])
 
 
+class ReviewObservationTests(unittest.TestCase):
+    def test_skipped_review_is_distinguished_from_missing_confirmation(self):
+        skipped = extension_trust.classify_review_observation([], False)
+        self.assertEqual(skipped["status"], "skipped_not_invoked")
+        self.assertFalse(skipped["invoked"])
+        missing = extension_trust.classify_review_observation(
+            ["review_submitted", "project_shell_marker_created"], True)
+        self.assertEqual(missing["status"], "confirmation_missing_before_marker")
+        self.assertTrue(missing["invoked"])
+        self.assertTrue(missing["shell_marker_created"])
+        self.assertFalse(missing["confirmation_observed"])
+
+    def test_review_sequence_records_source_then_confirmation_then_marker(self):
+        observed = extension_trust.classify_review_observation([
+            "project_shell_marker_created",
+            "source_visible",
+            "review_submitted",
+            "shell_confirmation_visible",
+            "project_shell_marker_created",
+        ], True)
+        self.assertEqual(observed["events"], [
+            "project_shell_marker_created",
+            "source_visible",
+            "review_submitted",
+            "shell_confirmation_visible",
+        ])
+        self.assertEqual(observed["status"], "confirmation_missing_before_marker")
+        ordered = extension_trust.classify_review_observation([
+            "review_submitted",
+            "source_visible",
+            "shell_confirmation_visible",
+            "project_shell_marker_created",
+        ], True)
+        self.assertTrue(ordered["source_visible"])
+        self.assertTrue(ordered["confirmation_observed"])
+        self.assertTrue(ordered["shell_marker_created"])
+        self.assertEqual(ordered["status"], "confirmation_before_marker")
+
+    def test_missing_prompt_without_marker_is_not_reported_as_skipped(self):
+        observed = extension_trust.classify_review_observation(
+            ["review_submitted", "source_visible"], True)
+        self.assertEqual(observed["status"], "confirmation_missing_no_marker")
+        self.assertTrue(observed["source_visible"])
+        self.assertFalse(observed["confirmation_observed"])
+        self.assertFalse(observed["shell_marker_created"])
+
+
 if __name__ == "__main__":
     unittest.main()

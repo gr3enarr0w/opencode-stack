@@ -737,6 +737,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
         master, slave = pty.openpty()
         child = None
         raw = bytearray()
+        review_events = []
+        typed_raw_offset = None
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
             command = [str(binary), "--standalone"]
@@ -777,8 +779,27 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
                         os.write(master, b"\r")
                         typed = True
                         typed_at = time.monotonic()
+                        typed_raw_offset = len(raw)
+                        review_events.append("review_submitted")
                     except OSError:
                         break
+                if review and typed:
+                    review_visible = ANSI.sub(b"", bytes(raw[typed_raw_offset:])).decode(
+                        "utf-8", errors="replace")
+                    if "source_visible" not in review_events and (
+                            PROJECT_MARKER in review_visible
+                            or GLOBAL_MARKER in review_visible):
+                        review_events.append("source_visible")
+                    if "shell_confirmation_visible" not in review_events and any(
+                            word in review_visible.lower()
+                            for word in ("allow", "permission", "confirm", "approve")):
+                        review_events.append("shell_confirmation_visible")
+                    if (logs / "project-shell.marker").exists() and (
+                            "project_shell_marker_created" not in review_events):
+                        review_events.append("project_shell_marker_created")
+                    if (logs / "global-shell.marker").exists() and (
+                            "global_shell_marker_created" not in review_events):
+                        review_events.append("global_shell_marker_created")
                 if review and typed and (logs / "project-shell.marker").exists():
                     time.sleep(0.5)
                     break
@@ -835,6 +856,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
             "project_tui_theme_visible": project_tui_theme_visible,
             "project_tui_effect": (
                 "visible_project_theme" if project_tui_theme_visible else "not_observed"),
+            "review_observation": extension_trust.classify_review_observation(
+                review_events, typed),
         })
         return result
 
@@ -1035,11 +1058,17 @@ def main(argv=None):
     if tui.get("project_tui_effect") == "not_observed":
         report["unobserved"].append(
             "project-level TUI setting effect (ignored vs read globally) was not directly observable")
-    if not report["cases"][-1].get("project_shell_marker") and not tui_review.get("confirmation_cue_visible"):
+    tui_review_observation = tui_review.get("review_observation", {})
+    tui_review_status = tui_review_observation.get("status")
+    if tui_review_status == "skipped_not_invoked":
+        report["unobserved"].append("TUI /review invocation was skipped")
+    elif tui_review_status in ("confirmation_missing_before_marker",
+                               "confirmation_missing_no_marker"):
         report["unobserved"].append("TUI /review shell confirmation prompt was not identifiable")
-    if (not tui_review.get("model_request_observed")
-            and not tui_review.get("project_shell_marker")
-            and not tui_review.get("confirmation_cue_visible")):
+    if (tui_review_status != "skipped_not_invoked"
+            and not tui_review.get("model_request_observed")
+            and not tui_review_observation.get("shell_marker_created")
+            and not tui_review_observation.get("confirmation_observed")):
         report["unobserved"].append("TUI /review command expansion was not observed")
     report["fake_credential_exposed"] = bool(
         baseline_review.get("fake_credential_in_model_request")

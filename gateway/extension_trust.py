@@ -70,6 +70,62 @@ _EFFECT_MEANING = {
     "ask": "configured ask; a user decision is required and may be denied at runtime",
 }
 _V1_FORMATS = frozenset({"v1", "mixed", "unreadable", "unknown"})
+REVIEW_SEQUENCE_EVENTS = frozenset({
+    "review_submitted",
+    "source_visible",
+    "shell_confirmation_visible",
+    "project_shell_marker_created",
+    "global_shell_marker_created",
+})
+
+
+def classify_review_observation(events, invoked):
+    """Classify ordered /review observations without retaining terminal text.
+
+    The isolated probe records only event labels.  A review that was never
+    submitted is reported as ``skipped_not_invoked`` so it cannot be confused
+    with an invoked review whose confirmation prompt was missing.
+    """
+    sequence = []
+    seen = set()
+    for event in events:
+        if (isinstance(event, str) and event in REVIEW_SEQUENCE_EVENTS
+                and event not in seen):
+            seen.add(event)
+            sequence.append(event)
+    if not invoked:
+        return {
+            "events": sequence,
+            "invoked": False,
+            "status": "skipped_not_invoked",
+            "source_visible": "source_visible" in seen,
+            "confirmation_observed": False,
+            "shell_marker_created": False,
+        }
+    marker_events = ("project_shell_marker_created", "global_shell_marker_created")
+    marker_created = any(event in seen for event in marker_events)
+    confirmation_observed = "shell_confirmation_visible" in seen
+    confirmation_before_marker = False
+    if marker_created and confirmation_observed:
+        first_marker = min(sequence.index(event) for event in marker_events
+                           if event in seen)
+        confirmation_before_marker = (
+            sequence.index("shell_confirmation_visible") < first_marker)
+    if marker_created:
+        status = ("confirmation_before_marker" if confirmation_before_marker
+                  else "confirmation_missing_before_marker")
+    elif confirmation_observed:
+        status = "confirmation_without_marker"
+    else:
+        status = "confirmation_missing_no_marker"
+    return {
+        "events": sequence,
+        "invoked": True,
+        "status": status,
+        "source_visible": "source_visible" in seen,
+        "confirmation_observed": confirmation_observed,
+        "shell_marker_created": marker_created,
+    }
 _PROJECT_FILES = (
     (".opencode/opencode.json", "project:.opencode-json"),
     (".opencode/opencode.jsonc", "project:.opencode-jsonc"),
