@@ -8,6 +8,7 @@ GATEWAY_FILES = {
     "test_verified_versions.py",
     "test_compaction.py",
     "test_remote_tasks.py",
+    "test_containment.py",
 
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
