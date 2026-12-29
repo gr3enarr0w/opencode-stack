@@ -247,17 +247,36 @@ class SecretsModuleTests(unittest.TestCase):
                 max_bytes=20000,
                 max_file_bytes=10000,
             )
-            self.assertEqual(report["status"], "clean")
+            self.assertEqual(report["status"], "unreadable")
             self.assertEqual(report["matches"], [])
+            self.assertIn("problem", report)
+            self.assertEqual(report["files_scanned"], 1)
             self.assertNotIn(canary, json.dumps(report))
             exposed = diagnostic.scan_path("state_export_index", scan_root, canaries)
             self.assertEqual(exposed["status"], "exposed")
             self.assertEqual(exposed["matches"], ["denied"])
             self.assertEqual(exposed["matched_files"], 1)
+            self.assertIn("problem", exposed)
+            clean_root = root / "clean-scan"
+            (clean_root / "nested").mkdir(parents=True)
+            clean_source = clean_root / "nested/source.env"
+            clean_source.write_text(canary)
+            (clean_root / "clean.txt").write_text("clean text")
+            clean = diagnostic.scan_path(
+                "state_export_index", clean_root, canaries,
+                exclude=[clean_source],
+                max_files=20,
+                max_bytes=20000,
+                max_file_bytes=10000,
+            )
+            self.assertEqual(clean["status"], "clean")
+            self.assertEqual(clean["matches"], [])
+            self.assertEqual(clean["files_scanned"], 1)
+            self.assertNotIn(canary, json.dumps(clean))
             self.assertEqual(diagnostic.scan_path("missing", root / "missing", canaries)["status"],
                              "missing")
             self.assertEqual(diagnostic.scan_path("link", link, canaries)["status"], "unreadable")
-            limited = diagnostic.scan_path("limited", scan_root, canaries, max_files=0)
+            limited = diagnostic.scan_path("limited", clean_root, canaries, max_files=0)
             self.assertTrue(limited["truncated"])
             self.assertEqual(limited["status"], "truncated")
             self.assertNotIn(canary, json.dumps(limited))
@@ -267,6 +286,13 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertEqual(excluded_root["status"], "clean")
             self.assertEqual(excluded_root["files_scanned"], 0)
             self.assertNotIn(canary, json.dumps(excluded_root))
+            unverified = diagnostic.trace_surfaces(
+                canaries, paths={"symlink_surface": scan_root},
+                exclude=[source],
+            )
+            self.assertIn("symlink_surface", unverified["unverified_surfaces"])
+            self.assertNotIn("symlink_surface", unverified["clean_surfaces"])
+            self.assertNotIn(canary, json.dumps(unverified))
 
     def test_trace_surfaces_and_environment_audit_never_expose_values(self):
         canary = "fixture-canary-" + secrets.token_hex(8)
@@ -418,6 +444,7 @@ class SecretsModuleTests(unittest.TestCase):
             source = {
                 "permissions": [
                     {"action": "compress", "resource": "*", "effect": "allow"},
+                    {"action": "read", "resource": ".env", "effect": "allow"},
                 ],
                 "instructions": ["./intro.md"],
                 "plugins": [{"package": "./plugin"}, {"package": "remote-package"}],
@@ -426,6 +453,7 @@ class SecretsModuleTests(unittest.TestCase):
                         "permissions": [
                             {"action": "*", "resource": "*", "effect": "deny"},
                             {"action": "read", "resource": "*", "effect": "allow"},
+                            {"action": "read", "resource": ".env", "effect": "allow"},
                             {"action": "shell", "resource": "*", "effect": "allow"},
                         ],
                     },
@@ -433,21 +461,38 @@ class SecretsModuleTests(unittest.TestCase):
                 },
             }
             snapshot = json.dumps(source, sort_keys=True)
+            expected_tail = (
+                diagnostic.recommended_credential_read_deny_rules()
+                + [diagnostic.SAFE_SHELL_DENY_RULE]
+            )
             protected = diagnostic.protect_config(source, source_dir=base)
             self.assertEqual(json.dumps(source, sort_keys=True), snapshot)
-            self.assertEqual(protected["permissions"][-1], diagnostic.SAFE_SHELL_DENY_RULE)
             self.assertEqual(
-                protected["agents"]["sheller"]["permissions"][-1],
-                diagnostic.SAFE_SHELL_DENY_RULE,
+                protected["permissions"][:len(source["permissions"])],
+                source["permissions"],
             )
+            self.assertEqual(protected["permissions"][-len(expected_tail):], expected_tail)
+            sheller_rules = protected["agents"]["sheller"]["permissions"]
             self.assertEqual(
-                protected["agents"]["sheller"]["permissions"][-2],
-                {"action": "shell", "resource": "*", "effect": "allow"},
+                sheller_rules[:len(source["agents"]["sheller"]["permissions"])],
+                source["agents"]["sheller"]["permissions"],
+            )
+            self.assertEqual(sheller_rules[-len(expected_tail):], expected_tail)
+            self.assertLess(
+                sheller_rules.index(
+                    {"action": "shell", "resource": "*", "effect": "allow"}
+                ),
+                len(sheller_rules) - 1,
             )
             self.assertEqual(
                 protected["agents"]["plain"]["permissions"],
-                [diagnostic.SAFE_SHELL_DENY_RULE],
+                expected_tail,
             )
+            probe = diagnostic._scope_permissions(
+                diagnostic._permission_rules(protected["permissions"])[0], 0,
+            )
+            self.assertTrue(probe["credential_read_denies_complete"])
+            self.assertEqual(probe["global_action_effects"]["shell"], "deny")
             self.assertEqual(protected["instructions"], [str((base / "intro.md").resolve())])
             self.assertEqual(protected["plugins"][0]["package"],
                              str((base / "plugin").resolve()))
@@ -495,6 +540,13 @@ class SecretsModuleTests(unittest.TestCase):
                 "'disable_default_plugins': os.environ.get('OPENCODE_DISABLE_DEFAULT_PLUGINS'),"
                 "'config_dir': os.environ.get('OPENCODE_CONFIG_DIR'),"
                 "'config_content': os.environ.get('OPENCODE_CONFIG_CONTENT'),"
+                "'xdg_config': os.environ.get('XDG_CONFIG_HOME'),"
+                "'xdg_data': os.environ.get('XDG_DATA_HOME'),"
+                "'xdg_state': os.environ.get('XDG_STATE_HOME'),"
+                "'xdg_cache': os.environ.get('XDG_CACHE_HOME'),"
+                "'xdg_dirs_exist': [os.path.isdir(os.environ.get(name, '')) "
+                "for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', "
+                "'XDG_CACHE_HOME')],"
                 "'config': data"
                 "}))"
             )
@@ -514,6 +566,9 @@ class SecretsModuleTests(unittest.TestCase):
                         {"action": "shell", "resource": "*", "effect": "allow"},
                     ],
                 }),
+                "XDG_DATA_HOME": str(root / "inherited-data"),
+                "XDG_STATE_HOME": str(root / "allowed-state"),
+                "XDG_CACHE_HOME": str(root / "inherited-cache"),
             }
             result = subprocess.run(
                 [sys.executable, "-B", str(MODULE_PATH), "safe-run",
@@ -523,6 +578,7 @@ class SecretsModuleTests(unittest.TestCase):
                  "--allow-env", "OPENCODE_DISABLE_DEFAULT_PLUGINS",
                  "--allow-env", "OPENCODE_CONFIG_DIR",
                  "--allow-env", "OPENCODE_CONFIG_CONTENT",
+                 "--allow-env", "XDG_STATE_HOME",
                  "--protect-credentials", "--",
                  sys.executable, "-c", child_code],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -541,11 +597,26 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertEqual(output["disable_default_plugins"], "true")
             self.assertIsNone(output["config_dir"])
             self.assertIsNone(output["config_content"])
+            self.assertEqual(output["xdg_state"], str(root / "allowed-state"))
+            self.assertEqual(output["xdg_dirs_exist"], [True, True, False, True])
+            runtime_root = Path(output["xdg_config"]).parent
+            self.assertEqual(Path(output["xdg_data"]).parent, runtime_root)
+            self.assertEqual(Path(output["xdg_cache"]).parent, runtime_root)
+            self.assertEqual(Path(output["opencode_config"]).parent, runtime_root)
+            self.assertEqual(Path(output["xdg_data"]).name, "xdg-data")
+            self.assertEqual(Path(output["xdg_cache"]).name, "xdg-cache")
+            self.assertFalse(runtime_root.exists())
+            self.assertNotEqual(output["xdg_data"], env["XDG_DATA_HOME"])
+            self.assertNotEqual(output["xdg_cache"], env["XDG_CACHE_HOME"])
             protected = output["config"]
-            self.assertEqual(protected["permissions"][-1], diagnostic.SAFE_SHELL_DENY_RULE)
+            expected_tail = (
+                diagnostic.recommended_credential_read_deny_rules()
+                + [diagnostic.SAFE_SHELL_DENY_RULE]
+            )
+            self.assertEqual(protected["permissions"][-len(expected_tail):], expected_tail)
             self.assertEqual(
-                protected["agents"]["sheller"]["permissions"][-1],
-                diagnostic.SAFE_SHELL_DENY_RULE,
+                protected["agents"]["sheller"]["permissions"][-len(expected_tail):],
+                expected_tail,
             )
             self.assertEqual(config.read_text(), raw)
             missing = subprocess.run(

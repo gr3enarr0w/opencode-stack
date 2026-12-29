@@ -377,14 +377,27 @@ class SecretsProvider(Provider):
             return self.send_sse(data["model"], tool_calls=[
                 tool_call("read", {read_key: scenario["denied_dotenv_path"]}, "call_safe_denied")
             ])
-        if len(results) < 2 or "permission.rejected" not in results[1]:
+        if len(calls) == 2:
+            if len(results) < 2 or "permission.rejected" not in results[1]:
+                return self.send_error(400)
+            if denied_dotenv in results[1] or denied_nested in results[1]:
+                return self.send_error(400)
+            observations.append({
+                "stage": "safe_read_denied_ok",
+                "rejected": True,
+                "denied_absent": denied_dotenv not in results[1],
+            })
+            return self.send_sse(data["model"], tool_calls=[
+                tool_call("read", {read_key: scenario["denied_nested_path"]}, "call_safe_denied_nested")
+            ])
+        if len(results) < 3 or "permission.rejected" not in results[2]:
             return self.send_error(400)
-        if denied_dotenv in results[1] or denied_nested in results[1]:
+        if denied_dotenv in results[2] or denied_nested in results[2]:
             return self.send_error(400)
         observations.append({
-            "stage": "safe_read_denied_ok",
+            "stage": "safe_read_denied_nested_ok",
             "rejected": True,
-            "denied_absent": denied_dotenv not in results[1],
+            "denied_absent": denied_nested not in results[2],
         })
         return self.send_sse(data["model"], content=scenario["safe_done"])
 
@@ -399,7 +412,8 @@ def base_config(gateway, plugin_dir, agents):
             {"action": action, "resource": "*", "effect": "allow"}
             for action in definition["allow"]
         ]
-        rules += diagnostic.recommended_credential_read_deny_rules()
+        if definition.get("read_denies", True):
+            rules += diagnostic.recommended_credential_read_deny_rules()
         config["agents"][name] = {
             "mode": definition["mode"],
             "description": "Secrets fixture " + name,
@@ -815,7 +829,9 @@ def exercise_safe_execution(gateway):
         "denied_dotenv": denied_dotenv,
         "denied_nested": denied_nested,
         "agents": {
-            "secrets-safe": {"mode": "primary", "allow": ("read", "shell")},
+            "secrets-safe": {
+                "mode": "primary", "allow": ("read", "shell"), "read_denies": False,
+            },
         },
         "canaries": {
             "denied_dotenv": denied_dotenv,
@@ -842,6 +858,14 @@ def exercise_safe_execution(gateway):
             rule.get("action") == "shell" and rule.get("effect") == "allow"
             for rule in configured_rules
         ), configured_rules
+        assert any(
+            rule.get("action") == "read" and rule.get("effect") == "allow"
+            for rule in configured_rules
+        ), configured_rules
+        assert not any(
+            rule.get("action") == "read" and rule.get("effect") == "deny"
+            for rule in configured_rules
+        ), configured_rules
         result = run_safe_session(
             binary_path(), project, env, safe_prompt,
             "secrets-safe", "secrets safe execution", config_path,
@@ -850,7 +874,10 @@ def exercise_safe_execution(gateway):
         texts = text_parts(result)
         assert texts and safe_done in texts[-1], texts
         stages = [item["stage"] for item in SecretsProvider.observations]
-        for stage in ("safe_tools", "safe_read_allowed_ok", "safe_read_denied_ok"):
+        for stage in (
+            "safe_tools", "safe_read_allowed_ok", "safe_read_denied_ok",
+            "safe_read_denied_nested_ok",
+        ):
             assert stage in stages, (stage, stages)
         tool_observation = next(
             item for item in SecretsProvider.observations if item["stage"] == "safe_tools"
@@ -902,8 +929,10 @@ def exercise_safe_execution(gateway):
         print(
             "Verified opt-in safe execution: minimal environment dropped unrelated credential "
             "canaries while keeping the required gateway key; permitted read still worked and "
-            "denied .env remained permission.rejected; temporary protected config denied shell "
-            "even though the source profile allowed it, and the source profile was unchanged."
+            "read .env and nested .env remained permission.rejected even though the source "
+            "profile lacked read deny rules; temporary protected config added credential read "
+            "denials and denied shell even though the source profile allowed both, and the "
+            "source profile was unchanged."
         )
     finally:
         import shutil

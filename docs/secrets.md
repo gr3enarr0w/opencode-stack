@@ -132,19 +132,28 @@ The wrapper:
 - fails closed with exit status `2` when a required variable is missing or
   empty, or when the requested configuration cannot be parsed or protected;
 - with `--protect-credentials`, reads the source configuration without
-  modifying it, writes a private temporary copy with `shell` denied globally
-  and at the end of every agent's permission list, and launches the command
+  modifying it, writes a private temporary copy with explicit credential-file
+  read deny rules and `shell` denial appended globally and at the end of every
+  agent's permission list after any existing allows, and launches the command
   with `OPENCODE_CONFIG` pointing at that copy. It removes inherited
   `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CONFIG_DIR`,
   `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_DISABLE_DEFAULT_PLUGINS`
   overrides, then forces `OPENCODE_DISABLE_PROJECT_CONFIG=true` and
   `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` and uses an isolated
-  `XDG_CONFIG_HOME`. This denies uncontained shell and implicit default/project
-  plugin hooks instead of relying on file read rules alone. It does not remove
-  plugins explicitly configured in the source profile;
+  `XDG_CONFIG_HOME`. The appended read denies cover the same `.env`, key and SSH
+  patterns as the recommended rules, so a source profile that lacks those rules
+  still denies credential-file reads in the protected copy. This denies
+  credential reads, uncontained shell and implicit default/project plugin hooks
+  instead of relying on source rules alone. It does not remove plugins
+  explicitly configured in the source profile;
+- gives the child private `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`
+  directories inside the temporary runtime root when those names are not
+  explicitly passed through `--required-env` or `--allow-env`, so logs, session
+  exports and indexes do not default to the user's ordinary state. An explicitly
+  allowed path is respected as supplied;
 - makes relative global instruction and local plugin paths absolute against the
   source configuration directory before writing the temporary copy, and removes
-  the temporary copy after the child exits;
+  the temporary copy and default state directories after the child exits;
 - propagates the child's exit status and passes through stdio.
 
 Without `--protect-credentials`, the command still uses the minimal environment
@@ -160,10 +169,16 @@ Limitations of this local wrapper:
   can spawn child processes that inherit the required credential, and can write
   or export it despite the shell permission denial. Use OS/container isolation
   or omit untrusted plugins when that boundary matters;
-- it does not redirect `XDG_DATA_HOME`, `XDG_STATE_HOME` or `XDG_CACHE_HOME`;
-  pass dedicated directories through `--allow-env` when session exports,
-  indexes or logs must not reach the user's ordinary state, and use an isolated
-  `HOME`/account when those variables are omitted;
+- its default `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` isolation
+  is removed after the child exits and is not a sandbox. Explicitly allowed XDG
+  paths, `HOME` and files written directly by trusted plugins or child processes
+  are not contained; pass dedicated directories or use a separate account,
+  container or sandbox when state must not persist or reach the user's home.
+  Default redirection also does not prove where every client version stores
+  logs or exports;
+- child stdio is passed through without filtering; a wrapped command that prints
+  a required credential is not redacted. Use the canary scanner for fixture
+  evidence and do not wrap commands that echo secrets;
 - JSONC, unreadable/symlink configurations and non-list permission declarations
   are rejected rather than parsed or repaired;
 - only global instructions and local plugin package paths are rewritten for the
@@ -225,26 +240,36 @@ externally.
 
 The safe-execution scenario then runs the same fixture through
 `gateway/credential_guard.py safe-run --protect-credentials`. The source profile allows
-both `read` and `shell`, and the parent launch environment contains two
-unrelated credential canaries plus the required gateway key. The fixture asserts
-that the required key reaches the OpenCode process, both unrelated canaries are
-absent from the plugin process and the child process spawned by the active hook,
-the permitted fixture is still readable, the denied `.env` still returns
-`permission.rejected`, the shell tool is absent even though the source profile
-allowed it, no canary appears outside the intentional parent-environment surface
-in hook output, logs, state exports/indexes, cache, home, configuration, project
-or plugin paths, and the source profile bytes are unchanged. The source
-profile's shell allowance existing before launch is checked separately so the
-denial is attributable to the temporary protected configuration. The hook and
-its spawned child still receive the required gateway key because hooks are
-in-process host code; that remaining exposure is recorded rather than treated
-as contained by OpenCode permissions.
+both `read` and `shell` but deliberately omits the recommended credential read
+deny rules, and the parent launch environment contains two unrelated credential
+canaries plus the required gateway key. The fixture asserts that the required
+key reaches the OpenCode process, both unrelated canaries are absent from the
+plugin process and the child process spawned by the active hook, the permitted
+fixture is still readable, both the denied `.env` and nested `.env.local`
+return `permission.rejected` because the temporary protected configuration adds
+the missing read denials, the shell tool is absent even though the source
+profile allowed it, no canary appears outside the intentional parent-environment
+surface in hook output, logs, state exports/indexes, cache, home,
+configuration, project or plugin paths, and the source profile bytes are
+unchanged. The source profile's shell allowance and missing read denials
+existing before launch are checked separately so the denials are attributable
+to the temporary protected configuration. The fixture passes dedicated XDG
+data/state/cache paths through explicit allow options so those scanned surfaces
+remain inspectable; the unit regression additionally checks that omitted XDG
+paths receive private temporary directories that are removed after exit. The
+hook and its spawned child still receive the required gateway key because hooks
+are in-process host code; that remaining exposure is recorded rather than
+treated as contained by OpenCode permissions.
 
-The scanner is bounded and skips symlinks. A complete, truncated, missing or
-unreadable scan is reported in JSON with its status and problem; truncated or
-unreadable surfaces are listed under `unverified_surfaces` rather than
-`clean_surfaces`, and truncation is not treated as proof that a surface is
-clean. Exclusions skip both files and excluded directory roots.
+The scanner is bounded and does not follow symlinks. Symlinks and other
+non-regular entries encountered anywhere in a scanned tree are reported as a
+problem, so a surface containing them is `unreadable` and listed under
+`unverified_surfaces` rather than `clean_surfaces`; a symlink at the requested
+root is also `unreadable`. A complete, truncated, missing or unreadable scan is
+reported in JSON with its status and problem, and truncation is not treated as
+proof that a surface is clean. Exclusions skip both files and excluded directory
+roots; excluding a path intentionally removes it from the scan rather than
+marking it unverified.
 
 ## Verification commands
 
@@ -281,13 +306,17 @@ Observed or statically established gaps:
 
 - the tracked profile only has the explicit #423 read-deny block on
   `free-repo-reader`; other agents and global scope lack explicit credential
-  read deny rules;
+  read deny rules. `safe-run --protect-credentials` appends the recommended read
+  deny rules to the temporary copy for every launch, but the tracked source
+  profile is unchanged and still needs an explicit operator edit for ordinary
+  launches;
 - read rules do not constrain shell execution, child processes, plugins,
   search tools, delegation or inherited environment variables;
 - there is no configured environment allowlist/filter in the inspected
   configuration; `safe-run --protect-credentials` supplies a minimal child
-  environment and shell denial for opted-in local launches without changing
-  native defaults or the live profile;
+  environment, protected read/shell rules and default temporary state/log/cache
+  directories for opted-in local launches without changing native defaults or
+  the live profile;
 - explicit configured plugins and their hooks are host code: they receive the
   authorized credential, can spawn children that inherit it, and are not bound
   by the shell permission denial. `safe-run --protect-credentials` disables
