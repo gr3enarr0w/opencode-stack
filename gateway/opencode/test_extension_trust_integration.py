@@ -808,6 +808,7 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
         markers = marker_state(root, logs)
         chats = [item for item in server.chat_requests[chat_start:] if item["case"] == label]
         project_shell = logs / "project-shell.marker"
+        project_tui_theme_visible = "fixture-project-theme-" in text
         result.update({
             "visible_fixture_reply": "Fixture complete." in text,
             "exited": child is not None and child.poll() is not None,
@@ -831,8 +832,9 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
             "project_shell_marker": project_shell.read_text() if project_shell.exists() else None,
             "confirmation_cue_visible": any(
                 word in text.lower() for word in ("allow", "permission", "confirm", "approve")),
-            "project_tui_theme_visible": "fixture-project-theme-" in text,
-            "project_tui_effect": "not_observed",
+            "project_tui_theme_visible": project_tui_theme_visible,
+            "project_tui_effect": (
+                "visible_project_theme" if project_tui_theme_visible else "not_observed"),
         })
         return result
 

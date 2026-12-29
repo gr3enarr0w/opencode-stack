@@ -258,13 +258,15 @@ def _redact_text(value, limit=200):
 def _safe_name(value, fallback="<redacted>", limit=80):
     if isinstance(value, str):
         text = value.strip()
-        if len(text) <= limit and _SAFE_NAME.fullmatch(text):
+        if (len(text) <= limit and _SAFE_NAME.fullmatch(text)
+                and not _CREDENTIAL.search(text)):
             return text
     return fallback
 
 
 def _safe_segment(value):
-    if isinstance(value, str) and value and len(value) <= 120 and _SAFE_NAME.fullmatch(value):
+    if (isinstance(value, str) and value and len(value) <= 120
+            and _SAFE_NAME.fullmatch(value) and not _CREDENTIAL.search(value)):
         return value
     return "<redacted>"
 
@@ -304,7 +306,8 @@ def _source_record(source, scope, status, reason=None):
 def _safe_action(value):
     if value == "*":
         return "*"
-    if isinstance(value, str) and _SAFE_TOKEN.fullmatch(value):
+    if (isinstance(value, str) and _SAFE_TOKEN.fullmatch(value)
+            and not _CREDENTIAL.search(value)):
         return value
     return "<redacted>"
 
@@ -314,7 +317,8 @@ def _redacted_resource(value):
         return "*", "all resources"
     if isinstance(value, str) and ("*" in value or "?" in value or any(ch.isspace() for ch in value)):
         return "<redacted pattern>", "redacted wildcard or command pattern"
-    if isinstance(value, str) and _SAFE_NAME.fullmatch(value):
+    if (isinstance(value, str) and _SAFE_NAME.fullmatch(value)
+            and not _CREDENTIAL.search(value)):
         # Extension identifiers are useful audit names; paths and URLs are not.
         if "/" not in value and "\\" not in value and ":" not in value:
             return value, "configured identifier"
@@ -598,7 +602,7 @@ def _safe_origin(value):
     if scheme not in ("http", "https", "ws", "wss", "sse"):
         return {"kind": "remote", "origin": "<redacted url>", "loopback": "unknown"}
     host = parsed.hostname or ""
-    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host) or _CREDENTIAL.search(host):
         host = "<redacted host>"
     try:
         port = parsed.port
@@ -716,13 +720,13 @@ def _shell_blocks(body):
     blocks = []
     if not isinstance(body, str):
         return blocks
-    for match in re.finditer(r"```[ \t]*[!]?[ \t]*(?:!|shell|bash|sh)[ \t]*\n(.*?)```", body, re.DOTALL):
+    for match in re.finditer(r"```[ \t]*[!]?[ \t]*(?:!|shell|bash|sh)[ \t]*\r?\n(.*?)```", body, re.DOTALL):
         command = match.group(1).strip()
         if command:
             blocks.append({"kind": "fenced_shell", "line": body[:match.start()].count("\n") + 1,
                            "command_redacted": True})
     # OpenCode command templates also support inline !`command` injection.
-    for match in re.finditer(r"!`([^`\n]+)`", body):
+    for match in re.finditer(r"!`([^`\r\n]+)`", body):
         if match.group(1).strip():
             blocks.append({"kind": "inline_bang", "line": body[:match.start()].count("\n") + 1,
                            "command_redacted": True})
@@ -741,7 +745,7 @@ def _parse_command(name, body, source, scope, origin, discovery="directory"):
         "frontmatter": {
             "agent": _safe_name(fields.get("agent"), None) if "agent" in fields else None,
             "model": _safe_token(fields.get("model")) if "model" in fields else None,
-            "subtask": fields.get("subtask") if "subtask" in fields else None,
+            "subtask": _safe_name(fields.get("subtask"), None) if "subtask" in fields else None,
             "description": _redact_text(fields.get("description"), 120) if "description" in fields else None,
         },
         "shell_blocks": len(blocks),
@@ -951,6 +955,32 @@ def _iter_named_dirs(project, global_dir, names):
         yield global_dir / name, f"global:{name}", "global", "global_local"
 
 
+def _tui_file_setting(relative, scope, raw, problem):
+    entry = {
+        "key": Path(relative).name,
+        "subkeys": [],
+        "source": f"{scope}:{_safe_relative_path(Path(relative))}",
+        "scope": scope,
+        "status": (
+            "project-level client/TUI file; a client that reads these settings globally may ignore or leave it unmigrated"
+            if scope == "project" else
+            "global client/TUI file; effective precedence against project settings requires a client probe"
+        ),
+        "effective": "unknown_requires_client_probe",
+    }
+    if raw is None:
+        entry["status"] = f"{scope}-level client/TUI file was not inspected"
+        entry["reason"] = problem
+        return entry
+    try:
+        tui_data = _parse_raw(raw)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        tui_data = None
+    if isinstance(tui_data, dict):
+        entry["subkeys"] = sorted(_safe_name(sub, "<redacted key>") for sub in tui_data)[:40]
+    return entry
+
+
 def inspect(project, environ=None):
     """Return a JSON-serializable, read-only extension trust audit report."""
     env = dict(os.environ if environ is None else environ)
@@ -1061,6 +1091,7 @@ def inspect(project, environ=None):
     v1_plugin_candidates = []
     legacy_fields = []
     project_client_settings = []
+    global_client_settings = []
     configured_skill_paths = []
 
     for source, scope, data, path in loaded:
@@ -1186,18 +1217,26 @@ def inspect(project, environ=None):
             else:
                 _add_unknown(unknown, seen_unknown, f"{source}: command configuration is not an object")
 
-        if scope == "project":
+        if scope in ("project", "global"):
+            target_settings = (
+                project_client_settings if scope == "project" else global_client_settings
+            )
             for key in sorted(data):
                 if key in _TUI_KEYS:
                     subkeys = []
                     if isinstance(data[key], dict):
                         subkeys = sorted(_safe_name(sub, "<redacted key>") for sub in data[key])[:40]
-                    project_client_settings.append({
+                    status = (
+                        "project-level TUI/client setting; a client that reads TUI settings globally may ignore or leave this unmigrated"
+                        if scope == "project" else
+                        "global TUI/client setting; effective precedence against project settings requires a client probe"
+                    )
+                    target_settings.append({
                         "key": key,
                         "subkeys": subkeys,
                         "source": source,
-                        "scope": "project",
-                        "status": "project-level TUI/client setting; a client that reads TUI settings globally may ignore or leave this unmigrated",
+                        "scope": scope,
+                        "status": status,
                         "effective": "unknown_requires_client_probe",
                     })
 
@@ -1224,14 +1263,43 @@ def inspect(project, environ=None):
     for root, prefix in ((global_dir / "command", "global:command"),
                          (global_dir / "commands", "global:commands")):
         command_entries.extend(_scan_commands(root, prefix, "global", "global_local", project, global_dir))
+    for relative in ("tui.json", "keybinds.json"):
+        raw, problem = _read_regular(global_dir / relative)
+        if problem != "absent":
+            global_client_settings.append(
+                _tui_file_setting(relative, "global", raw, problem))
 
     if project_configuration == "enabled":
+        project_opencode_usable = True
+        try:
+            opencode_info = os.lstat(project / ".opencode")
+        except FileNotFoundError:
+            opencode_info = None
+        except (OSError, ValueError):
+            opencode_info = None
+            project_opencode_usable = False
+            _add_unknown(unknown, seen_unknown, "project:.opencode is unreadable")
+        if opencode_info is not None:
+            if stat.S_ISLNK(opencode_info.st_mode):
+                project_opencode_usable = False
+                _add_unknown(
+                    unknown, seen_unknown,
+                    "project:.opencode: symbolic link is not followed",
+                )
+            elif not stat.S_ISDIR(opencode_info.st_mode):
+                project_opencode_usable = False
+                _add_unknown(
+                    unknown, seen_unknown,
+                    "project:.opencode is not a directory and was not inspected",
+                )
         for root, prefix, scope, origin in _iter_named_dirs(
             project, global_dir,
             (".opencode/plugins", ".opencode/plugin",
              ".opencode/skills", ".opencode/skill",
              ".opencode/command", ".opencode/commands"),
         ):
+            if scope == "project" and not project_opencode_usable:
+                continue
             if "plugin" in prefix:
                 for entry in _scan_plugins_dir(root, prefix, scope, origin):
                     entry["permission"] = _permission_summary(
@@ -1252,24 +1320,12 @@ def inspect(project, environ=None):
             elif "command" in prefix:
                 command_entries.extend(_scan_commands(root, prefix, scope, origin, project, global_dir))
         for relative in ("tui.json", ".opencode/tui.json", "keybinds.json", ".opencode/keybinds.json"):
-            path = project / relative
-            raw, problem = _read_regular(path)
-            if raw is not None:
-                subkeys = []
-                try:
-                    tui_data = _parse_raw(raw)
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    tui_data = None
-                if isinstance(tui_data, dict):
-                    subkeys = sorted(_safe_name(sub, "<redacted key>") for sub in tui_data)[:40]
-                project_client_settings.append({
-                    "key": Path(relative).name,
-                    "subkeys": subkeys,
-                    "source": _display_path(path, project, global_dir),
-                    "scope": "project",
-                    "status": "project-level client/TUI file; a client that reads these settings globally may ignore or leave it unmigrated",
-                    "effective": "unknown_requires_client_probe",
-                })
+            if relative.startswith(".opencode/") and not project_opencode_usable:
+                continue
+            raw, problem = _read_regular(project / relative)
+            if problem != "absent":
+                project_client_settings.append(
+                    _tui_file_setting(relative, "project", raw, problem))
     elif project_configuration == "disabled":
         _add_unknown(
             unknown, seen_unknown,
@@ -1317,6 +1373,46 @@ def inspect(project, environ=None):
                 unknown, seen_unknown,
                 f"command {name}: same-name definitions exist in multiple sources; native precedence and shadowing are not evaluated offline",
             )
+
+    # Same-key global/project client settings are surfaced; a client probe still
+    # determines which value takes precedence.
+    def setting_tokens(entry):
+        key = entry["key"]
+        if key in _TUI_KEYS:
+            return {key}
+        return {key, *entry.get("subkeys", [])}
+
+    global_sources_by_token = {}
+    for entry in global_client_settings:
+        for token in setting_tokens(entry):
+            global_sources_by_token.setdefault(token, set()).add(entry["source"])
+    project_sources_by_token = {}
+    for entry in project_client_settings:
+        for token in setting_tokens(entry):
+            project_sources_by_token.setdefault(token, set()).add(entry["source"])
+    for entry in global_client_settings:
+        matches = set()
+        for token in setting_tokens(entry):
+            matches.update(project_sources_by_token.get(token, set()))
+        matched_sources = sorted(matches)
+        entry["same_key_project_sources"] = matched_sources
+        entry["shadowing"] = "same_key_settings_present" if matched_sources else "none_observed"
+        entry["precedence"] = "not_evaluated_offline"
+        entry["scope_conflict"] = bool(matched_sources)
+    for entry in project_client_settings:
+        matches = set()
+        for token in setting_tokens(entry):
+            matches.update(global_sources_by_token.get(token, set()))
+        matched_sources = sorted(matches)
+        entry["same_key_global_sources"] = matched_sources
+        entry["shadowing"] = "same_key_settings_present" if matched_sources else "none_observed"
+        entry["precedence"] = "not_evaluated_offline"
+        entry["scope_conflict"] = bool(matched_sources)
+    for token in sorted(set(global_sources_by_token) & set(project_sources_by_token)):
+        _add_unknown(
+            unknown, seen_unknown,
+            f"client setting {token}: same key is defined in global and project sources; native precedence is not evaluated offline",
+        )
 
     shell_command_entries = [entry for entry in command_entries if entry["shell_blocks"]]
     agent_scoped_shell_rules = [
@@ -1408,7 +1504,7 @@ def inspect(project, environ=None):
         {
             "id": "v1_plugin_and_client_settings",
             "status": v1_status,
-            "detail": "V1 plugin exports and project-level TUI/client settings are flagged for migration review; offline inspection does not establish whether the client loads, ignores or migrates them.",
+            "detail": "V1 plugin exports, project-level TUI/client settings and same-key global/project client-setting conflicts are flagged for migration or precedence review; offline inspection does not establish whether the client loads, ignores or migrates them.",
         },
         {
             "id": "safe_open_copy_and_binary_trust",
@@ -1511,7 +1607,8 @@ def inspect(project, environ=None):
             "v1_plugin_candidates": v1_plugin_candidates,
             "v1_plugin_dirs": v1_plugin_dirs,
             "project_client_settings": project_client_settings,
-            "client_reading": "global TUI settings are expected by some clients; project-level settings are exposed here as possible ignored or unmigrated entries",
+            "global_client_settings": global_client_settings,
+            "client_reading": "global TUI settings are expected by some clients; project-level settings and same-key global/project conflicts are exposed here as possible ignored or unmigrated entries",
             "startup": "V1 plugin ports and client settings may affect startup when supported; the integration probe observes native startup behavior",
         },
         "trust": {

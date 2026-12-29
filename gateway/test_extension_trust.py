@@ -358,6 +358,136 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(source["status"], "unsupported")
             self.assertIn("size limit", source["reason"])
 
+    def test_credential_like_identifiers_and_command_subtask_are_redacted(self):
+        canary = "sk-proj-abcdefgh12345678"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            ws.write("project/opencode.json", {
+                "plugins": [{"package": f"./{canary}.ts"}],
+                "mcp": {"servers": {
+                    canary: {"type": "remote", "url": f"https://{canary}.invalid/mcp"},
+                }},
+                "commands": {
+                    canary: {"template": (
+                        f"---\nsubtask: {canary}\ndescription: api_key={canary}\n---\nRUN\n"
+                    )},
+                },
+                "permissions": [
+                    {"action": canary, "resource": canary, "effect": "allow"},
+                ],
+                "agents": {canary: {"permissions": []}},
+                "theme": "project-theme",
+                "tui_settings": {canary: "fixture"},
+            })
+            ws.write(f"project/{canary}.ts", V1_PLUGIN)
+            ws.write(f"project/.opencode/plugins/{canary}.ts", V2_PLUGIN)
+            ws.write(f"project/.opencode/command/{canary}.md", "RUN\n")
+            ws.write(f"project/.opencode/skills/{canary}/SKILL.md",
+                     f"---\nname: {canary}\n---\n# skill\n")
+            ws.write("project/tui.json", {canary: "fixture"})
+            report = extension_trust.inspect(ws.project, ws.env())
+            serialized = json.dumps(report)
+            self.assertNotIn(canary, serialized)
+            commands = [entry for entry in report["commands"] if entry["name"] == "<redacted command>"]
+            self.assertTrue(commands)
+            self.assertIsNone(commands[0]["frontmatter"]["subtask"])
+            self.assertIn("[credential omitted]", commands[0]["frontmatter"]["description"])
+            self.assertTrue(any(entry["name"] == "<redacted server>"
+                                for entry in report["mcp_servers"]))
+            self.assertTrue(any(entry["action"] == "<redacted>"
+                                and entry["resource"] == "<redacted resource>"
+                                for entry in report["configured_rules"]))
+            self.assertTrue(any(entry["name"] == "<redacted skill>"
+                                for entry in report["skills"]))
+            self.assertTrue(any(entry["name"] == "<redacted plugin>"
+                                for entry in report["plugins"]))
+            settings = report["v1_audit"]["project_client_settings"]
+            self.assertTrue(any(item["key"] == "tui_settings"
+                                and item["subkeys"] == ["<redacted key>"]
+                                for item in settings))
+            self.assertTrue(any(item["key"] == "tui.json"
+                                and item["subkeys"] == ["<redacted key>"]
+                                for item in settings))
+
+    def test_crlf_fenced_command_shell_block_is_not_missed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            body = (
+                "---\r\n"
+                "description: crlf review\r\n"
+                "---\r\n"
+                "RUN\r\n\r\n"
+                "```bash\r\n"
+                "printf CRLF\r\n"
+                "```\r\n"
+            )
+            ws.write("config/opencode/command/review.md", body)
+            ws.write("project/.opencode/command/review.md", body)
+            report = extension_trust.inspect(ws.project, ws.env())
+            reviews = [entry for entry in report["commands"] if entry["name"] == "review"]
+            self.assertEqual(len(reviews), 2)
+            for entry in reviews:
+                self.assertEqual(entry["shell_blocks"], 1)
+                self.assertEqual(entry["shell_block_locations"][0]["kind"], "fenced_shell")
+                self.assertEqual(entry["shadowing"], "same_name_definitions_present")
+                self.assertTrue(entry["scope_conflict"])
+                self.assertEqual(entry["execution"]["confirmation"], "not_observed_offline")
+            self.assertTrue(report["command_template_shell"]["has_shell_blocks"])
+
+    def test_global_and_project_client_settings_surface_precedence_without_claiming_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            ws.write("config/opencode/opencode.json", {"theme": "global-theme"})
+            ws.write("config/opencode/tui.json", {"theme": "global-theme", "leader": "space"})
+            ws.write("project/opencode.json", {"theme": "project-theme"})
+            ws.write("project/tui.json", {"theme": "project-theme", "leader": "tab"})
+            target = ws.write("outside-keybinds.json", {"x": "y"})
+            (ws.project / "keybinds.json").symlink_to(target)
+            report = extension_trust.inspect(ws.project, ws.env())
+            self.assertTrue(report["read_only"])
+            project_settings = report["v1_audit"]["project_client_settings"]
+            global_settings = report["v1_audit"]["global_client_settings"]
+            project_theme = next(item for item in project_settings if item["key"] == "theme")
+            self.assertIn("global:dir-json", project_theme["same_key_global_sources"])
+            self.assertIn("global:tui.json", project_theme["same_key_global_sources"])
+            self.assertTrue(project_theme["scope_conflict"])
+            self.assertEqual(project_theme["precedence"], "not_evaluated_offline")
+            project_tui = next(item for item in project_settings if item["key"] == "tui.json")
+            self.assertIn("global:tui.json", project_tui["same_key_global_sources"])
+            self.assertTrue(project_tui["scope_conflict"])
+            linked_keybinds = next(
+                item for item in project_settings if item["key"] == "keybinds.json")
+            self.assertIn("symbolic link", linked_keybinds["reason"])
+            self.assertEqual(linked_keybinds["subkeys"], [])
+            global_theme = next(item for item in global_settings if item["key"] == "theme")
+            self.assertIn("project:root-json", global_theme["same_key_project_sources"])
+            global_tui = next(item for item in global_settings if item["key"] == "tui.json")
+            self.assertIn("project:tui.json", global_tui["same_key_project_sources"])
+            self.assertTrue(any(
+                "client setting theme" in item and "native precedence" in item
+                for item in report["unknown"]))
+
+    def test_symlinked_opencode_directory_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            outside = ws.root / "outside-opencode"
+            (outside / "plugins").mkdir(parents=True)
+            (outside / "command").mkdir()
+            (outside / "plugins/outside.ts").write_text(V2_PLUGIN, encoding="utf-8")
+            (outside / "command/outside.md").write_text("OUTSIDE\n", encoding="utf-8")
+            (outside / "tui.json").write_text(
+                json.dumps({"theme": "outside"}), encoding="utf-8")
+            (ws.project / ".opencode").symlink_to(outside, target_is_directory=True)
+            report = extension_trust.inspect(ws.project, ws.env())
+            self.assertFalse(any(entry["name"] == "outside"
+                                 for entry in report["plugins"]))
+            self.assertFalse(any(entry["name"] == "outside"
+                                 for entry in report["commands"]))
+            self.assertFalse(any(item["key"] == "tui.json"
+                                 for item in report["v1_audit"]["project_client_settings"]))
+            self.assertIn("project:.opencode: symbolic link is not followed",
+                          report["unknown"])
+
 
 class FixtureHookTests(unittest.TestCase):
     def test_unapproved_hook_is_refused_without_running(self):
@@ -491,7 +621,9 @@ class SafeOpenTests(unittest.TestCase):
         live_config = root / "live-config"
         for directory in (
             project / ".opencode/plugins",
-            project / "src",
+            project / ".opencode/command",
+            project / ".opencode/skills/fixture",
+            project / "src/.opencode/plugins",
             trusted / "plugins/approved-hook",
             live_home,
             live_config / "opencode",
@@ -500,20 +632,35 @@ class SafeOpenTests(unittest.TestCase):
         (project / ".opencode/plugins/marker.ts").write_text(V2_PLUGIN, encoding="utf-8")
         (project / ".opencode/plugins/project-config-marker.ts").write_text(
             V1_PLUGIN, encoding="utf-8")
+        (project / ".opencode/command/review.md").write_text(
+            "PROJECT REVIEW\n\n!`printf project-shell`\n", encoding="utf-8")
+        (project / ".opencode/skills/fixture/SKILL.md").write_text(
+            "---\nname: fixture\n---\n# fixture\n", encoding="utf-8")
+        (project / ".opencode/opencode.json").write_text(
+            json.dumps({"theme": "untrusted"}), encoding="utf-8")
+        (project / ".opencode/tui.json").write_text(
+            json.dumps({"theme": "untrusted"}), encoding="utf-8")
         (project / "opencode.json").write_text(
             json.dumps({"plugins": ["./.opencode/plugins/project-config-marker.ts"]}),
             encoding="utf-8")
+        (project / "opencode.jsonc").write_text("{}\n", encoding="utf-8")
+        (project / ".opencode.json").write_text(
+            json.dumps({"commands": {"review": "UNTRUSTED"}}), encoding="utf-8")
         (project / "tui.json").write_text(json.dumps({"theme": "untrusted"}), encoding="utf-8")
         (project / "keybinds.json").write_text(json.dumps({"x": "y"}), encoding="utf-8")
         (project / ".git").mkdir()
         (project / ".git/config").write_text("[core]\n", encoding="utf-8")
         (project / "src/app.txt").write_text("visible\n", encoding="utf-8")
+        (project / "src/.opencode/plugins/nested.ts").write_text(
+            V1_PLUGIN, encoding="utf-8")
         (trusted / "opencode.json").write_text(
             json.dumps({"plugins": [{"package": "./plugins/approved-hook"}]}),
             encoding="utf-8")
         (trusted / "plugins/approved-hook/index.ts").write_text(V2_PLUGIN, encoding="utf-8")
         (trusted / "command").mkdir()
         (trusted / "command/review.md").write_text("TRUSTED REVIEW\n", encoding="utf-8")
+        (trusted / "tui.json").write_text(
+            json.dumps({"theme": "trusted"}), encoding="utf-8")
         (live_config / "opencode/opencode.json").write_text("{}", encoding="utf-8")
         record = root / "fake-record.json"
         script = root / "fake_opencode.py"
@@ -565,6 +712,13 @@ class SafeOpenTests(unittest.TestCase):
             "    'has_project_marker': Path('.opencode/plugins/marker.ts').exists(),\n"
             "    'has_project_config': Path('opencode.json').exists(),\n"
             "    'has_project_plugin': Path('.opencode/plugins/project-config-marker.ts').exists(),\n"
+            "    'has_project_command': Path('.opencode/command/review.md').exists(),\n"
+            "    'has_project_skill': Path('.opencode/skills/fixture/SKILL.md').exists(),\n"
+            "    'has_project_opencode_config': Path('.opencode/opencode.json').exists(),\n"
+            "    'has_project_opencode_tui': Path('.opencode/tui.json').exists(),\n"
+            "    'has_project_legacy_config': Path('.opencode.json').exists(),\n"
+            "    'has_project_jsonc': Path('opencode.jsonc').exists(),\n"
+            "    'has_nested_project_opencode': Path('src/.opencode/plugins/nested.ts').exists(),\n"
             "    'has_project_tui': Path('tui.json').exists(),\n"
             "    'has_project_git': Path('.git').exists(),\n"
             "    'src_text': Path('src/app.txt').read_text() if Path('src/app.txt').exists() else None,\n"
@@ -572,6 +726,10 @@ class SafeOpenTests(unittest.TestCase):
             "'opencode', 'opencode.json').is_file(),\n"
             "    'trusted_plugin': Path(os.environ.get('XDG_CONFIG_HOME', ''), "
             "'opencode', 'plugins', 'approved-hook', 'index.ts').is_file(),\n"
+            "    'trusted_command': Path(os.environ.get('XDG_CONFIG_HOME', ''), "
+            "'opencode', 'command', 'review.md').is_file(),\n"
+            "    'trusted_tui': Path(os.environ.get('XDG_CONFIG_HOME', ''), "
+            "'opencode', 'tui.json').is_file(),\n"
             "}), encoding='utf-8')\n"
             f"sys.exit({exit_code})\n",
             encoding="utf-8",
@@ -641,11 +799,20 @@ class SafeOpenTests(unittest.TestCase):
             self.assertFalse(record["has_project_marker"])
             self.assertFalse(record["has_project_config"])
             self.assertFalse(record["has_project_plugin"])
+            self.assertFalse(record["has_project_command"])
+            self.assertFalse(record["has_project_skill"])
+            self.assertFalse(record["has_project_opencode_config"])
+            self.assertFalse(record["has_project_opencode_tui"])
+            self.assertFalse(record["has_project_legacy_config"])
+            self.assertFalse(record["has_project_jsonc"])
+            self.assertFalse(record["has_nested_project_opencode"])
             self.assertFalse(record["has_project_tui"])
             self.assertFalse(record["has_project_git"])
             self.assertEqual(record["src_text"], "visible\n")
             self.assertTrue(record["trusted_config"])
             self.assertTrue(record["trusted_plugin"])
+            self.assertTrue(record["trusted_command"])
+            self.assertTrue(record["trusted_tui"])
             self.assertEqual(record["disable_project_config"], "1")
             self.assertEqual(record["disable_default_plugins"], "true")
             self.assertTrue(record["config_override_is_trusted"])
@@ -733,10 +900,15 @@ class SafeOpenTests(unittest.TestCase):
                 self.assertGreaterEqual(plan["withheld_entries"], 5)
                 self.assertTrue((config_dir / "opencode.json").is_file())
                 self.assertTrue((config_dir / "plugins/approved-hook/index.ts").is_file())
+                self.assertTrue((config_dir / "command/review.md").is_file())
+                self.assertTrue((config_dir / "tui.json").is_file())
                 self.assertEqual((view / "src/app.txt").read_text(encoding="utf-8"),
                                  "visible\n")
                 self.assertFalse((view / ".opencode").exists())
+                self.assertFalse((view / "src/.opencode").exists())
                 self.assertFalse((view / "opencode.json").exists())
+                self.assertFalse((view / "opencode.jsonc").exists())
+                self.assertFalse((view / ".opencode.json").exists())
                 self.assertFalse((view / "tui.json").exists())
                 self.assertFalse((view / "keybinds.json").exists())
                 self.assertFalse((view / ".git").exists())
