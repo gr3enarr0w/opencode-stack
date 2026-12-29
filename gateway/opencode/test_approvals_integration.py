@@ -907,6 +907,54 @@ def probe_policy_fixture():
                 "path": "allowed.txt", "oldString": secret, "newString": "changed"}},
             session_id="review-session", request_id="review-retry-changed"))
 
+        timeout_broker = approval_policy.ApprovalBroker(
+            containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: time.sleep(0.5) or "allow",
+            review_timeout=0.05)
+        timeout_decision = timeout_broker.evaluate(approval_policy.request_from_action(
+            {"name": "edit", "arguments": {
+                "path": "allowed.txt", "oldString": "old", "newString": "timeout"}},
+            session_id="timeout-session", request_id="timeout-review"))
+        timeout_retry = timeout_broker.grant_retry(
+            timeout_decision.decision_id, operator_approved=True)
+        timeout_retry_repeat = timeout_broker.evaluate(approval_policy.request_from_action(
+            {"name": "edit", "arguments": {
+                "path": "allowed.txt", "oldString": "old", "newString": "timeout"}},
+            session_id="timeout-session", request_id="timeout-retry-repeat"))
+        timeout_changed = timeout_broker.evaluate(approval_policy.request_from_action(
+            {"name": "edit", "arguments": {
+                "path": "allowed.txt", "oldString": "old", "newString": "changed"}},
+            session_id="timeout-session", request_id="timeout-changed"))
+
+        gated_path = workspace / "gated.txt"
+        gated_path.write_text("old\n", encoding="utf-8")
+        gate_broker = approval_policy.ApprovalBroker(
+            containment, [{"action": "edit", "resource": "*", "effect": "ask"}])
+        gate_request = approval_policy.request_from_action(
+            {"name": "edit", "arguments": {
+                "path": "gated.txt", "oldString": "old", "newString": "new"}},
+            session_id="host-gate-session", request_id="host-gate")
+        gate_request.update({
+            "route": "auto", "routing_decision": "allow",
+            "preapproved": True, "delegated_from": "parent-session",
+        })
+        gate_manual = gate_broker.evaluate(gate_request)
+        host_ran_while_manual = False
+        if gate_manual.outcome == "allow":
+            gated_path.write_text("new\n", encoding="utf-8")
+            host_ran_while_manual = True
+        gate_resolved = gate_broker.resolve(gate_manual.decision_id, "allow_once")
+        if gate_resolved.outcome == "allow":
+            gated_path.write_text("new\n", encoding="utf-8")
+        host_gate = {
+            "manual_outcome": gate_manual.outcome,
+            "manual_reason": gate_manual.reason,
+            "resolved_outcome": gate_resolved.outcome,
+            "resolved_enforced_by": gate_resolved.enforced_by,
+            "host_ran_while_manual": host_ran_while_manual,
+            "content": gated_path.read_text().strip(),
+        }
+
         observed = {
             "scenario": scenario,
             "recommendation_outcomes": [item["outcome"] for item in recommendations],
@@ -929,6 +977,11 @@ def probe_policy_fixture():
             "retry_outcome": [retry.outcome, retry.scope, retry.source],
             "retry_repeat_outcome": after_retry.outcome,
             "retry_changed_outcome": changed_after_retry.outcome,
+            "timeout_outcome": [timeout_decision.outcome, timeout_decision.reason],
+            "timeout_retry_outcome": [timeout_retry.outcome, timeout_retry.scope],
+            "timeout_retry_repeat_outcome": timeout_retry_repeat.outcome,
+            "timeout_changed_outcome": timeout_changed.outcome,
+            "host_gate": host_gate,
         }
         ok = (
             observed["recommendation_outcomes"] == expected_recommendations
@@ -956,6 +1009,18 @@ def probe_policy_fixture():
             and observed["retry_outcome"] == ["allow", "once", "operator-retry"]
             and observed["retry_repeat_outcome"] == "allow"
             and observed["retry_changed_outcome"] == "manual"
+            and observed["timeout_outcome"] == ["manual", "reviewer-timeout"]
+            and observed["timeout_retry_outcome"] == ["allow", "once"]
+            and observed["timeout_retry_repeat_outcome"] == "allow"
+            and observed["timeout_changed_outcome"] == "manual"
+            and observed["host_gate"] == {
+                "manual_outcome": "manual",
+                "manual_reason": "ambiguous-action",
+                "resolved_outcome": "allow",
+                "resolved_enforced_by": "host",
+                "host_ran_while_manual": False,
+                "content": "new",
+            }
         )
         return ok, observed
 
@@ -1017,10 +1082,12 @@ def probe_changed_requests(binary, gateway, fixture):
         {"name": "edit", "arguments": {"path": "target.txt", "oldString": "old", "newString": "new"}},
         {"name": "edit", "arguments": {"path": "second.txt", "oldString": "old", "newString": "new"}},
         {"name": "shell", "arguments": {"command": "/bin/echo shell-one > shell-one.txt"}},
+        {"name": "shell", "arguments": {"command": "/bin/echo changed-value > shell-one.txt"}},
         {"name": "shell", "arguments": {"command": "/bin/echo shell-two > shell-two.txt"}},
         {"name": "shell", "arguments": {"command": "cd subdir && /bin/echo inside > inside.txt"}},
     ]
-    markers = ["target.txt", "second.txt", "shell-one", "shell-two", "inside"]
+    markers = ["target.txt", "second.txt", "shell-one", "changed-value",
+               "shell-two", "inside"]
     rules = [
         {"action": "*", "resource": "*", "effect": "deny"},
         {"action": "read", "resource": "*", "effect": "allow"},
@@ -1059,7 +1126,7 @@ def probe_changed_requests(binary, gateway, fixture):
             and driver["all_previews_present"]
             and observed["files"] == {
                 "target.txt": "new\n", "second.txt": "new\n",
-                "shell-one.txt": "shell-one\n", "shell-two.txt": "shell-two\n",
+                "shell-one.txt": "changed-value\n", "shell-two.txt": "shell-two\n",
                 "subdir/inside.txt": "inside\n",
             }
         )
@@ -1533,8 +1600,8 @@ def main():
         "open_verification": [
             "native installed-binary bounded action-specific classifier or reviewer (host policy fixture is separate deterministic evidence)",
             "native low-risk auto-grant containment and manual fallback on ambiguity/reviewer failure",
-            "native reviewer failure/boundary crossing and live host wiring (fixture policy covers minimal payload and fallback)",
-            "live host-side decision recording and scoped manual retry UX",
+            "native reviewer failure/timeout/boundary crossing and live host wiring (fixture policy covers minimal payload, timeout and fallback)",
+            "live host-side decision recording, execution-host wiring and scoped manual retry UX",
             "native prompt/decision replay across independent routing and concurrent sessions",
             "native parent/child always-allow scope if the control is unavailable in this binary",
         ],

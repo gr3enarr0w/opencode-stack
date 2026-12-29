@@ -1,0 +1,1184 @@
+"""Offline acceptance tests for compatibility checks and safe upgrades.
+
+Every host is a disposable temporary home with synthetic LaunchAgent stages and
+an in-memory launchctl double.  No network, Keychain, provider credits, real
+launchd or user state is touched.
+"""
+
+import json
+import os
+from pathlib import Path
+import plistlib
+import stat
+import tempfile
+import unittest
+
+import managed_jobs
+import provision_runtime
+import service_lifecycle
+import setup_service
+import tooling_changes
+import update_journal
+import upgrade_rollback
+
+
+NAMES = (
+    "local.opencodestack.broker.plist",
+    "local.opencodestack.catalog.plist",
+)
+LABELS = tuple(name[:-6] for name in NAMES)
+ARTIFACT_CONFIG = ".config/rex/gateway/runtime/config.json"
+
+
+class FakeLaunchctl:
+    """In-memory launchctl double isolated to one synthetic host."""
+
+    def __init__(self, domain):
+        self.domain = domain
+        self.loaded_paths = set()
+        self.calls = []
+        self.failures = set()
+
+    def loaded(self, path):
+        self.calls.append(("print", str(path)))
+        return str(path) in self.loaded_paths
+
+    def change(self, path, active):
+        operation = "bootstrap" if active else "bootout"
+        self.calls.append((operation, str(path)))
+        label = Path(path).stem
+        if (operation, label) in self.failures:
+            raise ValueError(f"launchctl {operation} failed for {label} (exit 5)")
+        if active:
+            self.loaded_paths.add(str(path))
+        else:
+            self.loaded_paths.discard(str(path))
+
+    def mutations(self):
+        return [call for call in self.calls if call[0] != "print"]
+
+
+class OneShotFailLaunchctl(FakeLaunchctl):
+    """Fail the next matching operation, then allow recovery to proceed."""
+
+    def change(self, path, active):
+        operation = "bootstrap" if active else "bootout"
+        label = Path(path).stem
+        if (operation, label) in self.failures:
+            self.calls.append((operation, str(path)))
+            self.failures.discard((operation, label))
+            raise ValueError(f"launchctl {operation} failed for {label} (exit 5)")
+        super().change(path, active)
+
+
+class SyntheticHost:
+    def __init__(self, root, name, domain):
+        self.name = name
+        self.root = root / name
+        self.root.mkdir(mode=0o700)
+        self.root.chmod(0o700)
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
+        self.home.chmod(0o700)
+        self.launchctl = FakeLaunchctl(domain)
+
+
+class UpgradeRollbackTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.root.chmod(0o700)
+        self.profiles = self.root / "profiles"
+        self.profiles.mkdir(mode=0o700)
+        self.profiles.chmod(0o700)
+
+    # -- fixtures ---------------------------------------------------------
+
+    def write_fixture_file(self, path, content, mode=0o600):
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(mode)
+
+    def make_hosts(self, tag, domain_base=1000):
+        parent = self.root / tag
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o700)
+        return (
+            SyntheticHost(parent, "host-one", f"gui/{domain_base + 1}"),
+            SyntheticHost(parent, "host-two", f"gui/{domain_base + 2}"),
+        )
+
+    def make_deployment(self, name):
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        return directory
+
+    def make_stage(self, name, tag, artifacts=None):
+        parent = self.root / "stage-store"
+        parent.mkdir(mode=0o700, exist_ok=True)
+        parent.chmod(0o700)
+        stage = parent / name
+        stage.mkdir(mode=0o700)
+        stage.chmod(0o700)
+        jobs = {}
+        for job_name in NAMES:
+            data = plistlib.dumps({
+                "Label": job_name[:-6],
+                "ProgramArguments": ["/bin/sh", f"/synthetic/{tag}/run-service.sh"],
+                "EnvironmentVariables": {"FIXTURE_GENERATION": tag},
+            })
+            path = stage / job_name
+            path.write_bytes(data)
+            path.chmod(0o600)
+            jobs[job_name] = managed_jobs.sha256(data).hexdigest()
+        record = {"jobs": jobs}
+        if artifacts is not None:
+            artifacts_dir = stage / managed_jobs.ARTIFACTS
+            artifacts_dir.mkdir(mode=0o700)
+            artifacts_dir.chmod(0o700)
+            specs = {}
+            for index, (relative, (data, mode)) in enumerate(sorted(artifacts.items())):
+                source = f"fixture-artifact-{index}"
+                source_path = artifacts_dir / source
+                source_path.write_bytes(data)
+                source_path.chmod(0o600)
+                specs[relative] = {
+                    "source": source,
+                    "sha256": managed_jobs.sha256(data).hexdigest(),
+                    "mode": mode,
+                }
+            record = {"version": 2, "jobs": jobs, "artifacts": specs}
+        manifest = parent / (name + ".ownership.json")
+        manifest.write_text(json.dumps(record, sort_keys=True), encoding="ascii")
+        manifest.chmod(0o600)
+        return stage
+
+    def make_gateway(self, tag):
+        suffix = 0
+        while True:
+            suffix += 1
+            gateway = self.root / f"provision-source-{tag}-{suffix}"
+            if not gateway.exists():
+                break
+        gateway.mkdir(mode=0o700)
+        gateway.chmod(0o700)
+        pins = {
+            "opencode_npm": "@opencode/cli@latest",
+            "dcp_npm": "@tarquinen/opencode-dcp@3.2.2",
+            "litellm_requirement": "litellm[proxy]==1.113.4",
+            "prisma_requirement": "prisma==0.15.0",
+            "postgres_local": "18.3",
+        }
+        self.write_fixture_file(gateway / "versions.json", json.dumps(pins))
+        for name in (
+            "resolve-python.sh",
+            "resolve-postgres.sh",
+            "install_inventory.py",
+            "update_opencode.py",
+            "stage_launchagents.py",
+        ):
+            self.write_fixture_file(gateway / name, f"# fixture {tag} {name}\n")
+        packages = [pins["dcp_npm"], *provision_runtime.LOCAL_PLUGINS]
+        self.write_fixture_file(
+            gateway / "opencode" / "opencode.json",
+            json.dumps({
+                "plugins": [{"package": package} for package in packages],
+                "instructions": [
+                    "./sprint-instructions.md",
+                    "./plugins/engram-memory/instructions.md",
+                ],
+                "fixture": tag,
+            }),
+        )
+        self.write_fixture_file(
+            gateway / "opencode" / "sprint-instructions.md",
+            f"# Fixture instructions {tag}\n",
+        )
+        self.write_fixture_file(
+            gateway / "opencode" / "dcp.jsonc",
+            json.dumps({"enabled": True}),
+        )
+        for plugin, files in provision_runtime.PLUGIN_FILES.items():
+            for filename in files:
+                self.write_fixture_file(
+                    gateway / "opencode" / "plugins" / plugin / filename,
+                    f"# fixture {tag} {plugin}/{filename}\n",
+                )
+        self.write_fixture_file(
+            gateway / "opencode" / "upstream-skills" / "catalog.json",
+            json.dumps([{"id": "sample-skill"}]),
+        )
+        self.write_fixture_file(
+            gateway / "opencode" / "upstream-skills" / "sample-skill" / "SKILL.md",
+            f"# Sample skill {tag}\n",
+        )
+        template = plistlib.dumps({
+            "Label": "local.opencodestack.litellm",
+            "ProgramArguments": [
+                "/bin/sh",
+                provision_runtime.GATEWAY_MARKER + "/run-service.sh",
+                "litellm",
+            ],
+        })
+        self.write_fixture_file(gateway / "local.opencodestack.litellm.plist", template)
+        return gateway
+
+    def file_identity(self, path):
+        info = path.lstat()
+        return stat.S_IMODE(info.st_mode), info.st_ino, path.read_bytes()
+
+    def seed_user_state(self, host):
+        files = {
+            ".config/opencode/opencode.json": f'{{"model":"{host.name}/auto"}}\n',
+            ".local/state/opencode/memory.json": f'{{"owner":"{host.name}"}}\n',
+            ".config/opencode/plugins/local-extension/index.ts":
+                f"export const host = {host.name!r}\n",
+            ".config/rex/gateway/runtime/unrelated-settings.json":
+                f'{{"preserved":"{host.name}"}}\n',
+            "Library/LaunchAgents/unrelated-fixture.plist":
+                f"{host.name} unrelated launch agent fixture\n",
+        }
+        baseline = {}
+        for relative, content in files.items():
+            path = host.home / relative
+            self.write_fixture_file(path, content)
+            baseline[relative] = self.file_identity(path)
+        return baseline
+
+    def assert_preserved(self, host, baseline):
+        for relative, expected in baseline.items():
+            path = host.home / relative
+            self.assertTrue(path.is_file(), f"missing preserved fixture: {relative}")
+            self.assertEqual(
+                self.file_identity(path), expected,
+                f"preserved fixture changed on {host.name}: {relative}",
+            )
+
+    def assert_registered(self, host):
+        target = host.home / "Library" / "LaunchAgents"
+        self.assertEqual(
+            host.launchctl.loaded_paths,
+            {str(target / name) for name in NAMES},
+        )
+
+    def assert_stage_applied(self, host, stage, artifacts, expected_jobs=None):
+        target = host.home / "Library" / "LaunchAgents"
+        expected_jobs = expected_jobs or {}
+        for name in NAMES:
+            live = target / name
+            expected = expected_jobs.get(name, (stage / name).read_bytes())
+            self.assertEqual(live.read_bytes(), expected)
+            self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o600)
+            self.assertEqual(live.stat().st_nlink, 2)
+        for relative, (data, mode) in artifacts.items():
+            live = host.home / relative
+            self.assertEqual(live.read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(live.stat().st_mode), mode)
+            self.assertEqual(live.stat().st_nlink, 2)
+
+    def apply_and_activate(self, host, stage, artifacts):
+        managed_jobs.manage(host.home, stage, "apply")
+        if setup_service.inspect_inputs(host.home)["status"] == "applied":
+            setup_service.activate(host.home, host.launchctl, apply=True)
+        else:
+            message = service_lifecycle.manage(
+                host.home, host.launchctl, "activate", apply=True)
+            self.assertIn("registrations loaded", message)
+        self.assert_stage_applied(host, stage, artifacts)
+        self.assert_registered(host)
+
+    def provision_inputs(self, hosts, gateway):
+        identities = {}
+        for index, host in enumerate(hosts):
+            profile = self.profiles / f"{host.name}-{index}-{gateway.name}.json"
+            profile.write_text(json.dumps({
+                "profiles": [{
+                    "id": "fixture",
+                    "connected": True,
+                    "operator": f"{host.name} operator",
+                    "account": f"{host.name} account",
+                    "endpoint": f"http://127.0.0.1:{45301 + index}/v1",
+                    "api_key_env": f"FIXTURE_PROVIDER_KEY_{index + 1}",
+                }],
+                "routes": [{
+                    "alias": "local-chat",
+                    "profile": "fixture",
+                    "model": "openai/local-chat",
+                }],
+            }), encoding="utf-8")
+            profile.chmod(0o600)
+            result = setup_service.provision_inputs(host.home, gateway, profile, apply=True)
+            self.assertEqual(result["status"], "applied")
+            identities[host.name] = {
+                "profile": self.file_identity(setup_service.profile_path(host.home)),
+                "wrapper": self.file_identity(setup_service.wrapper_path(host.home)),
+            }
+        return identities
+
+    def host_specs(self, hosts, stage, previous="v1", desired="v2"):
+        integrity = update_journal.stage_integrity(stage)
+        return {
+            host.name: {
+                "domain": host.launchctl.domain,
+                "components": {
+                    "managed_jobs": {
+                        "previous": previous,
+                        "desired": desired,
+                        "integrity": integrity,
+                    },
+                },
+            }
+            for host in hosts
+        }
+
+    def releases(self):
+        first = {
+            "revision": "release-1",
+            "components": {
+                "client": "1.0.0",
+                "gateway": "1.0.0",
+                "plugin": "1.0.0",
+                "configuration": "schema-1",
+                "data": "v1",
+            },
+        }
+        second = {
+            "revision": "release-2",
+            "components": {
+                "client": "1.1.0",
+                "gateway": "1.1.0",
+                "plugin": "1.1.0",
+                "configuration": "schema-1",
+                "data": "v1",
+            },
+        }
+        compatibility = [
+            {"component": "client", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+            {"component": "gateway", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+            {"component": "plugin", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+        ]
+        return first, second, compatibility
+
+    def make_plan(self, name, hosts, stage, *, releases=None, compatibility=None,
+                  migration_plans=None, owned_paths=None):
+        first, second, default_rules = self.releases()
+        return upgrade_rollback.build_plan(
+            name,
+            self.host_specs(hosts, stage),
+            releases if releases is not None else [first, second],
+            compatibility=compatibility if compatibility is not None else default_rules,
+            migration_plans=migration_plans,
+            owned_paths=owned_paths,
+        )
+
+    def make_health(self, hosts, fail_host=None, fail_revision=None, *,
+                    fail_hook=None, secret=None):
+        calls = []
+        controls = {}
+        for host in hosts:
+            per_host = {}
+            for check in upgrade_rollback.HEALTH_CHECKS:
+                def callback(check=check, **context):
+                    calls.append((context["host"], check, context["revision"]))
+                    if (
+                        context["host"] == fail_host
+                        and context["revision"] == fail_revision
+                    ):
+                        if fail_hook is not None:
+                            fail_hook(context)
+                        if secret is not None:
+                            raise RuntimeError(
+                                f"{check} denied for {context['home']} with "
+                                f"{context['env'].get('PROVIDER_API_KEY', secret)}"
+                            )
+                        return {"ok": False, "error": "injected stale health state"}
+                    return {"ok": True}
+                per_host[check] = callback
+            controls[host.name] = per_host
+        return controls, calls
+
+    def make_runtimes(self, hosts, stage, *, health=None, reachable=None,
+                      env=None):
+        runtimes = {}
+        for index, host in enumerate(hosts):
+            runtime = {
+                "home": host.home,
+                "launchctl": host.launchctl,
+                "stage": stage,
+                "env": dict(env or {}),
+            }
+            if reachable is not None:
+                runtime["reachable"] = lambda name=host.name: reachable[name]
+            if health is not None:
+                runtime["health"] = health[host.name]
+            runtimes[host.name] = runtime
+        return runtimes
+
+    def prepare_upgrade(self, tag, *, gateway=None, domain_base=1000):
+        hosts = self.make_hosts(tag, domain_base=domain_base)
+        artifacts_v1 = {ARTIFACT_CONFIG: (b'{"generation":1}\n', 0o600)}
+        artifacts_v2 = {ARTIFACT_CONFIG: (b'{"generation":2}\n', 0o600)}
+        stage_v1 = self.make_stage(f"{tag}-v1", "v1", artifacts=artifacts_v1)
+        stage_v2 = self.make_stage(f"{tag}-v2", "v2", artifacts=artifacts_v2)
+        baselines = {}
+        for host in hosts:
+            baselines[host.name] = self.seed_user_state(host)
+        identities = (
+            self.provision_inputs(hosts, gateway) if gateway is not None else {}
+        )
+        for host in hosts:
+            self.apply_and_activate(host, stage_v1, artifacts_v1)
+        directory = self.make_deployment(f"deployment-{tag}")
+        plan = self.make_plan(f"deployment-{tag}", hosts, stage_v2)
+        upgrade_rollback.write_plan(directory, plan)
+        return {
+            "hosts": hosts,
+            "stage_v1": stage_v1,
+            "stage_v2": stage_v2,
+            "artifacts_v1": artifacts_v1,
+            "artifacts_v2": artifacts_v2,
+            "baselines": baselines,
+            "identities": identities,
+            "directory": directory,
+            "plan": plan,
+        }
+
+    # -- tests ------------------------------------------------------------
+
+    def test_success_and_rollback_keep_state_and_private_backups(self):
+        gateway = self.make_gateway("success")
+        fixture = self.prepare_upgrade("success", gateway=gateway)
+        hosts = fixture["hosts"]
+        directory = fixture["directory"]
+        plan = fixture["plan"]
+        stage_v2 = fixture["stage_v2"]
+        health, calls = self.make_health(hosts)
+        env = {"PROVIDER_API_KEY": "fixture-secret-value"}
+        runtimes = self.make_runtimes(hosts, stage_v2, health=health, env=env)
+
+        before_preview = {
+            host.name: (host.launchctl.mutations(), host.home.joinpath(
+                ".config/opencode/opencode.json").read_bytes())
+            for host in hosts
+        }
+        preview = upgrade_rollback.preview(directory, runtimes, health=health)
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(preview["compatibility"], "verified")
+        self.assertFalse((directory / upgrade_rollback.BACKUP_NAME).exists())
+        for host in hosts:
+            self.assertEqual(host.launchctl.mutations(), before_preview[host.name][0])
+            self.assertEqual(
+                host.home.joinpath(".config/opencode/opencode.json").read_bytes(),
+                before_preview[host.name][1],
+            )
+
+        result = upgrade_rollback.apply(directory, runtimes, health=health)
+        self.assertEqual(result["status"], "applied")
+        self.assertTrue(result["complete"])
+        self.assertEqual(upgrade_rollback.status(directory)["phase"], "applied")
+        self.assertEqual(update_journal.status(directory)["phase"], "completed")
+        for host in hosts:
+            self.assert_stage_applied(host, stage_v2, fixture["artifacts_v2"])
+            self.assert_registered(host)
+            self.assert_preserved(host, fixture["baselines"][host.name])
+            if gateway is not None:
+                self.assertEqual(
+                    self.file_identity(setup_service.profile_path(host.home)),
+                    fixture["identities"][host.name]["profile"],
+                )
+                self.assertEqual(
+                    self.file_identity(setup_service.wrapper_path(host.home)),
+                    fixture["identities"][host.name]["wrapper"],
+                )
+        for host_name in ("host-one", "host-two"):
+            for check in upgrade_rollback.HEALTH_CHECKS:
+                self.assertIn((host_name, check, "release-2"), calls)
+
+        plan_id = upgrade_rollback.plan_id(plan)
+        backup_root = directory / upgrade_rollback.BACKUP_NAME
+        self.assertEqual(stat.S_IMODE(backup_root.stat().st_mode), 0o700)
+        plan_backup = backup_root / plan_id[:24]
+        self.assertEqual(stat.S_IMODE(plan_backup.stat().st_mode), 0o700)
+        for host_name in ("host-one", "host-two"):
+            host_backup = plan_backup / host_name
+            self.assertEqual(stat.S_IMODE(host_backup.stat().st_mode), 0o700)
+            manifest_path = host_backup / "manifest.json"
+            self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertIn(".config/opencode/opencode.json", manifest["paths"])
+            self.assertIn(
+                "Library/LaunchAgents/.opencode-stack-service-lifecycle.json",
+                manifest["paths"],
+            )
+            self.assertIn(
+                "Library/LaunchAgents/.opencode-stack-managed-jobs/backup.json",
+                manifest["paths"],
+            )
+            objects_dir = host_backup / "objects"
+            self.assertEqual(stat.S_IMODE(objects_dir.stat().st_mode), 0o700)
+            for item in objects_dir.iterdir():
+                self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o600)
+        self.assertEqual(
+            stat.S_IMODE((directory / upgrade_rollback.PLAN_NAME).stat().st_mode),
+            0o600,
+        )
+        self.assertEqual(
+            stat.S_IMODE((directory / upgrade_rollback.STATE_NAME).stat().st_mode),
+            0o600,
+        )
+
+        # A newer user edit to an owned setting and a new unmanaged file must
+        # survive rollback byte-for-byte.
+        edited = {}
+        for host in hosts:
+            config = host.home / ".config/opencode/opencode.json"
+            config.write_bytes(b'{"model":"newer-user-edit"}\n')
+            config.chmod(0o600)
+            edited[host.name] = self.file_identity(config)
+            extra = host.home / ".config/opencode/plugins/local-extension/new.ts"
+            extra.write_bytes(b"export const newer = true\n")
+            extra.chmod(0o600)
+            edited[host.name + ":extra"] = self.file_identity(extra)
+
+        rolled = upgrade_rollback.rollback(
+            directory, runtimes, health=health, apply=True)
+        self.assertEqual(rolled["status"], "rolled-back")
+        self.assertTrue(rolled["complete"])
+        self.assertEqual(upgrade_rollback.status(directory)["phase"], "rolled-back")
+        self.assertEqual(update_journal.status(directory)["phase"], "rolled-back")
+        for host in hosts:
+            self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+            self.assert_registered(host)
+            self.assert_preserved(host, {
+                key: value
+                for key, value in fixture["baselines"][host.name].items()
+                if key != ".config/opencode/opencode.json"
+            })
+            self.assertEqual(
+                self.file_identity(host.home / ".config/opencode/opencode.json"),
+                edited[host.name],
+            )
+            self.assertEqual(
+                self.file_identity(
+                    host.home / ".config/opencode/plugins/local-extension/new.ts"),
+                edited[host.name + ":extra"],
+            )
+            self.assertIn(
+                ".config/opencode/opencode.json",
+                rolled["hosts"][host.name]["preserved_edits"],
+            )
+            if gateway is not None:
+                self.assertEqual(
+                    self.file_identity(setup_service.profile_path(host.home)),
+                    fixture["identities"][host.name]["profile"],
+                )
+                self.assertEqual(
+                    self.file_identity(setup_service.wrapper_path(host.home)),
+                    fixture["identities"][host.name]["wrapper"],
+                )
+        for host_name in ("host-one", "host-two"):
+            for check in upgrade_rollback.HEALTH_CHECKS:
+                self.assertIn((host_name, check, "release-1"), calls)
+        evidence = upgrade_rollback.read_evidence(directory)
+        self.assertTrue(evidence)
+        self.assertTrue(all(entry["error"] is None for entry in evidence))
+
+    def test_incompatible_and_irreversible_plans_refused_before_writes(self):
+        first, second, rules = self.releases()
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError, r"plugin 1\.0\.0 -> 1\.1\.0"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second], compatibility=rules[:2])
+        denied_rule = [*rules, {
+            "component": "plugin", "from": "1.0.0", "to": "1.1.0",
+            "compatible": False,
+        }]
+        with self.assertRaisesRegex(upgrade_rollback.CompatibilityError, "incompatible"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second], compatibility=denied_rule)
+
+        third = {
+            "revision": "release-3",
+            "components": {
+                **second["components"],
+                "client": "2.0.0",
+            },
+        }
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError, r"release-2 -> release-3"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second, third],
+                compatibility=[
+                    *rules,
+                    {"component": "client", "from": "1.1.0", "to": "2.0.0",
+                     "compatible": False},
+                ],
+            )
+
+        migrating = {
+            "revision": "release-migrating",
+            "components": {**first["components"], "data": "v2"},
+            "migrations": [{
+                "component": "data",
+                "from": "v1",
+                "to": "v2",
+                "irreversible": True,
+            }],
+        }
+        migration_rules = [{
+            "component": "data", "from": "v1", "to": "v2", "compatible": True,
+        }]
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError, "requires a recoverable plan"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, migrating], compatibility=migration_rules)
+        plans = {
+            "data:v1:v2": {
+                "backup": [".local/state/opencode"],
+                "restore": "restore the retained data snapshot",
+            },
+        }
+        normalized, _, _, checked = upgrade_rollback.validate_compatibility_chain(
+            [first, migrating],
+            compatibility=migration_rules,
+            migration_plans=plans,
+        )
+        self.assertEqual(checked[0]["migrations"][0]["plan"], plans["data:v1:v2"])
+        self.assertEqual(normalized[1]["components"]["data"], "v2")
+
+        hosts = self.make_hosts("compatibility")
+        stage = self.make_stage("compatibility-v2", "v2")
+        name = "deployment-compatibility"
+        directory = self.make_deployment(name)
+        with self.assertRaises(upgrade_rollback.CompatibilityError):
+            upgrade_rollback.build_plan(
+                name, self.host_specs(hosts, stage), [first, migrating],
+                compatibility=migration_rules,
+            )
+        self.assertEqual(list(directory.iterdir()), [])
+
+        valid = self.make_plan(name, hosts, stage)
+        tampered = json.loads(json.dumps(valid))
+        tampered["releases"][1]["components"]["plugin"] = "9.9.9"
+        with self.assertRaises(upgrade_rollback.CompatibilityError):
+            upgrade_rollback.write_plan(directory, tampered)
+        self.assertEqual(list(directory.iterdir()), [])
+
+        upgrade_rollback.write_plan(directory, valid)
+        with self.assertRaisesRegex(
+                upgrade_rollback.UpgradeRollbackError, "missing injected health"):
+            upgrade_rollback.apply(
+                directory,
+                self.make_runtimes(hosts, stage),
+                health={"host-one": {}},
+            )
+        self.assertFalse((directory / upgrade_rollback.STATE_NAME).exists())
+        self.assertFalse((directory / upgrade_rollback.BACKUP_NAME).exists())
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+
+    def test_all_components_and_intermediate_pairs_are_checked(self):
+        first = self.releases()[0]
+        second = {
+            "revision": "release-2",
+            "components": {
+                **first["components"],
+                "configuration": "schema-2",
+                "data": "v2",
+            },
+            "migrations": [
+                {
+                    "component": "configuration",
+                    "from": "schema-1",
+                    "to": "schema-2",
+                    "irreversible": True,
+                },
+                {
+                    "component": "data",
+                    "from": "v1",
+                    "to": "v2",
+                    "recoverable": False,
+                },
+            ],
+        }
+        third = {
+            "revision": "release-3",
+            "components": {
+                **second["components"],
+                "client": "1.1.0",
+                "gateway": "1.1.0",
+                "plugin": "1.1.0",
+            },
+        }
+        base_rules = [
+            {
+                "component": "configuration",
+                "from": "schema-1",
+                "to": "schema-2",
+                "compatible": True,
+            },
+            {
+                "component": "data",
+                "from": "v1",
+                "to": "v2",
+                "compatible": True,
+            },
+        ]
+        chain_rules = base_rules + [
+            {
+                "component": component,
+                "from": "1.0.0",
+                "to": "1.1.0",
+                "compatible": True,
+            }
+            for component in ("client", "gateway", "plugin")
+        ]
+        plans = {
+            "configuration:schema-1:schema-2": {
+                "backup": [".config/opencode/opencode.json"],
+                "restore": "restore configuration snapshot",
+            },
+            "data:v1:v2": {
+                "backup": [".local/state/opencode"],
+                "restore": "restore data snapshot",
+            },
+        }
+        configuration_plan = {
+            "configuration:schema-1:schema-2": plans[
+                "configuration:schema-1:schema-2"
+            ],
+        }
+
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"no compatibility rule for configuration schema-1 -> schema-2"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second], compatibility=base_rules[1:])
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"incompatible configuration transition"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second],
+                compatibility=[
+                    {**base_rules[0], "compatible": False},
+                    base_rules[1],
+                ],
+            )
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"incompatible data transition"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second],
+                compatibility=[
+                    base_rules[0],
+                    {**base_rules[1], "compatible": False},
+                ],
+                migration_plans=plans,
+            )
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"irreversible configuration migration schema-1 -> schema-2 "
+                r"requires a recoverable plan"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second], compatibility=base_rules)
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"irreversible data migration v1 -> v2 "
+                r"requires a recoverable plan"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second],
+                compatibility=base_rules,
+                migration_plans=configuration_plan,
+            )
+        _, _, _, checked = upgrade_rollback.validate_compatibility_chain(
+            [first, second],
+            compatibility=base_rules,
+            migration_plans=plans,
+        )
+        self.assertEqual(
+            [entry["component"] for entry in checked[0]["migrations"]],
+            ["configuration", "data"],
+        )
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError,
+                r"no compatibility rule for plugin 1\.0\.0 -> 1\.1\.0 "
+                r"\(release-2 -> release-3\)"):
+            upgrade_rollback.validate_compatibility_chain(
+                [first, second, third],
+                compatibility=chain_rules[:-1],
+                migration_plans=plans,
+            )
+        _, _, _, checked_chain = upgrade_rollback.validate_compatibility_chain(
+            [first, second, third],
+            compatibility=chain_rules,
+            migration_plans=plans,
+        )
+        self.assertEqual(
+            [(pair["from"], pair["to"]) for pair in checked_chain],
+            [("release-1", "release-2"), ("release-2", "release-3")],
+        )
+        self.assertTrue(
+            checked_chain[1]["components"]["plugin"]["compatible"])
+
+    def test_owned_restore_order_puts_service_state_before_client_and_data(self):
+        hosts = self.make_hosts("restore-order", domain_base=2700)
+        stage = self.make_stage("restore-order-v2", "v2")
+        owned = [
+            ".local/state/opencode/data.json",
+            ".config/opencode/opencode.json",
+            ".config/opencode/plugins/local-extension/index.ts",
+            ".config/rex/gateway-private/providers.json",
+            "Library/LaunchAgents/.opencode-stack-service-lifecycle.json",
+        ]
+        plan = self.make_plan(
+            "deployment-restore-order", hosts, stage, owned_paths=owned)
+        self.assertEqual(
+            upgrade_rollback._ordered_owned_paths(plan),
+            [
+                "Library/LaunchAgents/.opencode-stack-service-lifecycle.json",
+                ".config/rex/gateway-private/providers.json",
+                ".config/opencode/plugins/local-extension/index.ts",
+                ".config/opencode/opencode.json",
+                ".local/state/opencode/data.json",
+            ],
+        )
+
+    def test_each_health_check_individually_gates_activation(self):
+        domain_base = 2800
+        for check_index, check in enumerate(upgrade_rollback.HEALTH_CHECKS):
+            for host_index in (0, 1):
+                with self.subTest(check=check, host=host_index):
+                    tag = f"health-check-{check_index}-{host_index}"
+                    fixture = self.prepare_upgrade(
+                        tag,
+                        domain_base=domain_base + check_index * 20 + host_index * 10,
+                    )
+                    hosts = fixture["hosts"]
+                    fail_host = hosts[host_index]
+                    controls, _ = self.make_health(hosts)
+                    original = controls[fail_host.name][check]
+
+                    def failing(_check=check, _host=fail_host, _original=original, **context):
+                        if (
+                            context["host"] == _host.name
+                            and context["check"] == _check
+                            and context["revision"] == "release-2"
+                        ):
+                            return {
+                                "ok": False,
+                                "error": f"injected {_check} failure",
+                            }
+                        return _original(**context)
+
+                    controls[fail_host.name][check] = failing
+                    runtimes = self.make_runtimes(
+                        hosts, fixture["stage_v2"], health=controls)
+                    result = upgrade_rollback.apply(
+                        fixture["directory"], runtimes, health=controls)
+                    self.assertEqual(result["status"], "rolled-back")
+                    self.assertTrue(result["complete"])
+                    self.assertEqual(result["failure"]["operation"], "activate")
+                    for host in hosts:
+                        self.assert_stage_applied(
+                            host, fixture["stage_v1"], fixture["artifacts_v1"])
+                        self.assert_registered(host)
+                        self.assert_preserved(
+                            host, fixture["baselines"][host.name])
+                    evidence = upgrade_rollback.read_evidence(
+                        fixture["directory"])
+                    failed = [
+                        entry for entry in evidence
+                        if not entry["ok"]
+                        and entry["operation"] == "activate"
+                        and entry["host"] == fail_host.name
+                        and entry["check"] == check
+                    ]
+                    self.assertTrue(failed)
+                    self.assertEqual(
+                        upgrade_rollback.status(fixture["directory"])["phase"],
+                        "rolled-back",
+                    )
+
+    def test_failed_health_on_either_host_rolls_back_and_redacts(self):
+        for case_index, fail_index in enumerate((0, 1)):
+            with self.subTest(fail_host=fail_index):
+                fixture = self.prepare_upgrade(
+                    f"health-{case_index}", domain_base=2000 + case_index * 10)
+                hosts = fixture["hosts"]
+                fail_host = hosts[fail_index]
+                secret = "sk-fixture-super-secret-123456789"
+                controls, _ = self.make_health(
+                    hosts,
+                    fail_host=fail_host.name,
+                    fail_revision="release-2",
+                    secret=secret,
+                )
+                runtimes = self.make_runtimes(
+                    hosts, fixture["stage_v2"], health=controls,
+                    env={"PROVIDER_API_KEY": secret},
+                )
+                result = upgrade_rollback.apply(
+                    fixture["directory"], runtimes, health=controls)
+                self.assertEqual(result["status"], "rolled-back")
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["failure"]["operation"], "activate")
+                self.assertNotIn(secret, result["failure"]["message"])
+                self.assertNotIn(str(fail_host.home), result["failure"]["message"])
+                for host in hosts:
+                    self.assert_stage_applied(
+                        host, fixture["stage_v1"], fixture["artifacts_v1"])
+                    self.assert_registered(host)
+                    self.assert_preserved(host, fixture["baselines"][host.name])
+                evidence = upgrade_rollback.read_evidence(fixture["directory"])
+                failed = [
+                    entry for entry in evidence
+                    if not entry["ok"] and entry["operation"] == "activate"
+                ]
+                self.assertTrue(failed)
+                self.assertTrue(any(entry["host"] == fail_host.name for entry in failed))
+                for entry in evidence:
+                    if entry["error"] is not None:
+                        self.assertNotIn(secret, entry["error"])
+                        self.assertNotIn(str(fail_host.home), entry["error"])
+                        self.assertNotIn(str(fixture["directory"]), entry["error"])
+
+    def test_failed_activation_on_either_host_restores_previous_pair(self):
+        for case_index, fail_index in enumerate((0, 1)):
+            with self.subTest(fail_host=fail_index):
+                fixture = self.prepare_upgrade(
+                    f"activation-{case_index}", domain_base=2200 + case_index * 10)
+                hosts = fixture["hosts"]
+                for host in hosts:
+                    host.launchctl = OneShotFailLaunchctl(host.launchctl.domain)
+                    host.launchctl.loaded_paths = {
+                        str(host.home / "Library/LaunchAgents" / name)
+                        for name in NAMES
+                    }
+                fail_host = hosts[fail_index]
+                fail_host.launchctl.failures.add(("bootstrap", LABELS[0]))
+                controls, _ = self.make_health(hosts)
+                runtimes = self.make_runtimes(
+                    hosts, fixture["stage_v2"], health=controls)
+                result = upgrade_rollback.apply(
+                    fixture["directory"], runtimes, health=controls)
+                self.assertEqual(result["status"], "rolled-back")
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["failure"]["operation"], "apply")
+                for host in hosts:
+                    self.assert_stage_applied(
+                        host, fixture["stage_v1"], fixture["artifacts_v1"])
+                    self.assert_registered(host)
+                    self.assert_preserved(host, fixture["baselines"][host.name])
+                self.assertEqual(
+                    service_lifecycle.inspect_lifecycle(
+                        hosts[0].home, hosts[0].launchctl.domain)["status"],
+                    "valid",
+                )
+                self.assertEqual(
+                    managed_jobs.inspect_batch(hosts[1].home)["status"], "applied")
+
+    def test_stale_live_state_is_incomplete_and_resumes_after_repair(self):
+        for case_index, fail_index in enumerate((0, 1)):
+            with self.subTest(stale_host=fail_index):
+                fixture = self.prepare_upgrade(
+                    f"stale-{case_index}", domain_base=2400 + case_index * 20)
+                hosts = fixture["hosts"]
+                controls, _ = self.make_health(hosts)
+                runtimes = self.make_runtimes(
+                    hosts, fixture["stage_v2"], health=controls)
+                applied = upgrade_rollback.apply(
+                    fixture["directory"], runtimes, health=controls)
+                self.assertEqual(applied["status"], "applied")
+
+                stale_host = hosts[fail_index]
+                healthy_host = hosts[1 - fail_index]
+                live = stale_host.home / "Library/LaunchAgents" / NAMES[0]
+                original = live.read_bytes()
+                live.write_bytes(original + b"\n")
+
+                result = upgrade_rollback.rollback(
+                    fixture["directory"], runtimes, health=controls, apply=True)
+                self.assertEqual(result["status"], "rollback-incomplete")
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["pending_hosts"], [stale_host.name])
+                self.assertTrue(
+                    result["hosts"][healthy_host.name]["rolled_back"])
+                self.assertFalse(result["hosts"][stale_host.name]["rolled_back"])
+                self.assertEqual(live.read_bytes(), original + b"\n")
+                self.assert_stage_applied(
+                    healthy_host, fixture["stage_v1"], fixture["artifacts_v1"])
+                self.assert_stage_applied(
+                    stale_host, fixture["stage_v2"], fixture["artifacts_v2"],
+                    expected_jobs={NAMES[0]: original + b"\n"})
+                with self.assertRaisesRegex(
+                        upgrade_rollback.UpgradeRollbackError,
+                        "rollback is incomplete"):
+                    upgrade_rollback.apply(
+                        fixture["directory"], runtimes, health=controls)
+                with self.assertRaisesRegex(
+                        upgrade_rollback.UpgradeRollbackError,
+                        "rollback is incomplete"):
+                    upgrade_rollback.preview(
+                        fixture["directory"], runtimes, health=controls)
+
+                live.write_bytes(original)
+                resumed = upgrade_rollback.resume(
+                    fixture["directory"], runtimes, health=controls, apply=True)
+                self.assertEqual(resumed["status"], "rolled-back")
+                self.assertTrue(resumed["complete"])
+                for host in hosts:
+                    self.assert_stage_applied(
+                        host, fixture["stage_v1"], fixture["artifacts_v1"])
+                    self.assert_registered(host)
+
+    def test_unreachable_host_defers_rollback_and_resumes_after_reconnect(self):
+        fixture = self.prepare_upgrade("unreachable", domain_base=2500)
+        hosts = fixture["hosts"]
+        reachable = {"host-one": True, "host-two": True}
+        failure_armed = {"value": True}
+        edited = {}
+        unmanaged = {}
+
+        def disconnect(context):
+            if failure_armed["value"]:
+                failure_armed["value"] = False
+                reachable["host-two"] = False
+                config = hosts[1].home / ".config/opencode/opencode.json"
+                config.write_bytes(b'{"model":"during-rollback-edit"}\n')
+                config.chmod(0o600)
+                edited["host-two"] = self.file_identity(config)
+                extra = (
+                    hosts[1].home
+                    / ".config/opencode/plugins/local-extension/during-rollback.ts"
+                )
+                extra.write_bytes(b"export const during = true\n")
+                extra.chmod(0o600)
+                unmanaged["host-two"] = self.file_identity(extra)
+
+        controls, calls = self.make_health(
+            hosts,
+            fail_host="host-one",
+            fail_revision="release-2",
+            fail_hook=disconnect,
+        )
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls, reachable=reachable)
+        result = upgrade_rollback.apply(
+            fixture["directory"], runtimes, health=controls)
+        self.assertEqual(result["status"], "rollback-incomplete")
+        self.assertFalse(result["complete"])
+        self.assertEqual(set(result["pending_hosts"]), {"host-one", "host-two"})
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v2"], fixture["artifacts_v2"])
+        self.assertEqual(
+            self.file_identity(hosts[1].home / ".config/opencode/opencode.json"),
+            edited["host-two"],
+        )
+        self.assertEqual(
+            self.file_identity(
+                hosts[1].home
+                / ".config/opencode/plugins/local-extension/during-rollback.ts"),
+            unmanaged["host-two"],
+        )
+        self.assertEqual(
+            update_journal.status(fixture["directory"])["phase"], "completed")
+        self.assertEqual(
+            upgrade_rollback.status(fixture["directory"])["phase"],
+            "rollback-incomplete",
+        )
+        with self.assertRaisesRegex(
+                upgrade_rollback.UpgradeRollbackError, "rollback is incomplete"):
+            upgrade_rollback.apply(
+                fixture["directory"], runtimes, health=controls)
+        with self.assertRaisesRegex(
+                upgrade_rollback.UpgradeRollbackError, "rollback is incomplete"):
+            upgrade_rollback.preview(
+                fixture["directory"], runtimes, health=controls)
+        preview = upgrade_rollback.resume(
+            fixture["directory"], runtimes, health=controls, apply=False)
+        self.assertEqual(preview["status"], "preview")
+        self.assertIn("host-one", preview["message"])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            entry["check"] == "reachability" and not entry["ok"]
+            for entry in evidence
+        ))
+
+        reachable["host-two"] = True
+        resumed = upgrade_rollback.resume(
+            fixture["directory"], runtimes, health=controls, apply=True)
+        self.assertEqual(resumed["status"], "rolled-back")
+        self.assertTrue(resumed["complete"])
+        self.assertEqual(upgrade_rollback.status(fixture["directory"])["phase"], "rolled-back")
+        self.assertEqual(update_journal.status(fixture["directory"])["phase"], "rolled-back")
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v1"], fixture["artifacts_v1"])
+            self.assert_registered(host)
+            if host.name == "host-two":
+                self.assert_preserved(host, {
+                    key: value
+                    for key, value in fixture["baselines"][host.name].items()
+                    if key != ".config/opencode/opencode.json"
+                })
+                self.assertEqual(
+                    self.file_identity(
+                        host.home / ".config/opencode/opencode.json"),
+                    edited["host-two"],
+                )
+                self.assertEqual(
+                    self.file_identity(
+                        host.home
+                        / ".config/opencode/plugins/local-extension/during-rollback.ts"),
+                    unmanaged["host-two"],
+                )
+                self.assertIn(
+                    ".config/opencode/opencode.json",
+                    resumed["hosts"]["host-two"]["preserved_edits"],
+                )
+            else:
+                self.assert_preserved(host, fixture["baselines"][host.name])
+        for host_name in ("host-one", "host-two"):
+            for check in upgrade_rollback.HEALTH_CHECKS:
+                self.assertIn((host_name, check, "release-1"), calls)
+
+    def test_tooling_changes_registers_upgrade_rollback_paths(self):
+        self.assertTrue(tooling_changes.affects_cli("gateway/upgrade_rollback.py"))
+        self.assertTrue(tooling_changes.affects_cli("gateway/test_upgrade_rollback.py"))
+
+    def test_unreachable_host_before_apply_refuses_without_writes(self):
+        fixture = self.prepare_upgrade("preflight", domain_base=2600)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts)
+        reachable = {"host-one": True, "host-two": False}
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls, reachable=reachable)
+        before = {
+            host.name: (
+                host.launchctl.mutations(),
+                sorted(str(path.relative_to(host.home))
+                       for path in host.home.rglob("*")),
+            )
+            for host in hosts
+        }
+        with self.assertRaisesRegex(
+                upgrade_rollback.HostUnreachable, "host-two is unreachable"):
+            upgrade_rollback.apply(
+                fixture["directory"], runtimes, health=controls)
+        for host in hosts:
+            self.assertEqual(host.launchctl.mutations(), before[host.name][0])
+            self.assertEqual(
+                sorted(str(path.relative_to(host.home))
+                       for path in host.home.rglob("*")),
+                before[host.name][1],
+            )
+        self.assertFalse((fixture["directory"] / upgrade_rollback.STATE_NAME).exists())
+        self.assertFalse((fixture["directory"] / update_journal.JOURNAL_NAME).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

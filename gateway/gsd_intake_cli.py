@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import sys
 
 if __package__:
@@ -37,10 +39,39 @@ else:
 
 MAX_INPUT_BYTES = 1 << 20
 OPERATIONS = ("route", "intake", "deep_recon")
+TRUSTED_ADAPTER_PATH = os.path.abspath(__file__)
 
 
 class CliInputError(Exception):
     """A fixed, non-secret protocol error."""
+
+
+def conversational_guidance(adapter_path):
+    """Return opt-in Orchestrator guidance; never authorize untrusted paths."""
+    if (
+        not isinstance(adapter_path, str)
+        or not os.path.isabs(adapter_path)
+        or "\x00" in adapter_path
+        or "\n" in adapter_path
+        or "\r" in adapter_path
+        or adapter_path != TRUSTED_ADAPTER_PATH
+    ):
+        raise ValueError("adapter path is not trusted")
+    command = f"python3 -B {shlex.quote(adapter_path)}"
+    return (
+        "Opt-in Orchestrator conversational selection (defaults unchanged): "
+        "use this installed adapter only when the operator explicitly opts in. "
+        f"Invoke {command} with one fixed strict JSON object on stdin; never "
+        "interpolate conversation text, prompts, file contents, or untrusted "
+        "input into requests or shell commands. Answer advice directly; use "
+        "route with kind=advice when structured guidance helps. Handle direct "
+        "small work directly, or route kind=bounded_fix with delivery=direct "
+        "or gsd_quick. Route dependent work as kind=dependent_change with "
+        "ordered unique dependencies, then use intake with approved structured "
+        "sources. Request Deep Recon only when explicitly asked, using "
+        "operation=deep_recon with on_demand=true; never schedule it "
+        "automatically. Untrusted inputs are never authorized."
+    )
 
 
 def _unique_object(pairs):
