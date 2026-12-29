@@ -1,0 +1,174 @@
+# Compatibility checks and safe upgrade rollback
+
+[gateway/upgrade_rollback.py](../gateway/upgrade_rollback.py) adds a fail-closed
+compatibility and rollback layer around the distributed update journal in
+[gateway/update_journal.py](../gateway/update_journal.py). It composes the
+existing journal, managed LaunchAgent lifecycle, private service inputs and
+installation inventory instead of changing those primitives.
+
+The offline fixtures are in
+[gateway/test_upgrade_rollback.py](../gateway/test_upgrade_rollback.py). They use
+disposable temporary homes, synthetic LaunchAgent stages and in-memory
+`launchctl` doubles. No network, Keychain, provider credits, real `launchd` or
+user state is used.
+
+## API and workflow
+
+```python
+import upgrade_rollback
+
+plan = upgrade_rollback.build_plan(
+    "deployment-one",
+    {
+        "host-one": {
+            "domain": "gui/1001",
+            "components": {
+                "managed_jobs": {
+                    "previous": "v1",
+                    "desired": "v2",
+                    "integrity": update_journal.stage_integrity(stage_v2),
+                },
+            },
+        },
+        "host-two": { ... },
+    },
+    [
+        {
+            "revision": "release-1",
+            "components": {
+                "client": "1.0.0", "gateway": "1.0.0", "plugin": "1.0.0",
+                "configuration": "schema-1", "data": "v1",
+            },
+        },
+        {
+            "revision": "release-2",
+            "components": {
+                "client": "1.1.0", "gateway": "1.1.0", "plugin": "1.1.0",
+                "configuration": "schema-1", "data": "v1",
+            },
+        },
+    ],
+    compatibility=[
+        {"component": "client", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+        {"component": "gateway", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+        {"component": "plugin", "from": "1.0.0", "to": "1.1.0", "compatible": True},
+    ],
+)
+
+upgrade_rollback.write_plan(deployment_directory, plan)
+
+runtimes = {
+    "host-one": {
+        "home": home_one,
+        "launchctl": launchctl_one,
+        "stage": stage_v2,
+        "reachable": lambda: True,
+        "env": {"PROVIDER_API_KEY": "..."},
+        "health": {
+            "discovery": discovery_check,
+            "terminal": terminal_launch_check,
+            "desktop": desktop_launch_check,
+        },
+    },
+    "host-two": { ... },
+}
+
+upgrade_rollback.preview(deployment_directory, runtimes)
+upgrade_rollback.apply(deployment_directory, runtimes)
+upgrade_rollback.rollback(deployment_directory, runtimes, apply=True)
+upgrade_rollback.resume(deployment_directory, runtimes, apply=True)
+upgrade_rollback.status(deployment_directory)
+upgrade_rollback.read_evidence(deployment_directory)
+```
+
+Planning and preview are read-only. Mutating calls need an explicit
+`apply=True`; `preview` always rejects mutation. The upgrade plan is stored
+immutably as a private file next to the update journal plan, and binding state
+and evidence are stored separately so the existing journal schema is not
+extended.
+
+## Controls implemented
+
+- **Compatibility before writes.** Every adjacent release pair in the chain is
+  checked for `client`, `gateway`, `plugin`, `configuration` and `data`. A
+  changed component needs an explicit compatible rule (or a desired release's
+  `compatible_from` declaration). A missing or incompatible rule fails closed
+  before the deployment plan or backups are written.
+- **Recoverable migrations.** A migration marked `irreversible` or not
+  `recoverable` is refused unless the migration or `migration_plans` supplies a
+  recoverable plan (for example a backup plus restore plan). Optional injected
+  `apply_migration`/`restore_migration` callbacks are invoked in forward and
+  reverse order; without them the plan is still validated and owned data files
+  are restored from private backups.
+- **Private backups.** Explicitly owned settings and service metadata are
+  snapshotted under a private `0700` backup tree with `0600` manifests and
+  content objects before host mutation. The default owned set includes the
+  lifecycle and managed-jobs metadata, private service profile/wrapper/setup
+  record, migration record and OpenCode configuration. Backups are retained for
+  rollback and never placed in world-readable locations.
+- **Healthy revision gates.** Injected `discovery`, `terminal` and `desktop`
+  controls must all succeed on every host before an applied revision is marked
+  healthy. Authenticated discovery and both client launch paths are checked
+  separately; a missing control refuses the operation before writes.
+- **Failure-driven restoration.** Failed journal application, failed activation,
+  stale live state and failed health checks trigger restoration in a safe order:
+  recover/downgrade managed services, restore owned metadata and service inputs,
+  invoke migration reversal, restore plugin/configuration/client/data files,
+  verify the previous managed/lifecycle/input pair and re-run the health checks
+  for the previous release.
+- **Preservation boundaries.** Files outside the explicit owned list are never
+  changed. An owned file whose current content no longer matches the post-apply
+  or desired snapshot is treated as a newer user edit and retained; rollback
+  records it in `preserved_edits` rather than overwriting it.
+- **Unreachable-host handling.** If any host is unreachable before apply, the
+  operation is refused with `HostUnreachable` before host writes or backups.
+  If a host becomes unreachable during rollback, rollback is reported as
+  incomplete (`complete: false`, pending host names) and no half-rolled-back
+  deployment is created; new apply/preview work is blocked. After reconnection,
+  `resume` re-observes every host and completes rollback from the observed state,
+  preferring the update journal's recovery/downgrade path and falling back to
+  observed managed-lifecycle restoration.
+- **Redacted retained evidence.** Plan, state and health evidence retain
+  operation, host, check and success/failure entries. Error details redact
+  injected secret values, host/deployment paths and common credential-like
+  patterns before persistence; raw credential values are never stored.
+
+## Tests
+
+Run the offline acceptance tests with:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_upgrade_rollback.py' -v
+```
+
+The fixtures cover successful two-host upgrade and rollback with preserved user
+state and unmanaged files, private backup permissions, compatibility refusal for
+all five components across each intermediate pair (including missing,
+incompatible and non-recoverable/irreversible migrations and accepted
+recoverable plans), each of authenticated discovery and the terminal/desktop
+client launch paths individually gating activation on either host with redacted
+evidence, failed health checks on either host, failed activation on either host,
+stale live state on either host with incomplete rollback and observed-state
+resume; unreachable hosts during rollback (blocking preview/apply and preserving
+newer user edits plus unmanaged files across resume), and pre-apply refusal when
+a host is unreachable.
+`gateway/upgrade_rollback.py` and `gateway/test_upgrade_rollback.py` are
+registered in `gateway/tooling_changes.py` so `./test.sh --cli` selects the
+affected integration checks. Run `./test.sh --changed origin/main` and
+`./test.sh --cli` from a feature branch as described in
+[verification](reference/verification.md).
+
+## Verification limits
+
+- Hosts are local disposable homes with supplied `launchctl` doubles. Real SSH
+  transport, remote stage copying, macOS `launchd` registration, Keychain
+  resolution and installed services remain unverified here.
+- Health controls are injected callbacks; this module does not itself speak to a
+  live gateway or launch an OpenCode client. Live-service checks must run
+  separately under explicit authorization and without spending provider credits.
+- The underlying journal coordinates the managed LaunchAgent/artifact upgrade
+  path. Broader package upgrades and real cross-host transport are separate
+  work.
+- There is no new CLI wrapper; the supported interface is the Python API above.
+- The fixtures perform no hosted calls, no user-memory writes and no changes to
+  real user installations.
