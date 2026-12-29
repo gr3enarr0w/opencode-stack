@@ -431,6 +431,19 @@ class CandidateBoundaryTest(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, source)
 
+    def test_full_sequence_integration_is_runnable_and_registered(self):
+        integration = HERE / "opencode/test_prompt_preparation_integration.py"
+        self.assertTrue(integration.is_file())
+        done = subprocess.run(
+            [str(Path(sys.executable).resolve()), "-B", str(integration), "--help"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--binary", done.stdout)
+        runner = (HERE / "opencode/cli_regressions.py").read_text(encoding="utf-8")
+        self.assertIn('"prompt_preparation"', runner)
+        self.assertIn("ordinary lead", integration.read_text(encoding="utf-8").lower())
+
     def test_cli_fixture_is_runnable_and_documented(self):
         script = HERE / "prompt_preparation_cli.py"
         done = subprocess.run(
@@ -475,6 +488,7 @@ class CandidateBoundaryTest(unittest.TestCase):
             "gateway/opencode/plugins/prompt-preparation/index.test.ts",
             "gateway/opencode/test_question_integration.py",
             "gateway/opencode/test_prompt_preparation_feedback.py",
+            "gateway/opencode/test_prompt_preparation_integration.py",
             "gateway/prompt_preparation_cli.py",
             "gateway/prompt_preparation_fixture.py",
             "gateway/test_prompt_preparation.py",
