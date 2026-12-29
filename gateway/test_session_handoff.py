@@ -685,6 +685,50 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertFalse(gaps["/sessions fixture list"])
         self.assertFalse(gaps["--fork opens branch with source intact"])
 
+    def test_shared_service_restart_recall_requires_same_session_and_no_repeated_side_effect(self):
+        integration = load_handoff_integration()
+        observed = {
+            "api_restart_observed": True,
+            "session_created": True,
+            "session_listed": True,
+            "history_preserved": True,
+            "recall_reply_visible": True,
+            "recall_session_matched": True,
+            "provider_requests_before": 2,
+            "provider_requests_after": 2,
+            "message_digest_before": "same",
+            "message_digest_after": "same",
+        }
+        checks = integration.shared_restart_recall_checks(observed)
+        self.assertTrue(all(checks.values()), checks)
+        gaps = integration.shared_restart_recall_checks({
+            **observed,
+            "session_listed": False,
+            "provider_requests_after": 3,
+            "message_digest_after": "changed",
+        })
+        self.assertFalse(gaps["shared service session recalled"])
+        self.assertFalse(gaps["no repeated provider side effect"])
+        self.assertFalse(gaps["session payload unchanged"])
+
+    def test_shared_recall_uses_distinct_alternate_marker_not_same_session_recap(self):
+        integration = load_handoff_integration()
+        scenario = integration.Scenario("fixture")
+        self.assertNotEqual(scenario.alternate_reply, scenario.source_reply)
+        self.assertNotEqual(scenario.alternate_reply, scenario.recap_reply)
+        passed = {"expected_history_displayed": True, "other_history_displayed": False}
+        self.assertTrue(integration.shared_recall_observed(scenario, passed))
+        self.assertFalse(integration.shared_recall_observed(
+            scenario, {**passed, "other_history_displayed": True}))
+        self.assertFalse(integration.shared_recall_observed(
+            scenario, {**passed, "expected_history_displayed": False}))
+        recap_as_other = integration.Scenario("fixture")
+        recap_as_other.alternate_reply = recap_as_other.recap_reply
+        self.assertFalse(integration.shared_recall_observed(recap_as_other, passed))
+        source_as_other = integration.Scenario("fixture")
+        source_as_other.alternate_reply = source_as_other.source_reply
+        self.assertFalse(integration.shared_recall_observed(source_as_other, passed))
+
     def test_changed_paths_select_cli_regressions(self):
         for path in (
             "gateway/session_handoff.py",

@@ -107,7 +107,12 @@ terminal bytes and credentials.
 - **Reconnect persistence:** creates titled source, review, and selected
   sessions through an isolated loopback `opencode serve`, disconnects that
   server, restarts it on the same temporary state, and checks session listing,
-  history, and payload preservation.
+  history, and payload preservation. In the `--suite` scenario a separate
+  isolated shared client then reconnects to the restarted fixture server by
+  explicit session ID, recalls the source history without showing another
+  session, and confirms no provider request or side effect repeated and the
+  session payload is unchanged. The alternate-session marker is distinct from
+  the same-session recap reply, so missing selection cannot pass on recap text.
 - **Continuation and explicit selection:** runs `opencode run --standalone
   --format json` with `--continue` and with `--session <id>`, checking the
   selected session ID and that the scripted provider received the expected
@@ -142,6 +147,10 @@ terminal bytes and credentials.
   reply became visible.
 - **Local lost-state summary (`--suite`):** reconnects fixture sessions to
   carry review/recap history and recover worktree changes and test evidence.
+  It also restarts an isolated loopback shared service, recalls one existing
+  session from a separate shared client, and requires the same session, intact
+  history, unchanged payload and no additional provider request, so recall
+  cannot trigger a repeated side effect.
   Before requesting shutdown, it requires one native form response to confirm
   the exact fixture question on a pending form and records only its opaque
   owner-scoped digest in the local summary. After the old process exits and
