@@ -228,6 +228,10 @@ def capacity_status(config, *, agent=None, model=None, used_tokens=None):
     model_ref = explicit_model or agent_model or config_model
     parsed = parse_model_ref(model_ref)
     provider, alias, variant = parsed["provider"], parsed["model"], parsed["variant"]
+    if variant is None:
+        agent_variant = agent_cfg.get("variant") or agent_cfg.get("model_variant")
+        if isinstance(agent_variant, str) and agent_variant.strip():
+            variant = agent_variant.strip()
 
     entry = _model_entry(config, provider, alias) if provider and alias else None
     limit_cfg = _mapping(entry.get("limit")) if entry else {}
@@ -1289,9 +1293,9 @@ def audit_sampling(config, requests):
 
         variant = record.get("variant") or record.get("model_variant")
         if not isinstance(variant, str) or not variant.strip():
-            variant = agent_cfg.get("variant") or agent_cfg.get("model_variant")
-        if not isinstance(variant, str) or not variant.strip():
             variant = ref_variant
+        if not isinstance(variant, str) or not variant.strip():
+            variant = agent_cfg.get("variant") or agent_cfg.get("model_variant")
         variant = variant.strip() if isinstance(variant, str) and variant.strip() else None
 
         entry = _model_entry(config, provider, alias) if provider and alias else None
