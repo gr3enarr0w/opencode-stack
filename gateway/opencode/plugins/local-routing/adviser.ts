@@ -292,3 +292,44 @@ export function createAdviser(): {
 
   return { consult, restore, cleanup }
 }
+
+// The personal Forge gateway serves SSE only. Return the same bounded result
+// shape as the normal adviser, retaining the original evidence validation.
+export async function readForgeAdvice(response: Response) {
+  if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream"))
+    throw new Error("Invalid adviser response")
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder("utf-8", { fatal: true })
+  let text = "", size = 0
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) break
+      size += part.value.byteLength
+      if (size > 262144) throw new Error("Adviser output too large")
+      text += decoder.decode(part.value, { stream: true })
+    }
+    text += decoder.decode()
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  let content = "", stopped = false, done = false
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue
+    if (done || !line.startsWith("data: ")) throw new Error("Invalid adviser frame")
+    if (line === "data: [DONE]") { done = true; continue }
+    const event = JSON.parse(line.slice(6))
+    if (event.error || !Array.isArray(event.choices)) throw new Error("Invalid adviser data")
+    if (event.choices.length === 0 && event.usage) continue
+    const [choice] = event.choices
+    if (stopped || event.choices.length !== 1 || choice.delta.tool_calls || choice.delta.function_call ||
+        (choice.finish_reason != null && choice.finish_reason !== "stop")) throw new Error("Invalid advice")
+    if (choice.delta.content != null) {
+      if (typeof choice.delta.content !== "string") throw new Error("Invalid content")
+      content += choice.delta.content
+    }
+    stopped = choice.finish_reason === "stop"
+  }
+  if (!done || !stopped || !content) throw new Error("Incomplete advice")
+  return { choices: [{ finish_reason: "stop", message: { content } }] }
+}
