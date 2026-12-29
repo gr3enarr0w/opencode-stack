@@ -1,6 +1,6 @@
 """Collect native OpenCode approval evidence with isolated loopback fixtures.
 
-The native probes require an explicit OpenCode 2.6.7 binary and never touch a
+The native probes require an explicit OpenCode binary and never touch a
 real home, provider account or service. An additional deterministic policy
 probe exercises the host-side approval helper on fixture actions. The report
 keeps installed-binary observations separate from unverified native
@@ -25,6 +25,10 @@ import time
 
 from mini_screen import COLUMNS, ROWS
 from test_cli_ux import ANSI, KEY, Provider, gateway_session, user_text
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 from test_containment_integration import (
     _ROW_DECORATION,
     _StyledMiniScreen,
@@ -47,7 +51,6 @@ BACKGROUND_RESULT = re.compile(
     r'<background-result kind="subagent" sessionID="(ses_[^"]+)" state="([^"]+)"[^>]*>'
     r'(.*?)</background-result>', re.S,
 )
-TARGET_VERSION = "2.6.7"
 
 
 def drain_cursor_queries(raw, scan):
@@ -1577,7 +1580,7 @@ def main():
     parser.add_argument(
         "--binary",
         default=os.environ.get("OPENCODE_TEST_BINARY", ""),
-        help="absolute path to the installed OpenCode 2.6.7 executable",
+        help="absolute path to an installed supported OpenCode executable",
     )
     args = parser.parse_args()
     if not args.binary:
@@ -1603,8 +1606,9 @@ def main():
             "native parent/child always-allow scope if the control is unavailable in this binary",
         ],
     }
-    if not re.search(r"(?<!\d)" + re.escape(TARGET_VERSION) + r"(?!\d)", report["version"]):
-        report["failures"].append("binary version is not OpenCode " + TARGET_VERSION)
+    if canonical_version(report["version"]) not in SUPPORTED_VERSIONS:
+        report["failures"].append(
+            "binary version is not supported OpenCode " + ", ".join(SUPPORTED_VERSIONS))
         print("APPROVALS_REPORT " + json.dumps(report, sort_keys=True), flush=True)
         return 2
 
