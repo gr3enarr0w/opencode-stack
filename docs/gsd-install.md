@@ -86,3 +86,105 @@ managed payload, backup, and state. Both refuse drifted or unowned content inste
 of deleting user data. Existing project files, third-party skills, OpenCode client
 configuration, provider choices, credentials, and unrelated home files are
 preserved.
+
+## Verification
+
+The offline fixture suite checks the pinned constants and integrity pin, safe
+extraction, repeat install, repair, rollback, uninstall, refusal paths, and
+preservation of representative project artifacts (`.git`, `.planning`, source and
+documentation files, third-party skills, sibling `.opencode` files, and OpenCode
+client configuration) across upgrade, rollback, and removal:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_gsd_install.py' -v
+python3 -B -m unittest discover -s gateway -p 'test_provision_mac.py' -v
+```
+
+The isolated native integration check
+[`test_gsd_install_integration.py`](../gateway/opencode/test_gsd_install_integration.py)
+uses only an explicitly supplied OpenCode executable, disposable HOME/XDG and
+project directories, a loopback company-only LiteLLM profile, and a loopback
+company upstream. It verifies that the generated client has `default_agent`
+`orchestrator` and `model` `local-gateway/auto`, only the `local-gateway`
+provider, `provider.use` deny-all/allow-gateway policies, and no Forge provider,
+connector, or MCP server. It overlays only the disposable loopback endpoint and
+`enabled_providers` on that client, launches the normal interactive TUI with the
+generated Auto model, observes Orchestrator (using Shift+Tab only if the installed
+TUI ignores `default_agent`), completes one synthetic prompt, and keeps the GSD
+Core payload current during the session. It then upgrades, rolls back, and
+uninstalls the fixture payload while preserving the isolated project artifacts
+and client configuration. It does not start the Desktop app, contact a hosted
+provider, or write real user state:
+
+```sh
+python3 -B gateway/opencode/test_gsd_install_integration.py \
+  --binary "$HOME/.local/bin/opencode"
+```
+
+The native check is also part of [`./test.sh --cli`](../test.sh) through
+[`cli_regressions.py`](../gateway/opencode/cli_regressions.py). Record the
+executable version and whether Orchestrator was visible on launch or selected by
+Shift+Tab; a passing fixture does not establish a live provider or Desktop client
+result.
+
+## Manual TUI and Desktop checks
+
+Desktop launch and an operator's installed profile are not exercised by the
+automatic fixtures. Use the following non-destructive checks with an existing
+company-only configuration; do not edit configuration, credentials, or project
+files, and do not submit a prompt without separate billing authorization.
+
+1. **Read-only profile check.** Inspect the effective OpenCode client
+   configuration with a read-only parser (for example the file named by
+   `$OPENCODE_CONFIG`, or `~/.config/opencode/opencode.json` by default). The
+   following prints only non-secret names and aliases:
+
+   ```sh
+   OPENCODE_CONFIG="${OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}" \
+   python3 -B - <<'PY'
+   import json, os
+   from pathlib import Path
+   config = json.loads(Path(os.environ["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))
+   provider = config.get("providers", {}).get("local-gateway", {})
+   print("default_agent:", config.get("default_agent"))
+   print("model:", config.get("model"))
+   print("providers:", sorted(config.get("providers", {})))
+   print("models:", sorted(provider.get("models", {})))
+   print("enabled_providers:", config.get("enabled_providers"))
+   print("policies:", config.get("policies"))
+   print("mcp_servers:", sorted(config.get("mcp", {}).get("servers", {})))
+   PY
+   ```
+
+   Confirm `default_agent` is `orchestrator`, `model` is `local-gateway/auto`,
+   `providers` contains only `local-gateway`, `policies` denies `provider.use` on
+   `*` and allows it only on `local-gateway`, and `mcp_servers` contains no Forge
+   server. Check the active company gateway profile too (for example the generated
+   `~/.config/rex/gateway/runtime/profile-litellm.json` or the legacy
+   `~/.config/rex/gateway/litellm.json`): `mcp_servers` is empty, every
+   `model_list` alias is a company-approved alias, and no route or connector
+   requires Forge. Never print or copy credential values (`master_key`, `api_key`,
+   or environment values); compare names and aliases only. GSD Core installation
+   does not add providers, connectors, or MCP entries, and the GSD intake adapter's
+   Forge source is optional (`requires_forge: false`).
+2. **Normal TUI launch.** In a disposable empty directory, launch the installed
+   client in its normal interactive TUI, using `--standalone` to avoid attaching
+   to a shared session, for example with
+   `OPENCODE_DISABLE_AUTOUPDATE=1 opencode --standalone`. Confirm the footer
+   shows the configured model name `Auto` and the active agent is `Orchestrator`.
+   OpenCode 2.6.7's TUI may ignore `default_agent`, in which case press
+   `Shift+Tab` until `Orchestrator` appears and record that startup required
+   selection. Inspect the model selector to confirm only the company gateway
+   aliases are present and no Forge provider is listed. Exit without submitting a
+   prompt or editing project files, then remove the disposable directory.
+3. **Desktop launch.** Open the installed OpenCode Desktop app normally configured
+   with the same company-only OpenCode profile and a disposable empty project
+   folder. Start a fresh session and confirm the agent picker shows `Orchestrator`
+   (select it if the app ignores `default_agent`) and the model picker shows
+   `Auto` plus only the company-configured gateway aliases. Confirm no Forge
+   provider, connector, or MCP tool is available. Do not send a prompt unless
+   separately authorized, do not save changes, and close the session and remove
+   the disposable folder. Desktop is a manual GUI check; automated coverage is
+   limited to the shared client profile and terminal TUI observation above.
+   Record the app version, observed agent/model, model roster, and any unverified
+   or missing Desktop surface separately from the fixture results.

@@ -111,6 +111,8 @@ class GsdInstallTest(unittest.TestCase):
             "gateway/test_gsd_install.py",
             "gateway/provision_mac.py",
             "gateway/test_provision_mac.py",
+            "gateway/opencode/test_gsd_install_integration.py",
+            "docs/gsd-install.md",
         ):
             self.assertTrue(tooling_changes.affects_cli(path), path)
 
@@ -338,6 +340,71 @@ class GsdInstallTest(unittest.TestCase):
         repeated = gsd_install.uninstall(self.target)
         self.assertEqual((repeated["status"], repeated["changed"]), ("absent", False))
         self.assertTrue(repeated["ok"])
+
+    def test_project_artifacts_survive_upgrade_rollback_and_uninstall(self):
+        artifacts = {
+            ".git/HEAD": "ref: refs/heads/main\n",
+            ".planning/PROJECT.md": "# Project\n",
+            ".planning/ROADMAP.md": "# Roadmap\n",
+            ".planning/phases/01/PLAN.md": "# Phase one\n",
+            "docs/adr/0001.md": "# Decision\n",
+            "research/notes.md": "# Research notes\n",
+            "src/app.py": "print('keep')\n",
+            ".opencode/agents/reviewer.md": "# Reviewer\n",
+            ".opencode/settings.json": '{"keep":true}\n',
+        }
+        for relative, content in artifacts.items():
+            path = self.project / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            path.chmod(0o600)
+        for directory in (
+            self.project / ".git",
+            self.project / ".planning",
+            self.project / ".planning" / "phases",
+            self.project / ".opencode",
+            self.project / ".opencode" / "agents",
+        ):
+            directory.chmod(0o700)
+        managed = (
+            ".opencode/gsd-core",
+            ".opencode/.gsd-core.gsd-core.json",
+            ".opencode/.gsd-core.gsd-core.previous",
+        )
+
+        def snapshot(excluded=()):
+            entries = {}
+            for path in sorted(self.project.rglob("*")):
+                relative = path.relative_to(self.project).as_posix()
+                if any(
+                    relative == item or relative.startswith(item + "/")
+                    for item in excluded
+                ):
+                    continue
+                mode = stat.S_IMODE(path.lstat().st_mode)
+                if path.is_dir():
+                    entries[relative] = ("dir", mode)
+                else:
+                    entries[relative] = ("file", mode, path.read_bytes())
+            return entries
+
+        before = snapshot()
+        first, _, _ = self.install_fixture(version="1.26.0")
+        self.assertEqual((first["status"], first["changed"]), ("installed", True))
+        self.assertTrue(first["ok"])
+        self.assertEqual(snapshot(managed), before)
+        second_report, _, _ = self.install_fixture(version="1.26.1")
+        self.assertEqual(second_report["status"], "repaired")
+        self.assertEqual(snapshot(managed), before)
+        rolled = gsd_install.rollback(self.target)
+        self.assertEqual((rolled["status"], rolled["version"]), ("rolled_back", "1.26.0"))
+        self.assertEqual(snapshot(managed), before)
+        removed = gsd_install.uninstall(self.target)
+        self.assertTrue(removed["ok"])
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.backup.exists())
 
     def test_unmanaged_incompatible_package_is_adopted_and_foreign_dir_refused(self):
         self.target.mkdir(mode=0o700)
