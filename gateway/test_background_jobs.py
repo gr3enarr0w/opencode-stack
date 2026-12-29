@@ -460,6 +460,24 @@ class BackgroundJobsTests(unittest.TestCase):
                         background_jobs.cancel_job(self.state, self.owner, job_dir.name)
                     signal_group.assert_not_called()
 
+    def test_concurrent_starts_can_share_first_use_state_directories(self):
+        real_mkdir = background_jobs.os.mkdir
+        jobs_dir = self.state / "jobs"
+        raced = []
+
+        def mkdir_after_other_start(path, mode):
+            if path in (self.state, jobs_dir):
+                # Another start creates the directory after our existence check.
+                real_mkdir(path, mode)
+                raced.append(path)
+            return real_mkdir(path, mode)
+
+        with patch.object(background_jobs.os, "mkdir", side_effect=mkdir_after_other_start):
+            self.assertEqual(background_jobs._jobs_dir(self.state), jobs_dir)
+        self.assertEqual(raced, [self.state, jobs_dir])
+        for path in raced:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+
     def test_validation_private_permissions_and_missing_jobs(self):
         self.assertNotEqual(self.cli("list", ok=False).returncode, 0)
         self.assertNotEqual(self.cli("start", "--owner", self.owner,

@@ -102,7 +102,12 @@ def _ensure_private_dir(path):
     parent = path.parent
     if parent != path and not parent.exists():
         _ensure_private_dir(parent)
-    os.mkdir(path, 0o700)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        # A concurrent start may have initialized this shared directory.
+        if path.is_symlink() or not path.is_dir():
+            raise
     return path
 
 
