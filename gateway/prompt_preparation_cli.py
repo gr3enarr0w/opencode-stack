@@ -120,7 +120,11 @@ BRIDGE_FIXTURE_MODULE = textwrap.dedent('''
 
     def _response(request):
         text = request["user_text"]
-        if "report" in text:
+        if "broken link" in text:
+            intent = "Fix the broken link in README.md."
+            boundary = "Change only that file."
+            criterion = "The link must resolve locally."
+        elif "report" in text:
             intent = "Format the report using the supplied example."
             boundary = "Change only report.md."
             criterion = "The report must match the supplied example."
@@ -128,7 +132,7 @@ BRIDGE_FIXTURE_MODULE = textwrap.dedent('''
             intent = "Plan the dependent parts in dependency order."
             boundary = "Change only plan.md."
             criterion = "The plan must preserve dependency order."
-        return {
+        response = {
             "id": request["id"],
             "intent": intent,
             "material_missing_information": [],
@@ -137,10 +141,23 @@ BRIDGE_FIXTURE_MODULE = textwrap.dedent('''
             "task_boundaries": [boundary],
             "acceptance_criteria": [criterion],
         }
+        if os.environ.get("BRIDGE_CLI_MODE") == "clarify":
+            response["material_missing_information"] = [
+                "Which link in README.md is broken?"
+            ]
+        return response
 
 
     def _guidance(request, response):
-        if "report" in request["user_text"]:
+        if "broken link" in request["user_text"]:
+            technique = "chain_of_thought"
+            format_guidance = [
+                "State the result directly and completely, without unrequested padding.",
+            ]
+            sequencing_guidance = [
+                "Resolve the request in logical intermediate steps, check each step, then commit to the final conclusion.",
+            ]
+        elif "report" in request["user_text"]:
             technique = "few_shot"
             format_guidance = [
                 "Mirror the structure and tone of the supplied examples before adding new content.",
@@ -197,6 +214,8 @@ BRIDGE_FIXTURE_MODULE = textwrap.dedent('''
                         "guidance_version": self.guidance_version,
                     }, sort_keys=True) + "\\n")
             response = _response(request)
+            if os.environ.get("BRIDGE_CLI_MODE") == "clarify":
+                return SimpleNamespace(status="clarify", response=response, request=request)
             if os.environ.get("BRIDGE_CLI_MODE") == "legacy-service":
                 return SimpleNamespace(status="prepared", response=response)
             return SimpleNamespace(
