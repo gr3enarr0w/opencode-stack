@@ -84,6 +84,24 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(report["over_limit_tokens"], 4464)
         self.assertGreater(report["usage_percent"], 100)
 
+    def test_agent_variant_is_used_when_model_has_no_variant_suffix(self):
+        config = copy.deepcopy(CONFIG)
+        config["agents"]["orchestrator"]["variant"] = "low"
+        report = capacity_status(config, used_tokens=10)
+        self.assertEqual(report["model_ref"], "local-gateway/auto")
+        self.assertEqual(report["variant"], "low")
+        self.assertTrue(report["variant_supported"])
+        self.assertEqual(report["variant_body"], {"reasoning_effort": "low"})
+
+        explicit = capacity_status(config, model="local-gateway/auto#high", used_tokens=10)
+        self.assertEqual(explicit["variant"], "high")
+        self.assertEqual(explicit["variant_body"], {"reasoning_effort": "high"})
+
+        missing_variant = capacity_status(
+            config, model="local-gateway/auto#missing", used_tokens=10)
+        self.assertFalse(missing_variant["variant_supported"])
+        self.assertIn("variant", missing_variant["missing"])
+
     def test_explicit_model_overrides_agent_and_unknown_stays_null(self):
         report = capacity_status(CONFIG, agent="general", model="local-gateway/bounded",
                                  used_tokens=None)
@@ -161,6 +179,44 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(latest["latency_ms"], 123.4)
         self.assertEqual(latest["session_ref"], reference("session-ref", session_hash))
         self.assertFalse(latest_compaction(receipts, session="ses_other")["observed"])
+
+    def test_latest_compaction_selects_latest_summary_request(self):
+        session_hash = reference("session", "ses_fixture")
+        receipts = [
+            {"event": "request", "session": session_hash, "id": "r1", "kind": "summary",
+             "stage": "summary", "messages": 4, "tools": 3},
+            {"event": "response", "session": session_hash, "id": "r1", "status": 200,
+             "latency_ms": 10.0},
+            {"event": "request", "session": session_hash, "id": "r2", "kind": "compaction",
+             "stage": "compaction", "messages": 6, "tools": 3},
+            {"event": "response", "session": session_hash, "id": "r2", "status": 500,
+             "latency_ms": 20.0},
+            {"event": "request", "session": session_hash, "id": "r3", "kind": "summary",
+             "stage": "summary", "messages": 8, "tools": 4, "alias": "auto",
+             "at": "2026-01-02T00:00:00Z"},
+            {"event": "response", "session": session_hash, "id": "r3", "status": 201,
+             "latency_ms": 30.0},
+            {"event": "request", "session": session_hash, "id": "r4", "kind": "primary"},
+            {"event": "request", "session": reference("session", "ses_other"),
+             "id": "x", "kind": "summary"},
+            None,
+        ]
+        report = latest_compaction(receipts, session="ses_fixture")
+        self.assertTrue(report["observed"])
+        self.assertEqual(report["summary_request_count"], 3)
+        latest = report["latest"]
+        self.assertEqual(latest["kind"], "summary")
+        self.assertEqual(latest["stage"], "summary")
+        self.assertEqual(latest["alias"], "auto")
+        self.assertEqual(latest["messages"], 8)
+        self.assertEqual(latest["tools"], 4)
+        self.assertEqual(latest["status"], 201)
+        self.assertEqual(latest["latency_ms"], 30.0)
+        self.assertEqual(latest["at"], "2026-01-02T00:00:00Z")
+
+        unfiltered = latest_compaction(receipts)
+        self.assertEqual(unfiltered["summary_request_count"], 4)
+        self.assertFalse(unfiltered["session_filtered"])
 
 
 class UsageTests(unittest.TestCase):
@@ -255,6 +311,34 @@ class UsageTests(unittest.TestCase):
         self.assertFalse(unknown_root["root_known"])
         self.assertEqual(unknown_root["scope"], "unknown_root")
         self.assertIsNone(unknown_root["total"]["tokens"]["prompt_tokens"]["total"])
+
+    def test_aggregate_parent_link_from_any_unit_row_and_parent_conflict(self):
+        rows = [
+            {"session": "parent", "prompt_tokens": 100, "billed_usd": 0.2},
+            {"session": "child", "prompt_tokens": 10, "billed_usd": 0.1},
+            {"session": "child", "parent_session": "parent",
+             "prompt_tokens": 20, "billed_usd": 0.2},
+            {"session": "other_parent", "prompt_tokens": 5, "billed_usd": 0.05},
+            {"session": "conflicted", "parent_session": "parent",
+             "prompt_tokens": 7, "billed_usd": 0.07},
+            {"session": "conflicted", "parent_session": "other_parent",
+             "prompt_tokens": 3, "billed_usd": 0.03},
+        ]
+        report = aggregate_usage(rows, root="parent", group_by="session")
+        parent_ref = reference("unit", "parent")
+        child_ref = reference("unit", "child")
+        self.assertTrue(report["root_known"])
+        self.assertEqual(report["scope"], "root")
+        self.assertEqual(report["total"]["row_count"], 3)
+        self.assertEqual(report["total"]["tokens"]["prompt_tokens"]["total"], 130)
+        self.assertAlmostEqual(report["total"]["costs"]["billed_usd"]["total"], 0.5)
+        self.assertEqual(report["units"][parent_ref]["children"], [child_ref])
+        self.assertEqual(report["units"][child_ref]["parent"], parent_ref)
+        self.assertEqual(report["units"][child_ref]["direct_rows"], 2)
+        self.assertEqual(report["problems"]["ambiguous_parent"], 1)
+        conflicted_ref = reference("unit", "conflicted")
+        self.assertIsNone(report["units"][conflicted_ref]["parent"])
+        self.assertNotIn(conflicted_ref, report["units"][parent_ref]["children"])
 
     def test_dispatch_decisions_unknown_and_fallbacks(self):
         from context_usage import _field_summary
@@ -541,6 +625,32 @@ class SamplingAuditTests(unittest.TestCase):
         self.assertEqual(empty["invalid_samples"], 2)
         self.assertIn("no_requests", empty["problems"])
 
+    def test_model_ref_variant_takes_precedence_over_agent_variant(self):
+        config = copy.deepcopy(CONFIG)
+        config["agents"]["general"]["variant"] = "low"
+        explicit = audit_sampling(config, [
+            {"agent": "general", "model_ref": "local-gateway/auto#high",
+             "body": {"reasoning_effort": "high"}},
+        ])
+        self.assertTrue(explicit["complete"], explicit)
+        self.assertEqual(explicit["requests"][0]["variant"], "high")
+        self.assertEqual(explicit["requests"][0]["expected_wire_body"], {
+            "reasoning_effort": "high"})
+
+        from_agent = audit_sampling(config, [
+            {"agent": "general", "model_ref": "local-gateway/auto",
+             "body": {"reasoning_effort": "low"}},
+        ])
+        self.assertTrue(from_agent["complete"], from_agent)
+        self.assertEqual(from_agent["requests"][0]["variant"], "low")
+
+        recorded = audit_sampling(config, [
+            {"agent": "general", "model_ref": "local-gateway/auto#high",
+             "variant": "low", "body": {"reasoning_effort": "low"}},
+        ])
+        self.assertTrue(recorded["complete"], recorded)
+        self.assertEqual(recorded["requests"][0]["variant"], "low")
+
     def test_implicit_output_cap_requires_exact_configured_limit(self):
         accepted = audit_sampling(CONFIG, [
             {"agent": "general", "model_ref": "local-gateway/auto#low",
@@ -713,10 +823,20 @@ class CliTests(unittest.TestCase):
                  "billed_usd": 0.3},
             ]
             usage.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+            session_hash = reference("session", session)
+            receipts = root / "receipts.jsonl"
+            receipts.write_text("\n".join(json.dumps(row) for row in [
+                {"event": "request", "session": session_hash, "id": "r1",
+                 "kind": "compaction", "stage": "summary", "messages": 4,
+                 "tools": 2, "alias": "auto"},
+                {"event": "response", "session": session_hash, "id": "r1",
+                 "status": 200, "latency_ms": 12.5},
+            ]) + "\n")
             output = io.StringIO()
             with redirect_stdout(output):
                 code = main([
                     "status", "--config", str(config), "--usage", str(usage),
+                    "--receipts", str(receipts),
                     "--session", session, "--limit-usd", "0.7",
                     "--next-dispatch-usd", "0.1", "--stop-on-limit",
                 ])
@@ -724,6 +844,16 @@ class CliTests(unittest.TestCase):
             report = json.loads(output.getvalue())
             self.assertEqual(report["dispatch"]["decision"], "stop")
             self.assertEqual(report["usage"]["tokens"]["prompt_tokens"]["total"], 120)
+            self.assertTrue(report["compaction"]["observed"])
+            self.assertEqual(report["compaction"]["summary_request_count"], 1)
+            self.assertEqual(report["compaction"]["latest"]["kind"], "compaction")
+            self.assertEqual(report["compaction"]["latest"]["stage"], "summary")
+            self.assertEqual(report["compaction"]["latest"]["status"], 200)
+            self.assertEqual(report["compaction"]["latest"]["latency_ms"], 12.5)
+            self.assertAlmostEqual(report["task_budget"]["limit_usd"], 0.7)
+            self.assertEqual(report["task_budget"]["dispatch"]["decision"], "stop")
+            self.assertEqual(
+                report["task_budget"]["usage"]["tokens"]["prompt_tokens"]["total"], 120)
 
     def test_cli_recap_and_aggregate_do_not_need_model(self):
         with tempfile.TemporaryDirectory(prefix="context-usage-test-") as tmp:
