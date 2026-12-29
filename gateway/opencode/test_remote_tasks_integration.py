@@ -1,4 +1,4 @@
-"""Independent OpenCode 2.6.7 and simulated-worker capability check for remote tasks.
+"""Independent supported-version and simulated-worker capability check for remote tasks.
 
 No product behavior is changed here. The check exercises:
 - the installed OpenCode binary in temporary isolated HOME/XDG directories against
@@ -46,7 +46,10 @@ PLAIN_PROMPT = "Return the synthetic native capability marker."
 REPLY = "CAPABILITY_REPLY"
 TOOL_PROMPT = "Create the synthetic host-owned file."
 REPLY_DONE = "CAPABILITY_TOOL_DONE"
-EXPECTED_VERSION = "2.6.7"
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 
 
 def default_binary():
@@ -285,9 +288,10 @@ def probe_cli(binary):
             return result.returncode, result.stdout + result.stderr
 
         version_rc, version_text = run(["--version"])
-        if version_rc != 0 or EXPECTED_VERSION not in version_text:
+        version = canonical_version(version_text)
+        if version_rc != 0 or version not in SUPPORTED_VERSIONS:
             raise AssertionError(
-                f"Expected installed OpenCode {EXPECTED_VERSION}, observed rc={version_rc} output={version_text.strip()!r}"
+                f"Expected a supported OpenCode version, observed rc={version_rc} output={version_text.strip()!r}"
             )
         top_rc, top_text = run(["--help"])
         serve_rc, serve_text = run(["serve", "--help"])
