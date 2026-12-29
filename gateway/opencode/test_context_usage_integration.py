@@ -181,6 +181,16 @@ def run_cli(binary, root, env, prompt, model=None, agent=None):
     return result, events
 
 
+def run_status(config_path, *args):
+    result = subprocess.run(
+        [sys.executable, "-B", str(GATEWAY / "context_usage.py"), "status",
+         "--config", str(config_path), *args],
+        capture_output=True, text=True, timeout=30,
+    )
+    report = json.loads(result.stdout) if result.stdout.strip() else None
+    return result, report
+
+
 def find_session(value):
     if isinstance(value, dict):
         ident = value.get("id")
@@ -407,6 +417,19 @@ def main():
         assert agent_capacity["used_tokens"] == TOKENS_IN, agent_capacity
         assert agent_capacity["remaining_tokens"] == 65536 - TOKENS_IN, agent_capacity
         assert agent_capacity["variant_body"] == {"reasoning_effort": "high"}, agent_capacity
+        agent_status_result, agent_status = run_status(
+            config_path, "--agent", "general",
+            "--used-tokens", str(agent_usage["prompt_tokens"]))
+        assert agent_status_result.returncode == 0, (
+            agent_status_result.returncode, agent_status_result.stderr[-1200:])
+        assert agent_status["capacity"]["active_agent"] == "general", agent_status["capacity"]
+        assert agent_status["capacity"]["model_ref"] == "local-gateway/auto#high", (
+            agent_status["capacity"])
+        assert agent_status["capacity"]["used_tokens"] == TOKENS_IN, agent_status["capacity"]
+        assert agent_status["capacity"]["remaining_tokens"] == 65536 - TOKENS_IN, (
+            agent_status["capacity"])
+        assert agent_status["capacity"]["variant_body"] == {
+            "reasoning_effort": "high"}, agent_status["capacity"]
         agent_audit = context_usage.audit_sampling(config, [{
             "agent": "general",
             "body": agent_body,
@@ -478,6 +501,18 @@ def main():
             "context": None, "input": None, "output": None}, switch_capacity
         assert switch_capacity["remaining_tokens"] is None, switch_capacity
         assert "context_limit" in switch_capacity["missing"], switch_capacity
+        switch_status_result, switch_status = run_status(
+            config_path, "--model", "local-gateway/nolimit",
+            "--used-tokens", str(switch_usage["prompt_tokens"]))
+        assert switch_status_result.returncode == 0, (
+            switch_status_result.returncode, switch_status_result.stderr[-1200:])
+        switch_display = switch_status["capacity"]
+        assert switch_display["active_agent"] == "orchestrator", switch_display
+        assert switch_display["model_ref"] == "local-gateway/nolimit", switch_display
+        assert switch_display["used_tokens"] == TOKENS_IN, switch_display
+        assert switch_display["remaining_tokens"] is None, switch_display
+        assert switch_display["limits"]["context"] is None, switch_display
+        assert "context_limit" in switch_display["missing"], switch_display
 
         # Unsupported variant fails before any provider request.
         before = len(provider.requests)
@@ -525,9 +560,28 @@ def main():
 
         usage_path = root / "usage.jsonl"
         usage_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        session_hash = context_usage.reference("session", session)
+        receipt_rows = [
+            {"event": "request", "session": session_hash, "id": "primary",
+             "kind": "primary", "alias": "auto", "messages": 3, "tools": 5},
+            {"event": "response", "session": session_hash, "id": "primary",
+             "status": 200, "latency_ms": 50.0},
+            {"event": "request", "session": session_hash, "id": "summary",
+             "kind": "compaction", "stage": "summary", "alias": "auto",
+             "messages": 11, "tools": 7, "at": "2026-01-01T00:00:00Z"},
+            {"event": "response", "session": session_hash, "id": "summary",
+             "status": 200, "latency_ms": 321.0},
+            {"event": "request",
+             "session": context_usage.reference("session", "ses_other_fixture"),
+             "id": "other", "kind": "summary", "stage": "summary"},
+        ]
+        receipts_path = root / "compaction.jsonl"
+        receipts_path.write_text(
+            "\n".join(json.dumps(row) for row in receipt_rows) + "\n")
         status_result = subprocess.run(
             [sys.executable, "-B", str(GATEWAY / "context_usage.py"), "status",
              "--config", str(config_path), "--usage", str(usage_path),
+             "--receipts", str(receipts_path),
              "--session", session, "--limit-usd", "0.75",
              "--next-dispatch-usd", "0.1", "--stop-on-limit"],
             capture_output=True, text=True, timeout=30)
@@ -535,6 +589,22 @@ def main():
         status = json.loads(status_result.stdout)
         assert status["dispatch"]["decision"] == "stop", status["dispatch"]
         assert status["usage"]["tokens"]["prompt_tokens"]["total"] == TOKENS_IN + 19
+        compaction = status["compaction"]
+        assert compaction["observed"] is True, compaction
+        assert compaction["summary_request_count"] == 1, compaction
+        assert compaction["session_filtered"] is True, compaction
+        assert compaction["latest"]["kind"] == "compaction", compaction["latest"]
+        assert compaction["latest"]["stage"] == "summary", compaction["latest"]
+        assert compaction["latest"]["messages"] == 11, compaction["latest"]
+        assert compaction["latest"]["tools"] == 7, compaction["latest"]
+        assert compaction["latest"]["status"] == 200, compaction["latest"]
+        assert compaction["latest"]["latency_ms"] == 321.0, compaction["latest"]
+        assert status["task_budget"]["limit_usd"] == 0.75, status["task_budget"]
+        assert status["task_budget"]["dispatch"]["decision"] == "stop", (
+            status["task_budget"])
+        assert status["task_budget"]["usage"]["tokens"]["prompt_tokens"]["total"] == (
+            TOKENS_IN + 19), status["task_budget"]
+        assert session not in status_result.stdout, "Status leaked the raw session identifier"
 
         # Requested recap is local, names pending decisions and active work,
         # and makes no provider call or compaction.
@@ -542,20 +612,38 @@ def main():
         sprint_path.write_text(
             "# Sprint handoff\n## Decisions\n- [ ] Pending decision: keep recap local.\n"
             "## Work State\n### Active\n- Verify OpenCode probe.\n")
+        summary_path = root / "summary.md"
+        summary_path.write_text(
+            "## Decisions\n- [ ] Unresolved decision: confirm recap scope.\n"
+            "## Work State\n### Active\n- Recheck fixture capacity after compaction.\n")
         before_recap = len(provider.requests)
+        before_receipts = receipts_path.read_text()
+        before_compaction = context_usage.latest_compaction(
+            [json.loads(line) for line in before_receipts.splitlines() if line.strip()],
+            session=session)
         recap_result = subprocess.run(
             [sys.executable, "-B", str(GATEWAY / "context_usage.py"), "recap",
-             "--sprint", str(sprint_path), "--session", session],
+             "--sprint", str(sprint_path), "--summary", str(summary_path),
+             "--session", session],
             capture_output=True, text=True, timeout=30)
         assert recap_result.returncode == 0, (recap_result.returncode, recap_result.stderr)
         recap = json.loads(recap_result.stdout)
         assert "Pending decision: keep recap local." in recap["pending_decisions"], recap
+        assert "Unresolved decision: confirm recap scope." in recap["pending_decisions"], recap
         assert "Verify OpenCode probe." in recap["active_work"], recap
+        assert "Recheck fixture capacity after compaction." in recap["active_work"], recap
         assert recap["provider_calls"] == 0 and recap["compaction_performed"] is False
         assert len(provider.requests) == before_recap, "Recap triggered a provider request"
+        assert receipts_path.read_text() == before_receipts, (
+            "Recap modified compaction receipts")
+        after_compaction = context_usage.latest_compaction(
+            [json.loads(line) for line in receipts_path.read_text().splitlines()
+             if line.strip()], session=session)
+        assert after_compaction == before_compaction, (
+            "Recap changed the observed compaction state")
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
-              "supported/unsupported variants, agent body, model switch, CLI/API tokens, "
-              "advisory stop and local recap.")
+              "supported/unsupported variants, agent body, model switch status, CLI/API "
+              "tokens, latest compaction, advisory stop and local recap without compaction.")
 
 
 if __name__ == "__main__":
