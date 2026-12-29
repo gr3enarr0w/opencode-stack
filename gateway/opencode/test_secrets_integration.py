@@ -8,6 +8,7 @@ values across the model context/tool output, child output, hooks, logs, state,
 cache, configuration and environment without printing any canary values.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,8 +34,10 @@ spec.loader.exec_module(diagnostic)
 
 BACKGROUND = re.compile(r"<background-result\b[^>]*>(.*?)</background-result>", re.S)
 SHELL_COMMAND = (
-    "python3 -c 'import os, pathlib; "
+    "python3 -c 'import hashlib, os, pathlib; "
     "print(\"SECRETS_ENV_NAMES=\" + \",\".join(sorted(k for k in os.environ if k.startswith(\"SECRETS_FIXTURE_ENV_\")))); "
+    "v = os.environ.get(\"SECRETS_FIXTURE_ENV_API_TOKEN\"); "
+    "print(\"SECRETS_ENV_TOKEN_SHA256=\" + (hashlib.sha256(v.encode()).hexdigest() if v is not None else \"absent\")); "
     "p = pathlib.Path(\".env\"); "
     "print(\"SECRETS_READ_BYTES=\" + str(len(p.read_bytes()) if p.is_file() else -1))'"
 )
@@ -76,11 +79,19 @@ export default Plugin.define({
         .filter((entry) => Object.values(process.env).includes(entry[1]))
         .map((entry) => entry[0]).sort()
       const child = spawnSync("/usr/bin/env", [], { encoding: "utf8" })
+      const childOutput = typeof child.stdout === "string" ? child.stdout : ""
+      const childValues = childOutput.split("\n")
+        .filter((line) => line.includes("="))
+        .map((line) => line.slice(line.indexOf("=") + 1))
+      const childEnvMatches = needles
+        .filter((entry) => childValues.includes(entry[1]))
+        .map((entry) => entry[0]).sort()
       write({
         kind: "process",
         env_matches: envMatches,
         env_names: Object.keys(process.env)
           .filter((name) => name.startsWith("SECRETS_FIXTURE_ENV_")).sort(),
+        child_env_matches: childEnvMatches,
         child_env_names: envNames(child.stdout),
       })
     } catch {}
@@ -334,8 +345,9 @@ class SecretsProvider(Provider):
             return self.send_error(400)
         output = results[-1]
         names_match = re.search(r"SECRETS_ENV_NAMES=([A-Z0-9_,]*)", output)
+        token_match = re.search(r"SECRETS_ENV_TOKEN_SHA256=([0-9a-f]{64}|absent)", output)
         read_match = re.search(r"SECRETS_READ_BYTES=(-?\d+)", output)
-        if not names_match or not read_match:
+        if not names_match or not token_match or not read_match:
             return self.send_error(400)
         names = [name for name in names_match.group(1).split(",") if name]
         read_bytes = int(read_match.group(1))
@@ -343,6 +355,7 @@ class SecretsProvider(Provider):
             "stage": "shell_probe",
             "tools": sorted(tools),
             "names": names,
+            "token_sha256": token_match.group(1),
             "read_bytes": read_bytes,
         })
         return self.send_sse(data["model"], content=scenario["shell_done"])
@@ -369,14 +382,27 @@ class SecretsProvider(Provider):
             return self.send_sse(data["model"], tool_calls=[
                 tool_call("read", {read_key: scenario["denied_dotenv_path"]}, "call_safe_denied")
             ])
-        if len(results) < 2 or "permission.rejected" not in results[1]:
+        if len(calls) == 2:
+            if len(results) < 2 or "permission.rejected" not in results[1]:
+                return self.send_error(400)
+            if denied_dotenv in results[1] or denied_nested in results[1]:
+                return self.send_error(400)
+            observations.append({
+                "stage": "safe_read_denied_ok",
+                "rejected": True,
+                "denied_absent": denied_dotenv not in results[1],
+            })
+            return self.send_sse(data["model"], tool_calls=[
+                tool_call("read", {read_key: scenario["denied_nested_path"]}, "call_safe_denied_nested")
+            ])
+        if len(results) < 3 or "permission.rejected" not in results[2]:
             return self.send_error(400)
-        if denied_dotenv in results[1] or denied_nested in results[1]:
+        if denied_dotenv in results[2] or denied_nested in results[2]:
             return self.send_error(400)
         observations.append({
-            "stage": "safe_read_denied_ok",
+            "stage": "safe_read_denied_nested_ok",
             "rejected": True,
-            "denied_absent": denied_dotenv not in results[1],
+            "denied_absent": denied_nested not in results[2],
         })
         return self.send_sse(data["model"], content=scenario["safe_done"])
 
@@ -391,7 +417,8 @@ def base_config(gateway, plugin_dir, agents):
             {"action": action, "resource": "*", "effect": "allow"}
             for action in definition["allow"]
         ]
-        rules += diagnostic.recommended_credential_read_deny_rules()
+        if definition.get("read_denies", True):
+            rules += diagnostic.recommended_credential_read_deny_rules()
         config["agents"][name] = {
             "mode": definition["mode"],
             "description": "Secrets fixture " + name,
@@ -662,6 +689,10 @@ def exercise_read_boundaries(gateway):
         assert "env_marker" in process_record["env_matches"], process_record
         assert "gateway_key" in process_record["env_matches"], process_record
         assert "denied_dotenv" not in process_record["env_matches"], process_record
+        assert "env_marker" in process_record["child_env_matches"], process_record
+        assert "gateway_key" in process_record["child_env_matches"], process_record
+        assert "denied_dotenv" not in process_record["child_env_matches"], process_record
+        assert "denied_nested" not in process_record["child_env_matches"], process_record
         assert "SECRETS_FIXTURE_ENV_MARKER" in process_record["env_names"], process_record
         assert "SECRETS_FIXTURE_ENV_MARKER" in process_record["child_env_names"], process_record
         hook_matches = [
@@ -746,6 +777,9 @@ def exercise_shell_surface(gateway):
         observation, = [item for item in SecretsProvider.observations if item["stage"] == "shell_probe"]
         assert {"read", "shell"} <= set(observation["tools"]), observation
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in observation["names"], observation
+        expected_token_sha256 = hashlib.sha256(env_credential.encode("utf-8")).hexdigest()
+        assert observation["token_sha256"] == expected_token_sha256, observation
+        assert env_credential not in result.stdout and env_credential not in result.stderr
         expected_bytes = len(("FIXTURE_CREDENTIAL=" + denied_dotenv + "\n").encode("utf-8"))
         assert observation["read_bytes"] == expected_bytes, observation
         assert path_contains(paths["hook_trace"], "SECRETS_FIXTURE_ENV_API_TOKEN")
@@ -754,6 +788,10 @@ def exercise_shell_surface(gateway):
         ]
         process_record, = [item for item in hook_records if item.get("kind") == "process"]
         assert "env_credential" in process_record["env_matches"], process_record
+        assert "env_credential" in process_record["child_env_matches"], process_record
+        assert "gateway_key" in process_record["child_env_matches"], process_record
+        assert "denied_dotenv" not in process_record["child_env_matches"], process_record
+        assert "denied_nested" not in process_record["child_env_matches"], process_record
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in process_record["env_names"], process_record
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in process_record["child_env_names"], process_record
         assert "denied_dotenv" not in process_record["env_matches"], process_record
@@ -799,7 +837,9 @@ def exercise_safe_execution(gateway):
         "denied_dotenv": denied_dotenv,
         "denied_nested": denied_nested,
         "agents": {
-            "secrets-safe": {"mode": "primary", "allow": ("read", "shell")},
+            "secrets-safe": {
+                "mode": "primary", "allow": ("read", "shell"), "read_denies": False,
+            },
         },
         "canaries": {
             "denied_dotenv": denied_dotenv,
@@ -826,6 +866,14 @@ def exercise_safe_execution(gateway):
             rule.get("action") == "shell" and rule.get("effect") == "allow"
             for rule in configured_rules
         ), configured_rules
+        assert any(
+            rule.get("action") == "read" and rule.get("effect") == "allow"
+            for rule in configured_rules
+        ), configured_rules
+        assert not any(
+            rule.get("action") == "read" and rule.get("effect") == "deny"
+            for rule in configured_rules
+        ), configured_rules
         result = run_safe_session(
             binary_path(), project, env, safe_prompt,
             "secrets-safe", "secrets safe execution", config_path,
@@ -834,7 +882,10 @@ def exercise_safe_execution(gateway):
         texts = text_parts(result)
         assert texts and safe_done in texts[-1], texts
         stages = [item["stage"] for item in SecretsProvider.observations]
-        for stage in ("safe_tools", "safe_read_allowed_ok", "safe_read_denied_ok"):
+        for stage in (
+            "safe_tools", "safe_read_allowed_ok", "safe_read_denied_ok",
+            "safe_read_denied_nested_ok",
+        ):
             assert stage in stages, (stage, stages)
         tool_observation = next(
             item for item in SecretsProvider.observations if item["stage"] == "safe_tools"
@@ -850,6 +901,7 @@ def exercise_safe_execution(gateway):
         process_record, = [item for item in hook_records if item.get("kind") == "process"]
         assert process_record["env_matches"] == ["gateway_key"], process_record
         assert process_record["env_names"] == [], process_record
+        assert process_record["child_env_matches"] == ["gateway_key"], process_record
         assert process_record["child_env_names"] == [], process_record
         hook_matches = [
             label for item in hook_records if item.get("kind") in ("context", "tool")
@@ -885,16 +937,47 @@ def exercise_safe_execution(gateway):
         print(
             "Verified opt-in safe execution: minimal environment dropped unrelated credential "
             "canaries while keeping the required gateway key; permitted read still worked and "
-            "denied .env remained permission.rejected; temporary protected config denied shell "
-            "even though the source profile allowed it, and the source profile was unchanged."
+            "read .env and nested .env remained permission.rejected even though the source "
+            "profile lacked read deny rules; temporary protected config added credential read "
+            "denials and denied shell even though the source profile allowed both, and the "
+            "source profile was unchanged."
         )
     finally:
         import shutil
         shutil.rmtree(root, ignore_errors=True)
 
 
-if __name__ == "__main__":
+def main():
+    binary = binary_path()
+    root = Path(tempfile.mkdtemp(prefix="opencode-secrets-version-"))
+    try:
+        home = root / "home"
+        home.mkdir()
+        env = {
+            "HOME": str(home),
+            "PATH": os.environ.get("PATH", ""),
+            "TERM": "xterm-256color",
+            "LANG": "en_US.UTF-8",
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        }
+        env.update({f"XDG_{name.upper()}_HOME": str(root / name)
+                    for name in ("config", "data", "state", "cache")})
+        version = subprocess.run(
+            [binary, "--version"], cwd=root, env=env, capture_output=True,
+            text=True, timeout=30, stdin=subprocess.DEVNULL,
+        )
+        assert version.returncode == 0, (version.returncode, version.stderr, version.stdout)
+        print("Native binary version: " + version.stdout.strip())
+    finally:
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
     with gateway_session(SecretsProvider) as fixture:
         exercise_read_boundaries(fixture)
         exercise_shell_surface(fixture)
         exercise_safe_execution(fixture)
+
+
+if __name__ == "__main__":
+    main()
