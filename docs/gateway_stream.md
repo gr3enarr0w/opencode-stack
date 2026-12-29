@@ -252,3 +252,15 @@ gateway:
   automatic fixtures. Report actual binaries, simulated dependencies and
   unverified live checks separately when signing off an installation; see the
   [verification matrix](reference/verification.md).
+
+### Desktop worker requests
+
+The adapter accepts a validated reasoning effort. For Desktop, an invalid
+first event returns a 502 response with `x-should-retry: false` before any
+stream headers are committed. Errors after streaming starts remain error
+events. Terminal clients retain early headers for idle cancellation.
+
+OpenCode 2.6.7 and 2.7.0 can send the first user message for automatic titling
+even when the selected model is denied. The worker grant blocks the observed
+tool-free title template before dispatch. This check only recognizes the
+tested template. Repeat the upstream denial check on client upgrades.

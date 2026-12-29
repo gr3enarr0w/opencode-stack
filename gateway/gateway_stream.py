@@ -1018,6 +1018,32 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         except AuthError as error:
             self._auth_error(error)
             return
+        # Conservative compatibility guard for the known native auto-title template.
+        # Caller-supplied text is a heuristic, not evidence of an authorization grant.
+        title_prefix = "You name conversations so the user can find them later in a list of past sessions."
+        if credential.grant == "worker" and not body.get("tools"):
+            for message in body.get("messages", ()):
+                if message.get("role") not in ("system", "developer"):
+                    continue
+                content = message.get("content")
+                if isinstance(content, str):
+                    texts = (content,)
+                elif isinstance(content, list):
+                    texts = tuple(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                else:
+                    continue
+                if any(text.startswith(title_prefix) for text in texts):
+                    self._error(
+                        403,
+                        "worker_title_not_granted",
+                        "Worker credentials are not granted for automatic titles",
+                        "permission_error",
+                    )
+                    return
         self._chat(credential, body)
 
     def do_PUT(self):

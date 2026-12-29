@@ -1383,6 +1383,30 @@ class StreamingAndToolTests(GatewayStreamTestCase):
         self.assertEqual(rejected.exception.code, "invalid_request")
         self.assertEqual(len(upstream.requests), 1)
 
+    def test_worker_native_title_prompt_is_denied_without_ledger(self):
+        upstream, adapter = self.make_stack()
+        client = self.client(adapter, adapter.issue("worker", "desktop"))
+        prefix = "You name conversations so the user can find them later in a list of past sessions."
+        title_messages = (
+            [{"role": "system", "content": prefix + " Use a short title."}, {"role": "user", "content": "hello"}],
+            [{"role": "developer", "content": [{"type": "text", "text": prefix}]}, {"role": "user", "content": "hello"}],
+        )
+        for messages in title_messages:
+            with self.subTest(messages=messages):
+                with self.assertRaises(gs.GatewayClientError) as rejected:
+                    client.chat({"model": "work", "messages": messages})
+                self.assertEqual(rejected.exception.status, 403)
+                self.assertEqual(rejected.exception.code, "worker_title_not_granted")
+        self.assertEqual(len(upstream.requests), 0)
+        self.assertEqual(len(adapter.ledger.rows()), 0)
+        response = client.chat({
+            "model": "work",
+            "messages": [{"role": "user", "content": prefix + " ordinary question"}],
+            "stream": False,
+        })
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(upstream.requests), 1)
+
     def test_nonstream_malformed_responses_are_terminal(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")
