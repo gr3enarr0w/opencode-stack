@@ -9,6 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+
+import background_jobs
 
 from opencode.test_background_jobs_integration import (
     TIMEOUT_CALL_ID, WORKER, supervised_scenario, timeout_tool_result, worker_status,
@@ -167,6 +170,19 @@ class BackgroundJobsTests(unittest.TestCase):
         self.assertEqual(worker_status(self.root, label), "stopped")
         witness.unlink()
         self.assertEqual(worker_status(self.root, label), "unknown")
+
+    def test_terminal_fixtures_keep_replay_and_input_separate(self):
+        worker = self.root / "fixture_build.py"
+        worker.write_text(WORKER)
+        for label, expected in (
+            ("pty-replay", ["442-PTY-REPLAY"]),
+            ("pty-input", ["442-PTY-INPUT-READY", "442-PTY-INPUT:fixture-input"]),
+        ):
+            with self.subTest(label=label):
+                result = subprocess.run([sys.executable, "-B", str(worker), label], cwd=self.root,
+                                        input="fixture-input\n", capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_supervised_scenario_reports_cancellation_outcomes(self):
         (self.root / "fixture_build.py").write_text(WORKER)
@@ -353,6 +369,96 @@ class BackgroundJobsTests(unittest.TestCase):
         self.assertIn("442-IGNORE-TERM-RECENT", self.output(
             self.owner, stubborn["job"])["output"])
         self.wait_heartbeat("escalation-sibling", after=before)
+
+    def test_output_recovery_does_not_require_process_inspection(self):
+        job_dir = self.state / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        job_id = job_dir.name
+        (job_dir / "meta.json").write_text(json.dumps({
+            "version": 1, "job": job_id, "owner": self.owner,
+            "state": "running", "pgid": 123,
+        }))
+        (job_dir / "output.log").write_bytes(b"older\nrecent\n")
+        with patch.object(background_jobs, "_group_has_workers",
+                          side_effect=background_jobs.BackgroundJobError("inspection unavailable")):
+            with self.assertRaisesRegex(background_jobs.BackgroundJobError, "inspection unavailable"):
+                background_jobs._refresh_job(self.state, self.owner, job_id)
+            result = background_jobs.read_output(self.state, self.owner, job_id, tail=7)
+            self.assertEqual(result["output"], "recent\n")
+            self.assertTrue(result["truncated"])
+            with self.assertRaises(background_jobs.JobDenied):
+                background_jobs.read_output(self.state, self.other_owner, job_id)
+
+    def test_supervisor_ready_failure_does_not_record_worker_exit(self):
+        job_dir = self.state / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        job_id = job_dir.name
+        meta = {"version": 1, "job": job_id, "owner": self.owner, "state": "starting",
+                "command": [sys.executable], "cwd": str(self.root), "timeout_seconds": 1}
+        (job_dir / "meta.json").write_text(json.dumps(meta))
+        real_open = background_jobs.os.open
+
+        def fail_ready(path, *args, **kwargs):
+            if path == job_dir / "ready":
+                raise OSError("fixture ready failure")
+            return real_open(path, *args, **kwargs)
+
+        with (patch.object(background_jobs.os, "open", side_effect=fail_ready),
+              patch.object(background_jobs.signal, "signal"),
+              patch.object(background_jobs.subprocess, "Popen") as popen,
+              patch.object(background_jobs, "_process_identity", return_value="recorded"),
+              patch.object(background_jobs, "_now", side_effect=[10, 12]),
+              patch.object(background_jobs, "_group_has_workers", return_value=True)):
+            popen.return_value.pid = 123
+            with self.assertRaisesRegex(OSError, "fixture ready failure"):
+                background_jobs._supervise(str(self.state), job_id)
+            status = background_jobs._refresh_job(self.state, self.owner, job_id)
+            self.assertEqual(status["state"], "timed_out")
+            self.assertTrue(status["active"])
+            self.assertFalse(status["retry_allowed"])
+
+    def test_timeout_with_missing_supervisor_stays_non_retryable(self):
+        job_dir = self.state / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        job_id = job_dir.name
+        (job_dir / "meta.json").write_text(json.dumps({
+            "version": 1, "job": job_id, "owner": self.owner,
+            "state": "running", "pid": 123, "pgid": 123, "identity": "recorded", "deadline": 1,
+        }))
+        with (patch.object(background_jobs, "_group_has_workers", side_effect=[True, True, True, False]),
+              patch.object(background_jobs, "_process_identity", return_value="recorded"),
+              patch.object(background_jobs.os, "killpg") as signal_group):
+            active = background_jobs._refresh_job(self.state, self.owner, job_id)
+            self.assertEqual(active["state"], "timed_out")
+            self.assertTrue(active["active"])
+            self.assertFalse(active["retry_allowed"])
+            with self.assertRaisesRegex(background_jobs.BackgroundJobError, "supervisor unavailable"):
+                background_jobs.cancel_job(self.state, self.owner, job_id)
+            signal_group.assert_not_called()
+            lost = background_jobs._refresh_job(self.state, self.owner, job_id)
+            self.assertEqual(lost["state"], "lost")
+            self.assertFalse(lost["retry_allowed"])
+
+    def test_cancel_refuses_unverified_process_groups(self):
+        job_dir = self.state / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        meta = {"version": 1, "job": job_dir.name, "owner": self.owner,
+                "state": "running", "pid": 123, "pgid": 123, "identity": "recorded"}
+        for changes, live_identity, live_group in (
+            ({"identity": None}, None, 123),
+            ({}, "changed", 123),
+            ({}, "recorded", 456),
+        ):
+            with self.subTest(changes=changes, identity=live_identity, group=live_group):
+                (job_dir / "meta.json").write_text(json.dumps(meta | changes))
+                with (patch.object(background_jobs, "_lock_held", return_value=True),
+                      patch.object(background_jobs, "_group_has_workers", return_value=True),
+                      patch.object(background_jobs, "_process_identity", return_value=live_identity),
+                      patch.object(background_jobs.os, "getpgid", return_value=live_group),
+                      patch.object(background_jobs.os, "killpg") as signal_group):
+                    with self.assertRaises(background_jobs.BackgroundJobError):
+                        background_jobs.cancel_job(self.state, self.owner, job_dir.name)
+                    signal_group.assert_not_called()
 
     def test_validation_private_permissions_and_missing_jobs(self):
         self.assertNotEqual(self.cli("list", ok=False).returncode, 0)

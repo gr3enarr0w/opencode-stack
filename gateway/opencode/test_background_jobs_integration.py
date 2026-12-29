@@ -55,14 +55,14 @@ import sys
 import time
 
 label = sys.argv[1]
-if label == "pty":
-    print("442-PTY-REPLAY", flush=True)
+if label in ("pty-replay", "pty-input"):
+    print("442-PTY-REPLAY" if label == "pty-replay" else "442-PTY-INPUT-READY", flush=True)
     for _ in range(180):
-        if (Path(__file__).resolve().parent / "pty.finish").exists():
+        if (Path(__file__).resolve().parent / f"{label}.finish").exists():
             break
         ready, _, _ = select.select([sys.stdin], [], [], .5)
         if ready:
-            if sys.stdin.readline().strip() == "fixture-input":
+            if sys.stdin.readline().strip() == "fixture-input" and label == "pty-input":
                 print("442-PTY-INPUT:fixture-input", flush=True)
             break
     raise SystemExit
@@ -601,6 +601,13 @@ def supervised_scenario(owner_ids, project):
     def status(owner, job):
         return json.loads(cli("status", "--owner", owner, "--job", job).stdout)
 
+    def recover_output(owner, job, label):
+        recovered = json.loads(cli("output", "--owner", owner, "--job", job, "--tail", "4096").stdout)
+        require(recovered["owner"] == owner and recovered["job"] == job
+                and f"442-RECENT-{label}" in recovered["output"],
+                f"Supervised {label} recent output was not recovered for the intended job")
+        return recovered
+
     def wait_status(owner, job, check, reason, seconds=8):
         deadline = time.monotonic() + seconds
         last = None
@@ -635,10 +642,12 @@ def supervised_scenario(owner_ids, project):
                owner_one_count=len(owner_one))
 
         denied = cli("cancel", "--owner", owner_ids[1], "--job", build["job"], ok=False)
-        require(denied.returncode != 0 and status(owner_ids[0], build["job"])["active"],
-                "Supervised cross-owner cancellation was not denied")
+        output_denied = cli("output", "--owner", owner_ids[1], "--job", build["job"], ok=False)
+        require(denied.returncode == 3 and output_denied.returncode == 3 and not output_denied.stdout
+                and status(owner_ids[0], build["job"])["active"],
+                "Supervised cross-owner cancellation or output was not denied")
         report("supervisor_cross_owner_denied", "observed", exit=denied.returncode,
-               target_active=True)
+               output_exit=output_denied.returncode, target_active=True)
 
         # Fresh CLI processes recover both jobs using their persisted owner and job IDs.
         for owner, row, label in ((owner_ids[0], build, "sup-build"),
@@ -648,9 +657,7 @@ def supervised_scenario(owner_ids, project):
             require(current["owner"] == owner and current["job"] == job
                     and current["state"] == "running" and current["active"],
                     f"Supervised {label} was not rediscovered as running")
-            recovered = json.loads(cli("output", "--owner", owner, "--job", job, "--tail", "4096").stdout)
-            require(f"442-RECENT-{label}" in recovered["output"],
-                    f"Supervised {label} recent output was not recovered")
+            recovered = recover_output(owner, job, label)
             after_read = heartbeat(project, label)
             wait_for(lambda: heartbeat(project, label) > after_read,
                      f"Supervised {label} stopped progressing after output recovery")
@@ -667,7 +674,11 @@ def supervised_scenario(owner_ids, project):
         after_cancel = heartbeat(project, "sup-sibling")
         wait_for(lambda: heartbeat(project, "sup-sibling") > after_cancel,
                  "Supervised build cancellation interrupted sibling")
-        require(starts(project, "sup-build") == 1, "Supervised build restarted on cancellation")
+        require(starts(project, "sup-build") == starts(project, "sup-sibling") == 1,
+                "Supervised build cancellation caused a duplicate start")
+        require(worker_status(project, "sup-timeout") == "active",
+                "Supervised build cancellation stopped the same-owner job")
+        recover_output(owner_ids[0], build["job"], "sup-build")
         report("supervisor_cancel_scope", "observed", job=build["job"], sibling=sibling["job"],
                cancel_outcome=cancelled["outcome"], escalated=cancelled["escalated"],
                sibling_progressed=True)
@@ -699,6 +710,7 @@ def supervised_scenario(owner_ids, project):
         require(timed_status["timed_out"] and not timed_status["retry_allowed"]
                 and worker_status(project, "sup-timeout") == "active",
                 "Supervised timeout did not block retry for a live worker")
+        recover_output(owner_ids[0], timed["job"], "sup-timeout")
         before_timeout = heartbeat(project, "sup-timeout")
         wait_for(lambda: heartbeat(project, "sup-timeout") > before_timeout,
                  "Supervised timeout fixture did not remain active")
@@ -708,15 +720,21 @@ def supervised_scenario(owner_ids, project):
                heartbeat_advancing=True)
         timed_cancel = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
                                       timed["job"], "--grace", "1").stdout)
-        require(timed_cancel["outcome"] == "cancelled", "Supervised timeout cancellation failed")
+        require(timed_cancel["outcome"] == "cancelled" and timed_cancel["signalled"]
+                and not timed_cancel["restarted"], "Supervised timeout cancellation failed")
         after_timeout = status(owner_ids[0], timed["job"])
-        require(not after_timeout["active"] and after_timeout["retry_allowed"]
+        require(after_timeout["state"] == "cancelled" and after_timeout["timed_out"]
+                and not after_timeout["active"] and after_timeout["retry_allowed"]
                 and worker_status(project, "sup-timeout") == "stopped"
                 and starts(project, "sup-timeout") == 1,
                 "Supervised timeout did not stop cleanly without a blind retry")
+        after_cancel = heartbeat(project, "sup-sibling")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > after_cancel,
+                 "Supervised timeout cancellation interrupted sibling")
+        require(starts(project, "sup-sibling") == 1, "Supervised sibling restarted during timeout recovery")
         report("supervisor_timeout_cancel", "observed", job=timed["job"],
                cancel_outcome=timed_cancel["outcome"], active=after_timeout["active"],
-               retry_allowed=after_timeout["retry_allowed"], restarted=False)
+               retry_allowed=after_timeout["retry_allowed"], restarted=False, sibling_progressed=True)
     finally:
         for owner, job in jobs:
             cli("cancel", "--owner", owner, "--job", job, "--grace", "0.5", ok=False)
@@ -869,7 +887,8 @@ def manual_tui(binary, api, project, env, model):
     print("Use the #442 manual steps in docs/background_jobs.md. Fixture workspace:", project, flush=True)
     for index, (owner, title, prompt, label) in enumerate(zip(owner_ids, OWNERS, ROOT_PROMPTS, LABELS), 1):
         print(f"{index}: {title} ({owner}); chat prompt: {prompt}; terminal command: {model.commands[label]}", flush=True)
-    print("For terminal replay and input, run this once in a separate fixture pane:", model.commands["pty"], flush=True)
+    for label in ("pty-replay", "pty-input"):
+        print(f"{label}: run once in a separate fixture pane: {model.commands[label]}", flush=True)
     current = 0
     while True:
         with process(attach_command(binary, api, owner_ids[current]),
@@ -919,7 +938,7 @@ def main():
         worker = project / "fixture_build.py"
         worker.write_text(WORKER)
         model.commands = {label: shlex.join([sys.executable, str(worker), label])
-                          for label in (*LABELS, "timeout", "pty")}
+                          for label in (*LABELS, "timeout", "pty-replay", "pty-input")}
         model.tool_names, model.shell_fields = set(), set()
         model.shell_results = {}
         model.timeout_fields = []
@@ -956,7 +975,7 @@ def main():
                     raise
                 finally:
                     # Release only this fixture's own bounded workers, including on failed checks.
-                    for label in (*LABELS, "timeout", "pty", *SUPERVISED_LABELS):
+                    for label in (*LABELS, "timeout", "pty-replay", "pty-input", *SUPERVISED_LABELS):
                         (project / f"{label}.finish").touch()
                     time.sleep(.6)
         finally:
