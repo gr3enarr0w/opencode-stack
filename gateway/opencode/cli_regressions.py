@@ -57,13 +57,14 @@ def run(binary, *, live=False):
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
     for name in ("routing", "recovery", "gsd_recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "auto_cache_recovery", "lsp", "decision_review", "prompt_prefix",
-                 "context_usage", "question", "role_developer", "containment", "extension_trust", "secrets", "steering", "compaction", "code_mode", "engram_form", "attention", "worktree_isolation", "index_comparison", "prompt_selection", "approvals", "gsd_waves", "rollback"):
+                 "context_usage", "question", "role_developer", "containment", "extension_trust", "secrets", "steering", "compaction", "code_mode", "engram_form", "attention", "worktree_isolation", "index_comparison", "prompt_selection", "prompt_preparation", "approvals", "gsd_waves", "gateway_accounts", "rollback"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
         if name == "engram_form" and not live:
             args.append("--fixture-services")
-        if name in ("auto_cache_recovery", "attention", "worktree_isolation", "index_comparison", "approvals", "lsp", "compaction", "gsd_waves"):
+        if name in ("auto_cache_recovery", "attention", "worktree_isolation", "index_comparison", "approvals", "lsp", "compaction", "gsd_waves", "gateway_accounts", "prompt_preparation"):
             args.extend(["--binary", binary])
-        subprocess.run(args, check=True, env=env, timeout=240)
+        subprocess.run(args, check=True, env=env,
+                       timeout=300 if name == "prompt_preparation" else 240)
     for scenario in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):
         subprocess.run([sys.executable, "-B", HERE / "test_development_agents_integration.py",
                         scenario], check=True, env=env, timeout=120)

@@ -6,6 +6,7 @@ import sys
 GATEWAY_FILES = {
     "gsd_recovery.py",
     "gsd_waves.py",
+    "test_compaction.py",
     "test_gsd_recovery.py",
     "test_gsd_waves.py",
 
