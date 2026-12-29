@@ -84,6 +84,7 @@ class LinuxFakeManager:
         self.calls = []
         self.fail_start = set()
         self.fail_stop = set()
+        self.on_start = None
 
     def state(self, unit):
         self.calls.append(('state', unit))
@@ -106,6 +107,8 @@ class LinuxFakeManager:
             self.states[unit] = 'failed'
             raise linux_services.ServiceManagerError(f'failed to start {unit}')
         self.states[unit] = 'active'
+        if self.on_start is not None:
+            self.on_start(unit)
 
     def stop(self, unit):
         self.calls.append(('stop', unit))
@@ -1939,6 +1942,78 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         summary = update_journal.status(directory)
         self.assertEqual(summary['phase'], 'completed')
         self.assertIsNone(summary['failure'])
+
+    def test_linux_journal_ssh_post_switch_drift_is_journaled_and_rolled_back(self):
+        host = self.host1
+        baseline = self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-release-ssh-verify-drift')
+        manager = LinuxFakeManager()
+        remote_root = self.root / 'remote-verify-root'
+        runner = LocalHelperRunner()
+        directory = self.make_deployment('linux-ssh-verify-drift')
+        self.write_plan(
+            directory,
+            self.make_linux_plan('linux-ssh-verify-drift-one', host, stage))
+        runtime = self.linux_runtime(
+            host, stage, manager, self.ssh_settings(runner, remote_root))
+        runtimes = {host.name: runtime}
+        before = self.tree_snapshot(host.home)
+        tampered = []
+
+        def tamper(unit):
+            if tampered:
+                return
+            releases = remote_root / 'releases'
+            revision = next(path for path in releases.iterdir() if path.is_dir())
+            live = revision / stage.name / LINUX_UNITS[0]
+            original = live.read_bytes()
+            live.write_bytes(original + b'# drift\n')
+            live.chmod(0o600)
+            tampered.append(unit)
+
+        manager.on_start = tamper
+        with self.assertRaisesRegex(
+                update_journal.UpdateJournalError,
+                'SSH staging blocked') as caught:
+            update_journal.apply(directory, runtimes)
+        failure = caught.exception.failure
+        self.assertTrue(tampered)
+        self.assertEqual(failure['host'], host.name)
+        self.assertEqual(failure['component'], 'ssh_stage')
+        self.assertEqual(failure['operation'], 'verify')
+        self.assertIn('differs from the payload', failure['message'])
+        summary = update_journal.status(directory)
+        self.assertEqual(summary['phase'], 'failed')
+        self.assertEqual(summary['failure'], failure)
+        self.assertEqual(summary['hosts'][host.name]['status'], 'failed')
+        user_dir = host.home / '.config' / 'systemd' / 'user'
+        for name in LINUX_UNITS:
+            self.assertEqual(manager.state(name), 'active')
+            self.assertEqual(
+                (user_dir / name).read_bytes(), (stage / name).read_bytes())
+        self.assert_preserved(host, baseline)
+
+        manager.on_start = None
+        mutations = list(manager.mutations())
+        journal_path = directory / update_journal.JOURNAL_NAME
+        journal_bytes = journal_path.read_bytes()
+        preview = update_journal.rollback(directory, runtimes)
+        self.assertEqual(preview['status'], 'preview')
+        self.assertEqual(preview['hosts'], {host.name: 'uninstall'})
+        self.assertEqual(manager.mutations(), mutations)
+        self.assertEqual(journal_path.read_bytes(), journal_bytes)
+
+        rolled = update_journal.rollback(directory, runtimes, apply=True)
+        self.assertEqual(rolled['status'], 'rolled-back')
+        self.assertEqual(rolled['failure'], failure)
+        for name in LINUX_UNITS:
+            self.assertFalse((user_dir / name).exists())
+            self.assertEqual(manager.state(name), 'inactive')
+        self.assert_preserved(host, baseline)
+        self.assert_linux_home_restored(host, before)
+        summary = update_journal.status(directory)
+        self.assertEqual(summary['phase'], 'rolled-back')
+        self.assertEqual(summary['failure'], failure)
 
 
 if __name__ == '__main__':

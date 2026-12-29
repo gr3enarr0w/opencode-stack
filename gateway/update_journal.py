@@ -1176,7 +1176,7 @@ def _update(stack, fd, plan, hosts, apply):
     for host_name in order:
         _perform_switch(fd, plan, runtimes, snapshots, journal, host_name)
         results[host_name] = 'upgraded'
-    _verify_ssh_completed(plan, runtimes, snapshots)
+    _verify_ssh_completed(plan, runtimes, snapshots, fd=fd, journal=journal)
     journal['phase'] = 'completed'
     journal['failure'] = None
     _save_journal(fd, plan, journal)
@@ -1315,7 +1315,7 @@ def _resume(fd, plan, hosts, apply):
         host_journal['status'] = 'switched'
         host_journal['error'] = None
         _save_journal(fd, plan, journal)
-    _verify_ssh_completed(plan, runtimes, snapshots)
+    _verify_ssh_completed(plan, runtimes, snapshots, fd=fd, journal=journal)
     journal['phase'] = 'completed'
     journal['failure'] = None
     _save_journal(fd, plan, journal)
