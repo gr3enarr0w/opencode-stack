@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "test_compaction.py",
     "test_containment.py",
 
     "session_handoff.py", "test_session_handoff.py",
