@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 
 from approvals import (
@@ -233,6 +235,203 @@ class ApprovalPolicyTests(unittest.TestCase):
         blocked = disabled.evaluate(self.edit("file.txt"))
         with self.assertRaises(PermissionError):
             disabled.grant_retry(blocked.decision_id, operator_approved=True)
+
+    def test_reviewer_timeout_routes_to_manual_and_allows_scoped_retry(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        def stalled(payload):
+            calls.append(payload)
+            release.wait(5)
+            return "allow"
+
+        def raise_timeout(payload):
+            raise TimeoutError("fixture reviewer timeout")
+
+        broker = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=stalled, review_timeout=0.05)
+        started = time.monotonic()
+        timed_out = broker.evaluate(request(
+            "read", request_id="timeout", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        elapsed = time.monotonic() - started
+        self.assertEqual((timed_out.outcome, timed_out.reason),
+                         (MANUAL, "reviewer-timeout"))
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(set(calls[0]), {
+            "action", "destination", "working_directory", "command_name",
+            "arguments_digest",
+        })
+        retry = broker.grant_retry(
+            timed_out.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope), (ALLOW, "once"))
+        self.assertEqual(
+            broker.evaluate(request(
+                "read", request_id="timeout-retry", resource="file.txt",
+                arguments={"path": "file.txt"})).outcome,
+            ALLOW)
+        self.assertEqual(
+            broker.evaluate(request(
+                "read", request_id="timeout-changed", resource="other.txt",
+                arguments={"path": "other.txt"})).outcome,
+            MANUAL)
+        raised = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=raise_timeout)
+        raised_decision = raised.evaluate(request(
+            "read", request_id="raised-timeout", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual((raised_decision.outcome, raised_decision.reason),
+                         (MANUAL, "reviewer-timeout"))
+
+    def test_scoped_retry_only_applies_to_pending_manual_and_session_scope(self):
+        denied_broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "deny"}])
+        denied = denied_broker.evaluate(self.edit(
+            "file.txt", request_id="denied"))
+        self.assertEqual(denied.outcome, DENY)
+        with self.assertRaises(PermissionError):
+            denied_broker.grant_retry(
+                denied.decision_id, operator_approved=True)
+
+        review_broker = ApprovalBroker(
+            self.containment,
+            [{"action": "edit", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "deny")
+        reviewer_denied = review_broker.evaluate(self.edit(
+            "file.txt", request_id="reviewer-denied"))
+        self.assertEqual(reviewer_denied.outcome, DENY)
+        with self.assertRaises(PermissionError):
+            review_broker.grant_retry(
+                reviewer_denied.decision_id, operator_approved=True)
+
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"}])
+        rejected = broker.evaluate(self.edit(
+            "file.txt", request_id="rejected", session_id="reject-session"))
+        self.assertEqual(rejected.outcome, MANUAL)
+        broker.resolve(rejected.decision_id, "reject")
+        with self.assertRaises(PermissionError):
+            broker.grant_retry(rejected.decision_id, operator_approved=True)
+
+        retry_manual = broker.evaluate(self.edit(
+            "file.txt", request_id="retry-manual",
+            session_id="retry-session"))
+        self.assertEqual(retry_manual.outcome, MANUAL)
+        retry = broker.grant_retry(
+            retry_manual.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope), (ALLOW, "once"))
+        child = broker.evaluate(self.edit(
+            "file.txt", request_id="retry-child",
+            session_id="child-session"))
+        self.assertEqual(child.outcome, MANUAL)
+        self.assertEqual(
+            broker.evaluate(self.edit(
+                "file.txt", request_id="retry-once",
+                session_id="retry-session")).outcome,
+            ALLOW)
+        self.assertEqual(
+            broker.evaluate(self.edit(
+                "file.txt", request_id="retry-again",
+                session_id="retry-session")).outcome,
+            MANUAL)
+
+        expiring = broker.evaluate(self.edit(
+            "file.txt", request_id="expire-1", session_id="expire-session"))
+        self.assertEqual(expiring.outcome, MANUAL)
+        broker.grant_retry(expiring.decision_id, operator_approved=True)
+        broker.end_session("expire-session")
+        self.assertEqual(
+            broker.evaluate(self.edit(
+                "file.txt", request_id="expire-2",
+                session_id="expire-session")).outcome,
+            MANUAL)
+
+    def test_execution_host_applies_only_allow_decisions(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+        ])
+        (self.workspace / "denied.txt").write_text("old\n", encoding="utf-8")
+        host_runs = []
+
+        def host_edit(path, value, *, request_id, session_id="host-session",
+                      **claims):
+            item = self.edit(
+                path, request_id=request_id, session_id=session_id, new=value)
+            if claims:
+                item.update(claims)
+            decision = broker.evaluate(item)
+            if decision.outcome == ALLOW:
+                (self.workspace / path).write_text(
+                    value + "\n", encoding="utf-8")
+                host_runs.append(request_id)
+                return decision, True
+            return decision, False
+
+        manual, ran = host_edit(
+            "file.txt", "host-new", request_id="manual",
+            route="auto", routing_decision="allow", preapproved=True,
+            approved=True, delegated_from="parent-session")
+        self.assertEqual(manual.outcome, MANUAL)
+        self.assertFalse(ran)
+        self.assertEqual(
+            (self.workspace / "file.txt").read_text(), "old\n")
+
+        resolved = broker.resolve(manual.decision_id, "allow_once")
+        self.assertEqual(
+            (resolved.outcome, resolved.enforced_by), (ALLOW, "host"))
+        if resolved.outcome == ALLOW:
+            (self.workspace / "file.txt").write_text(
+                "host-new\n", encoding="utf-8")
+        self.assertEqual(
+            (self.workspace / "file.txt").read_text(), "host-new\n")
+
+        repeat, ran_repeat = host_edit(
+            "file.txt", "host-again", request_id="repeat")
+        self.assertEqual(repeat.outcome, MANUAL)
+        self.assertFalse(ran_repeat)
+        self.assertEqual(
+            (self.workspace / "file.txt").read_text(), "host-new\n")
+
+        denied, ran_denied = host_edit(
+            "denied.txt", "changed", request_id="denied")
+        self.assertEqual(
+            (denied.outcome, denied.reason), (DENY, "explicit-denial"))
+        self.assertFalse(ran_denied)
+        self.assertEqual(
+            (self.workspace / "denied.txt").read_text(), "old\n")
+        self.assertEqual(host_runs, [])
+
+    def test_delegated_child_cannot_reuse_parent_session_grant(self):
+        broker = ApprovalBroker(self.containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+        ])
+        parent = broker.evaluate(self.edit(
+            "file.txt", request_id="parent", session_id="parent-session"))
+        self.assertEqual(parent.outcome, MANUAL)
+        broker.resolve(parent.decision_id, "always")
+        self.assertEqual(
+            broker.evaluate(self.edit(
+                "file.txt", request_id="parent-repeat",
+                session_id="parent-session")).outcome,
+            ALLOW)
+        child_item = self.edit(
+            "file.txt", request_id="child", session_id="child-session")
+        child_item.update({
+            "delegated_from": "parent-session",
+            "route": "auto",
+            "routing_decision": "allow",
+            "preapproved": True,
+            "approved": True,
+        })
+        child = broker.evaluate(child_item)
+        self.assertEqual(child.outcome, MANUAL)
+        self.assertEqual(child.enforced_by, "host")
 
     def test_replay_measures_prompts_and_decisions(self):
         broker = ApprovalBroker(self.containment, [
