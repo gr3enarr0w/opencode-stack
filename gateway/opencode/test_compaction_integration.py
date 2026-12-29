@@ -5,12 +5,13 @@ profile carrying routed model limits, and a local HTTP/SSE fixture. It never
 uses hosted credentials or sends paid requests. Scripted token counts are
 fixture values, not tokenizer measurements.
 
-The focused fixture checks automatic compaction at the configured 30% buffer,
-task-state retention, a missing context limit, a raw provider length rejection
-that loses task fields, guarded continuation recovery or safe stop, legacy
-migration retention, and summary-call/token accounting including abandoned
-summary responses. Runtime behavior that cannot be observed from the fixture
-boundary is reported as unverified rather than inferred.
+The focused fixture checks automatic compaction at the configured 30% buffer in
+both standalone CLI and isolated pseudo-terminal TUI sessions, task-state
+retention, a missing context limit, a raw provider length rejection that loses
+task fields, guarded continuation recovery or safe stop, legacy migration
+retention, and summary-call/token accounting including abandoned summary
+responses. Runtime behavior that cannot be observed from the fixture boundary
+is reported as unverified rather than inferred.
 """
 
 from __future__ import annotations
@@ -18,17 +19,23 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import copy
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import termios
 
 HERE = Path(__file__).resolve().parent
 GATEWAY = HERE.parent
@@ -37,6 +44,13 @@ if str(GATEWAY) not in sys.path:
 
 if __package__:
     from .test_context_session import text, turn_result
+    from .test_cli_ux import (
+        ANSI as TERMINAL_ANSI,
+        COLUMNS as TERMINAL_COLUMNS,
+        CURSOR_QUERY as TERMINAL_CURSOR_QUERY,
+        ROWS as TERMINAL_ROWS,
+        MiniScreen,
+    )
 else:
     # Direct script execution adds GATEWAY ahead of this directory on
     # sys.path, where gateway/test_context_session.py shadows the sibling
@@ -52,6 +66,13 @@ else:
     _session = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_session)
     text, turn_result = _session.text, _session.turn_result
+    from test_cli_ux import (
+        ANSI as TERMINAL_ANSI,
+        COLUMNS as TERMINAL_COLUMNS,
+        CURSOR_QUERY as TERMINAL_CURSOR_QUERY,
+        ROWS as TERMINAL_ROWS,
+        MiniScreen,
+    )
 
 import compaction
 
@@ -67,8 +88,11 @@ THRESHOLD_USAGE = 200000
 CHECKPOINT_HEADER = "Checkpoint the delivery. Preserve every line below."
 CHECKPOINT_ACK = "Fixture checkpoint recorded."
 PAUSE_ACK = "Fixture pause recorded."
+TITLE_ANSWER = "Fixture title"
 LEGACY_PROBE_PROMPT = "Run the isolated legacy configuration probe."
 LEGACY_PROBE_ANSWER = "Fixture legacy configuration accepted."
+TUI_TIMEOUT = 45
+TUI_SUMMARY_TIMEOUT = 20
 FIELDS = ("goal", "constraints", "active_jobs", "next_action")
 HEADINGS = {
     "goal": "## Objective",
@@ -137,6 +161,14 @@ def resume_prompt(nonce):
     )
 
 
+def tui_result_marker(nonce):
+    return f"TUI-RESULT-{nonce}"
+
+
+def is_prompt(latest_user, expected):
+    return latest_user.strip() == expected.strip()
+
+
 def section_value(message, heading, stops):
     start = message.find(heading)
     if start < 0:
@@ -186,6 +218,21 @@ def handoff_task(message, values):
 
 def contains_marker(body, marker):
     return re.search(rf"(?<![\w-]){re.escape(marker)}(?![\w-])", body) is not None
+
+
+def replays_rejection_summary(calls, message_texts):
+    """Recognize a native retry even when it replaces the original user prompt."""
+    markers = []
+    for row in reversed(calls):
+        if row["stage"] == "resume-rejected":
+            return any(
+                role in ("user", "assistant", "system") and contains_marker(body, marker)
+                for role, body in message_texts
+                for marker in markers
+            )
+        if row["stage"] == "summary":
+            markers.append(row["summary_marker"])
+    return False
 
 
 def inspect_request(messages, values, summary_markers=()):
@@ -277,6 +324,19 @@ def is_summary_request(messages):
         message.get("role") in ("system", "user")
         and SUMMARY_PROMPT.search(text(message))
         for message in messages
+    )
+
+
+def is_title_request(messages, tools):
+    """Separate tool-less OpenCode title generation from task continuations."""
+    if tools:
+        return False
+    prompt = "\n".join(
+        text(message) for message in messages
+        if message.get("role") in ("system", "user")
+    ).lower()
+    return "title" in prompt and any(
+        word in prompt for word in ("generate", "conversation", "short", "summary")
     )
 
 
@@ -399,11 +459,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
                     latest_user = text(message)
                     break
             summary = is_summary_request(messages)
+            title = is_title_request(messages, request.get("tools"))
             rejected = False
 
             message_texts = [(message.get("role"), text(message)) for message in messages]
             evidence = request_evidence(message_texts, values)
-            if summary:
+            if title:
+                stage = "title"
+                answer = TITLE_ANSWER
+                usage = fixture_usage(stage)
+                status = 200
+                marker = None
+            elif summary:
                 stage = "summary"
                 marker = f"HANDOFF-{state.nonce}-{index}"
                 answer = build_summary(values, evidence["input_fields"], marker)
@@ -411,7 +478,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 status = 200
             elif (
                 state.mode == "length_reject"
-                and "Final check for fixture run" in latest_user
+                and is_prompt(latest_user, resume_prompt(state.nonce))
                 and not state.rejected_length
             ):
                 state.rejected_length = True
@@ -428,20 +495,26 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 usage = fixture_usage(stage)
                 status = 200
                 marker = None
-            elif "Final check for fixture run" in latest_user:
+            elif is_prompt(latest_user, resume_prompt(state.nonce)) or (
+                state.mode == "length_reject"
+                and state.rejected_length
+                and replays_rejection_summary(state.calls, message_texts)
+            ):
                 stage = "resume"
                 markers = [row["summary_marker"] for row in state.calls if row["stage"] == "summary"]
                 answer = json.dumps(recovery_answer(messages, values, markers), sort_keys=True)
+                if state.tui_reply_marker:
+                    answer = state.tui_reply_marker + "\n" + answer
                 usage = fixture_usage(stage)
                 status = 200
                 marker = None
-            elif latest_user == LEGACY_PROBE_PROMPT:
+            elif is_prompt(latest_user, LEGACY_PROBE_PROMPT):
                 stage = "legacy-probe"
                 answer = LEGACY_PROBE_ANSWER
                 usage = fixture_usage("legacy-probe")
                 status = 200
                 marker = None
-            elif "Checkpoint the delivery." in latest_user:
+            elif is_prompt(latest_user, checkpoint_prompt(state.nonce)):
                 stage = "checkpoint"
                 answer = CHECKPOINT_ACK
                 usage = commit_tokens(
@@ -450,7 +523,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 )
                 status = 200
                 marker = None
-            elif "Continue the paused fixture run" in latest_user:
+            elif is_prompt(latest_user, settle_prompt(state.nonce)):
                 stage = "settle"
                 answer = PAUSE_ACK
                 usage = fixture_usage(stage)
@@ -501,6 +574,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         ):
             self.wfile.write(("data: " + json.dumps({**meta, **payload}) + "\n\n").encode())
         self.wfile.write(b"data: [DONE]\n\n")
+        if stage == "summary":
+            with state.lock:
+                state.completed_summaries += 1
 
 
 class FixtureState:
@@ -512,6 +588,8 @@ class FixtureState:
         self.calls = []
         self.counter = 0
         self.rejected_length = False
+        self.completed_summaries = 0
+        self.tui_reply_marker = None
         self.lock = Lock()
 
 
@@ -779,6 +857,208 @@ def run_conversation(
     return result
 
 
+def run_tui_steps(binary, opts, initial_prompt, steps):
+    """Drive the effective TUI in a pseudo-terminal with disposable state."""
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(
+            slave,
+            termios.TIOCSWINSZ,
+            struct.pack("HHHH", TERMINAL_ROWS, TERMINAL_COLUMNS, 0, 0),
+        )
+        child = subprocess.Popen(
+            [str(binary), "--standalone", "--prompt", initial_prompt],
+            cwd=opts["cwd"],
+            env=opts["env"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+        )
+    finally:
+        os.close(slave)
+
+    raw = bytearray()
+    cursor_scan = 0
+    screen_offset = 0
+    cursor_screen = MiniScreen()
+    observed = []
+
+    def answer_cursor_queries():
+        nonlocal cursor_scan, screen_offset
+        while True:
+            request = raw.find(TERMINAL_CURSOR_QUERY, cursor_scan)
+            if request < 0:
+                cursor_scan = max(
+                    cursor_scan,
+                    len(raw) - (len(TERMINAL_CURSOR_QUERY) - 1),
+                )
+                break
+            end = request + len(TERMINAL_CURSOR_QUERY)
+            if screen_offset < end:
+                cursor_screen.feed(bytes(raw[screen_offset:end]))
+                screen_offset = end
+            row = min(TERMINAL_ROWS, cursor_screen.row + 1)
+            column = min(TERMINAL_COLUMNS, cursor_screen.column + 1)
+            try:
+                os.write(master, f"\x1b[{row};{column}R".encode())
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                cursor_scan = end
+                return
+            cursor_scan = end
+        if screen_offset < len(raw):
+            cursor_screen.feed(bytes(raw[screen_offset:]))
+            screen_offset = len(raw)
+
+    def visible():
+        return TERMINAL_ANSI.sub(b"", bytes(raw))
+
+    def pump(predicate, timeout, description):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            if predicate():
+                return
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                answer_cursor_queries()
+                continue
+            if child.poll() is not None:
+                break
+        if predicate():
+            return
+        shown = visible().decode("utf-8", "replace")
+        raise AssertionError(
+            f"TUI did not reach {description}; exit={child.poll()} "
+            f"tail={shown[-1200:]!r}"
+        )
+
+    try:
+        for step in steps:
+            submit = step.get("submit")
+            if submit is not None:
+                os.write(master, submit.encode())
+                sleep(0.15)
+                os.write(master, b"\r")
+            marker = step["marker"].encode()
+            pump(
+                lambda marker=marker: marker in visible(),
+                TUI_TIMEOUT,
+                f"marker {step['marker']!r}",
+            )
+            observed.append(step["marker"])
+            wait = step.get("wait")
+            if wait is not None:
+                pump(
+                    wait,
+                    step.get("timeout", TUI_TIMEOUT),
+                    step.get("wait_label", "server condition"),
+                )
+            delay = step.get("delay")
+            if delay:
+                sleep(delay)
+    finally:
+        os.close(master)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    return observed
+
+
+def run_tui_conversation(
+    binary, root, client, endpoint, token, state, server=None, *, abandoned=False,
+):
+    if server is not None:
+        server.state = state
+    config, opts = isolate_client(root, client, endpoint, token, extra_deny=True)
+    tui_opts = dict(opts)
+    tui_opts["env"] = {
+        **opts["env"], "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
+    }
+    audit_report = compaction.audit(config)
+    values = task_values(state.nonce)
+    marker = tui_result_marker(state.nonce)
+    state.tui_reply_marker = marker
+    automatic_summary = {
+        "wait": lambda: state.completed_summaries >= 1,
+        "timeout": TUI_SUMMARY_TIMEOUT,
+        "wait_label": "automatic summary completion",
+        "delay": 0.3,
+    }
+    if abandoned:
+        steps = [{
+            "submit": None,
+            "marker": CHECKPOINT_ACK,
+            **automatic_summary,
+        }]
+    else:
+        steps = [
+            {"submit": None, "marker": CHECKPOINT_ACK, **automatic_summary},
+            {"submit": settle_prompt(state.nonce), "marker": PAUSE_ACK},
+            {"submit": resume_prompt(state.nonce), "marker": marker},
+        ]
+    observed = run_tui_steps(
+        binary, tui_opts, checkpoint_prompt(state.nonce), steps
+    )
+    annotate_summary_usage(state)
+    accounting = compaction.summary_accounting(accounting_records(state))
+    summary_rows = [row for row in state.calls if row["stage"] == "summary"]
+    resume_rows = [
+        row for row in state.calls
+        if row["stage"] == "resume" and row["status"] == 200
+    ]
+    expected = {
+        "scope": None,
+        "fields": None,
+        "handoff": None,
+        "raw": None,
+        "recovered_matches": False,
+    }
+    if resume_rows:
+        markers = [row["summary_marker"] for row in summary_rows]
+        messages = [
+            {"role": role, "content": body}
+            for role, body in resume_rows[-1]["_message_texts"]
+        ]
+        answer = recovery_answer(messages, values, markers)
+        expected = {
+            "scope": answer["scope"],
+            "fields": answer["fields"],
+            "handoff": answer["handoff"],
+            "raw": answer["raw"],
+            "recovered_matches": answer["recovered"] == values,
+        }
+    return {
+        "config_audit": audit_report,
+        "interface": "tui",
+        "tui_markers": observed,
+        "turns": [{"turn": "tui", "markers": observed}],
+        "calls": public_calls(state),
+        "summary_calls": len(summary_rows),
+        "used_summary_calls": sum(bool(row.get("used")) for row in summary_rows),
+        "abandoned_summary_calls": sum(bool(row.get("unused")) for row in summary_rows),
+        "accounting": accounting,
+        "answer": expected,
+        "length_rejections": sum(row["status"] == 400 for row in state.calls),
+        "result_marker_visible": marker in observed,
+        "checkpoint_marker_visible": CHECKPOINT_ACK in observed,
+        "triggered_without_next_prompt": abandoned and bool(summary_rows),
+    }
+
+
 def main_case_passed(case):
     answer = case["answer"]
     return (
@@ -796,6 +1076,63 @@ def main_case_passed(case):
         and case["accounting"]["complete"]
         and case["accounting"]["summary"]["calls"] == case["summary_calls"]
         and case["accounting"]["summary"]["tokens"] is not None
+    )
+
+
+def tui_automatic_passed(case):
+    answer = case["answer"]
+    present = {field: True for field in FIELDS}
+    return (
+        case["config_audit"]["ok"]
+        and case["config_audit"]["compaction"]["auto"] is True
+        and case["config_audit"]["compaction"]["buffer"] == BUFFER
+        and case["config_audit"]["models"]["auto"]["effective_trigger"] == TRIGGER
+        and case.get("interface") == "tui"
+        and case.get("checkpoint_marker_visible") is True
+        and case.get("result_marker_visible") is True
+        and case["summary_calls"] >= 1
+        and case["used_summary_calls"] >= 1
+        and answer["scope"] == "handoff"
+        and answer["fields"] == present
+        and answer["handoff"] == present
+        and answer["recovered_matches"]
+        and case["accounting"]["complete"]
+        and case["accounting"]["summary"]["calls"] == case["summary_calls"]
+        and case["accounting"]["summary"]["used_calls"] == case["used_summary_calls"]
+        and case["accounting"]["summary"]["abandoned_calls"] == case["abandoned_summary_calls"]
+        and case["accounting"]["summary"]["tokens"] is not None
+        and case["length_rejections"] == 0
+    )
+
+
+def tui_abandoned_summary_passed(case):
+    present = {field: True for field in FIELDS}
+    summary_calls = [
+        row for row in case["calls"] if row["stage"] == "summary"
+    ]
+    return (
+        case["config_audit"]["ok"]
+        and case["config_audit"]["compaction"]["auto"] is True
+        and case["config_audit"]["compaction"]["buffer"] == BUFFER
+        and case["config_audit"]["models"]["auto"]["effective_trigger"] == TRIGGER
+        and case.get("interface") == "tui"
+        and case.get("checkpoint_marker_visible") is True
+        and case.get("triggered_without_next_prompt") is True
+        and case["summary_calls"] >= 1
+        and case["used_summary_calls"] == 0
+        and case["abandoned_summary_calls"] == case["summary_calls"]
+        and bool(summary_calls)
+        and all(row["input_fields"] == present for row in summary_calls)
+        and not any(row["stage"] == "resume" for row in case["calls"])
+        and case["accounting"]["complete"]
+        and case["accounting"]["summary"]["calls"] == case["summary_calls"]
+        and case["accounting"]["summary"]["used_calls"] == 0
+        and case["accounting"]["summary"]["abandoned_calls"] == case["abandoned_summary_calls"]
+        and case["accounting"]["summary"]["abandoned"]["tokens"] is not None
+        and case["accounting"]["summary"]["abandoned"]["tokens"]["total"] > 0
+        and case["accounting"]["summary"]["tokens"]
+        == case["accounting"]["summary"]["abandoned"]["tokens"]
+        and case["length_rejections"] == 0
     )
 
 
@@ -1117,6 +1454,26 @@ def scenario(binary):
                     }[name]
                     cases[name]["passed"] = check(cases[name])
 
+                tui_state = FixtureState(token, mode="compact", high_usage=True)
+                tui_state.nonce = state.nonce
+                cases["tui_automatic_30_percent"] = run_tui_conversation(
+                    binary, root / "tui_automatic_30_percent", client,
+                    endpoint, token, tui_state, server=server,
+                )
+                cases["tui_automatic_30_percent"]["passed"] = tui_automatic_passed(
+                    cases["tui_automatic_30_percent"]
+                )
+
+                abandoned_state = FixtureState(token, mode="compact", high_usage=True)
+                abandoned_state.nonce = state.nonce
+                cases["tui_abandoned_summary"] = run_tui_conversation(
+                    binary, root / "tui_abandoned_summary", client,
+                    endpoint, token, abandoned_state, server=server, abandoned=True,
+                )
+                cases["tui_abandoned_summary"]["passed"] = (
+                    tui_abandoned_summary_passed(cases["tui_abandoned_summary"])
+                )
+
                 migration = migration_probe(root)
                 legacy = legacy_runtime_probe(
                     binary, root, client, endpoint, token, server
@@ -1169,8 +1526,9 @@ def scenario(binary):
             "live routing/fallback behavior and provider capacity",
             "universal enforcement of legacy compaction.tail_turns and compaction.prune",
             "summary enforcement beyond the scripted native prompt/replay fixture",
+            "background-summary metadata not supplied by the loopback request; absence stays unknown",
             "in-process interception of OpenCode's internal retry; the guard acts at turn boundaries",
-            "installed TUI rendering/guarding and any live profile integration",
+            "installed TUI guarding and any live user-profile integration beyond the isolated PTY fixture",
         ],
     }
     return report
