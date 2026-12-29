@@ -1,5 +1,7 @@
 """Isolated regressions for the GSD phased-plan wave adapter."""
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
 import sys
@@ -642,6 +644,121 @@ class OutcomeAndRepairTests(unittest.TestCase):
                     )
             self.assertEqual(worker.call_count, 0)
             self.assertEqual(reviewer.call_count, 1)
+
+
+class GSDRunTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = Path(self.tmp.name).resolve()
+        self.plan_path = self.project / "plan.json"
+        self.plan_path.write_text(json.dumps(phased_plan()), encoding="utf-8")
+
+    def run_main(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = dispatch.main([
+                "--project", str(self.project),
+                *extra,
+                "--approved", *sorted(APPROVED),
+            ])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_gsd_plan_translates_and_uses_existing_dispatcher_not_planner(self):
+        calls = []
+
+        def native(project, plan, approved, alias, gate, **options):
+            calls.append((project, plan, approved, alias, gate, options))
+            return {"alpha", "beta", "join"}
+
+        with patch.object(dispatch, "_plan") as planner, \
+                patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch", side_effect=native) as run:
+            code, out, err = self.run_main(
+                "--gsd-plan", str(self.plan_path), "--gateway-alias", "local",
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("accepted: alpha, beta, join", out)
+        planner.assert_not_called()
+        preflight.assert_called_once_with("local")
+        run.assert_called_once()
+        project, tasks, approved, alias, gate, options = calls[0]
+        self.assertEqual(project, self.project)
+        self.assertEqual([task["id"] for task in tasks], ["alpha", "beta", "join"])
+        self.assertEqual(approved, APPROVED)
+        self.assertEqual(alias, "local")
+        self.assertIs(gate, dispatch._gate)
+        self.assertEqual(options, {"journal": None, "owner": None})
+
+    def test_gsd_plan_rejects_ambiguous_objective_recovery_and_unsigned_scope(self):
+        invalid = [
+            ["plan objective", "also plan", "--gsd-plan", str(self.plan_path)],
+            ["plan with recover", "--gsd-plan", str(self.plan_path),
+             "--recover", str(self.project / "j"), "--assignment", "id", "--owner", "me"],
+            ["plan with retry verification", "--gsd-plan", str(self.plan_path),
+             "--recover", str(self.project / "j"), "--retry-verification",
+             "--assignment", "id", "--owner", "me", "--criterion", "c"],
+            ["plan with retry consultation", "--gsd-plan", str(self.plan_path),
+             "--recover", str(self.project / "j"), "--retry-consultation",
+             "--assignment", "id", "--owner", "me"],
+            ["unsigned journal", "--gsd-plan", str(self.plan_path),
+             "--journal", str(self.project / "journal")],
+        ]
+        for label, *extra in invalid:
+            with self.subTest(label), patch.object(dispatch, "_dispatch") as run:
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_main(*extra)
+                self.assertEqual(raised.exception.code, 2)
+                run.assert_not_called()
+
+        bad_plan = self.project / "bad-plan.json"
+        plan = phased_plan()
+        plan["phases"][0]["tasks"][0]["writes"] = ["src/unapproved.py"]
+        bad_plan.write_text(json.dumps(plan), encoding="utf-8")
+        with patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch") as run:
+            code, _out, err = self.run_main("--gsd-plan", str(bad_plan))
+        self.assertEqual(code, 2)
+        self.assertIn("outside approved scope", err)
+        preflight.assert_not_called()
+        run.assert_not_called()
+
+    def test_gsd_plan_without_objective_and_missing_plan_never_dispatch(self):
+        with patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch") as run:
+            code, out, err = self.run_main("--gsd-plan", str(self.project / "missing.json"))
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "dispatch: invalid GSD plan\n")
+        preflight.assert_not_called()
+        run.assert_not_called()
+
+        with patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_plan") as planner, \
+                patch.object(dispatch, "_dispatch") as run:
+            code, out, err = self.run_main("   ")
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "dispatch: objective must be nonempty\n")
+        preflight.assert_not_called()
+        planner.assert_not_called()
+        run.assert_not_called()
+
+    def test_normal_dispatch_and_unapproved_gsd_paths_stay_explicit(self):
+        with patch.object(dispatch, "_plan", return_value=["plan"]) as planner, \
+                patch.object(dispatch, "_dispatch", return_value={"done"}) as run, \
+                patch.object(dispatch, "_preflight"):
+            code, out, _err = self.run_main("normal objective")
+        self.assertEqual(code, 0)
+        self.assertIn("accepted: done", out)
+        planner.assert_called_once()
+        self.assertEqual(run.call_args.args[1], ["plan"])
+
+        with patch.object(dispatch, "_dispatch") as run:
+            code, _out, err = self.run_main(
+                "--gsd-plan", str(self.project / "missing.json"),
+            )
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("dispatch:"))
+        run.assert_not_called()
 
 
 class ToolingRegistrationTests(unittest.TestCase):
