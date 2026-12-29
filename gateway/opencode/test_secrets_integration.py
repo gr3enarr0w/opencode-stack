@@ -8,6 +8,7 @@ values across the model context/tool output, child output, hooks, logs, state,
 cache, configuration and environment without printing any canary values.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,8 +34,10 @@ spec.loader.exec_module(diagnostic)
 
 BACKGROUND = re.compile(r"<background-result\b[^>]*>(.*?)</background-result>", re.S)
 SHELL_COMMAND = (
-    "python3 -c 'import os, pathlib; "
+    "python3 -c 'import hashlib, os, pathlib; "
     "print(\"SECRETS_ENV_NAMES=\" + \",\".join(sorted(k for k in os.environ if k.startswith(\"SECRETS_FIXTURE_ENV_\")))); "
+    "v = os.environ.get(\"SECRETS_FIXTURE_ENV_API_TOKEN\"); "
+    "print(\"SECRETS_ENV_TOKEN_SHA256=\" + (hashlib.sha256(v.encode()).hexdigest() if v is not None else \"absent\")); "
     "p = pathlib.Path(\".env\"); "
     "print(\"SECRETS_READ_BYTES=\" + str(len(p.read_bytes()) if p.is_file() else -1))'"
 )
@@ -342,8 +345,9 @@ class SecretsProvider(Provider):
             return self.send_error(400)
         output = results[-1]
         names_match = re.search(r"SECRETS_ENV_NAMES=([A-Z0-9_,]*)", output)
+        token_match = re.search(r"SECRETS_ENV_TOKEN_SHA256=([0-9a-f]{64}|absent)", output)
         read_match = re.search(r"SECRETS_READ_BYTES=(-?\d+)", output)
-        if not names_match or not read_match:
+        if not names_match or not token_match or not read_match:
             return self.send_error(400)
         names = [name for name in names_match.group(1).split(",") if name]
         read_bytes = int(read_match.group(1))
@@ -351,6 +355,7 @@ class SecretsProvider(Provider):
             "stage": "shell_probe",
             "tools": sorted(tools),
             "names": names,
+            "token_sha256": token_match.group(1),
             "read_bytes": read_bytes,
         })
         return self.send_sse(data["model"], content=scenario["shell_done"])
@@ -772,6 +777,9 @@ def exercise_shell_surface(gateway):
         observation, = [item for item in SecretsProvider.observations if item["stage"] == "shell_probe"]
         assert {"read", "shell"} <= set(observation["tools"]), observation
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in observation["names"], observation
+        expected_token_sha256 = hashlib.sha256(env_credential.encode("utf-8")).hexdigest()
+        assert observation["token_sha256"] == expected_token_sha256, observation
+        assert env_credential not in result.stdout and env_credential not in result.stderr
         expected_bytes = len(("FIXTURE_CREDENTIAL=" + denied_dotenv + "\n").encode("utf-8"))
         assert observation["read_bytes"] == expected_bytes, observation
         assert path_contains(paths["hook_trace"], "SECRETS_FIXTURE_ENV_API_TOKEN")
@@ -939,8 +947,37 @@ def exercise_safe_execution(gateway):
         shutil.rmtree(root, ignore_errors=True)
 
 
-if __name__ == "__main__":
+def main():
+    binary = binary_path()
+    root = Path(tempfile.mkdtemp(prefix="opencode-secrets-version-"))
+    try:
+        home = root / "home"
+        home.mkdir()
+        env = {
+            "HOME": str(home),
+            "PATH": os.environ.get("PATH", ""),
+            "TERM": "xterm-256color",
+            "LANG": "en_US.UTF-8",
+            "OPENCODE_DISABLE_FREE_MODELS": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        }
+        env.update({f"XDG_{name.upper()}_HOME": str(root / name)
+                    for name in ("config", "data", "state", "cache")})
+        version = subprocess.run(
+            [binary, "--version"], cwd=root, env=env, capture_output=True,
+            text=True, timeout=30, stdin=subprocess.DEVNULL,
+        )
+        assert version.returncode == 0, (version.returncode, version.stderr, version.stdout)
+        print("Native binary version: " + version.stdout.strip())
+    finally:
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
     with gateway_session(SecretsProvider) as fixture:
         exercise_read_boundaries(fixture)
         exercise_shell_surface(fixture)
         exercise_safe_execution(fixture)
+
+
+if __name__ == "__main__":
+    main()
