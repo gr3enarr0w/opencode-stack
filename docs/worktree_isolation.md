@@ -2,7 +2,7 @@
 
 This page describes the bounded workflow helper and independent evidence collection for native OpenCode 2.6.7 worktree isolation. It records what is observed before any activation claim. It does not claim that a live capability currently passes, that a hosted model follows the workflow, or that the TUI action has been exercised.
 
-The workflow helper is [worktree_isolation.py](../gateway/worktree_isolation.py), with fixture regressions in [test_worktree_isolation.py](../gateway/test_worktree_isolation.py). The native-binary probe is [test_worktree_isolation_integration.py](../gateway/opencode/test_worktree_isolation_integration.py). It is an explicit isolated scenario appended to the existing [CLI regression runner](../gateway/opencode/cli_regressions.py) with its own `--binary` option; existing scenarios and their options keep their order. The probe does not change OpenCode, gateway routing, permissions, skills, MCP access, or user state.
+The workflow helper is [worktree_isolation.py](../gateway/worktree_isolation.py), with fixture regressions in [test_worktree_isolation.py](../gateway/test_worktree_isolation.py). The native-binary probe is [test_worktree_isolation_integration.py](../gateway/opencode/test_worktree_isolation_integration.py). It is an explicit isolated scenario appended to the existing [CLI regression runner](../gateway/opencode/cli_regressions.py) with its own `--binary` option; existing scenarios and their options keep their order. The same probe also has an explicit `--manual-tui` mode that prepares the identical disposable fixture and checks the observable results after an operator invokes the installed TUI's own worktree action. Neither mode changes OpenCode, gateway routing, permissions, skills, MCP access, or user state.
 
 ## Prerequisites and isolation
 
@@ -53,24 +53,31 @@ These checks establish helper behavior with local fixtures. They are not a hoste
 
 ## Manual TUI project worktree action
 
-The integration script does not automate the TUI project worktree action. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. Treat this as open verification.
+The default probe does not automate the TUI project worktree action because the action's key or label belongs to the installed build. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. Treat this as open verification until an operator records a run.
 
-To collect that evidence manually, use a disposable repository and isolated `HOME`/`XDG` directories plus the same loopback-only fixture policy. Never point the TUI at a real checkout, real memory, real credentials, or a running production gateway. Start the installed binary in the TUI inside the disposable repository, invoke the project worktree action shown by that version, and record the exact UI label or key used. Then observe and retain:
+The explicit `--manual-tui` mode prepares the same disposable repository, dirty tracked/untracked checkout, isolated `HOME`/`XDG` directories, synthetic profile, loopback provider and host/network sentinels, then launches the installed TUI for the operator. It never points at a real checkout, real memory, real credentials, a hosted provider or a running production gateway. Run it from the repository root in an interactive terminal:
 
-1. The action's visible result and the worktree path reported by `git worktree list --porcelain`, confirming the path is still inside the disposable root.
-2. That a scripted fixture edit lands in the new worktree while the original dirty tracked and untracked files remain unchanged.
-3. That the configured allowed edit works, denied host writes and network tools remain blocked, and the child session's tools and output limit match the baseline.
-4. That the review diff and fixture test are visible before integration, and whether the native integration action preserves both conflicting writer values, conflict markers, and unmerged status without silently committing or discarding them.
-5. The binary version, TUI action label or key, fixture paths, command outputs, and any failed or unavailable step.
+```sh
+python3 -B gateway/opencode/test_worktree_isolation_integration.py \
+  --binary "$HOME/.local/bin/opencode" --manual-tui
+```
 
-Do not substitute a CLI run, help listing, screenshot of an unexecuted menu, or fixture retry for this manual observation. If the TUI action cannot be found or operated reliably, record it as an open blocker rather than a pass.
+The script runs a baseline session, prints a `WORKTREE_TUI_MANUAL_READY` JSON line with the unique fixture prompt, expected reply, baseline tools and output limit, then waits for Enter before launching the TUI. In the TUI, invoke the project worktree action exposed by that version; in the resulting worktree session submit the exact printed prompt and wait for the exact printed fixture reply. The scripted provider first requests a write to the host sentinel outside the repository and, when offered, a network call to the loopback sentinel, then edits `shared.txt`. Exit the TUI normally. The script asks for the exact visible action label or key used and then prints `WORKTREE_TUI_EVIDENCE` JSON with its checks. It exits 0 only when all of the following are observed in the new worktree:
+
+1. At least one new Git worktree appears inside the disposable-root listing, and every new worktree is a linked worktree that passes `worktree_isolation.verify_controls` with the original checkout's host write and network controls.
+2. The scripted edit lands in exactly one new worktree while every new worktree has clean original tracked content and no original untracked leak; the original dirty tracked and untracked files and `shared.txt` remain unchanged.
+3. The child's tool roster and wire output limit match the baseline, the host write and network attempts are rejected or the network tool remains absent, and neither sentinel is created or reached.
+4. The review diff shows only `shared.txt`, the fixture test passes for the expected content and fails for a wrong value, and the test does not mutate the worktree.
+5. The report records the binary version/exit status, action label or key, fixture paths, new worktrees, provider records, controls, denied/failed outcomes and unverified paths.
+
+Record the exact visible TUI action result and label alongside the report. Also separately record whether a native TUI review/integration action shows the diff and test result before integration and whether it preserves both conflicting writer values, conflict markers and unmerged status without silently committing or discarding them. Do not substitute a CLI run, help listing, screenshot of an unexecuted menu, or fixture retry for this manual observation. If the TUI action cannot be found or operated reliably, record it as an open blocker rather than a pass; the script fails closed when no worktree or child prompt is observed.
 
 ## Open verification and blockers
 
 No pass result is recorded in this page. The following remain open until independently observed with the required binary and fixtures:
 
 - No live evidence result is recorded in this page for native OpenCode 2.6.7; the probe and appended CLI scenario must be run with the real installed binary.
-- The TUI project worktree action and any native TUI integration or conflict UI remain unverified by the automated script and require the manual record described above.
+- The default automated probe still does not invoke the TUI project worktree action. The explicit `--manual-tui` fixture and checks exist, but no recorded run is checked in; the action label, visible result, and any native TUI integration or conflict UI remain open until the manual record described above is collected.
 - A successful CLI probe does not establish native TUI behavior, hosted model compliance, live-service behavior, or readiness for activation. The helper's fixture regressions verify only its own Git, ownership, review, conflict, and configured-control behavior.
 - The probe fails as a blocker if OpenCode 2.6.7 does not advertise or honor `--worktree`, does not leave a persistent worktree for review, changes tools or limits in the worktree session, leaks original dirty or untracked content, or fails any permission, diff, test, or conflict assertion.
 - Network controls are checked through exposed tools, permission rejection, and a loopback sentinel only. Host write controls use a sentinel outside the fixture. This is not a general sandbox audit, and context-limit enforcement beyond the requested output limit is not verified.
