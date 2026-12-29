@@ -39,8 +39,8 @@ _BEARER = re.compile(
 )
 _ASSIGNMENT = re.compile(
     r"""(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|refresh[_-]?token|"""
-    r"""auth[_-]?token|password|passwd|secret|credential)\b"""
-    r"""(\s*[:=]\s*)(?!\[redacted\])(?:["']?)([^\s"'`,;}]+)"""
+    r"""auth[_-]?token|private[_-]?key|password|passwd|secret|credential)\b"""
+    r"""([\"']?)(\s*[:=]\s*)(?P<quote>["']?)(?!\[redacted\])([^\s"'`,;}]+)"""
 )
 _TOKEN_PATTERNS = (
     re.compile(r"\b(?:sk-(?:proj-|live-|test-)?|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]{12,}\b"),
@@ -48,8 +48,8 @@ _TOKEN_PATTERNS = (
 )
 _SENSITIVE_KEY = re.compile(
     r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"client[_-]?secret|password|passwd|secret|credential|authorization|"
-    r"^token$|^auth$)"
+    r"private[_-]?key|client[_-]?secret|password|passwd|secret|credential|"
+    r"authorization|^token$|^auth$)"
 )
 _SENSITIVE_PART_TYPES = {
     "tool", "tool_use", "tool-use", "tool_call", "tool-call",
@@ -92,7 +92,11 @@ def redact_text(text):
     text = _AUTH_HEADER.sub(lambda match: match.group(1) + REDACTED, text)
     text = _BEARER.sub(lambda match: match.group(1) + REDACTED, text)
     text = _ASSIGNMENT.sub(
-        lambda match: match.group(1) + match.group(2) + REDACTED, text,
+        lambda match: (
+            match.group(1) + match.group(2) + match.group(3)
+            + match.group("quote") + REDACTED
+        ),
+        text,
     )
     for pattern in _TOKEN_PATTERNS:
         text = pattern.sub(REDACTED, text)
@@ -102,6 +106,22 @@ def redact_text(text):
 sanitize_text = redact_text
 sanitize = redact_text
 redact = redact_text
+
+
+def _redact_sensitive_value(value):
+    """Redact every leaf beneath a sensitive key while keeping its shape."""
+    if isinstance(value, dict):
+        return {
+            key: _redact_sensitive_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_sensitive_value(item) for item in value]
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (str, int, float)):
+        return REDACTED if str(value) else value
+    return REDACTED if value is not None else value
 
 
 def sanitize_data(value):
@@ -116,12 +136,8 @@ def sanitize_data(value):
         result = {}
         for key, item in value.items():
             key_text = str(key)
-            if (
-                _SENSITIVE_KEY.search(key_text)
-                and isinstance(item, (str, int, float))
-                and not isinstance(item, bool)
-            ):
-                result[key] = REDACTED if str(item) else item
+            if _SENSITIVE_KEY.search(key_text):
+                result[key] = _redact_sensitive_value(item)
             else:
                 result[key] = sanitize_data(item)
         return result
@@ -453,6 +469,8 @@ def render_markdown(data, *, sanitize=False):
     """
     if isinstance(data, str):
         return redact_text(data) if sanitize else data
+    if sanitize:
+        data = sanitize_data(data)
     roots, children = _session_list(data)
     root = roots[0] if roots else {"messages": []}
     meta = _session_meta(root)
