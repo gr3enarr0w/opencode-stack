@@ -3,6 +3,10 @@ from tooling_changes import affects_cli
 
 
 class ToolingChangeTests(unittest.TestCase):
+    def test_desktop_parity_selects_cli_regressions(self):
+        for name in ("desktop_parity.py", "test_desktop_parity.py"):
+            self.assertTrue(affects_cli("gateway/" + name))
+
     def test_run_pause_selects_cli_regressions(self):
         for name in ("run_pause.py", "test_run_pause.py"):
             self.assertTrue(affects_cli("gateway/" + name))

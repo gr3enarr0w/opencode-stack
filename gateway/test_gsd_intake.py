@@ -1,16 +1,21 @@
 """Regressions for pure GSD intake and routing contracts."""
 
+from dataclasses import replace
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import gsd_intake_cli
 from gsd_intake import (
     DeepRecon,
+    GsdPlan,
     IntakeError,
     IntakePath,
+    PlanCriterion,
     RouteDecision,
     UntrustedSourceError,
     intake,
@@ -518,6 +523,23 @@ class IntakeContractTests(unittest.TestCase):
         with self.assertRaises(IntakeError):
             plan_from_dict(tampered)
 
+    def test_direct_plan_bypass_cannot_skip_integrity_or_approval_checks(self):
+        first = intake(document(record())).plan
+        other = record(locator="docs/other.md", id="REQ-2", title="Other")
+        key = first.sources[0].key
+        bypasses = (
+            replace(first, sources=(replace(first.sources[0], approved=False),)),
+            replace(
+                first,
+                acceptance_criteria=(PlanCriterion(key, "Injected criterion."),),
+            ),
+            replace(first, schema_version=2),
+            GsdPlan(sources=(object(),)),
+        )
+        for bypass in bypasses:
+            with self.subTest(bypass=bypass), self.assertRaises(IntakeError):
+                intake(document(other), existing=bypass)
+
     def test_issue_161_planning_example_separates_existing_and_proposed(self):
         existing = record(
             source="local_file",
@@ -653,6 +675,31 @@ class DeepReconContractTests(unittest.TestCase):
                 "kind": "bmad_deep_recon",
                 "question": "Research this automatically",
             })
+
+
+class ConversationalSelectionTests(unittest.TestCase):
+    def test_guidance_is_pure_and_covers_opt_in_selection(self):
+        trusted = str(CLI)
+        guidance = gsd_intake_cli.conversational_guidance(trusted)
+        self.assertIsInstance(guidance, str)
+        for phrase in (
+            "Opt-in", "defaults unchanged", "advice", "direct", "small work",
+            "dependent", "Deep Recon", "explicitly", "on_demand=true",
+            "stdin", "never interpolate", "Untrusted inputs are never authorized",
+        ):
+            self.assertIn(phrase, guidance)
+        self.assertIn("python3 -B ", guidance)
+        self.assertIn("python3 -B " + shlex.quote(trusted), guidance)
+        self.assertEqual(guidance, gsd_intake_cli.conversational_guidance(trusted))
+
+    def test_guidance_rejects_untrusted_or_nonabsolute_paths(self):
+        for bad in (
+            None, "", "gateway/gsd_intake_cli.py", "./gsd_intake_cli.py",
+            "/tmp/untrusted/gsd_intake_cli.py", str(CLI) + " ; rm -rf /",
+            str(CLI) + "\n", str(CLI) + "\x00", 123,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gsd_intake_cli.conversational_guidance(bad)
 
 
 class CliAdapterTests(unittest.TestCase):
@@ -902,6 +949,7 @@ class CliAdapterTests(unittest.TestCase):
             "gateway/gsd_intake.py",
             "gateway/gsd_intake_cli.py",
             "gateway/test_gsd_intake.py",
+            "gateway/opencode/test_gsd_intake_integration.py",
         ):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
