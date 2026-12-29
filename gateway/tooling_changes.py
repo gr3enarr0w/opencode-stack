@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "outage_recovery.py",
+    "desktop_parity.py", "test_desktop_parity.py",
     "test_verified_versions.py",
     "test_compaction.py",
     "test_containment.py",
