@@ -150,6 +150,35 @@ def has_shell(tools):
     return "shell" if "shell" in tools else ("bash" if "bash" in tools else None)
 
 
+def tool_result_has_failure(messages, tool_call_id):
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        if message.get("tool_call_id") == tool_call_id:
+            if TEST_FAIL in json.dumps(message.get("content"), ensure_ascii=False):
+                return True
+        for field in ("content", "parts"):
+            parts = message.get(field)
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if (isinstance(part, dict)
+                        and part.get("type") in ("tool-result", "tool_result")
+                        and part.get("tool_call_id") == tool_call_id
+                        and TEST_FAIL in json.dumps(part, ensure_ascii=False)):
+                    return True
+    return False
+
+
+assert tool_result_has_failure([
+    {"role": "tool", "tool_call_id": "expected", "content": TEST_FAIL}
+], "expected")
+assert not tool_result_has_failure([
+    {"role": "tool", "tool_call_id": "other", "content": TEST_FAIL},
+    {"role": "assistant", "content": TEST_FAIL},
+], "expected")
+
+
 def event_log_path(fixture):
     return Path(fixture) / "attention-events.jsonl"
 
@@ -297,27 +326,10 @@ class AttentionProvider(Provider):
                     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
                     self.log("test-command-dispatched")
                     return self.operation(data, shell, {"command": command})
-                def tool_result_has_failure():
-                    messages = data.get("messages", []) if isinstance(data, dict) else []
-                    for message in messages:
-                        if not isinstance(message, dict):
-                            continue
-                        if message.get("role") == "tool":
-                            content = message.get("content")
-                            if TEST_FAIL in json.dumps(content, ensure_ascii=False):
-                                return True
-                        for field in ("content", "parts"):
-                            parts = message.get(field)
-                            if not isinstance(parts, list):
-                                continue
-                            for part in parts:
-                                if (isinstance(part, dict)
-                                        and part.get("type") in ("tool-result", "tool_result")
-                                        and TEST_FAIL in json.dumps(part, ensure_ascii=False)):
-                                    return True
-                    return False
+                call_id = calls[-1].get("id") if calls else None
+                messages = data.get("messages", []) if isinstance(data, dict) else []
 
-                if tool_result_has_failure():
+                if tool_result_has_failure(messages, call_id):
                     self.log("test-failure-result-observed")
                 else:
                     self.log("test-failure-result-missing")
