@@ -87,11 +87,12 @@ python3 -B gateway/compaction.py continuity evidence.json
 
 The real-binary probe uses a disposable home/config/XDG/project tree and a
 scripted loopback SSE provider. It generates the 256K/30% profile through the
-production profile generator, runs the installed binary for the automatic,
-degraded, raw length-rejection, guarded recovery, and safe-stop cases, and
-invokes the real migration command. It uses no credentials, personal state,
-network, LiteLLM, or paid requests, and it does not modify the live profile or
-tracked defaults.
+production profile generator, runs the installed binary for the standalone
+automatic, degraded, raw length-rejection, guarded recovery, and safe-stop
+cases, drives isolated pseudo-terminal TUI automatic-threshold and
+abandoned-summary cases in disposable profiles, and invokes the real migration
+command. It uses no credentials, personal state, network, LiteLLM, or paid
+requests, and it does not modify the live profile or tracked defaults.
 
 ```sh
 python3 -B -m unittest discover -s gateway -p 'test_compaction.py'
@@ -121,6 +122,23 @@ The probe's report separates:
   must survive native compaction in the replayed summary handoff and be
   returned by the final stub response. A missing summary field is reported as
   a failed field, not assumed to survive.
+- **TUI automatic threshold crossing:** `tui_automatic_30_percent` runs the
+  effective TUI in a pseudo-terminal with `--standalone --prompt` and no
+  `--model` override, using the generated `local-gateway/auto` 256K/30%
+  profile and disposable state. One TUI process handles the checkpoint, settle,
+  and resume inputs; after the scripted 200,000-token checkpoint crosses the
+  179,200 trigger, the first step waits for the automatic summary completion
+  before the settle input. The case passes only when the checkpoint and final
+  result markers are observed in the ANSI-stripped TUI output, a native summary
+  is replayed, all four task fields appear in the handoff and final JSON
+  recovery, no length rejection occurs, and summary/used call counts and tokens
+  agree with complete accounting. `tui_abandoned_summary` closes the TUI after
+  the checkpoint turn's automatic summary call completes and before any next
+  prompt. It requires all four task fields on the summary request, no resumed
+  request, zero used summaries, every summary classified abandoned, positive
+  abandoned token totals equal to the summary totals, and complete accounting.
+  A passing `tui_abandoned_summary` case therefore records an unreused summary
+  call from the effective TUI path, not only an offline fixture.
 - **Degraded cases:** a config with the `context` field removed from each
   model's otherwise intact `limit` is audited as `missing_context_limit` with no
   guessed trigger, and must continue without losing the task fields; the case
@@ -180,9 +198,12 @@ The probe's report separates:
   not.
 - **Summary accounting:** every scripted summary call and its fixture usage is
   included, with each generated handoff marker later checked for reuse. Calls
-  whose marker never appears in a later request remain in the abandoned total.
-  Background metadata is reported when present; absence is kept as unknown.
-  Use these counts to compare changes before altering production defaults.
+  whose marker never appears in a later request remain in the abandoned total;
+  the abandoned TUI case supplies at least one such call from a real native
+  summary request, and its token count must be included in the abandoned total.
+  Background metadata is reported when present; absence is kept as unknown
+  because the loopback request does not expose it. Use these counts to compare
+  changes before altering production defaults.
 
 ## Guarded continuity boundary and remaining limitations
 
@@ -205,7 +226,10 @@ invented missing fields.
 - The guard does not run automatically in the TUI or in ordinary interactive
   sessions. Use the durable checkpoint/recovery prompt path from your own
   workflow, or use the `continuity` command to check captured evidence before
-  resuming. TUI-specific rendering and guarding remain unverified.
+  resuming. The isolated PTY fixture drives automatic threshold crossing and
+  multiple turns in the effective TUI, but guarding inside the TUI, visual
+  layout/styling, installed-profile integration, and interactive human input
+  remain unverified.
 - Offline unit fixtures prove the decision logic and wire-evidence handling;
   the loopback probe proves the installed binary's request sequencing with a
   scripted stub. Neither proves real model comprehension, tokenizer counts,
@@ -213,13 +237,22 @@ invented missing fields.
 
 ## Evidence boundary
 
-The fixture establishes request sequencing, native summary replay,
-state-field retention, retry handling, guarded recovery and safe stop,
-migration retention, and summary-call accounting for the exact binary version
-printed in the report. It does not establish real model comprehension,
-tokenizer counts, upstream billing, live provider capacity, fallback routing,
+When the probe passes, the fixture establishes request sequencing, native
+summary replay, state-field retention, retry handling, guarded recovery and
+safe stop, migration retention, and summary-call accounting for the exact
+binary version printed in the report. Its isolated PTY cases additionally
+exercise automatic threshold crossing and an unreused automatic summary in the
+effective TUI using disposable state and a loopback provider; they check output
+markers rather than visual layout, and the automatic guard still runs only at
+the fixture boundary.
+It does not establish real model comprehension, tokenizer counts, upstream
+billing, live provider capacity, fallback routing, installed-profile behavior,
 or DCP policy behavior. The tracked and generated production defaults are left
 unchanged by this probe. The existing CLI suite continues to cover its
-standalone Mini and TUI sessions; the threshold and length-rejection scenarios
-are standalone CLI fixtures, so TUI-specific rendering of a compaction
-crossing remains an explicit unverified surface unless separately observed.
+standalone Mini and TUI sessions; for manual verification of an installed
+profile, run the probe command above unchanged (it never touches the live
+profile) and record the binary version, `tui_automatic_30_percent`,
+`tui_abandoned_summary`, and the `unverified` list in the report. A real live
+TUI check, if separately required, should use a disposable `OPENCODE_CONFIG`,
+`HOME`, and XDG tree with a loopback provider and must not spend provider
+credits or write user state.

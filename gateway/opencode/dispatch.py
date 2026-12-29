@@ -157,6 +157,17 @@ def _account_recovery_event(event):
     if event.get("type") != "error":
         return False
     error = event.get("error")
+    if isinstance(error, dict) and error.get("type") == "provider.quota":
+        # Forge serializes only a sanitized error category. An ordinary 429,
+        # denial, malformed body or transient rate limit must never switch.
+        retry = error.get("retryAfterMs", 0)
+        if (set(error) - {"type", "status", "message", "response", "retryAfterMs"}
+                or type(retry) is not int or retry < 0
+                or type(error.get("status")) is not int or error["status"] != 429
+                or not isinstance(error.get("message"), str)
+                or error.get("response") != {"body": '{"category": "insufficient_quota"}'}):
+            return False
+        return claude_sdk._remote_enabled(Path(claude_sdk._calibration().ROOT) / "gateway-private")
     if (not isinstance(error, dict)
             or set(error) != {"type", "status", "message", "response"}):
         return False
