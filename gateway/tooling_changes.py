@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "team_dispatch.py",
+    "test_compaction.py",
     "test_team_dispatch.py",
 
     "session_handoff.py", "test_session_handoff.py",
