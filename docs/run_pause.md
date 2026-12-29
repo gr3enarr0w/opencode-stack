@@ -1,0 +1,20 @@
+# Run pause module
+
+`gateway/run_pause.py` provides in-memory active-time budgets and a supervisor; it does not start or stop processes itself.
+
+```python
+from gateway.run_pause import RunBudget, RunSupervisor
+
+clock = ...  # Callable returning monotonically increasing seconds
+budget = RunBudget(limit=300, clock=clock, lease_expires=..., authorization=0)
+supervisor = RunSupervisor(clock, local_stop=lambda run_id: True)
+run_id = supervisor.add(owner, project, budget, permissions=())
+print(supervisor.summary(owner, project))
+supervisor.pause(owner, project, run_id)
+```
+
+Use `RunBudget.save()` and `RunBudget.restore(checkpoint, clock)` to checkpoint budget state. Standalone `RunBudget.restore()` preserves restored states. `RunSupervisor.load_checkpoint()` instead converts restored active or pause-requested runs to uncertain, so they refuse step dispatch and resume until explicit reconciliation and fresh authorization. Resume requires a reconciled paused budget, a newer authorization value, a future lease, matching owner/project/permissions, and the current supervisor revision. `run_step` runs an action only while active and records successful step keys to avoid rerunning them in that supervisor instance.
+
+Safety limitations: this is not durable or synchronized storage; checkpoint files are private atomic snapshots, not a transactional persistence backend, and no automatic reconciliation or recovery runs on load. The injected clock must be monotonic; paused time is not charged, but uncertain time is charged while the supervisor continues running. A local stop callback's positive acknowledgment is trusted; callback failure leaves the run pause-requested. Remote pauses become uncertain and require reconciliation. Checkpoints restore completed step keys, but step deduplication does not make external actions transactional or exactly-once. Lease expiry is checked on resume, not used to stop a running process automatically. Authorization and permissions are values supplied by the caller, not independently authenticated.
+
+Missing integrations: no process signaling, remote transport or acknowledgment protocol, persistence backend beyond private JSON checkpoint files, authentication/authorization provider, lease scheduler, or automatic recovery/reconciliation worker, UI, or process integration is included.

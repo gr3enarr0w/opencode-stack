@@ -1,0 +1,610 @@
+import os
+import stat
+import tempfile
+import unittest
+
+from gateway.run_pause import (
+    ACTIVE, CANCELLED, COMPLETED, PAUSED, PAUSE_REQUESTED, TIMED_OUT, UNCERTAIN,
+    RunBudget, RunSupervisor,
+)
+
+
+class Clock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class RunBudgetTests(unittest.TestCase):
+    def test_13h_pause_does_not_charge_active_time(self):
+        clock = Clock()
+        budget = RunBudget(3600, clock, lease_expires=50000)
+        clock.advance(600)
+        self.assertEqual(budget.request_pause(), PAUSE_REQUESTED)
+        self.assertTrue(budget.stop_ack())
+        clock.advance(13 * 3600)
+        self.assertEqual(budget.elapsed(), 600)
+        self.assertTrue(budget.resume(1, clock() + 60))
+        clock.advance(30)
+        self.assertEqual(budget.elapsed(), 630)
+
+    def test_duplicate_calls_are_safe(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        self.assertEqual(budget.request_pause(), PAUSE_REQUESTED)
+        self.assertEqual(budget.request_pause(), PAUSE_REQUESTED)
+        self.assertTrue(budget.stop_ack())
+        self.assertFalse(budget.stop_ack())
+        self.assertTrue(budget.resume(1, 50))
+        self.assertTrue(budget.resume(0, -1))
+        self.assertEqual(budget.state, ACTIVE)
+
+    def test_checkpoint_restore_requires_reconciliation_when_paused(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        clock.advance(25)
+        budget.request_pause()
+        budget.stop_ack()
+        saved = budget.save()
+        clock.advance(10)
+        restored = RunBudget.restore(saved, clock)
+        self.assertEqual(restored.state, PAUSED)
+        self.assertEqual(restored.elapsed(), 25)
+        self.assertFalse(restored.resume(1, 50))
+        self.assertTrue(restored.reconcile())
+        self.assertTrue(restored.resume(1, 50))
+
+    def test_stale_authorization_or_expired_lease_rejected(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        budget.request_pause()
+        budget.stop_ack()
+        clock.advance(20)
+        self.assertFalse(budget.resume(0, 50))
+        self.assertFalse(budget.resume(-1, 50))
+        self.assertFalse(budget.resume(1, 20))
+        self.assertEqual(budget.state, PAUSED)
+        self.assertTrue(budget.resume(1, 21))
+
+    def test_resume_rejects_non_finite_values_without_changing_state(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        budget.request_pause()
+        budget.stop_ack()
+        clock.advance(10)
+        for authorization, lease in (
+            (float("nan"), 100),
+            (float("inf"), 100),
+            (1, float("nan")),
+            (1, float("inf")),
+        ):
+            self.assertFalse(budget.resume(authorization, lease))
+        self.assertEqual(budget.state, PAUSED)
+        self.assertTrue(budget.resume(1, 100))
+
+    def test_in_flight_stop_is_uncertain_until_reconciled(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        budget.request_pause()
+        self.assertTrue(budget.mark_in_flight())
+        self.assertEqual(budget.state, UNCERTAIN)
+        self.assertFalse(budget.resume(1, 50))
+        self.assertTrue(budget.reconcile())
+        self.assertEqual(budget.state, PAUSED)
+        self.assertTrue(budget.resume(1, 50))
+
+    def test_active_timeout_is_final(self):
+        clock = Clock()
+        budget = RunBudget(2, clock, lease_expires=50)
+        clock.advance(1)
+        self.assertEqual(budget.elapsed(), 1)
+        clock.advance(1)
+        self.assertEqual(budget.elapsed(), 2)
+        self.assertEqual(budget.state, TIMED_OUT)
+        self.assertEqual(budget.cancel(), TIMED_OUT)
+        self.assertEqual(budget.complete(), TIMED_OUT)
+        self.assertFalse(budget.resume(10, 100))
+
+    def test_cancel_is_final(self):
+        clock = Clock()
+        budget = RunBudget(100, clock, lease_expires=50)
+        budget.request_pause()
+        self.assertEqual(budget.cancel(), CANCELLED)
+        self.assertFalse(budget.stop_ack())
+        self.assertFalse(budget.resume(1, 50))
+
+    def test_completed_is_distinct_from_timeout(self):
+        clock = Clock()
+        budget = RunBudget(10, clock, lease_expires=50)
+        clock.advance(2)
+        self.assertEqual(budget.complete(), COMPLETED)
+        self.assertEqual(budget.save()["state"], COMPLETED)
+
+    def test_restore_preserves_terminal_uncertain_and_authorization(self):
+        clock = Clock()
+        for finish, state in (
+            (lambda b: b.cancel(), CANCELLED),
+            (lambda b: b.complete(), COMPLETED),
+        ):
+            budget = RunBudget(10, clock, lease_expires=50)
+            finish(budget)
+            restored = RunBudget.restore(budget.save(), clock)
+            self.assertEqual(restored.state, state)
+            self.assertFalse(restored.resume(100, 1000))
+        budget = RunBudget(10, clock, lease_expires=50, authorization=3)
+        budget.request_pause()
+        budget.mark_in_flight()
+        restored = RunBudget.restore(budget.save(), clock)
+        self.assertEqual(restored.state, UNCERTAIN)
+        self.assertFalse(restored.resume(100, 1000))
+        self.assertTrue(restored.reconcile())
+        self.assertFalse(restored.resume(3, 1000))
+        self.assertTrue(restored.resume(4, 1000))
+
+    def test_restore_active_does_not_replenish_and_rejects_expired_lease(self):
+        clock = Clock()
+        budget = RunBudget(10, clock, lease_expires=50)
+        clock.advance(4)
+        restored = RunBudget.restore(budget.save(), clock)
+        self.assertEqual(restored.state, ACTIVE)
+        self.assertEqual(restored.elapsed(), 4)
+        clock.advance(1)
+        self.assertEqual(restored.elapsed(), 5)
+        clock.advance(6)
+        self.assertEqual(restored.elapsed(), 10)
+        self.assertEqual(restored.state, TIMED_OUT)
+        expired = RunBudget.restore(
+            {"limit": 10, "used": 4, "lease_expires": 0, "state": ACTIVE,
+             "authorization": 0}, clock,
+        )
+        self.assertFalse(expired.resume(1, clock()))
+        self.assertFalse(expired.resume(1, clock() + 1))
+
+    def test_restore_rejects_invalid_fields(self):
+        clock = Clock()
+        base = {"limit": 10, "used": 4, "lease_expires": 50,
+                "state": PAUSED, "authorization": 1}
+        for changes in (
+            {"state": "bogus"}, {"state": None}, {"used": -1},
+            {"used": 11}, {"used": float("nan")}, {"used": float("inf")},
+            {"limit": 0}, {"limit": -1}, {"limit": float("nan")},
+            {"limit": float("inf")}, {"authorization": -1},
+            {"authorization": float("inf")}, {"lease_expires": float("nan")},
+        ):
+            checkpoint = dict(base, **changes)
+            with self.assertRaises(ValueError):
+                RunBudget.restore(checkpoint, clock)
+        with self.assertRaises(ValueError):
+            RunBudget.restore({"limit": 10, "used": 4}, clock)
+
+
+class RunSupervisorTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.calls = []
+        self.ack = True
+
+        def stop(run_id):
+            self.calls.append(run_id)
+            return self.ack
+
+        self.supervisor = RunSupervisor(self.clock, stop)
+
+    def add(self, owner="alice", project="p", remote=False, permissions=("read",)):
+        budget = RunBudget(100, self.clock, lease_expires=500)
+        return self.supervisor.add(owner, project, budget, permissions, remote)
+
+    def test_pause_is_scoped_owned_and_acked(self):
+        mine = self.add()
+        other_owner = self.add(owner="bob")
+        other_project = self.add(project="q")
+        paused = self.supervisor.pause("alice", "p")
+        self.assertEqual(paused, {mine: PAUSED})
+        self.assertEqual(self.calls, [mine])
+        self.assertEqual(self.supervisor.pause("alice", "p", mine), {mine: PAUSED})
+        self.assertEqual(self.calls, [mine])
+        self.assertEqual(self.supervisor.pause("alice", "p", other_owner), {})
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", other_project, 1, ("read",), 1, 600
+        ))
+
+    def test_unacked_local_stop_stays_pause_requested(self):
+        self.ack = False
+        run_id = self.add()
+        self.assertEqual(self.supervisor.pause("alice", "p"), {run_id: PAUSE_REQUESTED})
+        self.assertEqual(self.calls, [run_id])
+        self.supervisor.pause("alice", "p")
+        self.assertEqual(self.calls, [run_id])
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, 2, ("read",), 1, 600
+        ))
+
+    def test_remote_in_flight_is_uncertain_and_never_resent(self):
+        run_id = self.add(remote=True)
+        self.assertEqual(self.supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        self.assertEqual(self.calls, [])
+        self.supervisor.pause("alice", "p")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(self.supervisor.reconcile("alice", "p", run_id))
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertTrue(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+
+    def test_resume_requires_bound_revision_permissions_and_ack(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev + 1, ("read",), 1, 600
+        ))
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("write",), 1, 600
+        ))
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertTrue(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 2, 700
+        ))
+        new_rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertNotEqual(new_rev, rev)
+
+    def test_expired_active_budget_rejects_step_and_summary_syncs(self):
+        run_id = self.add()
+        ran = []
+        self.clock.advance(100)
+        with self.assertRaisesRegex(ValueError, "not active"):
+            self.supervisor.run_step(
+                "alice", "p", run_id, "late", lambda: ran.append("late")
+            )
+        self.assertEqual(ran, [])
+        row = self.supervisor.summary("alice", "p")["runs"][0]
+        self.assertEqual(row["state"], TIMED_OUT)
+        self.assertEqual(row["remaining"], 0.0)
+
+    def test_expired_or_invalid_lease_and_clock_reject_step(self):
+        run_id = self.supervisor.add(
+            "alice", "p", RunBudget(1000, self.clock, lease_expires=500)
+        )
+        ran = []
+        self.clock.advance(500)
+        with self.assertRaisesRegex(ValueError, "lease expired"):
+            self.supervisor.run_step(
+                "alice", "p", run_id, "late", lambda: ran.append("late")
+            )
+        other = self.add()
+        self.clock.now = float("inf")
+        with self.assertRaisesRegex(ValueError, "finite"):
+            self.supervisor.run_step(
+                "alice", "p", other, "bad", lambda: ran.append("bad")
+            )
+        self.assertEqual(ran, [])
+
+    def test_stop_ack_requires_exact_true(self):
+        self.ack = "yes"
+        run_id = self.add()
+        self.assertEqual(self.supervisor.pause("alice", "p"), {run_id: PAUSE_REQUESTED})
+
+    def test_resume_rejects_non_finite_authorization_or_lease(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        for auth, lease in (
+            (float("nan"), 600),
+            (float("inf"), 600),
+            (1, float("nan")),
+            (1, float("inf")),
+        ):
+            self.assertFalse(self.supervisor.resume(
+                "alice", "p", run_id, rev, ("read",), auth, lease
+            ))
+        self.assertEqual(
+            self.supervisor.summary("alice", "p")["runs"][0]["state"], PAUSED
+        )
+
+    def test_completed_checkpoint_steps_are_skipped(self):
+        run_id = self.add()
+        ran = []
+        self.assertTrue(self.supervisor.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertTrue(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertFalse(self.supervisor.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.assertTrue(self.supervisor.run_step(
+            "alice", "p", run_id, "two", lambda: ran.append("two")
+        ))
+        self.assertEqual(ran, ["one", "two"])
+
+    def test_summary_is_scoped_and_allowlisted(self):
+        mine = self.add()
+        other = self.add(owner="bob")
+        self.supervisor.pause("alice", "p", mine)
+        summary = self.supervisor.summary("alice", "p")
+        self.assertEqual(set(summary), {"runs", "counts"})
+        self.assertEqual(len(summary["runs"]), 1)
+        row = summary["runs"][0]
+        self.assertEqual(
+            set(row), {"run_id", "state", "remaining", "revision", "completed_steps"}
+        )
+        self.assertEqual(row["run_id"], mine)
+        self.assertEqual(row["state"], PAUSED)
+        self.assertEqual(row["remaining"], 100.0)
+        self.assertEqual(summary["counts"], {PAUSED: 1})
+        self.assertNotIn(other, [r["run_id"] for r in summary["runs"]])
+        self.assertNotIn("owner", row)
+        self.assertNotIn("permissions", row)
+
+
+class RunCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = Clock()
+        self.supervisor = RunSupervisor(self.clock, lambda run_id: True)
+
+    def add(self, owner="alice", project="p", remote=False,
+            permissions=("read",), limit=100):
+        return self.supervisor.add(
+            owner, project,
+            RunBudget(limit, self.clock, lease_expires=500),
+            permissions, remote,
+        )
+
+    def reload(self, supervisor, expected=None, owner="alice", project="p"):
+        restored = RunSupervisor(self.clock, lambda run_id: True)
+        restored.load_checkpoint(self.tmp.name, owner, project, expected)
+        return restored
+
+    def test_paused_checkpoint_round_trip_requires_reconcile_before_dispatch(self):
+        run_id = self.add()
+        ran = []
+        self.assertTrue(self.supervisor.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.clock.advance(25)
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        expected = {run_id: rev}
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        other = self.add(owner="bob", project="q")
+        self.supervisor.save_checkpoint(self.tmp.name, "bob", "q")
+        self.clock.advance(1000)
+        restored = self.reload(self.supervisor, expected)
+        self.assertIsNone(restored.revision("bob", "q", other))
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], PAUSED
+        )
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["remaining"], 75.0
+        )
+        with self.assertRaises(ValueError):
+            restored.run_step("alice", "p", run_id, "two", lambda: ran.append("two"))
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 1200
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("write",), 1, 1200
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 1200
+        ))
+        self.assertFalse(restored.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.assertTrue(restored.run_step(
+            "alice", "p", run_id, "two", lambda: ran.append("two")
+        ))
+        self.assertEqual(ran, ["one", "two"])
+
+    def test_checkpoint_restored_active_requires_reconcile_and_fresh_authorization(self):
+        run_id = self.add()
+        self.supervisor.run_step("alice", "p", run_id, "one", lambda: None)
+        self.clock.advance(10)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor)
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["remaining"], 90.0
+        )
+        ran = []
+        with self.assertRaisesRegex(ValueError, "not active"):
+            restored.run_step("alice", "p", run_id, "two", lambda: ran.append("two"))
+        self.assertEqual(ran, [])
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.run_step(
+            "alice", "p", run_id, "two", lambda: ran.append("two")
+        ))
+        self.assertEqual(ran, ["two"])
+
+    def test_checkpoint_restored_pause_requested_becomes_uncertain(self):
+        run_id = self.add()
+        self.supervisor._runs[run_id].budget.request_pause()
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor, {run_id: rev})
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        ran = []
+        with self.assertRaisesRegex(ValueError, "not active"):
+            restored.run_step("alice", "p", run_id, "step", lambda: ran.append("step"))
+        self.assertEqual(ran, [])
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+
+    def test_checkpoint_preserves_uncertain_remote_ownership_and_cancel(self):
+        run_id = self.add(remote=True, permissions=("read", "write"))
+        self.supervisor.pause("alice", "p")
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor)
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        self.assertFalse(restored.reconcile("bob", "p", run_id))
+        self.assertFalse(restored.reconcile("alice", "q", run_id))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        self.assertEqual(
+            restored.resume("alice", "p", run_id, 1, ("read", "write"),
+                            1, 600),
+            False,
+        )
+        rev = restored.revision("alice", "p", run_id)
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        restored._runs[run_id].budget.cancel()
+        restored.save_checkpoint(self.tmp.name, "alice", "p")
+        again = self.reload(self.supervisor)
+        self.assertEqual(
+            again.summary("alice", "p")["runs"][0]["state"], CANCELLED
+        )
+        self.assertFalse(again.resume(
+            "alice", "p", run_id, again.revision("alice", "p", run_id),
+            ("read", "write"), 2, 700,
+        ))
+
+    def test_checkpoint_rejects_stale_tampered_and_unsafe_state(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        path = self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+        for expected in ({run_id: rev + 1}, {}):
+            with self.assertRaises(ValueError):
+                self.reload(self.supervisor, expected)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="bob")
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        for data in (
+            raw.replace(b'"version":1', b'"version":2'),
+            raw.replace(b'"owner":"alice"', b'"owner":"bob"'),
+            raw.replace(b'"permissions":["read"]', b'"command":"rm -rf"'),
+            raw.replace(b'"permissions":["read"]', b'"permissions":[1]'),
+            raw + b" token",
+        ):
+            if data == raw:
+                continue
+            with open(path, "wb") as handle:
+                handle.write(data)
+            os.chmod(path, 0o600)
+            with self.assertRaises((ValueError, UnicodeDecodeError)):
+                self.reload(self.supervisor)
+        os.chmod(path, 0o644)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor)
+        os.chmod(path, 0o600)
+        target = os.path.join(self.tmp.name, "target.json")
+        with open(path, "rb") as source, open(target, "wb") as dest:
+            dest.write(source.read())
+        os.unlink(path)
+        os.symlink(target, path)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="alice", project="p")
+
+    def test_checkpoint_rejects_missing_and_omitted_expected_revisions(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="bob")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, {})
+        self.add(owner="alice", project="p")
+        second_id = sorted(self.supervisor._runs)[-1]
+        rev2 = self.supervisor.revision("alice", "p", second_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, {run_id: rev})
+        self.reload(self.supervisor, {run_id: rev, second_id: rev2})
+
+    def test_checkpoint_directory_is_not_modified_or_chmodded(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        broad = os.path.join(self.tmp.name, "broad")
+        os.mkdir(broad, 0o755)
+        os.chmod(broad, 0o755)
+        with self.assertRaises(ValueError):
+            self.supervisor.save_checkpoint(broad, "alice", "p")
+        self.assertEqual(os.stat(broad).st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(broad), [])
+        real = os.path.join(self.tmp.name, "real")
+        os.mkdir(real, 0o700)
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(real, link)
+        with self.assertRaises(ValueError):
+            self.supervisor.save_checkpoint(link, "alice", "p")
+        self.assertEqual(os.stat(real).st_mode & 0o777, 0o700)
+        self.assertEqual(os.listdir(real), [])
+        with self.assertRaises(ValueError):
+            self.supervisor.load_checkpoint(broad, "alice", "p")
+        fresh = os.path.join(self.tmp.name, "fresh")
+        path = self.supervisor.save_checkpoint(fresh, "alice", "p")
+        self.assertEqual(os.stat(fresh).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_checkpoint_contains_only_allowlisted_data_and_private_atomic_file(self):
+        run_id = self.add(permissions=("read",))
+        self.supervisor.run_step("alice", "p", run_id, "step-one", lambda: None)
+        path = self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        self.assertEqual(os.stat(self.tmp.name).st_mode & 0o077, 0)
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for forbidden in ("token", "command", "argv", "secret", "token-value"):
+            self.assertNotIn(forbidden, text.lower())
+        leftovers = [name for name in os.listdir(self.tmp.name) if name.startswith(".")]
+        self.assertEqual(leftovers, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
