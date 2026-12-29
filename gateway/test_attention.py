@@ -122,6 +122,81 @@ class AttentionIndexTests(unittest.TestCase):
             attention.normalize_child_wrappers(originals, expected=["OTHER"]),
             originals)
 
+    def test_cancel_events_clear_pending_items_and_reconnect_stays_clear(self):
+        approval = {
+            "kind": "approval",
+            "id": "approval-cancel-1",
+            "session": "ses_child",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktrees/cancel",
+            "resource": "attention-child.txt",
+        }
+        failed = {
+            "kind": "failed_test",
+            "id": "failed-cancel-1",
+            "session": "ses_parent",
+            "worktree": "/fixture/worktrees/cancel",
+            "marker": "FAIL-1",
+        }
+        index = attention.AttentionIndex()
+        index.ingest([approval, failed])
+        self.assertIsNotNone(index.locate(kind="approval"))
+
+        index.ingest([{
+            "kind": "approval_cancelled",
+            "target_id": "approval-cancel-1",
+            "worktree": "/fixture/worktrees/cancel",
+        }])
+        self.assertIsNone(index.locate(kind="approval"))
+        self.assertIsNotNone(index.locate(kind="failed_test"))
+        self.assertEqual(index.invalid_events, 0)
+
+        # Reconnecting with just the cancel event keeps the report clear; a
+        # replayed still-active event after a cancel is re-surfaced as a new alert
+        # because the index no longer holds it.
+        report = attention.build_report(
+            [{"kind": "approval_cancelled", "target_id": "approval-cancel-1"}],
+            previous=index.snapshot(),
+        )
+        self.assertEqual(report["alerts"], [])
+        self.assertEqual([item["kind"] for item in report["items"]], ["failed_test"])
+        self.assertEqual(report["invalid_events"], 0)
+        cancelled_again = attention.build_report(
+            [{"kind": "cancel", "target_id": "approval-cancel-1"}],
+            previous=index.snapshot(),
+        )
+        self.assertEqual(cancelled_again["items"][0]["kind"], "failed_test")
+
+        # Unknown target ids and mismatched ids leave other items untouched.
+        untouched = attention.build_report([failed, approval, {
+            "kind": "cancel", "target_id": "does-not-exist",
+        }])
+        self.assertEqual(len(untouched["items"]), 2)
+        cleared = attention.build_report([failed], previous=index.snapshot())
+        self.assertEqual(len(cleared["items"]), 1)
+        self.assertEqual(cleared["items"][0]["kind"], "failed_test")
+
+    def test_cancel_by_kind_and_resolve_alias_clear_matching_items(self):
+        events = [
+            {"kind": "approval", "id": "a1", "session": "ses_child"},
+            {"kind": "approval", "id": "a2", "session": "ses_child"},
+            {"kind": "completed_job", "id": "j1", "session": "ses_parent"},
+        ]
+        index = attention.AttentionIndex()
+        index.ingest(events)
+        index.ingest([{"kind": "permission_resolved"}])
+        self.assertEqual(
+            [item["kind"] for item in index.items()], ["completed_job"])
+        self.assertIsNone(index.locate(kind="approval"))
+        index.ingest([{"kind": "resolve", "target_id": "j1"}])
+        self.assertEqual(index.items(), [])
+        # Malformed cancels without a resolvable kind are defaulted to approval
+        # only when they carry a recognised resolve/cancel alias.
+        index.ingest([{"kind": "approval", "session": "ses_child"}])
+        index.ingest([{"kind": "unknown_thing"}])
+        self.assertEqual(len(index.items()), 1)
+        self.assertEqual(index.invalid_events, 1)
+
     def test_failed_test_and_completed_job_are_compact_and_ordered(self):
         report = attention.build_report([
             {

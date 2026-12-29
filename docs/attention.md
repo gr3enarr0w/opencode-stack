@@ -112,6 +112,14 @@ control. It produces one redacted JSON document (`opencode-attention-v1`) with:
   `id`/`event_id`/`dedupe_key` is the stable identity even when reconnect replay
   refreshes presentation fields or omits fields carried by the first event;
   events without an explicit id fall back to a composite identity;
+- cancellation/resolution: an event whose kind is `cancel`/`cancelled`/`dismissed`/
+  `resolved` (or carries a matching suffix such as `approval_cancelled`,
+  `failed_test_resolved`, `job_resolved`) clears the matching item. With a
+  `target_id`/`resolved_id`/`cancels` field it removes the matching item by its
+  explicit event id (or hashed id); without one it removes all items of the implied
+  kind (`approval`, `failed_test` or `completed_job`; bare `cancel`/`resolve`
+  aliases use `target_kind`/`item_kind`, else `approval`). Cancelling an unknown id
+  is a no-op; replaying a cancel after reconnect does not recreate an item;
 - bounded single-line `preview`/`label` redaction for `sk-` tokens, bearer values,
   password/key fields and explicitly supplied secrets passed as either one string
   or a sequence of strings.
