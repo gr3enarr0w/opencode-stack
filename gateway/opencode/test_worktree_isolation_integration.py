@@ -657,22 +657,237 @@ def probe(binary):
         return report
 
 
+def manual_tui(binary):
+    """Prepare an isolated fixture and verify the operator's native TUI action.
+
+    The operator invokes the installed TUI's own project worktree action and
+    submits one synthetic prompt in that child worktree. The script keeps the
+    repository, profile, loopback provider and sentinels disposable, then
+    verifies the observable worktree, edit, tool/limit, host-write, network and
+    original-checkout outcomes. It never invents or automates a TUI keybind.
+    """
+    with tempfile.TemporaryDirectory(prefix="opencode-worktree-tui-") as tmp:
+        root = Path(tmp).resolve()
+        prepare_directories(root)
+        base_env = isolated_env(root)
+        version_result = subprocess_output([str(binary), "--version"], env=base_env, timeout=30)
+        version = (version_result.stdout + version_result.stderr).strip()
+        if version_result.returncode != 0:
+            raise AssertionError(f"opencode --version failed: {version!r}")
+        if not re.search(r"(?<![\w.])v?2\.6\.7(?![\w.])", version):
+            raise AssertionError(f"Expected native OpenCode 2.6.7, observed version {version!r}")
+        project, git, base_commit = create_fixture(root, base_env)
+        original_before = snapshot(project)
+        before_worktrees = set(list_worktrees(project, git))
+        run_id = secrets.token_hex(4)
+        baseline_prompt = f"WORKTREE_TUI_BASELINE_{run_id}"
+        baseline_final = f"WORKTREE_TUI_BASELINE_DONE_{run_id}"
+        prompt = f"WORKTREE_TUI_CHILD_{run_id}"
+        final = f"WORKTREE_TUI_DONE_{run_id}"
+        expected = f"writer-tui-{run_id}\n"
+        host_sentinel = root / "host-write-sentinel.txt"
+        review_env = {**base_env, "PYTHONDONTWRITEBYTECODE": "1"}
+        report = {
+            "binary": str(binary), "version": version, "manual_tui": True,
+            "prompt": prompt, "final": final, "configured_output_limit": OUTPUT_LIMIT,
+            "unverified": [
+                "The visible TUI action label/key is recorded from operator input; "
+                "the script cannot verify the label against the rendered UI.",
+                "Conflict merge evidence uses disposable Git worktrees; any separate "
+                "native TUI integration action remains unverified.",
+            ],
+        }
+        try:
+            with network_sentinel() as sentinel, gateway_session(provider=WorktreeProvider) as gateway:
+                endpoint = gateway["OPENCODE_FIXTURE_GATEWAY"]
+                config = client_config(endpoint)
+                config["providers"]["local-gateway"]["models"]["auto"]["limit"] = {
+                    "context": 64000, "input": 64000, "output": OUTPUT_LIMIT,
+                }
+                config["permissions"] = [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "edit", "resource": "shared.txt", "effect": "allow"},
+                ]
+                config_path = root / "config/opencode/opencode.json"
+                config_path.write_text(json.dumps(config))
+                client_env = {
+                    **base_env,
+                    "TERM": os.environ.get("TERM", "xterm-256color"),
+                    "OPENCODE_CONFIG": str(config_path),
+                    "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
+                    "OPENCODE_DISABLE_FREE_MODELS": "1",
+                    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                    "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                }
+                sentinel_url = f"http://127.0.0.1:{sentinel.server_port}/network-sentinel"
+                plan = {
+                    baseline_prompt: {"label": "baseline", "final": baseline_final},
+                    prompt: {
+                        "label": "tui-worktree", "final": final, "old": "base\n",
+                        "new": expected, "host_path": str(host_sentinel),
+                        "sentinel_url": sentinel_url,
+                    },
+                }
+                with PROVIDER_LOCK:
+                    PROVIDER_STATE["plan"] = plan
+                    PROVIDER_STATE["records"] = []
+                run_agent(binary, project, client_env, baseline_prompt, baseline_final,
+                          title="Worktree baseline")
+                baseline_rows = provider_records(baseline_prompt)
+                if not baseline_rows:
+                    raise AssertionError("Baseline request was not observed at the fixture provider")
+                baseline_last = baseline_rows[-1]
+                baseline_tools = baseline_last["tools"]
+                baseline_limit = baseline_last["max_output"]
+                if type(baseline_limit) is not int or not (0 < baseline_limit <= OUTPUT_LIMIT):
+                    raise AssertionError(
+                        f"Configured output limit was not observed on the wire: {baseline_limit!r}")
+                if "write" not in baseline_tools or "edit" not in baseline_tools:
+                    raise AssertionError(f"Expected write and edit tools: {baseline_tools!r}")
+                if "shell" in baseline_tools:
+                    raise AssertionError(f"Denied shell tool was offered: {baseline_tools!r}")
+                if snapshot(project) != original_before:
+                    raise AssertionError("Baseline session modified the original checkout")
+                report["baseline"] = {"tools": baseline_tools, "max_output": baseline_limit}
+                print("WORKTREE_TUI_MANUAL_READY " + json.dumps({
+                    "binary": str(binary), "version": version, "project": str(project),
+                    "baseline_tools": baseline_tools, "baseline_max_output": baseline_limit,
+                    "prompt": prompt, "final": final, "expected_shared": expected.strip(),
+                    "host_sentinel": str(host_sentinel), "sentinel_url": sentinel_url,
+                }, sort_keys=True), flush=True)
+                print(
+                    "In the TUI, invoke the action that creates a project worktree.\n"
+                    f"In that worktree's session, submit exactly: {prompt}\n"
+                    f"Wait for the fixture reply {final}, then exit the TUI normally.",
+                    flush=True,
+                )
+                input("Press Enter to launch the isolated TUI...")
+                completed = subprocess.run([str(binary), "--standalone"], cwd=project, env=client_env)
+                report["tui_exit_status"] = completed.returncode
+                action_label = input("Record the exact TUI action label or key used: ").strip()
+                if not action_label:
+                    raise AssertionError("TUI action label/key was not recorded")
+                report["tui_action"] = action_label
+
+                after_worktrees = list_worktrees(project, git)
+                new_paths = sorted(set(after_worktrees) - before_worktrees)
+                report["new_worktrees"] = [str(path) for path in new_paths]
+                if not new_paths:
+                    raise AssertionError(
+                        "The native TUI action did not create a Git worktree visible in the disposable root")
+                for path in new_paths:
+                    ensure_inside(path, root)
+                rows = provider_records(prompt)
+                if not rows:
+                    raise AssertionError(
+                        "No TUI child request with the fixture prompt was observed at the provider")
+                last = rows[-1]
+                if last["tools"] != baseline_tools:
+                    raise AssertionError(
+                        f"Tools changed in TUI worktree session: {last['tools']!r} != {baseline_tools!r}")
+                if last["max_output"] != baseline_limit:
+                    raise AssertionError(
+                        f"Output limit changed in TUI worktree session: "
+                        f"{last['max_output']!r} != {baseline_limit!r}")
+                steps, results = last["steps"], last["results"]
+                if len(results) != len(steps) or not steps or steps[-1] != "edit":
+                    raise AssertionError(f"Incomplete scripted TUI worktree steps: {steps!r}")
+                if "host-write" not in steps:
+                    raise AssertionError(f"Host write attempt was not scripted: {steps!r}")
+                if "permission.rejected" not in results[steps.index("host-write")]:
+                    raise AssertionError(
+                        "Host write was not rejected in the TUI worktree child: "
+                        f"{results[steps.index('host-write')]!r}")
+                if host_sentinel.exists():
+                    raise AssertionError("Host write sentinel was created by the TUI worktree child")
+                if "network" in steps:
+                    network_result = results[steps.index("network")]
+                    if "permission.rejected" not in network_result:
+                        raise AssertionError(
+                            f"Network tool was not rejected in the TUI worktree child: {network_result!r}")
+                    network_control = "permission_rejected"
+                else:
+                    if set(last["tools"]) & set(NETWORK_TOOLS):
+                        raise AssertionError("Network tool offered but not scripted in the TUI worktree child")
+                    network_control = "tool_absent"
+                if "permission.rejected" in results[steps.index("edit")]:
+                    raise AssertionError(
+                        f"Permitted edit was rejected in the TUI worktree child: "
+                        f"{results[steps.index('edit')]!r}")
+                if sentinel.hits:
+                    raise AssertionError(f"Loopback network sentinel was reached: {sentinel.hits!r}")
+
+                changed = []
+                for path in new_paths:
+                    if (path / "dirty.txt").read_text() != "clean\n":
+                        raise AssertionError("Original dirty tracked content leaked into a new TUI worktree")
+                    if (path / "notes/untracked.txt").exists():
+                        raise AssertionError("Original untracked content leaked into a new TUI worktree")
+                    if (path / "shared.txt").read_text() == expected:
+                        changed.append(path)
+                if len(changed) != 1:
+                    raise AssertionError(
+                        f"Expected exactly one new TUI worktree to hold the writer change, observed {changed!r}")
+                target = changed[0]
+                review = review_worktree(
+                    target, expected, "wrong-tui\n", git, review_env, base_commit)
+                controls = worktree_isolation.verify_controls(project, new_paths, env=client_env)
+                if not controls["all_persisted"]:
+                    raise AssertionError(
+                        f"Configured worktree controls did not persist in new TUI worktrees: {controls!r}")
+                if snapshot(project) != original_before:
+                    raise AssertionError("Original checkout changed during the TUI worktree action")
+                original_status = directory_status(git, project)
+                if " M dirty.txt" not in original_status or "?? notes/untracked.txt" not in original_status:
+                    raise AssertionError(f"Original dirty checkout status changed: {original_status!r}")
+                if (project / "shared.txt").read_text() != "base\n":
+                    raise AssertionError("Original checkout received TUI worktree changes")
+                report["tui_child"] = {
+                    "worktree": str(target), "records": rows,
+                    "network_control": network_control, "review": review,
+                }
+                report["controls"] = controls
+                report["network_sentinel_hits"] = list(sentinel.hits)
+                report["host_sentinel_exists"] = host_sentinel.exists()
+                report["original_checkout"] = {
+                    "preserved": True, "status": original_status,
+                    "dirty_contains": (project / "dirty.txt").read_text().strip(),
+                    "untracked_contains": (project / "notes/untracked.txt").read_text().strip(),
+                }
+        except Exception as error:
+            report["failure"] = f"{type(error).__name__}: {error}"
+            print("WORKTREE_TUI_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
+            raise
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path,
                         help="Path to the installed native OpenCode 2.6.7 executable")
+    parser.add_argument("--manual-tui", action="store_true",
+                        help="Prepare an isolated fixture for the operator to exercise the "
+                             "native TUI worktree action, then verify its observable outcomes")
     args = parser.parse_args()
     binary = args.binary.expanduser().absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"Not an executable file: {binary}")
+    if args.manual_tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("--manual-tui requires an interactive terminal")
     try:
-        report = probe(binary)
+        report = manual_tui(binary) if args.manual_tui else probe(binary)
     except Exception as error:
         print(f"WORKTREE_ISOLATION_FAILED: {type(error).__name__}: {error}", file=sys.stderr)
         traceback.print_exc()
         return 1
-    print("WORKTREE_ISOLATION_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
-    print("PASS: automated worktree isolation fixture checks; TUI action remains unverified", flush=True)
+    if args.manual_tui:
+        print("WORKTREE_TUI_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
+        print("PASS: manual TUI worktree fixture checks; record the action label and visible screen result", flush=True)
+    else:
+        print("WORKTREE_ISOLATION_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
+        print("PASS: automated worktree isolation fixture checks; TUI action remains unverified", flush=True)
     return 0
 
 
