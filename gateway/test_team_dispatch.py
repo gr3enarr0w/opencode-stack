@@ -20,6 +20,7 @@ from team_dispatch import (
     compare_to_solo_baseline,
     dispatch,
     select_mode,
+    summarize_tui_navigation,
 )
 from tooling_changes import affects_cli
 
@@ -738,6 +739,74 @@ class TeamDispatchTests(unittest.TestCase):
         self.assertTrue(
             all(child.status == "failed" for child in result.children)
         )
+
+    def test_tui_navigation_summary_reports_observed_evidence_only(self):
+        rendered = (
+            "TEAM_PROBE tui effective profile reply\n"
+            "\x1b[2J\r\n"
+            "Session  Parent orchestrator session\n"
+            "No child session, team, peer or board controls exposed\n"
+        )
+        observed = summarize_tui_navigation(
+            rendered,
+            parent_session_ids=["ses_parent_1"],
+            child_session_ids=[],
+        )
+        self.assertTrue(observed["parent_visible"])
+        self.assertFalse(observed["child_visible"])
+        self.assertFalse(observed["child_navigation_driven"])
+        self.assertFalse(observed["team_visibility_driven"])
+        self.assertFalse(observed["team_visibility_observed"])
+        self.assertIn("child session", observed["matched_terms"])
+        self.assertIn("team", observed["matched_terms"])
+        self.assertEqual(observed["parent_session_ids"], ["ses_parent_1"])
+        self.assertIn("No child session, team, peer or board controls exposed", observed["excerpt"])
+
+    def test_tui_navigation_does_not_infer_team_controls_from_child_navigation(self):
+        rendered = (
+            "Session list\n"
+            "  ses_child_1  Child session\n"
+            "  ses_child_2  Child session\n"
+        )
+        observed = summarize_tui_navigation(
+            rendered,
+            parent_session_ids=["ses_parent_1"],
+            child_session_ids=["ses_child_1", "ses_child_2"],
+        )
+        self.assertTrue(observed["child_visible"])
+        self.assertTrue(observed["child_navigation_driven"])
+        self.assertFalse(observed["team_visibility_driven"])
+        self.assertEqual(observed["child_session_ids"], ["ses_child_1", "ses_child_2"])
+
+    def test_tui_navigation_credits_only_observed_parent_child_team_evidence(self):
+        rendered = (
+            "Parent session ses_parent_1\n"
+            "Switch session to child session ses_child_1\n"
+            "Team owner board visible\n"
+        )
+        observed = summarize_tui_navigation(
+            rendered,
+            parent_session_ids=["ses_parent_1"],
+            child_session_ids=["ses_child_1"],
+        )
+        self.assertTrue(observed["parent_visible"])
+        self.assertTrue(observed["child_visible"])
+        self.assertTrue(observed["team_visibility_observed"])
+        self.assertTrue(observed["navigation_controls_observed"])
+        self.assertTrue(observed["child_navigation_driven"])
+        self.assertTrue(observed["team_visibility_driven"])
+
+    def test_tui_navigation_rejects_empty_observation(self):
+        observed = summarize_tui_navigation(
+            "",
+            parent_session_ids=["ses_parent_1"],
+            child_session_ids=["ses_child_1"],
+        )
+        self.assertFalse(observed["parent_visible"])
+        self.assertFalse(observed["child_visible"])
+        self.assertFalse(observed["child_navigation_driven"])
+        self.assertFalse(observed["team_visibility_driven"])
+        self.assertEqual(observed["matched_terms"], [])
 
     def test_changed_paths_select_cli_regressions(self):
         for path in (

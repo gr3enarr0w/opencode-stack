@@ -712,6 +712,7 @@ def exercise_profile_and_small_fix(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "subagent_dispatches": len(named_calls_from_record(leads[-1], "subagent")),
         "team_tool_calls_observed": [],
         "scripted_tokens": scripted_tokens(records),
@@ -806,6 +807,7 @@ def exercise_parallel_investigation(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "named_owners": descriptions,
         "overlapped_children": overlapped,
         "reconciled_result": True,
@@ -889,6 +891,7 @@ def exercise_id_followup(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "follow_up_used_same_session_id": True,
         "subagent_dispatches": len(parent_calls),
         "scripted_tokens": scripted_tokens(records),
@@ -937,6 +940,7 @@ def exercise_parallel_writers(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "shared_path_writes_observed": len(writes),
         "final_content": "alpha" if observed[-1] == WRITER_CONTENT_A else "beta",
         "separate_worktree_isolation_observed": False,
@@ -956,7 +960,7 @@ def exercise_tui_effective_profile(gateway, summary):
             "LANG": "en_US.UTF-8",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
         })
-        terminal(
+        rendered_screen = terminal(
             [os.environ["OPENCODE_TEST_BINARY"], "--standalone", "--prompt", TUI_PROMPT],
             root,
             env,
@@ -964,17 +968,36 @@ def exercise_tui_effective_profile(gateway, summary):
             turns=[(TUI_PROMPT, TUI_REPLY)],
         )
         assert project.is_dir()
+    if isinstance(rendered_screen, bytes):
+        rendered_screen = rendered_screen.decode("utf-8", errors="replace")
+    if not isinstance(rendered_screen, str):
+        rendered_screen = ""
     records = scenario_records(gateway, "tui_effective_profile")
     assert records, "TUI did not reach the scripted provider"
     lead = records[-1]
     assert lead["role"] == "lead" and lead["tools"], lead
+    observed_children = []
+    for block in ("small_fix", "parallel_investigation", "id_followup", "parallel_writers"):
+        for child_id in summary.get(block, {}).get("child_session_ids", []):
+            if child_id not in observed_children:
+                observed_children.append(child_id)
+    navigation = team_dispatch.summarize_tui_navigation(
+        rendered_screen,
+        parent_session_ids=[],
+        child_session_ids=observed_children,
+    )
+    if not rendered_screen:
+        navigation["observation_source"] = "unavailable_terminal_capture"
+    navigation["observation_source"] = "installed_tui_capture"
+    navigation["known_child_session_ids"] = observed_children
     summary["tui_effective_profile"] = {
         "rendered_reply": True,
         "provider_model": lead["model"],
         "orchestrator_prompt_observed": lead["system_has_orchestrator"],
         "tool_count": len(lead["tools"]),
-        "child_navigation_driven": False,
-        "team_visibility_driven": False,
+        "child_navigation_driven": navigation["child_navigation_driven"],
+        "team_visibility_driven": navigation["team_visibility_driven"],
+        "team_visibility_observation": navigation,
     }
 
 
@@ -1331,9 +1354,10 @@ def main():
         missing.append("budget")
     if not controls["cancellation"]:
         missing.append("cancellation")
-    if not controls["team_visibility"]:
+    tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
+    if not controls["team_visibility"] and not tui_observation["team_visibility_observed"]:
         missing.append("team_visibility")
-    if not controls["child_navigation"]:
+    if not controls["child_navigation"] and not tui_observation["child_navigation_driven"]:
         missing.append("child_navigation")
     if not controls["worktree_create_tools"]:
         missing.append("worktree_isolation")
@@ -1360,6 +1384,15 @@ def main():
         "orchestrator_prompt_observed"
     ]:
         raise AssertionError("TUI did not observe the configured Orchestrator prompt")
+    tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
+    if args.require_team_controls and not tui_observation["team_visibility_driven"]:
+        raise AssertionError("TUI did not drive real parent and child team visibility")
+    if not args.require_team_controls and summary["tui_effective_profile"][
+        "orchestrator_prompt_observed"
+    ] and controls["team_visibility"] and not tui_observation["team_visibility_driven"]:
+        summary["tui_visibility_note"] = (
+            "tool metadata mentions team visibility but TUI navigation did not show it"
+        )
 
 
 if __name__ == "__main__":
