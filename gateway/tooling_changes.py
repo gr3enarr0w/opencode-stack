@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "team_dispatch.py",
+    "test_verified_versions.py",
     "test_compaction.py",
     "test_team_dispatch.py",
 
