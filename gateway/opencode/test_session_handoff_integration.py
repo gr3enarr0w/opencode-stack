@@ -1,4 +1,4 @@
-"""Collect native OpenCode 2.6.7 session-handoff capability evidence.
+"""Collect native OpenCode session-handoff capability evidence.
 
 The check uses only a disposable HOME/XDG tree, a loopback scripted model, a
 temporary Git worktree and the explicitly supplied installed binary. It does
@@ -45,13 +45,14 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import session_handoff
-from mini_screen import COLUMNS, ROWS, MiniScreen
 if __package__:
     from .mini_screen import COLUMNS, ROWS, MiniScreen
     from .test_cli_ux import ANSI, Provider, user_text
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
 else:
     from mini_screen import COLUMNS, ROWS, MiniScreen
     from test_cli_ux import ANSI, Provider, user_text
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 
 APP_OLD = "def value():\n    return 1\n"
 APP_NEW = "def value():\n    return 2\n"
@@ -83,7 +84,6 @@ class PrerequisiteError(RuntimeError):
     """The binary, Git or isolated environment cannot be used safely."""
 
 
-BASELINE_VERSION = "2.6.7"
 # Leave time for server and fixture cleanup before the CLI runner's 240s cap.
 SUMMARY_BUDGET_SECONDS = 210
 
@@ -95,17 +95,12 @@ def suite_time_left(deadline):
     return remaining
 
 
-def canonical_version(value):
-    """Remove only the known optional CLI banner prefix before an exact check."""
-    return value.strip().removeprefix("opencode ").removeprefix("v")
-
-
 def require_baseline_version(output, returncode):
-    """Require the exact baseline version after normalizing only known prefixes."""
+    """Require a supported exact version after normalizing only known prefixes."""
     version = output.strip()
-    if returncode != 0 or canonical_version(version) != BASELINE_VERSION:
+    if returncode != 0 or canonical_version(version) not in SUPPORTED_VERSIONS:
         raise PrerequisiteError(
-            "this capability check requires OpenCode 2.6.7; observed "
+            "this capability check requires OpenCode " + " or ".join(SUPPORTED_VERSIONS) + "; observed "
             + (version.splitlines()[0][:120] if version else "(no version)"))
     return version
 
@@ -2025,7 +2020,7 @@ def main(argv=None):
     parser.add_argument(
         "--binary",
         default=os.environ.get("OPENCODE_TEST_BINARY") or str(Path.home() / ".local/bin/opencode"),
-        help="Path to the installed OpenCode 2.6.7 executable",
+        help="Path to the installed OpenCode executable",
     )
     parser.add_argument(
         "--strict", action="store_true",
