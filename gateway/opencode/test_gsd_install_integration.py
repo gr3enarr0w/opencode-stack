@@ -24,6 +24,7 @@ import re
 import secrets
 import select
 import signal
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -343,6 +344,202 @@ def snapshot(root, excluded=()):
     return entries
 
 
+def fixture_databases(root):
+    # OpenCode can create separate stores for release channels. Do not look
+    # outside the disposable tree or inspect unrelated application databases.
+    return sorted(
+        path for path in root.rglob("opencode*.db")
+        if path.name == "opencode.db"
+        or path.name.startswith(("opencode-", "opencode_", "opencode."))
+    )
+
+
+def safe_fixture_database(root, database):
+    try:
+        if not database.parent.resolve().is_relative_to(root):
+            return False
+        for path in (database, Path(str(database) + "-wal"), Path(str(database) + "-shm")):
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    return False
+            except FileNotFoundError:
+                if path == database:
+                    return False
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
+def session_store_diagnostics(root, databases):
+    """Return bounded schema and metadata-shape diagnostics, never row values."""
+    summary = []
+    structural = {
+        "role", "roletype", "rolename", "messagerole", "messagetype", "type",
+        "kind", "sender", "author", "speaker", "agent", "agentid", "mode",
+        "provider", "providerid", "model", "modelid", "session", "sessionid",
+        "parent", "parentid", "time", "timecreated", "timeupdated", "createdat",
+        "updatedat", "timestamp", "metadata", "data", "info", "content",
+        "message", "messageid", "value", "state", "id", "name", "slug",
+        "payload", "selection", "seq",
+    }
+    role_keys = {"role", "roletype", "rolename", "messagerole", "messagetype",
+                 "type", "kind", "sender", "author", "speaker"}
+    role_labels = {"user", "assistant", "system", "tool", "prompt", "message", "response"}
+
+    def role_label(value):
+        normalized = value.strip().lower() if isinstance(value, str) else None
+        return normalized if normalized in role_labels else "other"
+
+    for database in databases:
+        entry = {"path": database.relative_to(root).as_posix()}
+        try:
+            confined = database.parent.resolve().is_relative_to(root)
+        except (OSError, RuntimeError):
+            confined = False
+        if not confined:
+            summary.append({**entry, "state": "unsafe"})
+            continue
+        for label, path in (
+            ("database", database),
+            ("wal", Path(str(database) + "-wal")),
+            ("shm", Path(str(database) + "-shm")),
+        ):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                entry[label] = None
+                continue
+            except OSError as exc:
+                entry[label] = {"error": type(exc).__name__}
+                continue
+            entry[label] = {
+                "size": info.st_size,
+                "symlink": stat.S_ISLNK(info.st_mode),
+                "mode": oct(stat.S_IMODE(info.st_mode)),
+            }
+        try:
+            if not safe_fixture_database(root, database):
+                entry["state"] = "unsafe"
+                summary.append(entry)
+                continue
+            connection = sqlite3.connect(
+                database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2
+            )
+            try:
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("BEGIN")
+                journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+                entry["wal_mode"] = journal_mode == "wal"
+                tables = sorted(
+                    row[0] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%'"
+                    )
+                    if isinstance(row[0], str)
+                )
+                rendered = {}
+                for table in tables:
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    detail = {}
+                    try:
+                        detail["columns"] = [
+                            row[1] for row in connection.execute(
+                                f"PRAGMA table_info({quoted})"
+                            )
+                        ]
+                        detail["rows"] = connection.execute(
+                            f"SELECT count(*) FROM {quoted}"
+                        ).fetchone()[0]
+                        if table not in {"session", "session_v2", "message", "session_message", "session_part", "part"}:
+                            rendered[table] = detail
+                            continue
+                        selected = [
+                            name for name in detail["columns"]
+                            if gsd_install._session_key(name) in structural
+                        ]
+                        if not selected:
+                            rendered[table] = detail
+                            continue
+                        field_list = ", ".join('"' + name.replace('"', '""') + '"' for name in selected)
+                        keys = set()
+                        shapes = {}
+                        roles = {}
+                        column_roles = {}
+                        cursor = connection.execute(
+                            f"SELECT {field_list} FROM {quoted} LIMIT 200"
+                        )
+                        names = [item[0] for item in cursor.description]
+                        for row in cursor:
+                            row_kind = "other"
+                            if table == "session_message" and "type" in names:
+                                row_kind = role_label(row[names.index("type")])
+                            row_shapes = shapes.setdefault(row_kind, set())
+                            for name, value in zip(names, row):
+                                field = gsd_install._session_key(name)
+                                if field not in structural:
+                                    continue
+                                row_shapes.add(f"{field}:{type(value).__name__}")
+                                if isinstance(value, bytes):
+                                    try:
+                                        value = value.decode("utf-8")
+                                    except UnicodeDecodeError:
+                                        continue
+                                if field in role_keys:
+                                    label = role_label(value)
+                                    column_roles[label] = column_roles.get(label, 0) + 1
+                                if not isinstance(value, str):
+                                    continue
+                                stack = [(field, value, 0)]
+                                seen = 0
+                                while stack and seen < 512:
+                                    field_path, item, depth = stack.pop()
+                                    seen += 1
+                                    if depth > 8:
+                                        continue
+                                    shape = type(item).__name__
+                                    row_shapes.add(f"{field_path}:{shape}")
+                                    if isinstance(item, str):
+                                        if (len(item) <= 2 * 1024 * 1024
+                                                and item.lstrip()[:1] in ("{", "[", '"')):
+                                            try:
+                                                parsed = json.loads(item)
+                                            except (ValueError, RecursionError):
+                                                continue
+                                            stack.append((field_path + "$", parsed, depth + 1))
+                                    elif isinstance(item, list):
+                                        stack.extend((field_path + "[]", child, depth + 1)
+                                                     for child in item[:32])
+                                    elif isinstance(item, dict):
+                                        for key, child in item.items():
+                                            normalized = gsd_install._session_key(key)
+                                            if normalized not in structural:
+                                                continue
+                                            keys.add(normalized)
+                                            if normalized in role_keys:
+                                                label = role_label(child)
+                                                roles[label] = roles.get(label, 0) + 1
+                                            if normalized != "content":
+                                                stack.append((
+                                                    field_path + "." + normalized, child, depth + 1,
+                                                ))
+                        detail["json_keys"] = sorted(keys)
+                        detail["shapes"] = {
+                            kind: sorted(fields) for kind, fields in shapes.items()
+                        }
+                        detail["column_roles"] = column_roles
+                        detail["json_roles"] = roles
+                    except sqlite3.Error as exc:
+                        detail["error"] = type(exc).__name__
+                    rendered[table] = detail
+                entry["tables"] = rendered
+            finally:
+                connection.close()
+        except (sqlite3.Error, OSError) as exc:
+            entry["error"] = type(exc).__name__
+        summary.append(entry)
+    return summary
+
+
 def assert_company_profile(gateway_config, client_config, upstream_url):
     if client_config.get("default_agent") != "orchestrator":
         raise AssertionError(
@@ -512,6 +709,7 @@ def run(binary, version_output):
                 encoding="utf-8",
             )
             gateway_path.chmod(0o600)
+            gateway_before = gateway_path.read_bytes()
             with serve_proxy(root, gateway_path, upstream.upstream_key) as (endpoint, token):
                 client_config["providers"]["local-gateway"]["settings"]["baseURL"] = endpoint
                 client_config["enabled_providers"] = ["local-gateway"]
@@ -524,6 +722,20 @@ def run(binary, version_output):
                 )
                 config_path.chmod(0o600)
                 config_before = config_path.read_bytes()
+                company_check = gsd_install.check_company_config(
+                    config_path,
+                    gateway_path,
+                    expected_models={"auto", "work", "company"},
+                )
+                if not company_check["ok"]:
+                    raise AssertionError(
+                        f"Company-only config check failed: {company_check}"
+                    )
+                if (
+                    config_path.read_bytes() != config_before
+                    or gateway_path.read_bytes() != gateway_before
+                ):
+                    raise AssertionError("Company checker modified live config files")
                 env = {
                     "PATH": os.environ.get("PATH", ""),
                     "HOME": str(root / "home"),
@@ -580,8 +792,48 @@ def run(binary, version_output):
                     session.terminate()
                 if config_path.read_bytes() != config_before:
                     raise AssertionError("TUI launch changed the isolated client config")
+                if gateway_path.read_bytes() != gateway_before:
+                    raise AssertionError("TUI launch changed the isolated gateway config")
                 if snapshot(project, MANAGED_PATHS) != before:
                     raise AssertionError("TUI launch changed project artifacts")
+                databases = fixture_databases(root)
+                if not databases:
+                    raise AssertionError("TUI fixture did not create an OpenCode SQLite store")
+                session_reports = {}
+                passing = False
+                for database in databases:
+                    relative = database.relative_to(root).as_posix()
+                    if not safe_fixture_database(root, database):
+                        session_reports[relative] = {"failures": ["unsafe_session_store"]}
+                        continue
+                    report = gsd_install.check_desktop_session(
+                        config_path,
+                        gateway_path,
+                        database,
+                        expected_models={"auto", "work", "company"},
+                    )
+                    passing = passing or report["ok"]
+                    session_reports[relative] = {
+                        "checks": report["checks"],
+                        "failures": report["failures"],
+                        "counts": {
+                            key: report["session"][key]
+                            for key in ("user_messages", "assistant_messages")
+                        },
+                    }
+                if not passing:
+                    raise AssertionError(
+                        "Persisted company session check failed: "
+                        + json.dumps({
+                            "version": version_output,
+                            "reports": session_reports,
+                            "diagnostics": session_store_diagnostics(root, databases),
+                        }, sort_keys=True)
+                    )
+                if config_path.read_bytes() != config_before:
+                    raise AssertionError("Session checker changed the client config")
+                if gateway_path.read_bytes() != gateway_before:
+                    raise AssertionError("Session checker changed the gateway config")
                 checked = gsd_install.check(
                     target, version="1.26.0", integrity=first_integrity
                 )
@@ -642,8 +894,8 @@ def run(binary, version_output):
             f"{version_output}; TUI Auto + Orchestrator "
             f"(visible on launch={selection['already_visible']}, "
             f"selection attempts={len(selection['attempts'])}); "
-            "company-only/no-Forge profile; artifacts preserved through "
-            "install, upgrade, rollback and uninstall"
+            "company-only/no-Forge profile and persisted session check; "
+            "artifacts preserved through install, upgrade, rollback and uninstall"
         )
 
 

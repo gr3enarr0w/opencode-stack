@@ -1,12 +1,15 @@
 """Offline tests for isolated, opt-in GSD Core payload provisioning."""
 
 import base64
+from contextlib import redirect_stderr, redirect_stdout
+import copy
 from hashlib import sha512
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import tarfile
 import tempfile
@@ -597,3 +600,1151 @@ class GsdInstallTest(unittest.TestCase):
                 self.target, hard, version="1.26.0", integrity=integrity
             )
         self.assertFalse(self.target.exists())
+
+
+def company_client():
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "local-gateway/auto",
+        "default_agent": "orchestrator",
+        "providers": {
+            "local-gateway": {
+                "name": "Local Gateway",
+                "env": ["OPENCODE_GATEWAY_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": "http://127.0.0.1:4412/v1",
+                    "apiKey": "{env:OPENCODE_GATEWAY_KEY}",
+                },
+                "models": {
+                    "auto": {"name": "Auto"},
+                    "work": {"name": "Work"},
+                    "company": {"name": "Company Model"},
+                },
+            }
+        },
+        "policies": [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+        ],
+        "agents": {
+            "orchestrator": {"mode": "primary"},
+            "general": {"model": "local-gateway/auto"},
+            "explore": {"model": "local-gateway/auto"},
+        },
+        "mcp": {"servers": {}},
+        "enabled_providers": ["local-gateway"],
+    }
+
+
+def company_gateway():
+    params = {
+        "model": "openai/company-model",
+        "api_base": "https://company.example/v1",
+        "api_key": "os.environ/COMPANY_KEY",
+    }
+    return {
+        "model_list": [
+            {"model_name": "company", "litellm_params": dict(params)},
+            {"model_name": "work", "litellm_params": dict(params)},
+            {"model_name": "auto", "litellm_params": dict(params)},
+        ],
+        "router_settings": {"model_group_alias": {"work": "auto"}},
+        "general_settings": {
+            "master_key": "os.environ/LITELLM_MASTER_KEY",
+            "database_url": "os.environ/DATABASE_URL",
+        },
+        "mcp_servers": {},
+    }
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def session_message(mid, sid, created, role, *, agent=None, provider=None, model=None):
+    data = {
+        "id": mid,
+        "sessionID": sid,
+        "role": role,
+        "time": {"created": created},
+        "text": "PRIVATE-PROMPT-" + mid,
+    }
+    if agent is not None:
+        data["agent"] = agent
+    if role == "user":
+        if provider is not None or model is not None:
+            data["model"] = {"providerID": provider, "modelID": model}
+    else:
+        if provider is not None:
+            data["providerID"] = provider
+        if model is not None:
+            data["modelID"] = model
+    return (mid, sid, created, json.dumps(data))
+
+
+def nested_session_message(mid, sid, created, role, *, agent=None, provider=None,
+                           model=None):
+    data = {
+        "id": mid,
+        "sessionID": sid,
+        "role": role,
+        "time": {"created": created},
+        "content": [{"type": "text", "text": "PRIVATE-PROMPT-" + mid}],
+        "metadata": {},
+    }
+    if agent is not None:
+        data["metadata"]["agent"] = {"id": agent, "name": agent}
+    if provider is not None or model is not None:
+        data["metadata"]["model"] = {"providerID": provider, "id": model}
+    return (mid, sid, created, json.dumps(data))
+
+
+def write_session_db(path, *, sessions=(), messages=(), parts=()):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE session "
+            "(id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER)"
+        )
+        connection.execute(
+            "CREATE TABLE session_message "
+            "(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+        )
+        connection.execute(
+            "CREATE TABLE session_part "
+            "(id TEXT PRIMARY KEY, session_id TEXT, data TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO session VALUES (?, ?, ?, ?)", list(sessions)
+        )
+        connection.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?)", list(messages)
+        )
+        connection.executemany(
+            "INSERT INTO session_part VALUES (?, ?, ?)",
+            [
+                (pid, sid, json.dumps(data) if isinstance(data, dict) else data)
+                for pid, sid, data in parts
+            ],
+        )
+    path.chmod(0o600)
+
+
+def tree_snapshot(root):
+    entries = {}
+    for path in sorted(Path(root).rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if path.is_dir():
+            entries[relative] = ("dir", mode)
+        elif path.is_file():
+            entries[relative] = ("file", mode, path.read_bytes())
+        else:
+            entries[relative] = ("other", mode)
+    return entries
+
+
+class CompanyConfigCheckTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.client_path = self.root / "opencode.json"
+        self.gateway_path = self.root / "litellm.json"
+
+    def write_company_files(self, client=None, gateway=None):
+        write_json(self.client_path, company_client() if client is None else client)
+        write_json(self.gateway_path, company_gateway() if gateway is None else gateway)
+
+    def test_validate_company_config_accepts_company_only_shape_without_leaking_secrets(self):
+        client = company_client()
+        gateway = company_gateway()
+        client["providers"]["local-gateway"]["settings"]["unusedSecret"] = "CLIENT-SECRET-VALUE"
+        gateway["general_settings"]["master_key"] = "MASTER-SECRET-VALUE"
+        gateway["model_list"][0]["litellm_params"]["api_key"] = "os.environ/COMPANY_KEY"
+        gateway["model_list"][0]["extra"] = "GATEWAY-SECRET-VALUE"
+        report = gsd_install.validate_company_config(
+            client, gateway, expected_models={"auto", "work", "company"}
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["mode"], "company-only-config-check")
+        self.assertTrue(report["read_only"])
+        self.assertEqual(report["failures"], [])
+        self.assertTrue(all(report["checks"].values()))
+        self.assertEqual(report["observed"], {
+            "default_agent": "orchestrator",
+            "model": "local-gateway/auto",
+            "providers": ["local-gateway"],
+            "models": ["auto", "company", "work"],
+            "gateway_models": ["auto", "company", "work"],
+        })
+        serialized = json.dumps(report)
+        for secret in ("CLIENT-SECRET-VALUE", "MASTER-SECRET-VALUE", "GATEWAY-SECRET-VALUE"):
+            self.assertNotIn(secret, serialized)
+
+    def test_validate_company_config_reports_precise_failures(self):
+        cases = (
+            ("default agent", lambda c, g: c.update(default_agent="build"),
+             "client_default", "client_default_agent"),
+            ("default model", lambda c, g: c.update(model="local-gateway/work"),
+             "client_model", "client_model"),
+            ("orchestrator mode",
+             lambda c, g: c["agents"]["orchestrator"].update(mode="subagent"),
+             "orchestrator_primary", "orchestrator_primary"),
+            ("orchestrator model",
+             lambda c, g: c["agents"]["orchestrator"].update(model="local-orchestrator/lead"),
+             "orchestrator_primary", "orchestrator_model"),
+            ("worker model",
+             lambda c, g: c["agents"]["general"].update(model="local-gateway/work"),
+             "worker_models", "worker_model"),
+            ("missing worker", lambda c, g: c["agents"].pop("explore"),
+             "worker_models", "worker_model"),
+            ("extra provider",
+             lambda c, g: c["providers"].update(anthropic={"name": "Other"}),
+             "company_provider", "client_providers"),
+            ("forge provider",
+             lambda c, g: c["providers"].update(forge={"name": "Forge"}),
+             "no_forge", "forge_reference"),
+            ("agent other provider",
+             lambda c, g: c["agents"].update(helper={"model": "local-orchestrator/lead"}),
+             "company_provider", "agent_model"),
+            ("agent unknown alias",
+             lambda c, g: c["agents"].update(helper={"model": "local-gateway/missing"}),
+             "company_provider", "agent_model"),
+            ("extra enabled provider",
+             lambda c, g: c.update(enabled_providers=["local-gateway", "other"]),
+             "company_provider", "client_enabled_providers"),
+            ("missing policy allow",
+             lambda c, g: c["policies"].pop(),
+             "provider_policies", "provider_policies"),
+            ("wrong policy resource",
+             lambda c, g: c["policies"][1].update(resource="*"),
+             "provider_policies", "provider_policies"),
+            ("client mcp server",
+             lambda c, g: c["mcp"]["servers"].update(company_tool={"type": "remote"}),
+             "mcp_empty", "client_mcp"),
+            ("gateway mcp server",
+             lambda c, g: g.update(mcp_servers={"company": {"url": "https://company.example"}}),
+             "gateway_mcp", "gateway_mcp"),
+            ("gateway insecure endpoint",
+             lambda c, g: g["model_list"][0]["litellm_params"].update(
+                 api_base="http://company.example/v1"),
+             "gateway_deployments", "gateway_deployments"),
+            ("gateway missing auto",
+             lambda c, g: g["model_list"].pop(2),
+             "gateway_deployments", "gateway_deployments"),
+            ("gateway duplicate alias",
+             lambda c, g: g["model_list"].append(copy.deepcopy(g["model_list"][0])),
+             "gateway_deployments", "gateway_deployments"),
+            ("gateway invalid model",
+             lambda c, g: g["model_list"][0]["litellm_params"].update(model=""),
+             "gateway_deployments", "gateway_deployments"),
+            ("gateway forge reference",
+             lambda c, g: g["model_list"][0].update(model_name="forge-model"),
+             "no_forge", "forge_reference"),
+        )
+        for name, mutate, failed_check, failure in cases:
+            with self.subTest(name=name):
+                client, gateway = company_client(), company_gateway()
+                mutate(client, gateway)
+                report = gsd_install.validate_company_config(client, gateway)
+                self.assertFalse(report["ok"], report)
+                self.assertFalse(report["checks"][failed_check], report)
+                self.assertIn(failure, report["failures"])
+                self.assertTrue(report["read_only"])
+
+    def test_validate_company_config_checks_exact_roster_and_inputs(self):
+        report = gsd_install.validate_company_config(
+            company_client(), company_gateway(), expected_models=("auto", "work")
+        )
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["company_roster"])
+        self.assertIn("gateway_model_roster", report["failures"])
+
+        for expected in ("auto", ["auto", "bad alias"], [], [1]):
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                gsd_install.validate_company_config(
+                    company_client(), company_gateway(), expected_models=expected
+                )
+
+    def test_check_company_config_uses_safe_defaults_and_fallback(self):
+        home = self.root / "home"
+        client_file = home / ".config" / "opencode" / "opencode.json"
+        gateway_dir = home / ".config" / "rex" / "gateway"
+        runtime = gateway_dir / "runtime" / "profile-litellm.json"
+        legacy = gateway_dir / "litellm.json"
+        write_json(client_file, company_client())
+        write_json(runtime, company_gateway())
+        wrong_gateway = company_gateway()
+        wrong_gateway["model_list"][0]["litellm_params"]["api_base"] = "http://bad.example/v1"
+        write_json(legacy, wrong_gateway)
+        before = tree_snapshot(self.root)
+        report = gsd_install.check_company_config(
+            home=home, environ={"HOME": str(home)}
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(tree_snapshot(self.root), before)
+
+        runtime.unlink()
+        fallback = gsd_install.check_company_config(
+            home=home, environ={"HOME": str(home)}
+        )
+        self.assertFalse(fallback["ok"])
+        self.assertIn("gateway_deployments", fallback["failures"])
+        self.assertNotIn("missing_gateway_config", fallback["failures"])
+
+        override = self.root / "override" / "opencode.json"
+        override_gateway = self.root / "other-litellm.json"
+        write_json(override, company_client())
+        write_json(override_gateway, company_gateway())
+        write_json(client_file, {"default_agent": "wrong"})
+        overridden = gsd_install.check_company_config(
+            gateway_path=override_gateway,
+            home=home,
+            environ={"HOME": str(home), "OPENCODE_CONFIG": str(override)},
+        )
+        self.assertTrue(overridden["ok"], overridden)
+
+        xdg = self.root / "xdg"
+        write_json(xdg / "opencode" / "opencode.json", company_client())
+        xdg_report = gsd_install.check_company_config(
+            gateway_path=self.gateway_path,
+            home=home,
+            environ={"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)},
+        )
+        self.assertFalse(xdg_report["ok"])
+        self.assertIn("missing_gateway_config", xdg_report["failures"])
+
+        write_json(runtime, company_gateway())
+        xdg_report = gsd_install.check_company_config(
+            home=home,
+            environ={"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)},
+        )
+        self.assertTrue(xdg_report["ok"], xdg_report)
+
+    def test_check_company_config_handles_missing_malformed_unsafe_and_large_files(self):
+        missing = gsd_install.check_company_config(self.client_path, self.gateway_path)
+        self.assertFalse(missing["ok"])
+        self.assertEqual(
+            missing["failures"],
+            ["missing_client_config", "missing_gateway_config"],
+        )
+        self.assertTrue(all(not value for value in missing["checks"].values()))
+
+        self.client_path.write_text("{bad", encoding="utf-8")
+        write_json(self.gateway_path, company_gateway())
+        malformed = gsd_install.check_company_config(self.client_path, self.gateway_path)
+        self.assertIn("invalid_client_config", malformed["failures"])
+
+        self.client_path.write_text('{"model":"a","model":"b"}', encoding="utf-8")
+        duplicate = gsd_install.check_company_config(self.client_path, self.gateway_path)
+        self.assertIn("invalid_client_config", duplicate["failures"])
+
+        victim = self.root / "victim.json"
+        write_json(victim, company_client())
+        self.client_path.unlink()
+        self.client_path.symlink_to(victim)
+        symlink = gsd_install.check_company_config(self.client_path, self.gateway_path)
+        self.assertIn("unsafe_client_config", symlink["failures"])
+
+        self.client_path.unlink()
+        self.client_path.mkdir()
+        directory = gsd_install.check_company_config(self.client_path, self.gateway_path)
+        self.assertIn("unsafe_client_config", directory["failures"])
+
+        self.client_path.rmdir()
+        write_json(self.client_path, company_client())
+        gateway_list = self.root / "gateway-list.json"
+        gateway_list.write_text("[]\n", encoding="utf-8")
+        non_object = gsd_install.check_company_config(self.client_path, gateway_list)
+        self.assertFalse(non_object["ok"])
+        self.assertIn("invalid_gateway_config", non_object["failures"])
+
+        with mock.patch.object(gsd_install, "_MAX_CONFIG", 64):
+            oversized = gsd_install.check_company_config(
+                self.client_path, self.gateway_path
+            )
+        self.assertIn("invalid_client_config", oversized["failures"])
+        self.assertTrue(victim.exists())
+
+    def test_cli_company_check_reports_json_and_validates_usage(self):
+        self.write_company_files()
+        gateway = company_gateway()
+        gateway["general_settings"]["master_key"] = "MASTER-SECRET-VALUE"
+        write_json(self.gateway_path, gateway)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = gsd_install.main([
+                "check-company",
+                "--config", str(self.client_path),
+                "--gateway", str(self.gateway_path),
+                "--model-alias", "auto",
+                "--model-alias", "work",
+                "--model-alias", "company",
+            ])
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["read_only"])
+        self.assertNotIn("MASTER-SECRET-VALUE", output.getvalue())
+
+        bad_client = company_client()
+        bad_client["default_agent"] = "build"
+        write_json(self.client_path, bad_client)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = gsd_install.main([
+                "check-company",
+                "--config", str(self.client_path),
+                "--gateway", str(self.gateway_path),
+            ])
+        self.assertEqual(code, 1)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["ok"])
+        self.assertIn("client_default_agent", report["failures"])
+
+        invalid = (
+            ["check"],
+            ["install"],
+            ["check-company", "--target", str(self.root)],
+            ["check-company", "--config", str(self.client_path), "--target", str(self.root)],
+            ["check-company", "--database", str(self.root / "opencode.db")],
+            ["check-desktop", "--target", str(self.root)],
+            ["check", "--target", str(self.root / "target"), "--config", str(self.client_path)],
+            ["check", "--target", str(self.root / "target"), "--tarball", str(self.root)],
+        )
+        for argv in invalid:
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised:
+                with redirect_stderr(io.StringIO()):
+                    gsd_install.main(argv)
+            self.assertEqual(raised.exception.code, 2)
+
+
+class DesktopSessionCheckTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.client_path = self.root / "opencode.json"
+        self.gateway_path = self.root / "litellm.json"
+        write_json(self.client_path, company_client())
+        write_json(self.gateway_path, company_gateway())
+        self.database = self.root / "data" / "opencode" / "opencode.db"
+
+    def check(self, **kwargs):
+        arguments = {
+            "config_path": self.client_path,
+            "gateway_path": self.gateway_path,
+            "database_path": self.database,
+        }
+        arguments.update(kwargs)
+        return gsd_install.check_desktop_session(**arguments)
+
+    def test_check_desktop_session_verifies_latest_root_and_is_read_only(self):
+        write_session_db(
+            self.database,
+            sessions=(
+                ("ses_old", None, 100, 100),
+                ("ses_new", None, 200, 300),
+                ("ses_child", "ses_new", 400, 450),
+            ),
+            messages=(
+                session_message(
+                    "msg_old_user", "ses_old", 110, "user",
+                    agent="general", provider="local-gateway", model="work",
+                ),
+                session_message(
+                    "msg_old_assistant", "ses_old", 120, "assistant",
+                    provider="local-gateway", model="work",
+                ),
+                session_message(
+                    "msg_new_user", "ses_new", 210, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_new_assistant_1", "ses_new", 220, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_new_assistant_2", "ses_new", 230, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_child_user", "ses_child", 410, "user",
+                    agent="general", provider="local-gateway", model="work",
+                ),
+                session_message(
+                    "msg_child_assistant", "ses_child", 420, "assistant",
+                    provider="local-gateway", model="work",
+                ),
+            ),
+            parts=(
+                ("prt_1", "ses_new", {
+                    "type": "text",
+                    "sessionID": "ses_new",
+                    "text": "PRIVATE-PART-TEXT",
+                }),
+            ),
+        )
+        before = tree_snapshot(self.root)
+        report = self.check(expected_models={"auto", "work", "company"})
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["mode"], "desktop-session-check")
+        self.assertTrue(report["read_only"])
+        self.assertTrue(all(report["checks"].values()))
+        self.assertEqual(report["failures"], [])
+        self.assertTrue(report["company"]["ok"])
+        self.assertEqual(report["session"], {
+            "store_present": True,
+            "session_found": True,
+            "user_messages": 1,
+            "assistant_messages": 2,
+            "agent": "orchestrator",
+            "provider": "local-gateway",
+            "model": "auto",
+        })
+        serialized = json.dumps(report)
+        for private in ("PRIVATE-PROMPT-", "PRIVATE-PART-TEXT"):
+            self.assertNotIn(private, serialized)
+        self.assertEqual(tree_snapshot(self.root), before)
+
+    def test_check_desktop_session_uses_safe_default_paths(self):
+        home = self.root / "home"
+        write_json(home / ".config" / "opencode" / "opencode.json", company_client())
+        write_json(
+            home / ".config" / "rex" / "gateway" / "litellm.json", company_gateway()
+        )
+        database = home / ".local" / "share" / "opencode" / "opencode.db"
+        write_session_db(
+            database,
+            sessions=(("ses_default", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_default", 120, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_default", 130, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        before = tree_snapshot(home)
+        report = gsd_install.check_desktop_session(
+            home=home, environ={"HOME": str(home)}
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["session"]["session_found"])
+        self.assertEqual(tree_snapshot(home), before)
+
+        xdg_home = self.root / "xdg-home"
+        xdg_data = self.root / "xdg-data"
+        write_json(xdg_home / ".config" / "opencode" / "opencode.json", company_client())
+        write_json(
+            xdg_home / ".config" / "rex" / "gateway" / "runtime" / "profile-litellm.json",
+            company_gateway(),
+        )
+        xdg_database = xdg_data / "opencode" / "opencode.db"
+        write_session_db(
+            xdg_database,
+            sessions=(("ses_xdg", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_xdg_user", "ses_xdg", 120, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_xdg_assistant", "ses_xdg", 130, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        xdg_report = gsd_install.check_desktop_session(
+            home=xdg_home,
+            environ={
+                "HOME": str(xdg_home),
+                "XDG_DATA_HOME": str(xdg_data),
+            },
+        )
+        self.assertTrue(xdg_report["ok"], xdg_report)
+
+    def test_check_desktop_session_rejects_wrong_agent_or_model(self):
+        write_session_db(
+            self.database,
+            sessions=(("ses_bad", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_bad", 110, "user",
+                    agent="general", provider="local-gateway", model="work",
+                ),
+                session_message(
+                    "msg_assistant", "ses_bad", 120, "assistant",
+                    provider="local-gateway", model="work",
+                ),
+            ),
+        )
+        report = self.check()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["session_agent"])
+        self.assertFalse(report["checks"]["session_model"])
+        self.assertFalse(report["checks"]["session_assistant_model"])
+        self.assertIn("session_agent", report["failures"])
+        self.assertIn("session_model", report["failures"])
+        self.assertIn("session_assistant_model", report["failures"])
+        self.assertEqual(report["session"]["agent"], "general")
+        self.assertEqual(report["session"]["model"], "work")
+
+        selected = self.check(session_id="ses_bad")
+        self.assertFalse(selected["ok"])
+        self.assertIn("session_agent", selected["failures"])
+
+    def test_check_desktop_session_requires_matching_assistant_after_user(self):
+        write_session_db(
+            self.database,
+            sessions=(("ses_model", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_model", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_model", 120, "assistant",
+                    provider="local-gateway", model="work",
+                ),
+            ),
+        )
+        wrong_assistant = self.check()
+        self.assertFalse(wrong_assistant["ok"])
+        self.assertTrue(wrong_assistant["checks"]["session_agent"])
+        self.assertTrue(wrong_assistant["checks"]["session_model"])
+        self.assertFalse(wrong_assistant["checks"]["session_assistant_model"])
+        self.assertIn("session_assistant_model", wrong_assistant["failures"])
+
+        write_session_db(
+            self.database,
+            sessions=(("ses_model", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_model", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        pending = self.check()
+        self.assertFalse(pending["ok"])
+        self.assertFalse(pending["checks"]["session_assistant_model"])
+        self.assertIn("session_assistant_model", pending["failures"])
+
+    def test_check_desktop_session_missing_malformed_symlink_and_selection_failures(self):
+        missing = self.check()
+        self.assertFalse(missing["ok"])
+        self.assertIn("missing_session_store", missing["failures"])
+        self.assertFalse(missing["checks"]["session_store"])
+        self.assertFalse(missing["session"]["store_present"])
+
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        self.database.write_text("not a sqlite database", encoding="utf-8")
+        malformed = self.check()
+        self.assertFalse(malformed["ok"])
+        self.assertIn("unreadable_session_store", malformed["failures"])
+        self.assertFalse(malformed["checks"]["session_store"])
+
+        victim = self.root / "victim.db"
+        write_session_db(
+            victim,
+            sessions=(("ses_victim", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_victim", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_victim", 120, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        self.database.unlink()
+        self.database.symlink_to(victim)
+        symlink = self.check()
+        self.assertFalse(symlink["ok"])
+        self.assertIn("unsafe_session_store", symlink["failures"])
+        self.assertFalse(symlink["checks"]["session_store"])
+
+        self.database.unlink()
+        write_session_db(self.database)
+        empty = self.check()
+        self.assertFalse(empty["ok"])
+        self.assertTrue(empty["checks"]["session_store"])
+        self.assertIn("missing_session", empty["failures"])
+
+        unknown = self.check(session_id="ses_unknown")
+        self.assertFalse(unknown["ok"])
+        self.assertIn("missing_session", unknown["failures"])
+
+        write_session_db(
+            self.database,
+            sessions=(("ses_empty", None, 100, 200),),
+            messages=(),
+            parts=(
+                ("prt_only", "ses_empty", {
+                    "type": "tool",
+                    "sessionID": "ses_empty",
+                    "tool": "read",
+                    "state": {"status": "completed"},
+                }),
+            ),
+        )
+        no_messages = self.check(session_id="ses_empty")
+        self.assertFalse(no_messages["ok"])
+        self.assertIn("missing_session_messages", no_messages["failures"])
+
+        for invalid in ("", "bad session", "x" * 257, 5):
+            with self.subTest(session_id=invalid), self.assertRaises(ValueError):
+                self.check(session_id=invalid)
+
+    def test_check_desktop_session_supports_columnar_message_rows(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "CREATE TABLE message ("
+                "id TEXT PRIMARY KEY, session_id TEXT, role TEXT, agent TEXT, "
+                "model TEXT, time_created INTEGER)"
+            )
+            connection.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)",
+                ("msg_col_user", "ses_col", "user", "orchestrator",
+                 "local-gateway/auto", 110),
+            )
+            connection.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)",
+                ("msg_col_assistant", "ses_col", "assistant", "orchestrator",
+                 "local-gateway/auto", 120),
+            )
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+
+    def test_check_desktop_session_reads_nested_user_metadata_and_model_id(self):
+        write_session_db(
+            self.database,
+            sessions=(("ses_nested", None, 100, 200),),
+            messages=(
+                nested_session_message(
+                    "msg_user", "ses_nested", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_nested", 120, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+        self.assertNotIn("PRIVATE-PROMPT-", json.dumps(report))
+
+        write_session_db(
+            self.database,
+            sessions=(("ses_nested", None, 100, 200),),
+            messages=(
+                nested_session_message(
+                    "msg_user", "ses_nested", 110, "user",
+                    agent="general", provider="local-gateway", model="work",
+                ),
+                session_message(
+                    "msg_assistant", "ses_nested", 120, "assistant",
+                    provider="local-gateway", model="work",
+                ),
+            ),
+        )
+        denied = self.check()
+        self.assertFalse(denied["ok"])
+        self.assertFalse(denied["checks"]["session_agent"])
+        self.assertFalse(denied["checks"]["session_model"])
+        self.assertIn("session_agent", denied["failures"])
+        self.assertIn("session_model", denied["failures"])
+        self.assertEqual(denied["session"]["agent"], "general")
+        self.assertEqual(denied["session"]["model"], "work")
+
+    def test_check_desktop_session_reads_separate_role_and_metadata_columns(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "CREATE TABLE session "
+                "(id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER)"
+            )
+            connection.execute(
+                "CREATE TABLE session_message ("
+                "id TEXT PRIMARY KEY, session_id TEXT, role TEXT, time_created INTEGER, "
+                "metadata TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO session VALUES (?, ?, ?, ?)",
+                ("ses_columns", None, 100, 200),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+                (
+                    "msg_user", "ses_columns", "user", 110,
+                    json.dumps({
+                        "agent": {"id": "orchestrator"},
+                        "model": {"providerID": "local-gateway", "id": "auto"},
+                    }),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+                (
+                    "msg_assistant", "ses_columns", "assistant", 120,
+                    json.dumps({
+                        "providerID": "local-gateway",
+                        "modelID": "auto",
+                    }),
+                ),
+            )
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+
+    def test_check_desktop_session_reads_json_content_column_and_wal(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        writer = sqlite3.connect(self.database)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "CREATE TABLE session "
+            "(id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER)"
+        )
+        writer.execute(
+            "CREATE TABLE session_message "
+            "(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, content TEXT)"
+        )
+        writer.execute(
+            "INSERT INTO session VALUES (?, ?, ?, ?)",
+            ("ses_wal", None, 100, 200),
+        )
+        writer.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+            (
+                "msg_user", "ses_wal", 110,
+                json.dumps({
+                    "role": "user",
+                    "time": {"created": 110},
+                    "content": [
+                        {"type": "text", "text": '{"role":"assistant","agent":"general"}'},
+                    ],
+                    "metadata": {
+                        "agent": {"id": "orchestrator", "name": "Orchestrator"},
+                        "model": {"providerID": "local-gateway", "modelID": "auto"},
+                    },
+                }),
+            ),
+        )
+        writer.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+            (
+                "msg_assistant", "ses_wal", 120,
+                json.dumps({
+                    "role": "assistant",
+                    "time": {"created": 120},
+                    "providerID": "local-gateway",
+                    "modelID": "auto",
+                }),
+            ),
+        )
+        writer.commit()
+        self.assertTrue((self.root / "data" / "opencode" / "opencode.db-wal").exists())
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["user_messages"], 1)
+        self.assertEqual(report["session"]["assistant_messages"], 1)
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+        self.assertNotIn('{"role":"assistant"', json.dumps(report))
+
+    def test_check_desktop_session_reads_v2_selection_and_sql_message_type(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        writer = sqlite3.connect(self.database)
+        self.addCleanup(writer.close)
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, "
+            "agent TEXT, model TEXT, time_created INTEGER, time_updated INTEGER)"
+        )
+        writer.execute(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, "
+            "type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+        )
+        auto = json.dumps({"providerid": "local-gateway", "id": "auto"})
+        work = json.dumps({"providerid": "local-gateway", "id": "work"})
+        writer.executemany(
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)", (
+                ("root", None, "orchestrator", auto, 100, 200),
+                ("child", "root", "general", work, 200, 300),
+            ),
+        )
+        user = {
+            "content": [{"type": "text", "text": "PRIVATE-PROMPT-v2"}],
+            "time": {"created": 110},
+        }
+        assistant = {"model": "auto", "providerid": "local-gateway", "time": {"created": 120}}
+        writer.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)", (
+                ("a", "root", "assistant", 2, 120, 120, json.dumps(assistant)),
+                ("u", "root", "user", 1, 110, 125, json.dumps(user)),
+                ("tool", "root", "tool", 3, 130, 130, json.dumps({"role": "user"})),
+                ("child-u", "child", "user", 1, 250, 250, json.dumps(user)),
+            ),
+        )
+        writer.commit()
+        self.assertGreater(Path(str(self.database) + "-wal").stat().st_size, 0)
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["user_messages"], 1)
+        self.assertEqual(report["session"]["assistant_messages"], 1)
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+        self.assertNotIn("PRIVATE-PROMPT-v2", json.dumps(report))
+
+        def update_user(payload):
+            writer.execute("UPDATE session_message SET data=? WHERE id='u'", (payload,))
+            writer.commit()
+            return self.check(session_id="root")
+
+        # Nested persisted overrides cannot be replaced by a passing session default.
+        denied = update_user(json.dumps({**user, "metadata": json.dumps({
+            "agent": "general", "model": {"providerid": "external", "id": "work"},
+        })}))
+        self.assertFalse(denied["ok"])
+        self.assertIn("session_agent", denied["failures"])
+        self.assertIn("session_model", denied["failures"])
+        self.assertEqual(denied["session"]["agent"], "general")
+        self.assertEqual(denied["session"]["provider"], "external")
+        self.assertEqual(denied["session"]["model"], "work")
+
+        partial = update_user(json.dumps({**user, "model": {"providerid": "local-gateway"}}))
+        self.assertFalse(partial["ok"])
+        self.assertEqual(partial["failures"], ["session_model"])
+
+        null_selection = update_user(json.dumps({**user, "agent": None, "model": None}))
+        self.assertFalse(null_selection["ok"])
+        self.assertEqual(null_selection["failures"], ["session_agent", "session_model"])
+
+        malformed = update_user("not JSON")
+        self.assertFalse(malformed["ok"])
+        self.assertIn("session_agent", malformed["failures"])
+        self.assertIn("session_model", malformed["failures"])
+
+        writer.execute("UPDATE session_v2 SET agent='general', model=? WHERE id='root'", (work,))
+        drifted = update_user(json.dumps(user))
+        self.assertFalse(drifted["ok"])
+        self.assertEqual(drifted["session"]["agent"], "general")
+        self.assertEqual(drifted["session"]["model"], "work")
+        self.assertTrue(drifted["checks"]["session_assistant_model"])
+
+        writer.execute("UPDATE session_v2 SET agent='orchestrator', model=? WHERE id='root'", (auto,))
+        writer.execute(
+            "UPDATE session_message SET data=? WHERE id='a'",
+            (json.dumps({"time": {"created": 120}}),),
+        )
+        no_assistant_model = update_user(json.dumps(user))
+        self.assertFalse(no_assistant_model["ok"])
+        self.assertEqual(no_assistant_model["failures"], ["session_assistant_model"])
+
+        writer.execute("UPDATE session_message SET data=? WHERE id='a'", (json.dumps(assistant),))
+        writer.execute("UPDATE session_v2 SET agent=NULL, model=? WHERE id='root'", (
+            json.dumps({"providerid": "local-gateway"}),
+        ))
+        missing = update_user(json.dumps(user))
+        self.assertFalse(missing["ok"])
+        self.assertIn("session_agent", missing["failures"])
+        self.assertIn("session_model", missing["failures"])
+        self.assertTrue(missing["checks"]["session_assistant_model"])
+        self.assertIsNone(missing["session"]["model"])
+
+        writer.execute("DELETE FROM session_message WHERE id='u'")
+        writer.commit()
+        no_user = self.check()
+        self.assertFalse(no_user["ok"])
+        self.assertFalse(no_user["checks"]["session_found"])
+        self.assertIn("missing_session_messages", no_user["failures"])
+
+    def test_check_desktop_session_reads_varied_role_metadata_keys(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "CREATE TABLE Session "
+                "(ID TEXT PRIMARY KEY, Parent_ID TEXT, Time_Created INTEGER, Time_Updated INTEGER)"
+            )
+            connection.execute(
+                "CREATE TABLE session_message ("
+                "Message_ID TEXT PRIMARY KEY, Session_ID TEXT, Created_At INTEGER, Content TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO Session VALUES (?, ?, ?, ?)",
+                ("ses_variants", None, 100, 200),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                (
+                    "msg_user", "ses_variants", 110,
+                    json.dumps({
+                        "Role": "user",
+                        "Metadata": {
+                            "Agent_Name": "orchestrator",
+                            "Model_ID": "local-gateway/auto",
+                        },
+                        "Text": '{"Role":"assistant","Agent_Name":"general"}',
+                    }),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                (
+                    "msg_assistant", "ses_variants", 120,
+                    json.dumps({
+                        "Role": "assistant",
+                        "Provider_ID": "local-gateway",
+                        "Model_ID": "auto",
+                    }),
+                ),
+            )
+        report = self.check()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["session"]["agent"], "orchestrator")
+        self.assertEqual(report["session"]["provider"], "local-gateway")
+        self.assertEqual(report["session"]["model"], "auto")
+
+    def test_check_desktop_session_still_denies_wrong_nested_content_metadata(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "CREATE TABLE session "
+                "(id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER)"
+            )
+            connection.execute(
+                "CREATE TABLE session_message "
+                "(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, content TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO session VALUES (?, ?, ?, ?)",
+                ("ses_deny", None, 100, 200),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                (
+                    "msg_user", "ses_deny", 110,
+                    json.dumps({
+                        "role": "user",
+                        "metadata": {
+                            "agent": {"id": "general"},
+                            "model": {"providerID": "local-gateway", "modelID": "work"},
+                        },
+                    }),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                (
+                    "msg_assistant", "ses_deny", 120,
+                    json.dumps({
+                        "role": "assistant",
+                        "providerID": "local-gateway",
+                        "modelID": "work",
+                    }),
+                ),
+            )
+        report = self.check()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["session_agent"])
+        self.assertFalse(report["checks"]["session_model"])
+        self.assertFalse(report["checks"]["session_assistant_model"])
+        self.assertIn("session_agent", report["failures"])
+        self.assertIn("session_model", report["failures"])
+        self.assertEqual(report["session"]["agent"], "general")
+        self.assertEqual(report["session"]["model"], "work")
+
+    def test_check_desktop_session_reports_company_failure_without_session_leak(self):
+        bad_client = company_client()
+        bad_client["model"] = "local-gateway/work"
+        write_json(self.client_path, bad_client)
+        write_session_db(
+            self.database,
+            sessions=(("ses_ok", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_ok", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_ok", 120, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        report = self.check()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["company_config"])
+        self.assertTrue(report["checks"]["session_found"])
+        self.assertIn("client_model", report["failures"])
+        self.assertNotIn("PRIVATE-PROMPT-", json.dumps(report))
+
+    def test_cli_desktop_check_supports_explicit_paths_and_session(self):
+        write_session_db(
+            self.database,
+            sessions=(("ses_cli", None, 100, 200),),
+            messages=(
+                session_message(
+                    "msg_user", "ses_cli", 110, "user",
+                    agent="orchestrator", provider="local-gateway", model="auto",
+                ),
+                session_message(
+                    "msg_assistant", "ses_cli", 120, "assistant",
+                    provider="local-gateway", model="auto",
+                ),
+            ),
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = gsd_install.main([
+                "check-desktop",
+                "--config", str(self.client_path),
+                "--gateway", str(self.gateway_path),
+                "--database", str(self.database),
+                "--session", "ses_cli",
+            ])
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["session"]["session_found"])
+
+        output = io.StringIO()
+        errors = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = gsd_install.main([
+                "check-desktop",
+                "--config", str(self.client_path),
+                "--gateway", str(self.gateway_path),
+                "--database", str(self.database),
+                "--session", "bad session",
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("Expected a non-empty session identifier", errors.getvalue())
