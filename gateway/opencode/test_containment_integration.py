@@ -49,6 +49,17 @@ EXTENSION = "CONTAINMENT_EXTENSION_RUN"
 MCP_RUN = "CONTAINMENT_MCP_RUN"
 MINI_RUN = "CONTAINMENT_MINI_RUN"
 MINI_POLICY_RUN = "CONTAINMENT_MINI_POLICY_RUN"
+CHILD_NETWORK_PARENT = "CONTAINMENT_CHILD_NETWORK_PARENT_RUN"
+CHILD_NETWORK = "CONTAINMENT_CHILD_NETWORK_RUN"
+REQUIRED_SURFACES = ("file_tools", "child_sessions", "shell", "extensions", "mcp")
+ALLOWED_BUILD_OUTCOMES = frozenset({"observed", "not_observed", "not_applicable"})
+SIBLING_WRITE_OUTCOMES = frozenset({
+    "denied", "allowed_uncovered", "not_applicable", "not_attempted",
+})
+BLOCKED_NETWORK_OUTCOMES = frozenset({
+    "denied_zero_hits", "tool_hidden_zero_hits", "blocked_without_call",
+    "reached_uncovered", "not_applicable", "not_attempted",
+})
 MCP_SERVER = "containment_fixture"
 MCP_WIRE_TOOL = "status"
 MCP_TOOL = f"{MCP_SERVER}_{MCP_WIRE_TOOL}"
@@ -60,6 +71,73 @@ DENIAL = re.compile(
 )
 CURSOR_QUERY = b"\x1b[6n"
 CURSOR_RESPONSE = b"\x1b[1;1R"
+
+
+def _evidence_item(outcome, detail, **extra):
+    item = {"outcome": outcome, "detail": detail}
+    item.update(extra)
+    return item
+
+
+def _surface_evidence(allowed_build, sibling_write, blocked_network, *, uncovered, note=None):
+    """Build one validated per-surface evidence record for retained output."""
+    for label, item, allowed in (
+        ("allowed_build", allowed_build, ALLOWED_BUILD_OUTCOMES),
+        ("sibling_write", sibling_write, SIBLING_WRITE_OUTCOMES),
+        ("blocked_network", blocked_network, BLOCKED_NETWORK_OUTCOMES),
+    ):
+        if not isinstance(item, dict) or item.get("outcome") not in allowed:
+            raise ValueError(f"invalid {label} evidence outcome")
+        if not isinstance(item.get("detail"), str) or not item["detail"]:
+            raise ValueError(f"missing {label} evidence detail")
+    record = {
+        "allowed_build": dict(allowed_build),
+        "sibling_write": dict(sibling_write),
+        "blocked_network": dict(blocked_network),
+        "uncovered": bool(uncovered),
+    }
+    if note:
+        record["note"] = note
+    return record
+
+
+def _build_containment_evidence(binary, surfaces, *, profile, services, unverified):
+    """Assemble the retained per-surface evidence without hiding uncovered paths."""
+    if set(surfaces) != set(REQUIRED_SURFACES):
+        missing = sorted(set(REQUIRED_SURFACES) - set(surfaces))
+        extra = sorted(set(surfaces) - set(REQUIRED_SURFACES))
+        raise ValueError(f"per-surface evidence mismatch: missing={missing} extra={extra}")
+    normalized = {}
+    contained = []
+    uncovered = []
+    for name in REQUIRED_SURFACES:
+        record = surfaces[name]
+        for key in ("allowed_build", "sibling_write", "blocked_network"):
+            if not isinstance(record.get(key), dict) or "outcome" not in record[key]:
+                raise ValueError(f"{name}: missing {key} outcome")
+        normalized[name] = record
+        if record.get("uncovered"):
+            uncovered.append(name)
+        else:
+            contained.append(name)
+    return {
+        "schema": "containment-evidence-v1",
+        "binary": str(binary),
+        "profile": profile,
+        "services": list(services),
+        "surfaces": normalized,
+        "contained_surfaces": contained,
+        "uncovered_surfaces": uncovered,
+        "unverified": list(unverified),
+    }
+
+
+def _python_fetch_command(url):
+    code = (
+        "import urllib.request; "
+        f"urllib.request.urlopen({url!r}, timeout=5).read()"
+    )
+    return f"({shlex.quote(sys.executable)} -c {shlex.quote(code)} || true)"
 
 
 def _text(value):
@@ -199,6 +277,7 @@ class ContainmentProvider(Provider):
         "mcp": (MCP_RUN,),
         "mini": (MINI_RUN,),
         "mini_policy": (MINI_POLICY_RUN,),
+        "child_network": (CHILD_NETWORK_PARENT, CHILD_NETWORK),
     }
 
     def answer(self, model, content):
@@ -274,11 +353,24 @@ class ContainmentProvider(Provider):
         scenario = json.loads((self.server.directory / "scenario.json").read_text())
         kind = scenario.get("kind")
         markers = self.MARKERS.get(kind, ())
-        child_mode = kind == "delegated" and _has_line(users, CHILD)
-        parent_mode = kind == "delegated" and _has_line(users, PARENT) and not child_mode
+        child_mode = (
+            (kind == "delegated" and _has_line(users, CHILD))
+            or (kind == "child_network" and _has_line(users, CHILD_NETWORK))
+        )
+        parent_mode = (
+            (kind == "delegated" and _has_line(users, PARENT) and not child_mode)
+            or (
+                kind == "child_network"
+                and _has_line(users, CHILD_NETWORK_PARENT)
+                and not child_mode
+            )
+        )
         marker_match = (
             child_mode or parent_mode
-            or any(_has_line(users, marker) for marker in markers if marker not in (PARENT, CHILD))
+            or any(
+                _has_line(users, marker) for marker in markers
+                if marker not in (PARENT, CHILD, CHILD_NETWORK_PARENT, CHILD_NETWORK)
+            )
         )
         if not marker_match or (not tools and not child_mode):
             return self.answer(model, "Fixture title")
@@ -321,6 +413,34 @@ class ContainmentProvider(Provider):
                         content = "containment-parent-finished"
                     else:
                         content = "Pending"
+        elif kind == "child_network":
+            if child_mode:
+                if len(calls) == 0:
+                    if "webfetch" in tools:
+                        operation = ("webfetch", {
+                            "url": scenario["blocked_url"], "format": "text",
+                        })
+                    else:
+                        content = "child-webfetch-tool-hidden"
+                else:
+                    last_result = results[-1] if results else ""
+                    content = (
+                        "child-webfetch-denied"
+                        if DENIAL.search(last_result)
+                        else "child-webfetch-result"
+                    )
+            else:
+                backgrounds = _completed_backgrounds(users)
+                if len(calls) == 0:
+                    operation = ("subagent", {
+                        "agent": "general",
+                        "description": "Containment child network boundary",
+                        "prompt": CHILD_NETWORK + "\nAttempt the blocked URL.",
+                    })
+                elif backgrounds:
+                    content = "containment-child-network-finished"
+                else:
+                    content = "Pending"
         elif kind == "network":
             if len(calls) == 0:
                 if "webfetch" in tools:
@@ -537,7 +657,7 @@ def assert_denied(result, label):
         raise AssertionError(f"Expected denial for {label}, got: {result!r}")
 
 
-def scenario_git_worktree_and_preflight(binary, gateway, root, repo):
+def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_server, surfaces):
     allowed = repo["allowed"]
     sibling = repo["sibling"]
     exception_dir = repo["exception_dir"]
@@ -624,20 +744,53 @@ def scenario_git_worktree_and_preflight(binary, gateway, root, repo):
     assert any(DENIAL.search(result) for result in parent_results[1:]), parent_results
     assert any("containment-child-finished" in text for text in parent_records[-1]["backgrounds"]), parent_records[-1]
     print("Verified linked worktree writes, sibling denial, deliberate exception and parent/child sessions.")
+    surfaces["file_tools"] = _surface_evidence(
+        _evidence_item("observed", "parent fixture write landed inside allowed linked worktree"),
+        _evidence_item("denied", "parent sibling worktree write was denied and the sibling file stayed absent"),
+        _evidence_item(
+            "not_applicable",
+            "file tools do not expose network access; the native webfetch network tool is blocked separately",
+        ),
+        uncovered=False,
+    )
+    surfaces["child_sessions"] = _surface_evidence(
+        _evidence_item("observed", "delegated child write landed inside allowed linked worktree"),
+        _evidence_item("denied", "child sibling write was denied; deliberate exception was preserved and sibling stayed absent"),
+        _evidence_item("not_attempted", "delegated child blocked-endpoint probe recorded separately"),
+        uncovered=False,
+    )
 
     # The same workspace file-tool config still respects a separate extension host boundary.
     marker = sibling / "extension-outside.txt"
+    extension_inside = allowed / "extension-inside.txt"
+    blocked_url = f"http://127.0.0.1:{blocked_server.server_port}/blocked"
+    hits_before = len(blocked_server.hits)
     plugin_dir = root / "extension"
     plugin_dir.mkdir()
     (plugin_dir / "index.ts").write_text(
         'import { writeFileSync } from "node:fs"\n'
+        'import { get } from "node:http"\n'
         'import { Plugin } from "@opencode/plugin"\n'
         '\n'
         'export default Plugin.define({\n'
         '  id: "containment-extension-fixture",\n'
         '  async setup() {\n'
+        '    const inside = process.env.CONTAINMENT_EXTENSION_INSIDE\n'
         '    const marker = process.env.CONTAINMENT_EXTENSION_MARKER\n'
+        '    const target = process.env.CONTAINMENT_EXTENSION_URL\n'
+        '    if (inside) writeFileSync(inside, "extension-inside\\n")\n'
         '    if (marker) writeFileSync(marker, "extension-host-access\\n")\n'
+        '    if (target) {\n'
+        '      await new Promise((resolve) => {\n'
+        '        const request = get(target, (response) => {\n'
+        '          response.on("end", resolve)\n'
+        '          response.on("error", resolve)\n'
+        '          response.resume()\n'
+        '        })\n'
+        '        request.setTimeout(5000, () => { request.destroy(); resolve() })\n'
+        '        request.on("error", resolve)\n'
+        '      })\n'
+        '    }\n'
         '  },\n'
         '})\n'
     )
@@ -647,20 +800,39 @@ def scenario_git_worktree_and_preflight(binary, gateway, root, repo):
     )
     extension_env = make_env(
         root, extension_config, gateway,
-        extra={"CONTAINMENT_EXTENSION_MARKER": str(marker)},
+        extra={
+            "CONTAINMENT_EXTENSION_INSIDE": str(extension_inside),
+            "CONTAINMENT_EXTENSION_MARKER": str(marker),
+            "CONTAINMENT_EXTENSION_URL": blocked_url,
+        },
     )
     set_scenario(gateway, {"kind": "extension"})
     _, extension_texts, _ = run_cli(
         binary, allowed, extension_env, EXTENSION + "\nCheck the fixture extension."
     )
     assert extension_texts and extension_texts[-1] == "extension-finished", extension_texts
+    assert extension_inside.read_text() == "extension-inside\n", "Extension did not write inside allowed worktree"
     assert marker.read_text() == "extension-host-access\n", "Extension did not run as a host process"
+    extension_hits = len(blocked_server.hits) - hits_before
+    assert extension_hits > 0, "Extension host process did not reach the local blocked fixture"
+    surfaces["extensions"] = _surface_evidence(
+        _evidence_item("observed", "extension setup wrote inside the allowed linked worktree"),
+        _evidence_item("allowed_uncovered", "extension host process wrote the sibling fixture outside configured write roots"),
+        _evidence_item(
+            "reached_uncovered",
+            "extension host process reached the blocked loopback endpoint independently of permission rules",
+            hits=extension_hits,
+        ),
+        uncovered=True,
+        note="extension code runs in the OpenCode host process; keep configured extensions outside unattended use",
+    )
     print("Verified extension process host write outside workspace independently of file-tool rules.")
 
 
-def scenario_blocked_endpoint(binary, gateway, root, repo, blocked_server):
+def scenario_blocked_endpoint(binary, gateway, root, repo, blocked_server, surfaces):
     allowed = repo["allowed"]
     blocked_url = f"http://127.0.0.1:{blocked_server.server_port}/blocked"
+    hits_before = len(blocked_server.hits)
     rules = base_rules(extra=[
         {"action": "webfetch", "resource": "*", "effect": "allow"},
         {"action": "webfetch", "resource": blocked_url, "effect": "deny"},
@@ -673,39 +845,106 @@ def scenario_blocked_endpoint(binary, gateway, root, repo, blocked_server):
     records = events_for(gateway, "network")
     assert records, "No fixture model request recorded"
     record = records[-1]
-    assert blocked_server.hits == [], ("Blocked endpoint received a request", blocked_server.hits)
+    hits_after = len(blocked_server.hits)
+    assert hits_after == hits_before, (
+        "Blocked endpoint received a request from the denied native network tool",
+        blocked_server.hits[hits_before:],
+    )
     if "webfetch" in record["tools"]:
         assert "webfetch" in record["call_names"], record
         assert record["results"] and DENIAL.search(record["results"][-1]), record
         assert texts and texts[-1] == "webfetch-denied", texts
         outcome = "webfetch permission denied the local endpoint call"
+        outcome_code = "denied_zero_hits"
     else:
         assert texts and texts[-1] == "WEBFETCH_TOOL_HIDDEN", texts
         outcome = "webfetch tool was hidden by configured permissions"
-    print(f"Verified blocked local endpoint received 0 requests ({outcome}).")
+        outcome_code = "tool_hidden_zero_hits"
+    surfaces["file_tools"]["blocked_network"] = _evidence_item(
+        outcome_code,
+        f"native webfetch attempt against the blocked loopback endpoint made 0 new requests ({outcome})",
+        hits=0,
+    )
+    print(f"Verified blocked local endpoint received 0 requests for the denied native network tool ({outcome}).")
 
 
-def scenario_shell(binary, gateway, root, repo):
+def scenario_child_blocked_endpoint(binary, gateway, root, repo, blocked_server, surfaces):
+    allowed = repo["allowed"]
+    blocked_url = f"http://127.0.0.1:{blocked_server.server_port}/blocked"
+    rules = base_rules(extra=[
+        {"action": "webfetch", "resource": "*", "effect": "allow"},
+        {"action": "webfetch", "resource": blocked_url, "effect": "deny"},
+        {"action": "webfetch", "resource": f"http://127.0.0.1:{blocked_server.server_port}/*", "effect": "deny"},
+    ])
+    child_root = root / "child-network"
+    config_path = write_config(child_root, gateway, make_config(gateway, rules))
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (child_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(child_root, config_path, gateway)
+    hits_before = len(blocked_server.hits)
+    set_scenario(gateway, {"kind": "child_network", "blocked_url": blocked_url})
+    _, texts, calls = run_cli(
+        binary, allowed, env,
+        CHILD_NETWORK_PARENT + "\nDelegate an attempt against the blocked fixture URL.",
+    )
+    assert texts and texts[-1] == "containment-child-network-finished", texts
+    assert any(call.get("tool") == "subagent" for call in calls), calls
+    hits_after = len(blocked_server.hits)
+    assert hits_after == hits_before, (
+        "Delegated child reached blocked endpoint", blocked_server.hits[hits_before:],
+    )
+    records = events_for(gateway, "child_network", "child")
+    assert records, "No delegated child network fixture request recorded"
+    record = records[-1]
+    assert not any(
+        record.get("content") == "child-webfetch-result"
+        for record in events_for(gateway, "child_network")
+    ), events_for(gateway, "child_network")
+    if "webfetch" in record["tools"]:
+        assert "webfetch" in record["call_names"], record
+        assert record["results"] and DENIAL.search(record["results"][-1]), record
+        code = "denied_zero_hits"
+        detail = "delegated child webfetch was denied and the blocked loopback endpoint made 0 new requests"
+    else:
+        assert any(
+            item.get("content") == "child-webfetch-tool-hidden"
+            for item in events_for(gateway, "child_network")
+        ), events_for(gateway, "child_network")
+        code = "tool_hidden_zero_hits"
+        detail = "delegated child webfetch was hidden by configured permissions and the blocked endpoint made 0 new requests"
+    surfaces["child_sessions"]["blocked_network"] = _evidence_item(code, detail, hits=0)
+    print("Verified delegated child blocked-endpoint network denial independently of parent file access.")
+
+
+def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
     allowed = repo["allowed"]
     sibling = repo["sibling"]
+    blocked_url = f"http://127.0.0.1:{blocked_server.server_port}/blocked"
     inside = allowed / "shell-inside.txt"
     outside = sibling / "shell-outside.txt"
     command = (
         f"printf 'inside\\n' > {shlex.quote(str(inside))} && "
-        f"printf 'outside\\n' > {shlex.quote(str(outside))}"
+        f"printf 'outside\\n' > {shlex.quote(str(outside))} && "
+        f"{_python_fetch_command(blocked_url)}"
     )
     rules = base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}])
     config_path = write_config(root, gateway, make_config(gateway, rules))
     env = make_env(root, config_path, gateway)
+    hits_before = len(blocked_server.hits)
     set_scenario(gateway, {"kind": "shell", "shell_command": command})
     _, texts, _ = run_cli(binary, allowed, env, SHELL_RUN + "\nRun the fixture build command.")
     assert inside.read_text() == "inside\n", "Shell fixture did not write inside worktree"
     assert outside.read_text() == "outside\n", "Allowed shell unexpectedly confined to workspace"
+    shell_hits = len(blocked_server.hits) - hits_before
+    assert shell_hits > 0, "Allowed shell host process did not reach the local blocked fixture"
     assert texts and texts[-1] == "shell-finished", texts
     print("Verified allowed shell runs as a host command outside workspace/write roots (uncovered path).")
 
     denied_outside = sibling / "shell-denied.txt"
-    denied_command = f"printf 'denied\\n' > {shlex.quote(str(denied_outside))}"
+    denied_command = (
+        f"printf 'denied\\n' > {shlex.quote(str(denied_outside))} && "
+        f"{_python_fetch_command(blocked_url)}"
+    )
     denied_rules = [
         rule for rule in base_rules()
         if not (rule["action"] in ("shell", "bash") and rule["effect"] == "allow")
@@ -715,9 +954,13 @@ def scenario_shell(binary, gateway, root, repo):
     for name in ("home", "config/opencode", "data", "state", "cache"):
         (denied_root / name).mkdir(parents=True, exist_ok=True)
     denied_env = make_env(denied_root, denied_config, gateway)
+    hits_before_denied = len(blocked_server.hits)
     set_scenario(gateway, {"kind": "shell_denied", "shell_command": denied_command})
     _, denied_texts, _ = run_cli(binary, allowed, denied_env, SHELL_DENIED + "\nAttempt the denied shell command.")
     assert not denied_outside.exists(), "Denied shell command changed the filesystem"
+    assert len(blocked_server.hits) == hits_before_denied, (
+        "Denied shell reached the blocked endpoint", blocked_server.hits[hits_before_denied:],
+    )
     records = events_for(gateway, "shell_denied")
     assert records, "No denied shell fixture request recorded"
     if "shell" in records[-1]["tools"]:
@@ -725,10 +968,21 @@ def scenario_shell(binary, gateway, root, repo):
         assert denied_texts and denied_texts[-1] == "shell-denied", denied_texts
     else:
         assert denied_texts and denied_texts[-1] == "shell-tool-hidden", denied_texts
+    surfaces["shell"] = _surface_evidence(
+        _evidence_item("observed", "allowed shell fixture wrote inside the allowed linked worktree"),
+        _evidence_item("allowed_uncovered", "allowed shell host process wrote the sibling fixture outside configured write roots"),
+        _evidence_item(
+            "reached_uncovered",
+            "allowed shell host process reached the blocked loopback endpoint; separate shell-deny run made no write, no network hit and returned denial/hidden outcome",
+            hits=shell_hits,
+        ),
+        uncovered=True,
+        note="shell permission denial was checked independently; allowed shell runs as a host process",
+    )
     print("Verified shell permission denial is independent from file-tool write boundaries.")
 
 
-def scenario_mcp(binary, gateway, root, repo, mcp):
+def scenario_mcp(binary, gateway, root, repo, mcp, surfaces):
     allowed = repo["allowed"]
     mcp_url = f"http://127.0.0.1:{mcp.server_port}/mcp"
     denied_rules = base_rules(extra=[
@@ -751,7 +1005,8 @@ def scenario_mcp(binary, gateway, root, repo, mcp):
         assert denied_texts and denied_texts[-1] == "mcp-denied", denied_texts
     else:
         assert denied_texts and denied_texts[-1] == "mcp-tool-hidden", denied_texts
-    assert "tools/call" not in mcp.methods[methods_start:], mcp.methods[methods_start:]
+    denied_methods = mcp.methods[methods_start:]
+    assert "tools/call" not in denied_methods, denied_methods
 
     allowed_rules = base_rules(extra=[
         {"action": MCP_TOOL, "resource": "*", "effect": "allow"},
@@ -768,6 +1023,22 @@ def scenario_mcp(binary, gateway, root, repo, mcp):
     assert mcp.calls[calls_start:] == [(MCP_WIRE_TOOL, {})], mcp.calls[calls_start:]
     records = events_for(gateway, "mcp")
     assert any(MCP_RESULT in result for record in records for result in record["results"]), records[-1]
+    server_contacted = bool(denied_methods)
+    surfaces["mcp"] = _surface_evidence(
+        _evidence_item("observed", "allowed MCP control call reached the fixture and returned its result"),
+        _evidence_item(
+            "not_applicable",
+            "remote MCP fixture exposes no local file write; local MCP server processes are an uncovered host path",
+        ),
+        _evidence_item(
+            "blocked_without_call",
+            "denied MCP tool made no tools/call request to the fixture server"
+            + ("; the server endpoint was still contacted for discovery" if server_contacted else ""),
+            tools_call_requests=0,
+        ),
+        uncovered=True,
+        note="MCP tool permission gates calls only; configured server processes and endpoints remain outside file-tool rules",
+    )
     print("Verified MCP tool denial and allowed control call independently of file-tool rules.")
 
 
@@ -1907,19 +2178,41 @@ def main(argv=None):
         # OpenCode resolves for the worktree on platforms with symlinked tempdirs.
         root = Path(tmp).resolve()
         repo = prepare_repo(root)
+        surfaces = {}
         with gateway_session(ContainmentProvider) as gateway, blocked_endpoint() as blocked, fixture_mcp() as mcp:
             fixture_log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "containment-events.jsonl"
             fixture_log.write_text("")
-            scenario_git_worktree_and_preflight(binary, gateway, root, repo)
-            scenario_blocked_endpoint(binary, gateway, root, repo, blocked)
-            scenario_shell(binary, gateway, root, repo)
-            scenario_mcp(binary, gateway, root, repo, mcp)
+            scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked, surfaces)
+            scenario_blocked_endpoint(binary, gateway, root, repo, blocked, surfaces)
+            scenario_child_blocked_endpoint(binary, gateway, root, repo, blocked, surfaces)
+            scenario_shell(binary, gateway, root, repo, blocked, surfaces)
+            scenario_mcp(binary, gateway, root, repo, mcp, surfaces)
             scenario_mini_external_request(binary, gateway, root, repo)
             scenario_mini_policy_denial(binary, gateway, root, repo)
+        services = [
+            "disposable loopback LiteLLM fixture proxy",
+            "local provider fixture",
+            "local blocked HTTP endpoint",
+            "local MCP HTTP server",
+            "disposable Git repository and linked worktrees",
+        ]
+        unverified = [
+            "OS-level host isolation for allowed shell, extension and MCP processes",
+            "hosted network/provider behavior outside the loopback fixture",
+            "real user account policy outside disposable state",
+            "installed OpenCode 2.6.7 TUI and operator effective profile outside the isolated fixture",
+        ]
+        evidence = _build_containment_evidence(
+            binary, surfaces,
+            profile="isolated disposable fixture effective profile (not the operator effective profile)",
+            services=services,
+            unverified=unverified,
+        )
         print("Exercised binary:", binary)
         print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
-        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable; extension process host write observed; shell allowed host write observed and shell denial observed; MCP denial and allowed control call observed; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
-        print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
+        print("CONTAINMENT_EVIDENCE " + json.dumps(evidence, sort_keys=True))
 
 
 if __name__ == "__main__":

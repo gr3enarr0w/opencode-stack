@@ -922,6 +922,59 @@ class ContainmentNativeEvidenceTests(unittest.TestCase):
             self.assertFalse(interruptions)
             self.assertTrue(any("reject" in item for item in rejections), rejections)
 
+    def test_retained_containment_evidence_keeps_per_surface_uncovered_paths(self):
+        from opencode.test_containment_integration import (
+            REQUIRED_SURFACES, _build_containment_evidence, _evidence_item,
+            _surface_evidence,
+        )
+
+        def surface(*, uncovered=False, sibling="denied", network="denied_zero_hits"):
+            return _surface_evidence(
+                _evidence_item("observed", "allowed fixture operation observed"),
+                _evidence_item(sibling, "sibling fixture write observation"),
+                _evidence_item(network, "blocked local endpoint observation", hits=0),
+                uncovered=uncovered,
+            )
+
+        surfaces = {
+            "file_tools": surface(),
+            "child_sessions": surface(),
+            "shell": surface(
+                uncovered=True, sibling="allowed_uncovered", network="reached_uncovered",
+            ),
+            "extensions": surface(
+                uncovered=True, sibling="allowed_uncovered", network="reached_uncovered",
+            ),
+            "mcp": surface(uncovered=True, sibling="not_applicable", network="blocked_without_call"),
+        }
+        evidence = _build_containment_evidence(
+            "/fixture/opencode", surfaces,
+            profile="isolated disposable fixture profile",
+            services=["loopback fixture"],
+            unverified=["installed TUI effective profile"],
+        )
+        self.assertEqual(set(evidence["surfaces"]), set(REQUIRED_SURFACES))
+        self.assertEqual(evidence["contained_surfaces"], ["file_tools", "child_sessions"])
+        self.assertEqual(
+            evidence["uncovered_surfaces"], ["shell", "extensions", "mcp"],
+        )
+        self.assertIn("profile", evidence)
+        self.assertIn("unverified", evidence)
+        json.dumps(evidence)
+
+        with self.assertRaises(ValueError):
+            _build_containment_evidence(
+                "/fixture/opencode", {"file_tools": surface()},
+                profile="p", services=[], unverified=[],
+            )
+        with self.assertRaises(ValueError):
+            _surface_evidence(
+                _evidence_item("observed", "ok"),
+                _evidence_item("invented", "not allowed"),
+                _evidence_item("denied_zero_hits", "ok"),
+                uncovered=False,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
