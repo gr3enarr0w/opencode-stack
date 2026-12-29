@@ -92,13 +92,21 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(kinds, {"unavailable_job", "unavailable_service"})
         self.assertEqual(session_handoff.read_summary(
             self.owner, state_dir=self.summaries), summary)
-        stored_text = path.read_text()
+        # Recovery commands may contain paths like /review451/repo.
+        # Check every JSON object for duplicated native fields, independent of values.
+        stored_keys = set()
+
+        def collect_keys(obj):
+            stored_keys.update(obj)
+            return obj
+
+        self.assertEqual(json.loads(path.read_text(), object_hook=collect_keys), summary)
         for native_field in (
             "worktree", "changed_files", "test_results", "open_approvals",
             "review", "recap", "findings", "decisions", "unfinished_tasks",
         ):
             with self.subTest(native_field=native_field):
-                self.assertNotIn(native_field, stored_text)
+                self.assertNotIn(native_field, stored_keys)
 
     def test_live_owned_job_state_refreshes_without_leaking_other_owners(self):
         owned = self.start_sleep_job(self.owner, "fixture-build")
@@ -615,11 +623,51 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("invalid", invalid.stderr)
 
+    def test_native_fork_evidence_rejects_existing_sessions_and_unreadable_source(self):
+        integration = load_handoff_integration()
+        result = {
+            "exit": 0, "timeout": False, "error_events": 0,
+            "event_sessions": ["ses_fork"], "reply_sessions": ["ses_fork"],
+        }
+        known = {"ses_source", "ses_other"}
+        self.assertEqual(integration.opened_cli_fork(result, known), "ses_fork")
+        for overrides in (
+            {"event_sessions": [], "sessions": ["ses_fork"]},
+            {"event_sessions": ["ses_source", "ses_fork"]},
+            {"event_sessions": ["ses_other"], "reply_sessions": ["ses_other"]},
+            {"reply_sessions": []}, {"exit": 1}, {"error_events": 1}, {"timeout": True},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(integration.opened_cli_fork({**result, **overrides}, known))
+        self.assertFalse(integration.fork_source_preserved(None, None))
+        self.assertFalse(integration.fork_source_preserved("before", "after"))
+        self.assertTrue(integration.fork_source_preserved("same", "same"))
+
+    def test_tui_control_evidence_requires_distinct_history_and_actual_branch(self):
+        integration = load_handoff_integration()
+        expected = {"expected_history_displayed": True, "other_history_displayed": False}
+        explicit = {**expected, "sessions_command_submitted": True,
+                    "sessions_titles_seen": ["Handoff source", "Handoff selected"],
+                    "sessions_new_titles": ["Handoff selected"]}
+        resume = {"continue": expected, "explicit_session": explicit}
+        fork = {"branch_opened": True, "inherited_source_history": True,
+                "source_payload_unchanged": True}
+        self.assertTrue(all(integration.tui_control_checks(resume, fork).values()))
+        gaps = integration.tui_control_checks({
+            "continue": {**expected, "other_history_displayed": True},
+            "explicit_session": {**explicit, "sessions_new_titles": []},
+        }, {**fork, "branch_opened": False})
+        self.assertFalse(gaps["--continue latest history"])
+        self.assertTrue(gaps["--session older history"])
+        self.assertFalse(gaps["/sessions fixture list"])
+        self.assertFalse(gaps["--fork opens branch with source intact"])
+
     def test_changed_paths_select_cli_regressions(self):
         for path in (
             "gateway/session_handoff.py",
             "gateway/test_session_handoff.py",
             "gateway/opencode/test_session_handoff_integration.py",
+            "gateway/opencode/cli_regressions.py",
             "docs/session_handoff.md",
         ):
             with self.subTest(path=path):

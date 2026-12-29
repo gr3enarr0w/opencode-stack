@@ -13,9 +13,9 @@ after a disconnect. Native controls remain the primary recovery path:
   a pre-restart exact pending form may not exist after reconnect. Inspect
   pending approvals in OpenCode; transcript text alone does not prove that an
   approval is still actionable.
-- A native fork, where advertised by the installed binary, leaves the source
-  conversation intact and opens the branch. Unsupported or unadvertised fork
-  paths remain reported gaps rather than assumed behavior.
+- A native fork is sufficient only if it leaves the source conversation
+  intact and opens the branch. Advertisement alone does not establish either
+  outcome; unsupported or unobserved paths remain gaps.
 
 The local summary does **not** copy those native values. It records only
 owner-scoped supervised background-job state from
@@ -32,10 +32,12 @@ performed. Reports are private JSON files under
 The existing sprint-handoff Markdown under `opencode/sprint-handoffs/` is
 unchanged.
 
-**Status:** fixture implementation and regression coverage are present.
-Results are isolated loopback and disposable-state evidence only; they do not
-establish live shared-service, hosted-provider, personal-profile or TUI
-keybinding behavior.
+**Acceptance audit (#451):** merged PR #478 at `2900be7` has reported passing
+combined regressions and two restart checks. Lost approvals require fresh
+manual approval. The Mac reload demonstrated continuity of an existing
+session, not selection of a different session, latest-session resolution, or
+fork behavior. The additional probes below are isolated fixture checks, not
+live managed-service or installed-profile evidence.
 
 ## Native capability evidence
 
@@ -74,6 +76,9 @@ python3 -B gateway/opencode/test_session_handoff_integration.py \
 
 python3 -B gateway/opencode/test_session_handoff_integration.py \
   --suite --binary "$HOME/.local/bin/opencode"
+
+OPENCODE_TEST_BINARY="$HOME/.local/bin/opencode" ./test.sh --cli
+OPENCODE_TEST_BINARY="$HOME/.local/bin/opencode" ./test.sh --changed main
 ```
 
 The first command collects native capability evidence. The `--suite` command
@@ -106,12 +111,19 @@ terminal bytes and credentials.
 - **Continuation and explicit selection:** runs `opencode run --standalone
   --format json` with `--continue` and with `--session <id>`, checking the
   selected session ID and that the scripted provider received the expected
-  earlier history. The script also retains a review session, then sends a
-  recap prompt to the source session's review history after reconnect.
-- **Native fork discovery:** reads help output for an explicit fork option,
-  probes the loopback session fork route, and, only when observed, checks that
-  the source session payload and history remain intact. Unsupported or
-  unadvertised fork paths are reported as gaps rather than assumed.
+  earlier history. The recap follow-up explicitly targets the retained review
+  session. The TUI comparison opens the latest and older fixture transcripts
+  in both `--standalone` and `--server` modes, then checks that `/sessions`
+  reveals the other fixture title in the rendered screen. The attached client
+  has separate empty local state; it cannot recover the server's transcripts
+  by accidentally opening a local database.
+- **Native fork discovery:** probes the loopback fork API separately from
+  opening a branch. If help advertises `--fork`, the CLI probe requires a
+  structured reply on a new session. In both TUI modes the probe looks for
+  inherited history and requires a new reply to appear on screen and in the
+  new branch's transcript. Source history must remain readable and unchanged.
+  An API-created session alone does not prove that a client opened it. An
+  absent flag or incomplete observation stays a gap.
 - **Worktree and pending work:** runs a scripted turn in a temporary Git
   worktree that writes `app.py` and `test_app.py`, runs the test through the
   native shell tool, and opens a native question approval. After reconnecting,
@@ -201,31 +213,59 @@ refusal, CLI round trips and the lost-state-only boundary:
 python3 -B -m unittest discover -s gateway -p 'test_session_handoff.py'
 ```
 
-## Native controls that suffice and open verification
+## Acceptance checks still needed
 
-These controls were observed in fixture form and do not need a local summary
-duplication: session listing, `--continue`, explicit `--session` selection,
-history retrieval for review/recap findings and decisions, worktree changes,
-retained test evidence, and source-preserving fork where available. Pending
-approvals are not assumed to survive a restart: the local summary stores only
-their opaque digest presence to distinguish an exact actionable pending form
-from a lost or changed form and to require fresh manual approval before retry.
+Use native listing, selection and history for the conversation, review/recap,
+worktree and test evidence. Do not add a local copy because a probe failed to
+observe a control. In `SESSION_HANDOFF_EVIDENCE`, inspect
+`observations.tui_control_checks_by_mode`, `observations.fork` and
+`open_verification`; exit 0 from the default collector means the run completed,
+not that every control worked. The legacy `--strict` baseline is unchanged:
+it still expects native approval persistence. For a lost approval, use the
+separate `--suite` recovery assertions instead of interpreting its absence as
+a suite failure or retrying the gated action.
 
-The following remain unverified or explicitly limited:
+### Manual TUI verification
 
-- Shared OpenCode service/attach behavior versus `--standalone`: every session
-  is isolated with `--standalone` or an explicit loopback `serve`. Attach help
-  availability is recorded but no shared daemon is launched.
-- Native fork command/API behavior when no fork is observed, and the full
-  source-preservation contract if a fork appears later.
-- TUI session selection and fork actions beyond displaying `/sessions`, plus
-  any product-specific review/recap presentation across a disconnect.
-- Background job execution continuing after reconnect or a server restart
-  (rather than only persisted session/tool state). The supervised fixture job
-  proves local metadata refresh and recovery paths only.
-- Real gateway, hosted model, shared service, credential, personal-memory and
-  worktree-UI behavior. Fixture results cannot establish any of those. No live
-  success is claimed.
+1. Use the installed 2.6.7 binary and an operator-prepared disposable workspace
+   and effective profile with only a scripted local provider. Use distinct
+   temporary HOME/XDG state, no personal memory or credentials, and no hosted
+   route. Record the binary version, chosen model/profile and connection mode
+   without publishing config contents. For shared mode use a separate
+   loopback fixture `serve`, not a production listener. The existing
+   [#442 fixture launcher](background_jobs.md#run-the-isolated-baseline) can
+   supply an attached TUI and an isolated server for interactive navigation.
+2. In each mode, seed two fixture conversations in the same disposable
+   workspace: an older source with a distinct review finding, decision and
+   unfinished task, and a newer session with a different marker. Record their
+   titles and IDs. Close the client normally. Keeping the fixture server up
+   for shared mode, first reopen with `opencode --server "$FIXTURE_URL" --continue`
+   or `opencode --standalone --continue`, respectively. Confirm the newer
+   marker and not the older source. From that client run `/sessions`, choose
+   the older title using the displayed picker controls, and confirm the older
+   history, including the review/recap facts. A listing without opening the
+   selected transcript does not pass the picker check.
+3. Exit the client again. Repeat with `opencode --server "$FIXTURE_URL"
+   --session "$SOURCE_ID"` or `opencode --standalone --session "$SOURCE_ID"`
+   from the same fixture workspace. It must open the named source rather than
+   whichever session is latest. Before retrying any work, inspect the fixture
+   worktree and changed files, retained test result, native pending approval
+   and owner-scoped live job status. Use the `--suite` fixture for lost-form
+   and unavailable job/service recovery; do not approve or retry anything in
+   the manual navigation check.
+4. From the older fixture conversation inspect the native palette for a fork
+   action. If offered, invoke it on the fixture only. Also test the startup
+   form by appending `--fork` to the corresponding `--session` command above
+   if root help advertises it. Confirm a distinct branch with inherited
+   history; send one inert marker to the scripted provider, then reopen the
+   original by ID. The marker must be on the branch only, and the source
+   history must be unchanged. Record absent, denied or ineffective controls
+   as gaps. An API-created branch or seeing the source text alone is not a
+   pass. Exit clients normally and stop only the disposable fixture server.
 
-See the [verification matrix](reference/verification.md) for how fixture
-evidence and live installation checks are reported separately.
+The managed shared service and installed effective profile are not covered by
+loopback results; if a safe disposable equivalent of the installed profile
+cannot be prepared, leave that item blocked. Live job execution after a server
+restart also remains unverified: persisted tool state is not progress. See the
+[verification matrix](reference/verification.md) for separately authorized live
+checks. No live services need to be changed for this audit.

@@ -126,6 +126,10 @@ class Scenario:
         self.explicit_reply = f"SESSION_HANDOFF_EXPLICIT_REPLY {nonce}"
         self.fork_prompt = f"SESSION_HANDOFF_FORK {nonce}"
         self.fork_reply = f"SESSION_HANDOFF_FORK_REPLY {nonce}"
+        self.shared_fork_prompt = f"SESSION_HANDOFF_SHARED_FORK {nonce}"
+        self.shared_fork_reply = f"SESSION_HANDOFF_SHARED_FORK_REPLY {nonce}"
+        self.standalone_fork_prompt = f"SESSION_HANDOFF_STANDALONE_FORK {nonce}"
+        self.standalone_fork_reply = f"SESSION_HANDOFF_STANDALONE_FORK_REPLY {nonce}"
         self.worktree_prompt = f"SESSION_HANDOFF_WORKTREE {nonce}"
         self.worktree_reply = f"SESSION_HANDOFF_WORKTREE_DONE {nonce}"
         self.job_parent_prompt = f"SESSION_HANDOFF_JOB {nonce}"
@@ -233,6 +237,8 @@ class HandoffProvider(Provider):
             ("continue", scenario.continue_prompt),
             ("explicit-session", scenario.explicit_prompt),
             ("fork", scenario.fork_prompt),
+            ("shared-fork", scenario.shared_fork_prompt),
+            ("standalone-fork", scenario.standalone_fork_prompt),
             ("recap", scenario.recap_prompt),
             ("tui", scenario.tui_prompt),
             ("source", scenario.source_prompt),
@@ -280,6 +286,10 @@ class HandoffProvider(Provider):
             delta = {"role": "assistant", "content": scenario.explicit_reply}
         elif label == "fork":
             delta = {"role": "assistant", "content": scenario.fork_reply}
+        elif label == "shared-fork":
+            delta = {"role": "assistant", "content": scenario.shared_fork_reply}
+        elif label == "standalone-fork":
+            delta = {"role": "assistant", "content": scenario.standalone_fork_reply}
         elif label == "recap":
             delta = {"role": "assistant", "content": scenario.recap_reply}
         elif label == "tui":
@@ -413,15 +423,17 @@ def opencode_server(binary, base_env, cwd, log_path, *, deadline=None):
             if not poll(ready, 20):
                 raise PrerequisiteError(
                     f"isolated OpenCode session API did not become ready (exit {process.poll()})")
-            yield {"process": process, "api": api, "port": port, "stop": stop}
+            yield {"process": process, "api": api, "port": port, "stop": stop,
+                   "client_env": dict(base_env, OPENCODE_PASSWORD=password)}
         finally:
             stop()
 
 
 def make_config(root, provider_port, fake_key):
     config = json.loads((HERE / "opencode.json").read_text())
-    for key in ("plugins", "instructions", "mcp"):
+    for key in ("$schema", "plugins", "instructions", "mcp"):
         config.pop(key, None)
+    config["enabled_providers"] = ["local-gateway"]
     provider = config["providers"]["local-gateway"]
     provider.pop("env", None)
     provider["settings"] = {
@@ -447,6 +459,10 @@ def base_env(root, config_path):
         "OPENCODE_DISABLE_FREE_MODELS": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+        "OPENCODE_DISABLE_SHARE": "1",
+        "OTEL_SDK_DISABLED": "true",
     }
     for name in ("config", "data", "cache", "state"):
         env[f"XDG_{name.upper()}_HOME"] = str(root / name)
@@ -526,7 +542,8 @@ def run_cli(binary, env, cwd, args, reply_marker=None, timeout=70):
     except subprocess.TimeoutExpired:
         return {
             "exit": None, "timeout": True, "sessions": [], "event_count": 0,
-            "error_events": None, "reply_visible": False,
+            "error_events": None, "reply_visible": False, "event_sessions": [],
+            "reply_sessions": [],
         }
     events = []
     for line in done.stdout.splitlines():
@@ -538,21 +555,29 @@ def run_cli(binary, env, cwd, args, reply_marker=None, timeout=70):
             if isinstance(event, dict):
                 events.append(event)
     texts = []
+    reply_sessions = set()
     for event in events:
         part = event.get("part")
         if isinstance(part, dict) and isinstance(part.get("text"), str):
             texts.append(part["text"])
+            if reply_marker and reply_marker in part["text"]:
+                session = event.get("sessionID")
+                if isinstance(session, str):
+                    reply_sessions.add(session)
     output = done.stdout + "\n" + done.stderr
     sessions = {
         event["sessionID"] for event in events
         if isinstance(event.get("sessionID"), str) and event["sessionID"].startswith("ses_")
     }
+    event_sessions = sorted(sessions)
     if not sessions:
         sessions = set(re.findall(r"\bses_[A-Za-z0-9_-]+", done.stdout))
     return {
         "exit": done.returncode,
         "timeout": False,
         "sessions": sorted(sessions),
+        "event_sessions": event_sessions,
+        "reply_sessions": sorted(reply_sessions),
         "event_count": len(events),
         "error_events": sum(event.get("type") == "error" for event in events),
         "reply_visible": bool(reply_marker and (reply_marker in "\n".join(texts)
@@ -619,10 +644,17 @@ class PtyClient:
         self.master, slave = pty.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+            # setsid does not give the child a controlling terminal on its own.
+            launcher = ("import fcntl, os, sys, termios; "
+                        "fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])")
             self.process = subprocess.Popen(
-                command, cwd=cwd, env=env, stdin=slave, stdout=slave,
+                [sys.executable, "-B", "-c", launcher, *command],
+                cwd=cwd, env=env, stdin=slave, stdout=slave,
                 stderr=slave, start_new_session=True,
             )
+        except OSError:
+            os.close(self.master)
+            raise
         finally:
             os.close(slave)
         self.raw = bytearray()
@@ -669,6 +701,20 @@ class PtyClient:
 
     def visible(self):
         return ANSI.sub(b"", bytes(self.raw)).decode("utf-8", "replace")
+
+    def rendered(self):
+        if not self.cursor_screen.ready or self.process.poll() is not None:
+            return ""
+        return "\n".join("".join(line) for line in self.cursor_screen.lines)
+
+    def wait_rendered(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate(self.rendered()):
+                return True
+            if not self.pump(.2) and self.process.poll() is not None:
+                break
+        return False
 
     def wait(self, predicate, timeout):
         deadline = time.monotonic() + timeout
@@ -762,6 +808,60 @@ def observe_tui(binary, env, cwd, titles, scenario, server):
     return observation
 
 
+def shared_tui_client(binary, server, root):
+    # An accidental standalone launch must not see the server's sessions.
+    env = dict(server["client_env"])
+    for key in ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        path = root / "shared-client" / key.lower()
+        path.mkdir(parents=True)
+        env[key] = str(path)
+    return [str(binary), "--server", f"http://127.0.0.1:{server['port']}"], env
+
+
+def tui_resume_paths(clients, cwd, source, selected, scenario):
+    if not source or not selected or source == selected:
+        return {mode: {"attempted": False, "reason": "distinct_fixture_sessions_unavailable"}
+                for mode in clients}
+    # Test latest-session selection in both clients before opening the older source.
+    results = {mode: {
+        "attempted": True,
+        "continue": observe_tui_resume(command, env, cwd, ["--continue"],
+                                       scenario.selected_reply, scenario.source_reply),
+    } for mode, (command, env) in clients.items()}
+    for mode, (command, env) in clients.items():
+        results[mode]["explicit_session"] = observe_tui_resume(
+            command, env, cwd, ["--session", source], scenario.source_reply,
+            scenario.selected_reply, list_sessions=True)
+    return results
+
+
+def observe_tui_resume(command, env, cwd, args, expected, other, *, list_sessions=False):
+    client = None
+    try:
+        client = PtyClient([*command, *args], cwd, env)
+        matched = client.wait_rendered(lambda screen: expected in screen, 15)
+        result = {"expected_history_displayed": matched,
+                  "other_history_displayed": other in client.rendered(),
+                  "exit_before_cleanup": client.process.poll()}
+        if list_sessions:
+            titles = {"Handoff source", "Handoff selected"}
+            before = {title for title in titles if title in client.rendered()}
+            if matched:
+                client.submit("/sessions")
+                client.wait_rendered(lambda screen: all(title in screen for title in titles), 8)
+            after = {title for title in titles if title in client.rendered()}
+            result["sessions_command_submitted"] = matched
+            result["sessions_titles_seen"] = sorted(after)
+            result["sessions_new_titles"] = sorted(after - before)
+        return result
+    except OSError as error:
+        return {"error": type(error).__name__}
+    finally:
+        if client:
+            client.close()
+
+
 def worktree_observation(git, git_env_values, project, worktree, root, worktree_provider,
                          *, deadline=None):
     def timeout():
@@ -823,6 +923,7 @@ def verify_isolation(root, env, config_path):
     loopback = bool(re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+/v1", endpoint))
     clean_config = (
         all(key not in config for key in ("plugins", "instructions", "mcp"))
+        and config.get("enabled_providers") == ["local-gateway"]
         and loopback and "env" not in provider
     )
     no_external_env = not any(name in env for name in (
@@ -960,6 +1061,80 @@ def message_digest(api, session):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def fork_source_preserved(before, after):
+    # Two failed history reads are not an unchanged source.
+    return before is not None and before == after
+
+
+def opened_cli_fork(result, known_sessions):
+    sessions = result["event_sessions"]
+    if (result["exit"] == 0 and not result["timeout"] and result["error_events"] == 0
+            and len(sessions) == 1 and sessions == result["reply_sessions"]
+            and sessions[0] not in known_sessions):
+        return sessions[0]
+    return None
+
+
+def observe_tui_fork(command, env, cwd, api, source, source_reply, prompt, reply, advertised):
+    result = {"attempted": False, "help_advertised": advertised}
+    if not advertised or not source:
+        return result
+    before_status, before_data = api("GET", "/api/session")
+    before_digest = message_digest(api, source)
+    if before_status != 200 or not before_digest:
+        return {**result, "reason": "source_or_session_list_unavailable"}
+    known = all_session_ids(before_data)
+    if source not in known:
+        return {**result, "reason": "source_not_listed"}
+    client = None
+    result["attempted"] = True
+    try:
+        client = PtyClient([*command, "--session", source, "--fork"], cwd, env)
+        result["source_history_displayed"] = client.wait_rendered(
+            lambda screen: source_reply in screen, 15)
+
+        def new_sessions():
+            status, data = api("GET", "/api/session")
+            return all_session_ids(data) - known if status == 200 else set()
+
+        new = poll(new_sessions, 6) if result["source_history_displayed"] else new_sessions()
+        result["new_session_count"] = len(new or ())
+        if new and len(new) == 1 and result["source_history_displayed"]:
+            branch = next(iter(new))
+            result["inherited_source_history"] = bool(
+                wait_session_message(api, branch, source_reply, 6))
+            if result["inherited_source_history"]:
+                client.submit(prompt)
+                result["branch_opened"] = (
+                    client.wait_rendered(lambda screen: reply in screen, 15)
+                    and bool(wait_session_message(api, branch, reply, 6)))
+    except OSError as error:
+        result["error"] = type(error).__name__
+    finally:
+        if client:
+            client.close()
+    result["source_payload_unchanged"] = fork_source_preserved(
+        before_digest, message_digest(api, source))
+    return result
+
+
+def tui_control_checks(resume, fork):
+    continued = resume.get("continue", {})
+    explicit = resume.get("explicit_session", {})
+    return {
+        "--continue latest history": bool(continued.get("expected_history_displayed")
+                                           and continued.get("other_history_displayed") is False),
+        "--session older history": bool(explicit.get("expected_history_displayed")
+                                        and explicit.get("other_history_displayed") is False),
+        "/sessions fixture list": bool(
+            explicit.get("sessions_command_submitted")
+            and {"Handoff source", "Handoff selected"} <= set(explicit.get("sessions_titles_seen", []))
+            and "Handoff selected" in explicit.get("sessions_new_titles", [])),
+        "--fork opens branch with source intact": all(fork.get(key) is True for key in (
+            "branch_opened", "inherited_source_history", "source_payload_unchanged")),
+    }
+
+
 def write_report(path, report):
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
@@ -1049,7 +1224,8 @@ def collect(binary):
                     "recap_session_created": bool(review),
                     "recap_session_listed": bool(review and review in listed_b),
                     "source_payload_unchanged": bool(
-                        source and message_digest(api_b, source) == source_digest_a),
+                        source and source_digest_a is not None
+                        and message_digest(api_b, source) == source_digest_a),
                 }
 
                 cont = run_cli(
@@ -1071,6 +1247,12 @@ def collect(binary):
                     "provider_saw_source_history": any(
                         row["saw_source_history"] for row in cont_rows),
                 }
+
+                shared_command, shared_env = shared_tui_client(binary, server_b, root)
+                tui_resume = tui_resume_paths({
+                    "shared_loopback": (shared_command, shared_env),
+                    "standalone": ([str(binary), "--standalone"], env),
+                }, project, source, selected, scenario)
 
                 if source:
                     explicit = run_cli(
@@ -1113,9 +1295,7 @@ def collect(binary):
                         "event_count": recap["event_count"],
                         "error_events": recap["error_events"],
                         "reply_visible": recap["reply_visible"],
-                        "session_id_matches_source": bool(
-                            source and recap["sessions"] and all(
-                                value == source for value in recap["sessions"])),
+                        "session_id_matches_review": recap["event_sessions"] == [review],
                         "provider_saw_review_history": any(
                             row["saw_review_history"] for row in recap_rows),
                     }
@@ -1126,6 +1306,8 @@ def collect(binary):
                 fork_cli = {"attempted": False, "help_advertised": fork_advertised}
                 fork_api = {"attempted": False}
                 fork_new_sessions = []
+                known_sessions = all_session_ids(api_b("GET", "/api/session")[1] or {})
+                known_sessions.update(value for value in (source, selected, review) if value)
                 source_digest_pre_fork = message_digest(api_b, source) if source else None
                 if source and fork_advertised:
                     fork_run = run_cli(
@@ -1136,8 +1318,10 @@ def collect(binary):
                     )
                     fork_rows = [
                         row for row in provider_requests(provider) if row["label"] == "fork"]
-                    fork_new_sessions = [
-                        value for value in fork_run["sessions"] if value != source]
+                    fork_cli_id = opened_cli_fork(fork_run, known_sessions)
+                    if fork_cli_id:
+                        fork_new_sessions.append(fork_cli_id)
+                        known_sessions.add(fork_cli_id)
                     fork_cli = {
                         "attempted": True, "help_advertised": True,
                         "exit": fork_run["exit"], "timeout": fork_run["timeout"],
@@ -1148,16 +1332,20 @@ def collect(binary):
                         "provider_saw_source_history": any(
                             row["saw_source_history"] for row in fork_rows),
                     }
-                    if fork_new_sessions:
+                    if fork_cli_id:
                         fork_cli["inherited_source_history"] = bool(
-                            wait_session_message(
-                                api_b, fork_new_sessions[0], scenario.source_prompt, 6))
+                            wait_session_message(api_b, fork_cli_id, scenario.source_reply, 6))
+                        fork_cli["branch_opened"] = bool(
+                            wait_session_message(api_b, fork_cli_id, scenario.fork_reply, 6))
+                    fork_cli["source_payload_unchanged"] = fork_source_preserved(
+                        source_digest_pre_fork, message_digest(api_b, source))
                 if source:
-                    fork_api["attempted"] = True
+                    source_digest_pre_api_fork = message_digest(api_b, source)
                     fork_status, fork_data = api_b(
                         "POST", f"/api/session/{source}/fork", {})
                     fork_api_id = find_id(fork_data, "ses_")
-                    if fork_api_id == source:
+                    if (not (fork_status and 200 <= fork_status < 300)
+                            or fork_api_id in known_sessions):
                         fork_api_id = None
                     fork_api = {
                         "attempted": True, "status": fork_status,
@@ -1167,14 +1355,26 @@ def collect(binary):
                         fork_new_sessions.append(fork_api_id)
                         fork_api["inherited_source_history"] = bool(
                             wait_session_message(
-                                api_b, fork_api_id, scenario.source_prompt, 6))
+                                api_b, fork_api_id, scenario.source_reply, 6))
+                    fork_api["source_payload_unchanged"] = fork_source_preserved(
+                        source_digest_pre_api_fork, message_digest(api_b, source))
+                tui_fork_advertised = "--fork" in help_info["root"]["flags"]
+                shared_fork = observe_tui_fork(
+                    shared_command, shared_env, project, api_b, source, scenario.source_reply,
+                    scenario.shared_fork_prompt, scenario.shared_fork_reply, tui_fork_advertised)
+                standalone_fork = observe_tui_fork(
+                    [str(binary), "--standalone"], env, project, api_b, source,
+                    scenario.source_reply, scenario.standalone_fork_prompt,
+                    scenario.standalone_fork_reply, tui_fork_advertised)
                 source_digest_after_fork = message_digest(api_b, source) if source else None
-                native_fork = bool(fork_new_sessions)
+                native_fork = bool(fork_new_sessions or shared_fork.get("new_session_count")
+                                   or standalone_fork.get("new_session_count"))
                 fork_observation = {
                     "help_advertised": fork_advertised, "cli": fork_cli, "api": fork_api,
+                    "shared_tui": shared_fork, "standalone_tui": standalone_fork,
                     "native_fork_observed": native_fork,
-                    "source_payload_unchanged": bool(
-                        source and source_digest_pre_fork == source_digest_after_fork),
+                    "source_payload_unchanged": fork_source_preserved(
+                        source_digest_pre_fork, source_digest_after_fork),
                     "source_history_present_after_fork": bool(
                         source and wait_session_message(api_b, source, scenario.source_reply, 6)),
                 }
@@ -1307,14 +1507,19 @@ def collect(binary):
                 },
                 "background_job": {"before_disconnect": job_before, "after_reconnect": job_after},
                 "tui_sessions": tui_observation,
+                "tui_resume_by_mode": tui_resume,
+                "tui_control_checks_by_mode": {
+                    "shared_loopback": tui_control_checks(tui_resume["shared_loopback"], shared_fork),
+                    "standalone": tui_control_checks(tui_resume["standalone"], standalone_fork),
+                },
                 "modes": {
                     "standalone_cli_used": True,
                     "standalone_tui_used": True,
                     "loopback_serve_used": True,
                     "shared_service_daemon_launched": False,
+                    "shared_loopback_tui_attempted": tui_resume["shared_loopback"]["attempted"],
                     "attach_help_available": bool(
                         help_info["attach"]["exit"] == 0 or help_info["attach"]["flags"]),
-                    "shared_vs_standalone_behavior": "not_observed",
                 },
                 "local_handoff_summary": {
                     "activated": True,
@@ -1323,16 +1528,20 @@ def collect(binary):
                 },
             }
             open_verification = [
-                "Explicit shared-service/attach versus --standalone session continuity and job ownership.",
-                "TUI session selection and fork actions beyond launching /sessions.",
-                "Product review/recap presentation across disconnect; only retained history and a scripted follow-up were observed.",
-                "Background job execution continuing after reconnect; only persisted session/tool state was observed.",
+                "Installed effective profile and managed shared service; --server uses only the loopback fixture.",
+                "Interactive /sessions row selection and any in-conversation fork action.",
+                "Product review/recap presentation across disconnect; only retained history and a scripted follow-up were probed.",
+                "Background job execution continuing after reconnect; only persisted session/tool state was probed.",
                 "Live-service recovery paths for the local lost-state summary; --suite covers only isolated loopback fixtures.",
             ]
+            for mode, checks in observations["tui_control_checks_by_mode"].items():
+                for control, passed in checks.items():
+                    if not passed:
+                        open_verification.append(f"{mode}: {control} not verified")
             if not fork_observation["native_fork_observed"]:
-                open_verification.insert(1, "Native fork command/API behavior; no native fork was observed.")
+                open_verification.append("Native fork command/API behavior; no new session was observed.")
             if not tui_observation["sessions_panel_observed"]:
-                open_verification.insert(1, "TUI /sessions panel contents were not observed.")
+                open_verification.append("Standalone profile probe did not observe /sessions panel contents.")
             report = {
                 "check": "native-session-handoff-capability",
                 "opencode_version": version,
