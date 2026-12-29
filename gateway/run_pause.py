@@ -283,7 +283,10 @@ class RunSupervisor:
             raise
         return path
 
-    def load_checkpoint(self, directory, owner, project, expected_revisions=None):
+    def load_checkpoint(self, directory, owner, project, expected_revisions=None,
+                        preserve_running_states=False):
+        if not isinstance(preserve_running_states, bool):
+            raise ValueError("preserve_running_states must be a boolean")
         self._ensure_private_directory(directory)
         path = self._checkpoint_path(directory, owner, project)
         try:
@@ -333,7 +336,7 @@ class RunSupervisor:
             if not isinstance(budget_data, dict) or set(budget_data) != self.BUDGET_KEYS:
                 raise ValueError("invalid budget checkpoint fields")
             budget = RunBudget.restore(budget_data, self._clock)
-            if budget.state in (ACTIVE, PAUSE_REQUESTED):
+            if not preserve_running_states and budget.state in (ACTIVE, PAUSE_REQUESTED):
                 budget.state = UNCERTAIN
             permissions = item["permissions"]
             completed = item["completed_steps"]
@@ -475,3 +478,107 @@ class RunSupervisor:
             }
             runs.append({key: values[key] for key in self.SUMMARY_FIELDS})
         return {"runs": runs, "counts": dict(sorted(counts.items()))}
+
+    def run_permissions(self, owner, project, run_id):
+        run = self._get(owner, project, run_id)
+        return None if run is None else sorted(run.permissions)
+
+
+def _run_pause_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None):
+    """Run explicit owned pause/resume/status operations on a private checkpoint."""
+    import argparse
+    import sys
+    import time
+
+    parser = argparse.ArgumentParser(prog="run_pause")
+    parser.add_argument("--directory", required=True)
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--project", required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status")
+    pause_parser = sub.add_parser("pause")
+    pause_parser.add_argument("--run-id")
+    reconcile_parser = sub.add_parser("reconcile")
+    reconcile_parser.add_argument("--run-id", required=True)
+    resume_parser = sub.add_parser("resume")
+    resume_parser.add_argument("--run-id", required=True)
+    resume_parser.add_argument("--revision", required=True, type=int)
+    resume_parser.add_argument("--permissions", nargs="+", required=True)
+    resume_parser.add_argument("--authorization", required=True, type=float)
+    resume_parser.add_argument("--lease-expires", required=True, type=float)
+    resume_parser.add_argument("--reconcile", action="store_true")
+    args = parser.parse_args(argv)
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+    clock = clock if clock is not None else time.monotonic
+    local_stop = local_stop if local_stop is not None else (lambda run_id: False)
+    if not callable(clock) or not callable(local_stop):
+        raise ValueError("clock and local_stop must be callable")
+    supervisor = RunSupervisor(clock, local_stop)
+    try:
+        # Control never dispatches run steps, so it can inspect and pause a
+        # checkpointed active run without first treating it as interrupted.
+        supervisor.load_checkpoint(
+            args.directory, args.owner, args.project,
+            preserve_running_states=True,
+        )
+    except ValueError as error:
+        print(str(error), file=err)
+        return 1
+    if args.command == "status":
+        print(json.dumps(supervisor.summary(args.owner, args.project), sort_keys=True), file=out)
+        return 0
+    if args.command == "pause":
+        result = supervisor.pause(args.owner, args.project, args.run_id)
+        if args.run_id is not None and args.run_id not in result:
+            print("run ownership mismatch", file=err)
+            return 1
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps(result, sort_keys=True), file=out)
+        return 0
+    if supervisor._get(args.owner, args.project, args.run_id) is None:
+        print("run ownership mismatch", file=err)
+        return 1
+    if args.command == "reconcile":
+        changed = supervisor.reconcile(args.owner, args.project, args.run_id)
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps({"reconciled": changed}, sort_keys=True), file=out)
+        return 0 if changed else 1
+    if args.command == "resume":
+        if args.reconcile and supervisor.revision(
+            args.owner, args.project, args.run_id
+        ) == args.revision:
+            if supervisor.reconcile(args.owner, args.project, args.run_id):
+                args.revision = supervisor.revision(
+                    args.owner, args.project, args.run_id
+                )
+        if not supervisor.resume(
+            args.owner, args.project, args.run_id, args.revision,
+            args.permissions, args.authorization, args.lease_expires,
+        ):
+            print("resume rejected", file=err)
+            return 1
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps(supervisor.summary(args.owner, args.project), sort_keys=True), file=out)
+        return 0
+    return 1
+
+
+def run_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None):
+    """Return nonzero instead of raising for rejected or invalid control operations."""
+    import argparse
+    import sys
+    err = stderr if stderr is not None else sys.stderr
+    try:
+        from contextlib import redirect_stderr
+        with redirect_stderr(err):
+            return _run_pause_cli(argv, clock, local_stop, stdout, stderr)
+    except SystemExit as error:
+        return error.code if isinstance(error.code, int) else 1
+    except (ValueError, OSError, argparse.ArgumentError) as error:
+        print(str(error), file=err)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli(__import__("sys").argv[1:]))
