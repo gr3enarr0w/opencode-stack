@@ -14,12 +14,14 @@ session ends; an ``always`` request cannot create a persistent rule unless the
 caller explicitly enables that policy.
 """
 
+import copy
 from dataclasses import dataclass, field
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import threading
 
 
 ALLOW = "allow"
@@ -32,6 +34,7 @@ _FILE_ACTIONS = frozenset({"read", "edit", "write", "patch", "apply_patch", "glo
 _SHELL_ACTIONS = frozenset({"shell", "bash"})
 _PATH_KEYS = ("path", "file", "filePath", "destination", "resource")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+_DEFAULT_REVIEW_TIMEOUT = 5.0
 
 
 def _text(value, name, *, required=True):
@@ -448,6 +451,39 @@ def _configured_effect(request, rules, containment):
     return None
 
 
+def _review_timeout(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("review_timeout must be a finite positive number")
+    timeout = float(value)
+    if not (timeout > 0) or timeout == float("inf") or timeout != timeout:
+        raise ValueError("review_timeout must be a finite positive number")
+    return timeout
+
+
+def _call_reviewer(reviewer, payload, timeout):
+    """Run a reviewer with a bounded wait; a stalled reviewer becomes manual."""
+    outcome = {}
+    finished = threading.Event()
+
+    def invoke():
+        try:
+            outcome["value"] = reviewer(payload)
+            outcome["status"] = "ok"
+        except TimeoutError:
+            outcome["status"] = "timeout"
+        except Exception:
+            outcome["status"] = "error"
+        finally:
+            finished.set()
+
+    worker = threading.Thread(
+        target=invoke, name="approval-reviewer", daemon=True)
+    worker.start()
+    if not finished.wait(timeout):
+        return "timeout", None
+    return outcome.get("status", "error"), outcome.get("value")
+
+
 def _normalize_reviewer_result(result):
     if isinstance(result, dict):
         result = result.get("recommendation", result.get("outcome"))
@@ -466,10 +502,11 @@ def _normalize_reviewer_result(result):
 
 
 def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTIONS,
-              reviewer=None):
+              reviewer=None, review_timeout=_DEFAULT_REVIEW_TIMEOUT):
     """Return an advisory recommendation; only the host turns it into access."""
     if not isinstance(containment, Containment):
         containment = Containment(containment)
+    timeout = _review_timeout(review_timeout)
     normalized = _normalize_request(request)
     fingerprint = _fingerprint(normalized, containment)
     pattern = _pattern(normalized, containment)
@@ -498,8 +535,15 @@ def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTI
         reviewer_result = None
         if reviewer is not None:
             payload = minimal_review_payload(normalized, containment)
+            status, raw_result = _call_reviewer(reviewer, payload, timeout)
+            if status == "timeout":
+                return Recommendation(MANUAL, "reviewer-timeout", "reviewer", pattern,
+                                      fingerprint, "inside")
+            if status != "ok":
+                return Recommendation(MANUAL, "reviewer-failure", "reviewer", pattern,
+                                      fingerprint, "inside")
             try:
-                reviewer_result = _normalize_reviewer_result(reviewer(payload))
+                reviewer_result = _normalize_reviewer_result(raw_result)
             except Exception:
                 return Recommendation(MANUAL, "reviewer-failure", "reviewer", pattern,
                                       fingerprint, "inside")
@@ -524,13 +568,15 @@ class ApprovalBroker:
     """Host-owned decision broker with session-scoped grants and audit records."""
 
     def __init__(self, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTIONS,
-                 reviewer=None, allow_always_persistence=False, allow_manual_retry=True):
+                 reviewer=None, review_timeout=_DEFAULT_REVIEW_TIMEOUT,
+                 allow_always_persistence=False, allow_manual_retry=True):
         if not isinstance(containment, Containment):
             containment = Containment(containment)
         self.containment = containment
         self.rules = tuple(rules)
         self.low_risk_actions = frozenset(low_risk_actions)
         self.reviewer = reviewer
+        self.review_timeout = _review_timeout(review_timeout)
         self.allow_always_persistence = bool(allow_always_persistence)
         self.allow_manual_retry = bool(allow_manual_retry)
         self._sequence = 0
@@ -545,7 +591,8 @@ class ApprovalBroker:
     def recommend(self, request):
         return recommend(
             request, self.containment, self.rules,
-            low_risk_actions=self.low_risk_actions, reviewer=self.reviewer)
+            low_risk_actions=self.low_risk_actions, reviewer=self.reviewer,
+            review_timeout=self.review_timeout)
 
     def _next_id(self):
         self._sequence += 1
@@ -640,6 +687,21 @@ class ApprovalBroker:
 
     decide = evaluate
 
+    def execute(self, request, operation):
+        """Evaluate fresh and run operation only for an allowed snapshot.
+
+        The operation receives a defensive copy of the exact normalized request
+        that was evaluated. Manual, denied and failed-review requests never call
+        it.
+        """
+        bound = copy.deepcopy(_normalize_request(request))
+        decision = self.evaluate(bound)
+        if decision.outcome != ALLOW:
+            return decision, None
+        evaluated = _normalize_request(copy.deepcopy(bound))
+        result = operation(copy.deepcopy(evaluated))
+        return decision, result
+
     def preview(self, decision_id):
         if decision_id not in self._decisions:
             raise KeyError(f"unknown decision: {decision_id}")
@@ -730,6 +792,10 @@ class ApprovalBroker:
             raise PermissionError("manual retry requires an explicit host operator decision")
         if decision_id not in self._decisions:
             raise KeyError(f"unknown decision: {decision_id}")
+        decision = self._decisions[decision_id]
+        if decision.outcome != MANUAL or decision_id not in self._pending:
+            raise PermissionError(
+                "manual retry requires a pending manual decision")
         request = self._requests[decision_id]
         session_id = request["session_id"]
         fingerprint = _fingerprint(request, self.containment)

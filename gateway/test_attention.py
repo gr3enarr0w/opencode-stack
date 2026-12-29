@@ -54,6 +54,47 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertEqual(located["target"]["parent_session"], "ses_parent")
         self.assertIsNone(index.locate(kind="approval", worktree="/fixture/other"))
 
+    def test_parent_active_lookup_selects_child_and_matching_worktree(self):
+        events = [
+            {
+                "kind": "approval",
+                "id": "approval-a",
+                "session": "ses_child_a",
+                "parent_session": "ses_parent_a",
+                "worktree": "/fixture/worktrees/child-a",
+                "resource": "a.txt",
+            },
+            {
+                "kind": "approval",
+                "id": "approval-b",
+                "session": "ses_child_b",
+                "parent_session": "ses_parent_b",
+                "worktree": "/fixture/worktrees/child-b",
+                "resource": "b.txt",
+            },
+        ]
+        index = attention.AttentionIndex()
+        index.ingest(events)
+        located = index.locate(
+            kind="approval",
+            session="ses_parent_a",
+            worktree="/fixture/worktrees/child-a",
+        )
+        self.assertIsNotNone(located)
+        self.assertEqual(located["target"], {
+            "session": "ses_child_a",
+            "parent_session": "ses_parent_a",
+            "worktree": "/fixture/worktrees/child-a",
+        })
+        self.assertEqual(located["worktree_name"], "child-a")
+        self.assertIsNone(index.locate(
+            kind="approval",
+            session="ses_parent_a",
+            worktree="/fixture/worktrees/child-b",
+        ))
+        by_child = index.locate(kind="approval", session="ses_child_b")
+        self.assertEqual(by_child["target"]["worktree"], "/fixture/worktrees/child-b")
+
     def test_child_wrapper_normalization_is_exact_and_expected_marker_only(self):
         marker = "ATTN-RECONNECT-CHILD-5EC5819C"
         wrapped = "You are a subagent spawned by another session.\n" + marker
@@ -80,6 +121,81 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertEqual(
             attention.normalize_child_wrappers(originals, expected=["OTHER"]),
             originals)
+
+    def test_cancel_events_clear_pending_items_and_reconnect_stays_clear(self):
+        approval = {
+            "kind": "approval",
+            "id": "approval-cancel-1",
+            "session": "ses_child",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktrees/cancel",
+            "resource": "attention-child.txt",
+        }
+        failed = {
+            "kind": "failed_test",
+            "id": "failed-cancel-1",
+            "session": "ses_parent",
+            "worktree": "/fixture/worktrees/cancel",
+            "marker": "FAIL-1",
+        }
+        index = attention.AttentionIndex()
+        index.ingest([approval, failed])
+        self.assertIsNotNone(index.locate(kind="approval"))
+
+        index.ingest([{
+            "kind": "approval_cancelled",
+            "target_id": "approval-cancel-1",
+            "worktree": "/fixture/worktrees/cancel",
+        }])
+        self.assertIsNone(index.locate(kind="approval"))
+        self.assertIsNotNone(index.locate(kind="failed_test"))
+        self.assertEqual(index.invalid_events, 0)
+
+        # Reconnecting with just the cancel event keeps the report clear; a
+        # replayed still-active event after a cancel is re-surfaced as a new alert
+        # because the index no longer holds it.
+        report = attention.build_report(
+            [{"kind": "approval_cancelled", "target_id": "approval-cancel-1"}],
+            previous=index.snapshot(),
+        )
+        self.assertEqual(report["alerts"], [])
+        self.assertEqual([item["kind"] for item in report["items"]], ["failed_test"])
+        self.assertEqual(report["invalid_events"], 0)
+        cancelled_again = attention.build_report(
+            [{"kind": "cancel", "target_id": "approval-cancel-1"}],
+            previous=index.snapshot(),
+        )
+        self.assertEqual(cancelled_again["items"][0]["kind"], "failed_test")
+
+        # Unknown target ids and mismatched ids leave other items untouched.
+        untouched = attention.build_report([failed, approval, {
+            "kind": "cancel", "target_id": "does-not-exist",
+        }])
+        self.assertEqual(len(untouched["items"]), 2)
+        cleared = attention.build_report([failed], previous=index.snapshot())
+        self.assertEqual(len(cleared["items"]), 1)
+        self.assertEqual(cleared["items"][0]["kind"], "failed_test")
+
+    def test_cancel_by_kind_and_resolve_alias_clear_matching_items(self):
+        events = [
+            {"kind": "approval", "id": "a1", "session": "ses_child"},
+            {"kind": "approval", "id": "a2", "session": "ses_child"},
+            {"kind": "completed_job", "id": "j1", "session": "ses_parent"},
+        ]
+        index = attention.AttentionIndex()
+        index.ingest(events)
+        index.ingest([{"kind": "permission_resolved"}])
+        self.assertEqual(
+            [item["kind"] for item in index.items()], ["completed_job"])
+        self.assertIsNone(index.locate(kind="approval"))
+        index.ingest([{"kind": "resolve", "target_id": "j1"}])
+        self.assertEqual(index.items(), [])
+        # Malformed cancels without a resolvable kind are defaulted to approval
+        # only when they carry a recognised resolve/cancel alias.
+        index.ingest([{"kind": "approval", "session": "ses_child"}])
+        index.ingest([{"kind": "unknown_thing"}])
+        self.assertEqual(len(index.items()), 1)
+        self.assertEqual(index.invalid_events, 1)
 
     def test_failed_test_and_completed_job_are_compact_and_ordered(self):
         report = attention.build_report([
@@ -160,6 +276,57 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertEqual(len(resumed["items"]), 1)
         self.assertEqual(resumed["items"][0]["preview"], "first preview")
 
+    def test_reconnect_explicit_id_ignores_refreshed_and_partial_replay(self):
+        event = {
+            "kind": "approval",
+            "id": "approval-stable",
+            "session": "ses_child",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktree",
+            "resource": "attention-child.txt",
+            "preview": "Allow once edit attention-child.txt",
+        }
+        first = attention.build_report([event])
+        refreshed = dict(
+            event,
+            preview="refreshed preview",
+            description="refreshed label",
+            at="later",
+        )
+        resumed = attention.build_report([refreshed], previous=first)
+        self.assertEqual(resumed["alerts"], [])
+        self.assertEqual(resumed["duplicates_suppressed"], 1)
+        self.assertEqual(resumed["items"][0]["preview"],
+                         "Allow once edit attention-child.txt")
+        self.assertEqual(resumed["items"][0]["target"], {
+            "session": "ses_child",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktree",
+        })
+
+        partial = attention.build_report(
+            [{"kind": "approval", "id": "approval-stable",
+              "preview": "partial replay"}],
+            previous=first,
+        )
+        self.assertEqual(partial["alerts"], [])
+        self.assertEqual(partial["duplicates_suppressed"], 1)
+        self.assertEqual(partial["items"][0]["target"]["worktree"],
+                         "/fixture/worktree")
+
+        new_event = {
+            "kind": "failed_test",
+            "id": "failed-stable",
+            "session": "ses_parent",
+            "worktree": "/fixture/worktree",
+            "preview": "fixture test failed",
+        }
+        mixed = attention.build_report([refreshed, new_event], previous=first)
+        self.assertEqual([item["kind"] for item in mixed["alerts"]],
+                         ["failed_test"])
+        self.assertEqual(mixed["duplicates_suppressed"], 1)
+        self.assertEqual(len(mixed["items"]), 2)
+
     def test_output_preview_and_labels_omit_fake_credentials(self):
         fake = "sk-ant-FAKE-444-0123456789ABCDEF"
         explicit = "fixture-explicit-secret-value"
@@ -182,6 +349,39 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertIn("trailing proof", serialized)
         self.assertIn(attention.REDACTED, report["items"][0]["preview"])
         self.assertIn(attention.REDACTED, report["items"][0]["label"])
+
+    def test_single_string_secret_and_all_preview_fields_are_redacted(self):
+        one_secret = "fixture-single-secret-444"
+        self.assertEqual(
+            attention.redact_preview(one_secret, secrets=one_secret),
+            attention.REDACTED)
+        self.assertEqual(
+            attention.redact_preview(f"prefix {one_secret} suffix",
+                                     secrets=one_secret),
+            f"prefix {attention.REDACTED} suffix")
+        fake = "sk-ant-FAKE-444-SINGLESTRING1234"
+        for key in ("preview", "output", "output_preview", "snippet",
+                    "text", "message", "error"):
+            with self.subTest(field=key):
+                report = attention.build_report([{
+                    "kind": "completed_job",
+                    "session": "ses_parent",
+                    "worktree": "/fixture/worktree",
+                    "description": f"fixture --token {one_secret}",
+                    key: f"KEEP-{key} {fake} {one_secret}",
+                    "redact": one_secret,
+                }])
+                serialized = json.dumps(report, sort_keys=True)
+                self.assertNotIn(fake, serialized)
+                self.assertNotIn(one_secret, serialized)
+                self.assertIn(f"KEEP-{key}", serialized)
+                item = report["items"][0]
+                self.assertIn("fixture", item["label"])
+                self.assertIn(attention.REDACTED, item["label"])
+                self.assertEqual(
+                    item["preview"],
+                    f"KEEP-{key} {attention.REDACTED} {attention.REDACTED}",
+                )
 
     def test_preview_is_bounded_and_single_line(self):
         preview = attention.redact_preview("first\nsecond\tthird fourth fifth", limit=20)
@@ -238,6 +438,97 @@ class AttentionCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
             self.assertNotIn("sk-ant-FAKE", result.stdout + result.stderr)
+
+    def test_cli_previous_suppresses_replayed_alert_and_keeps_new_alert(self):
+        original = {
+            "kind": "approval",
+            "id": "approval-cli-stable",
+            "session": "ses_child",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktree",
+            "resource": "attention-child.txt",
+            "preview": "Allow once sk-ant-FAKE-444-CLIPREVIOUS",
+        }
+        replayed = dict(original, preview="refreshed replay text", at="later")
+        new_event = {
+            "kind": "failed_test",
+            "id": "failed-cli-new",
+            "session": "ses_parent",
+            "worktree": "/fixture/worktree",
+            "preview": "fixture test failed",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            events = root / "events.json"
+            previous = root / "previous.json"
+            events.write_text(json.dumps({"events": [original]}))
+            first = subprocess.run(
+                [sys.executable, "-B", str(HERE / "attention.py"), str(events)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn("sk-ant-FAKE", first.stdout)
+            previous.write_text(first.stdout)
+            events.write_text(json.dumps({"events": [replayed, new_event]}))
+            second = subprocess.run(
+                [sys.executable, "-B", str(HERE / "attention.py"),
+                 "--previous", str(previous), str(events)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            second_report = json.loads(second.stdout)
+            self.assertEqual([item["kind"] for item in second_report["alerts"]],
+                             ["failed_test"])
+            self.assertEqual(second_report["duplicates_suppressed"], 1)
+            self.assertEqual(len(second_report["items"]), 2)
+            self.assertEqual(second_report["items"][0]["kind"], "approval")
+            self.assertEqual(second_report["items"][0]["target"]["session"],
+                             "ses_child")
+
+
+class AttentionProbeHelperTests(unittest.TestCase):
+    @staticmethod
+    def _probe():
+        import importlib.util
+        path = HERE / "opencode" / "test_attention_integration.py"
+        spec = importlib.util.spec_from_file_location(
+            "attention_probe_helpers_for_tests", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_elapsed_ms_handles_valid_missing_and_skewed_timestamps(self):
+        probe = self._probe()
+        self.assertEqual(probe.elapsed_ms(1000, 1250), 250)
+        self.assertEqual(probe.elapsed_ms(1250, 1000), 0)
+        self.assertIsNone(probe.elapsed_ms(None, 1250))
+        self.assertIsNone(probe.elapsed_ms(1000, None))
+
+    def test_last_event_ms_filters_scenario_and_stage_for_discovery_time(self):
+        probe = self._probe()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = [
+                {"scenario": "failed_job", "stage": "test-command-dispatched",
+                 "epoch_ms": 100},
+                {"scenario": "redaction", "stage": "test-command-dispatched",
+                 "epoch_ms": 999},
+                {"scenario": "failed_job", "stage": "test-command-dispatched",
+                 "epoch_ms": 200},
+                {"scenario": "failed_job", "stage": "job-child-responded",
+                 "epoch_ms": 500},
+            ]
+            (root / "attention-events.jsonl").write_text(
+                "\n".join([json.dumps(row) for row in rows]
+                          + ["not-json", ""]))
+            self.assertEqual(
+                probe.last_event_ms(root, "failed_job",
+                                    "test-command-dispatched"), 200)
+            self.assertEqual(
+                probe.last_event_ms(root, "failed_job", "job-child-responded"),
+                500)
+            self.assertIsNone(
+                probe.last_event_ms(root, "failed_job", "missing-stage"))
 
 
 class AttentionToolingPathTests(unittest.TestCase):
