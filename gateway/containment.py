@@ -45,6 +45,10 @@ _EXTERNAL_ACTIONS = frozenset({
     "external_directory", "external-directory", "externaldirectory", "external",
 })
 _DELEGATION_ACTIONS = frozenset({"subagent", "task"})
+_PLUGIN_SUFFIXES = (".ts", ".js", ".mjs", ".cjs", ".tsx", ".jsx")
+_MAX_DISCOVERY_ENTRIES = 256
+_MAX_DISCOVERY_FILES = 1024
+_MAX_COMMAND_FILES = 512
 _PROJECT_FILES = (
     (".opencode/opencode.json", "project:.opencode-json"),
     (".opencode/opencode.jsonc", "project:.opencode-jsonc"),
@@ -57,10 +61,12 @@ _UNKNOWN_BASE = (
     "tool visibility is not treated as a permission grant",
     "runtime user approvals and denials are not observable before launch",
     "configured rules do not establish runtime enforcement for plugins, MCP servers or host processes",
+    "native loading and precedence of discovered plugin and command directories are not evaluated",
 )
 _UNCOVERED_BASE = (
     "allowed shell commands execute as host processes with the OpenCode OS account and are not confined to the workspace or configured write roots",
-    "configured extension/plugin code executes with the OpenCode host process and is not sandboxed by file-tool permissions",
+    "command templates with shell blocks execute host commands when invoked and are not governed by the shell tool permission",
+    "configured or discovered extension/plugin code executes with the OpenCode host process and is not sandboxed by file-tool permissions",
     "configured MCP servers may spawn local processes or reach remote endpoints outside workspace and write-root controls",
     "OpenCode provider policies constrain native provider selection, not arbitrary network access from shell, extensions or MCP servers",
     "this preflight does not provide OS filesystem, process or network isolation; use host/account/network policy separately for unattended use",
@@ -297,31 +303,300 @@ def _package_label(entry):
     return {"kind": "configured", "name": "<redacted extension>"}
 
 
+def _extension_entry(source, name="<local extension>"):
+    return {
+        "source": source,
+        "kind": "local",
+        "name": name,
+        "enforcement": "host process; not sandboxed by OpenCode file-tool permissions",
+    }
+
+
 def _collect_plugins(source, data, extensions, unknown, seen):
-    entries = data.get("plugins")
-    if entries is None:
-        return True
-    if not isinstance(entries, list):
-        _add(unknown, seen, f"{source}: plugin configuration is not a list")
-        return False
     verified = True
-    for entry in entries:
-        if not isinstance(entry, str) and not isinstance(entry, dict):
-            _add(unknown, seen, f"{source}: unsupported plugin entry")
+    for key in ("plugins", "plugin"):
+        if key not in data:
+            continue
+        entries = data.get(key)
+        if entries is None:
+            continue
+        if key == "plugin" and isinstance(entries, str):
+            entries = [entries]
+        if not isinstance(entries, list):
+            _add(unknown, seen, f"{source}: {key} configuration is not a list")
             verified = False
             continue
-        if isinstance(entry, dict) and not isinstance(entry.get("package", entry.get("name")), str):
-            _add(unknown, seen, f"{source}: unsupported plugin entry")
-            verified = False
-            continue
-        label = _package_label(entry)
-        extensions.append({
-            "source": source,
-            "kind": label["kind"],
-            "name": label["name"],
-            "enforcement": "host process; not sandboxed by OpenCode file-tool permissions",
-        })
+        if key == "plugin":
+            _add(unknown, seen, f"{source}: legacy plugin configuration field is present")
+        for entry in entries:
+            if not isinstance(entry, str) and not isinstance(entry, dict):
+                _add(unknown, seen, f"{source}: unsupported plugin entry")
+                verified = False
+                continue
+            if isinstance(entry, dict) and not isinstance(entry.get("package", entry.get("name")), str):
+                _add(unknown, seen, f"{source}: unsupported plugin entry")
+                verified = False
+                continue
+            label = _package_label(entry)
+            extensions.append({
+                "source": source,
+                "kind": label["kind"],
+                "name": label["name"],
+                "enforcement": "host process; not sandboxed by OpenCode file-tool permissions",
+            })
     return verified
+
+
+def _plugin_tree_status(path):
+    """Return whether a plugin directory contains code and whether inspection was complete."""
+    found = False
+    complete = True
+    total = 0
+    stack = [(path, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            names = sorted(os.listdir(current))
+        except OSError:
+            complete = False
+            continue
+        if len(names) > _MAX_DISCOVERY_ENTRIES:
+            complete = False
+            names = names[:_MAX_DISCOVERY_ENTRIES]
+        for name in names:
+            total += 1
+            if total > _MAX_DISCOVERY_FILES:
+                return found, False
+            candidate = current / name
+            try:
+                info = os.lstat(candidate)
+            except (OSError, ValueError):
+                complete = False
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                complete = False
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if name == "node_modules":
+                    continue
+                if depth + 1 >= 2:
+                    complete = False
+                    continue
+                stack.append((candidate, depth + 1))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                complete = False
+                continue
+            if candidate.suffix.lower() in _PLUGIN_SUFFIXES:
+                found = True
+    return found, complete
+
+
+def _discover_extension_dir(root, label, extensions, unknown, seen):
+    """Record plugin code discovered in a conventional directory without exposing paths."""
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        _add(unknown, seen, f"{label}: discovered plugin directory is unreadable")
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        _add(unknown, seen, f"{label}: discovered plugin path is not a regular directory")
+        return False
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        _add(unknown, seen, f"{label}: discovered plugin directory is unreadable")
+        return False
+    complete = True
+    if len(names) > _MAX_DISCOVERY_ENTRIES:
+        complete = False
+        names = names[:_MAX_DISCOVERY_ENTRIES]
+    for name in names:
+        child = root / name
+        try:
+            child_info = os.lstat(child)
+        except (OSError, ValueError):
+            complete = False
+            continue
+        if stat.S_ISLNK(child_info.st_mode):
+            complete = False
+            continue
+        if stat.S_ISREG(child_info.st_mode):
+            if child.suffix.lower() in _PLUGIN_SUFFIXES:
+                extensions.append(_extension_entry(label))
+            continue
+        if stat.S_ISDIR(child_info.st_mode):
+            found, child_complete = _plugin_tree_status(child)
+            if not child_complete:
+                complete = False
+            if found:
+                extensions.append(_extension_entry(label))
+            continue
+        complete = False
+    return complete
+
+
+def _strip_frontmatter(text):
+    if not isinstance(text, str) or not text.startswith("---"):
+        return text if isinstance(text, str) else ""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return text
+    for index in range(1, min(len(lines), 80)):
+        if lines[index].strip() == "---":
+            return "\n".join(lines[index + 1:])
+    return text
+
+
+def _command_shell_blocks(body):
+    blocks = []
+    content = _strip_frontmatter(body)
+    for match in re.finditer(
+            r"```[ \t]*[!]?[ \t]*(?:!|shell|bash|sh)[ \t]*\r?\n(.*?)```",
+            content, re.DOTALL):
+        if match.group(1).strip():
+            blocks.append("fenced_shell")
+    for match in re.finditer(r"!`([^`\r\n]+)`", content):
+        if match.group(1).strip():
+            blocks.append("inline_bang")
+    return blocks
+
+
+def _collect_commands(source, scope, data, command_shells, unknown, seen):
+    verified = True
+    for key in ("commands", "command"):
+        if key not in data:
+            continue
+        commands = data.get(key)
+        if not isinstance(commands, dict):
+            _add(unknown, seen, f"{source}: {key} configuration is not an object")
+            verified = False
+            continue
+        for name, raw in commands.items():
+            if isinstance(raw, str):
+                body = raw
+            elif isinstance(raw, dict):
+                body = raw.get("template", raw.get("body", raw.get("command")))
+            else:
+                body = None
+            if not isinstance(body, str):
+                _add(unknown, seen, f"{source}: unsupported command configuration entry")
+                verified = False
+                continue
+            blocks = _command_shell_blocks(body)
+            if blocks:
+                safe_name = _clean(name, 64) if isinstance(name, str) and _TOKEN.match(name) else "<redacted command>"
+                command_shells.append({
+                    "source": source,
+                    "scope": scope,
+                    "name": safe_name,
+                    "blocks": sorted(set(blocks)),
+                })
+    return verified
+
+
+def _discover_command_dir(root, label, scope, command_shells, unknown, seen):
+    """Record host shell blocks found in conventional command template files."""
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        _add(unknown, seen, f"{label}: discovered command directory is unreadable")
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        _add(unknown, seen, f"{label}: discovered command path is not a regular directory")
+        return False
+    complete = True
+    scanned = 0
+
+    def walk_error(_error):
+        nonlocal complete
+        complete = False
+
+    for current, directories, names in os.walk(root, followlinks=False, onerror=walk_error):
+        current_path = Path(current)
+        safe_dirs = []
+        for name in sorted(directories):
+            candidate = current_path / name
+            try:
+                child_info = os.lstat(candidate)
+            except (OSError, ValueError):
+                complete = False
+                continue
+            if stat.S_ISLNK(child_info.st_mode) or not stat.S_ISDIR(child_info.st_mode):
+                complete = False
+                continue
+            safe_dirs.append(name)
+        directories[:] = safe_dirs
+        depth = len(current_path.relative_to(root).parts)
+        if depth >= 2:
+            if directories:
+                complete = False
+            directories[:] = []
+        for name in sorted(names):
+            if not name.lower().endswith(".md"):
+                continue
+            candidate = current_path / name
+            try:
+                candidate_info = os.lstat(candidate)
+            except (OSError, ValueError):
+                complete = False
+                continue
+            if stat.S_ISLNK(candidate_info.st_mode) or not stat.S_ISREG(candidate_info.st_mode):
+                complete = False
+                continue
+            scanned += 1
+            if scanned > _MAX_COMMAND_FILES:
+                return False
+            raw, problem = _read_regular(candidate)
+            if problem is not None and problem != "absent":
+                complete = False
+                continue
+            if raw is None:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            blocks = _command_shell_blocks(text)
+            if blocks:
+                stem = candidate.stem
+                safe_name = _clean(stem, 64) if _TOKEN.match(stem) else "<redacted command>"
+                command_shells.append({
+                    "source": label,
+                    "scope": scope,
+                    "name": safe_name,
+                    "blocks": sorted(set(blocks)),
+                })
+    return complete
+
+
+def _global_config_bases(env):
+    bases = []
+    seen = set()
+
+    def add(path):
+        key = os.path.abspath(os.path.normpath(str(path)))
+        if key not in seen:
+            seen.add(key)
+            bases.append(Path(path))
+
+    config_dir = env.get("OPENCODE_CONFIG_DIR")
+    if config_dir:
+        add(Path(config_dir))
+    explicit = env.get("OPENCODE_CONFIG")
+    if explicit:
+        parent = Path(explicit).parent
+        if parent != Path("."):
+            add(parent)
+    if not bases:
+        xdg = env.get("XDG_CONFIG_HOME")
+        if xdg:
+            add(Path(xdg) / "opencode")
+        else:
+            home = env.get("HOME") or str(Path.home())
+            add(Path(home) / ".config" / "opencode")
+    return bases
 
 
 def _safe_endpoint(value):
@@ -635,7 +910,8 @@ def _network_summary(rules):
 
 
 def _unattended_preflight(rules, rules_complete, extensions, extensions_verified,
-                          mcp_servers, mcp_verified, env):
+                          mcp_servers, mcp_verified, env,
+                          command_shells=(), commands_verified=True):
     blockers = []
     seen = set()
 
@@ -652,7 +928,19 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
     if not extensions_verified:
         block(
             "extensions_unverified",
-            "configured extension/plugin configuration is unsupported or incomplete; fail closed",
+            "configured or discovered extension/plugin configuration is unsupported or incomplete; fail closed",
+        )
+
+    wildcard_rules = [rule for rule in rules if rule["action"] == "*"]
+    if any(rule["effect"] == "allow" for rule in wildcard_rules):
+        block(
+            "wildcard_allow_configured",
+            "a configured wildcard allow rule can expose shell, file or extension actions; remove it for unattended use",
+        )
+    if any(rule["effect"] == "ask" for rule in wildcard_rules):
+        block(
+            "wildcard_requires_runtime_decision",
+            "a configured wildcard ask rule requires an interactive user decision and is not accepted unattended",
         )
 
     shell_rules = [rule for rule in rules if rule["category"] == "shell"]
@@ -676,10 +964,20 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
             "shell_not_denied_by_configured_policy",
             "no all-agents wildcard shell/bash deny rule is configured; native shell defaults and precedence are not verified",
         )
+    if command_shells:
+        block(
+            "command_shell_execution_configured",
+            f"{len(command_shells)} configured or discovered command template(s) contain shell blocks that execute host commands outside the shell tool permission gate",
+        )
+    if not commands_verified:
+        block(
+            "command_templates_unverified",
+            "configured or discovered command templates are incomplete or unsupported; fail closed",
+        )
     if extensions:
         block(
             "extensions_configured",
-            f"{len(extensions)} configured extension/plugin path(s) execute host code outside file-tool permissions",
+            f"{len(extensions)} configured or discovered extension/plugin path(s) execute host code outside file-tool permissions",
         )
     if not mcp_verified:
         block(
@@ -690,6 +988,25 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
         block(
             "mcp_servers_configured",
             f"{len(mcp_servers)} configured MCP server(s) can spawn host processes or reach endpoints outside file-tool permissions",
+        )
+
+    external_broad = [
+        rule for rule in rules
+        if rule["category"] == "external_directory" and rule["raw_resource"] == "*"
+    ]
+    if any(rule["effect"] == "allow" for rule in external_broad):
+        block(
+            "outside_workspace_allow_configured",
+            "a configured wildcard external_directory allow rule permits outside-workspace file access; remove it for unattended use",
+        )
+    if not any(
+        rule["scope"] == "all-agents"
+        and rule["effect"] in ("ask", "deny")
+        for rule in external_broad
+    ):
+        block(
+            "outside_workspace_not_bounded_by_configured_policy",
+            "no all-agents wildcard external_directory ask/deny rule is configured; outside-workspace file access is not bounded for unattended use",
         )
 
     default_plugins = _env_flag(env, "OPENCODE_DISABLE_DEFAULT_PLUGINS")
@@ -711,6 +1028,7 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
     return {
         "status": "blocked" if blockers else "configured-controls-passed",
         "fail_closed": True,
+        "start_allowed": not blockers,
         "configured_controls_passed": not blockers,
         "blockers": blockers,
         "default_plugins": default_plugins_state,
@@ -719,11 +1037,14 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
             "still use host access unless separate OS/account/network policy prevents it"
         ),
         "scope": (
-            "configured shell, extension/plugin and MCP host-process paths only; "
-            "this is not a runtime enforcement proof or operating-system sandbox"
+            "configured control gate for unattended pre-start denial: wildcard rules, shell permissions, "
+            "command-template shell blocks, configured/discovered extensions/plugins, MCP servers, "
+            "outside-workspace boundary and default plugins; this is not a runtime enforcement proof "
+            "or operating-system sandbox"
         ),
         "notes": [
             "a passing result only means these configured host-execution paths are excluded by inspected configuration and the default-plugin disable switch",
+            "command-template shell blocks and conventional plugin/command directories are inspected read-only; invocation and native loading behavior are not observed here",
             "use a separate OS account, VM/container or host policy when unattended work needs filesystem, process or network isolation",
             "MCP tool permissions gate calls but do not isolate MCP server processes or endpoints; this gate therefore blocks configured MCP servers too",
         ],
@@ -838,6 +1159,8 @@ def inspect(project, environ=None):
     rules_complete = not aggregate_unknown
     extensions = []
     extensions_verified = True
+    command_shells = []
+    commands_verified = True
     endpoints = []
     policies = []
     providers_verified = True
@@ -853,6 +1176,15 @@ def inspect(project, environ=None):
                 rules_complete = False
         if not _collect_plugins(source, data, extensions, unknown, seen_unknown):
             extensions_verified = False
+        if not _collect_commands(
+            source,
+            "project" if source.startswith("project:") else "global",
+            data,
+            command_shells,
+            unknown,
+            seen_unknown,
+        ):
+            commands_verified = False
         if not _collect_providers(source, data, endpoints, policies, unknown, seen_unknown):
             providers_verified = False
         if not _collect_mcp(source, data, mcp_servers, unknown, seen_unknown):
@@ -867,6 +1199,7 @@ def inspect(project, environ=None):
     for source, agents in agent_tables:
         for name, entry in agents.items():
             if not isinstance(name, str) or not isinstance(entry, dict):
+                rules_complete = False
                 _add(unknown, seen_unknown, f"{source}: unsupported agent configuration entry")
                 continue
             if "permissions" in entry:
@@ -875,6 +1208,47 @@ def inspect(project, environ=None):
                     source, safe_scope, entry["permissions"], rules, mcp_names, unknown, seen_unknown,
                 ):
                     rules_complete = False
+
+    # Conventional plugin and command directories are outside configured
+    # permission rules. Inspect them read-only and fail closed if incomplete.
+    global_bases = _global_config_bases(env)
+    for base in global_bases:
+        for dirname, label in (("plugins", "global:plugins"), ("plugin", "global:plugin")):
+            if not _discover_extension_dir(
+                base / dirname, label, extensions, unknown, seen_unknown,
+            ):
+                extensions_verified = False
+        for dirname, label in (("commands", "global:commands"), ("command", "global:command")):
+            if not _discover_command_dir(
+                base / dirname, label, "global", command_shells, unknown, seen_unknown,
+            ):
+                commands_verified = False
+    for dirname, label in (
+        (".opencode/plugins", "project:.opencode/plugins"),
+        (".opencode/plugin", "project:.opencode/plugin"),
+    ):
+        if not _discover_extension_dir(
+            workspace / dirname, label, extensions, unknown, seen_unknown,
+        ):
+            extensions_verified = False
+    for dirname, label in (
+        (".opencode/commands", "project:.opencode/commands"),
+        (".opencode/command", "project:.opencode/command"),
+    ):
+        if not _discover_command_dir(
+            workspace / dirname, label, "project", command_shells, unknown, seen_unknown,
+        ):
+            commands_verified = False
+    if project_configuration == "disabled":
+        _add(
+            unknown, seen_unknown,
+            "project-local plugin and command directories were inspected despite OPENCODE_DISABLE_PROJECT_CONFIG; any code or shell block found there fails closed because native discovery sharing this control is verified only by the probe",
+        )
+    elif project_configuration == "unknown":
+        _add(
+            unknown, seen_unknown,
+            "project-local plugin and command directories were inspected despite unknown project configuration state; any code or shell block found there fails closed",
+        )
 
     reported_rules = []
     for rule in rules:
@@ -1038,9 +1412,12 @@ def inspect(project, environ=None):
         ],
     }
 
+    shell_control = _category_summary(rules, "shell")
+    shell_control["command_shell_blocks"] = command_shells
+    shell_control["command_templates_complete"] = commands_verified
     controls = {
         "file_tools": _category_summary(rules, "file_tools"),
-        "shell": _category_summary(rules, "shell"),
+        "shell": shell_control,
         "extensions": {
             "configured_rule_count": 0,
             "configured_effects": [],
@@ -1073,6 +1450,7 @@ def inspect(project, environ=None):
     unattended = _unattended_preflight(
         rules, rules_complete, extensions, extensions_verified,
         mcp_servers, mcp_verified, env,
+        command_shells, commands_verified,
     )
 
     host = {
@@ -1151,6 +1529,11 @@ def render_text(report):
             f"- {name}: {item['status']}; effects={','.join(item['configured_effects']) or '(none)'}; "
             f"{item['note']}"
         )
+        if name == "shell":
+            lines.append(
+                f"  command template shell blocks={len(item.get('command_shell_blocks', []))}; "
+                f"complete={item.get('command_templates_complete')}"
+            )
     lines.append("Configured permission rules (resources redacted):")
     for rule in report["configured_permissions"]:
         lines.append(
@@ -1162,7 +1545,8 @@ def render_text(report):
     unattended = report["unattended_preflight"]
     lines.append(
         f"Unattended preflight: {unattended['status']} "
-        f"(fail-closed={unattended['fail_closed']}; "
+        f"(start allowed={unattended.get('start_allowed')}; "
+        f"fail-closed={unattended['fail_closed']}; "
         f"default plugins={unattended['default_plugins']}; "
         f"OS isolation={unattended['os_isolation']})"
     )
@@ -1201,7 +1585,7 @@ def main(argv=None):
     parser.add_argument(
         "--require-unattended",
         action="store_true",
-        help="exit 3 unless the fail-closed configured-control gate passes for unattended use (does not establish OS isolation)",
+        help="exit 3 before start unless configured controls exclude uncovered shell, command-template shell blocks, extensions/plugins, MCP servers and unbounded outside-workspace access (does not establish OS isolation)",
     )
     args = parser.parse_args(argv)
     try:
@@ -1214,7 +1598,11 @@ def main(argv=None):
         print(render_text(report))
     if args.require_outside_request and not report["outside_workspace_file_access"]["requires_request_configured"]:
         return 3
-    if args.require_unattended and not report["unattended_preflight"]["configured_controls_passed"]:
+    if args.require_unattended and (
+        not report["unattended_preflight"]["configured_controls_passed"]
+        or not report["unattended_preflight"].get("start_allowed", False)
+        or report["unattended_preflight"]["blockers"]
+    ):
         return 3
     return 0
 
