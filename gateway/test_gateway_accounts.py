@@ -1,6 +1,7 @@
 """Fixture tests for per-account gateway discovery, scoping and allowances."""
 from contextlib import redirect_stdout
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -933,6 +935,202 @@ class RuntimeReaderTests(unittest.TestCase):
         self.assertEqual(routes["local-free"]["status"], "available")
         self.assertNotIn(ENV["INFISICAL_ADMIN_TOKEN"], json.dumps(result, sort_keys=True))
 
+    def test_keychain_reader_uses_real_subprocess_boundary_without_machine_state(self):
+        secret = "fixture-subprocess-keychain-secret-0301"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store_path = root / "store.json"
+            store_path.write_text(json.dumps({
+                "opencode-stack/provider-key": secret,
+            }), encoding="utf-8")
+            script = root / "fake-security.py"
+            script.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "store = json.loads(Path(sys.argv[1]).read_text())\n"
+                "args = sys.argv[2:]\n"
+                "Path(sys.argv[1] + '.argv').write_text(json.dumps(args))\n"
+                "service = args[args.index('-s') + 1]\n"
+                "item = store.get(service)\n"
+                "if item is None:\n"
+                "    print('security: SecKeychainSearchCopyNext: The specified item '\n"
+                "          'could not be found in the keychain.', file=sys.stderr)\n"
+                "    raise SystemExit(44)\n"
+                "if item == 'locked':\n"
+                "    raise SystemExit(36)\n"
+                "sys.stdout.write(item + '\\n')\n",
+                encoding="utf-8",
+            )
+            reader = KeychainReader(
+                command=[sys.executable, "-B", str(script), str(store_path)],
+                account="fixture-account",
+                keychain_path="/fixture/home/Library/Keychains/login.keychain-db",
+                timeout=5,
+            )
+            resolved = reader.resolve(
+                "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+            )
+            self.assertEqual(resolved.value, secret)
+            self.assertNotIn(secret, repr(resolved))
+            argv = json.loads(Path(str(store_path) + ".argv").read_text())
+            self.assertIn("find-generic-password", argv)
+            self.assertIn("-w", argv)
+            self.assertEqual(argv[argv.index("-a") + 1], "fixture-account")
+            self.assertEqual(argv[argv.index("-s") + 1], "opencode-stack/provider-key")
+            self.assertEqual(
+                argv[-1], "/fixture/home/Library/Keychains/login.keychain-db",
+            )
+            self.assertNotIn(secret, " ".join(argv))
+
+            store_path.write_text("{}", encoding="utf-8")
+            with self.assertRaises(SecretMissing):
+                reader.resolve(
+                    "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+                )
+
+            store_path.write_text(json.dumps({
+                "opencode-stack/provider-key": "locked",
+            }), encoding="utf-8")
+            with self.assertRaises(SecretUnavailable) as caught:
+                reader.resolve(
+                    "keychain:opencode-stack/provider-key", service="litellm", host="mac",
+                )
+            self.assertNotIsInstance(caught.exception, SecretMissing)
+            self.assertNotIn(secret, str(caught.exception))
+
+    def test_infisical_reader_default_http_transport_scoping_rotation_revocation_and_outage(self):
+        provider_secret = "fixture-http-provider-0401"
+        restricted_secret = "fixture-http-restricted-0402"
+        rotated_secret = "fixture-http-rotated-0403"
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                calls.append({"url": self.path, "headers": dict(self.headers)})
+                if not parsed.path.startswith("/api/v3/secrets/raw/"):
+                    return self.send_error(404)
+                if self.headers.get("Authorization") != (
+                    "Bearer " + ENV["INFISICAL_ADMIN_TOKEN"]
+                ):
+                    return self.send_error(401)
+                query = parse_qs(parsed.query)
+                if (
+                    query.get("workspaceId") != ["fixture-project"]
+                    or query.get("environment") != ["staging"]
+                ):
+                    return self.send_error(400)
+                field = unquote(parsed.path.rsplit("/", 1)[-1])
+                path = query.get("secretPath", [""])[0].lstrip("/")
+                item = self.server.store.get((path, field))
+                if item is None:
+                    return self.send_error(404)
+                if item.get("state") == "outage":
+                    return self.send_error(503)
+                if item.get("state") == "revoked":
+                    return self.send_error(410)
+                body = json.dumps({
+                    "secret": {
+                        "secretKey": field,
+                        "secretValue": item["value"],
+                        "version": item["version"],
+                    },
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.store = {
+            ("providers/personal", "key"): {
+                "value": provider_secret, "version": 1,
+            },
+            ("providers/restricted", "key"): {
+                "value": restricted_secret, "version": 4,
+            },
+        }
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            reader = InfisicalReader(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                project_id="fixture-project", environment="staging",
+                admin_token_ref="env:INFISICAL_ADMIN_TOKEN", environ=ENV, timeout=5,
+            )
+            resolver = InfisicalResolver(reader)
+            catalog = CredentialResolutionTests.infisical_catalog(self)
+            result = build(catalog=catalog, resolver=resolver)
+            routes = {route["alias"]: route for route in result["routes"]}
+            self.assertEqual(routes["api-chat"]["credential"]["state"], "resolved")
+            self.assertEqual(routes["api-chat"]["credential"]["revision"], 1)
+            self.assertEqual(routes["restricted-api"]["credential"]["revision"], 4)
+            self.assertEqual(len(calls), 2)
+            serialized = json.dumps(result, sort_keys=True)
+            for secret in (provider_secret, restricted_secret, ENV["INFISICAL_ADMIN_TOKEN"]):
+                self.assertNotIn(secret, serialized)
+            for call in calls:
+                self.assertEqual(
+                    call["headers"]["Authorization"],
+                    "Bearer " + ENV["INFISICAL_ADMIN_TOKEN"],
+                )
+                self.assertNotIn(ENV["INFISICAL_ADMIN_TOKEN"], call["url"])
+                self.assertNotIn(provider_secret, call["url"])
+                self.assertNotIn(restricted_secret, call["url"])
+
+            before = len(calls)
+            with self.assertRaises(SecretScopeDenied):
+                reader.resolve(
+                    "infisical:providers/personal#key", service="client", host="mac",
+                )
+            self.assertEqual(len(calls), before)
+
+            server.store[("providers/personal", "key")] = {
+                "value": rotated_secret, "version": 2,
+            }
+            rotated = build(catalog=catalog, resolver=resolver)
+            rotated_routes = {route["alias"]: route for route in rotated["routes"]}
+            self.assertEqual(rotated_routes["api-chat"]["credential"]["revision"], 2)
+            rotated_text = json.dumps(rotated, sort_keys=True)
+            self.assertNotIn(rotated_secret, rotated_text)
+            self.assertNotIn(provider_secret, rotated_text)
+
+            server.store[("providers/personal", "key")] = {"state": "revoked"}
+            revoked = build(catalog=catalog, resolver=resolver)
+            revoked_routes = {route["alias"]: route for route in revoked["routes"]}
+            self.assertEqual(revoked_routes["api-chat"]["status"], "unavailable")
+            self.assertIn("credential_revoked", revoked_routes["api-chat"]["reasons"])
+            self.assertEqual(revoked_routes["local-free"]["status"], "available")
+            self.assertEqual(revoked_routes["restricted-api"]["status"], "available")
+            self.assertNotIn(provider_secret, json.dumps(revoked, sort_keys=True))
+
+            server.store[("providers/personal", "key")] = {"state": "outage"}
+            server.store[("providers/restricted", "key")] = {"state": "outage"}
+            outage = build(catalog=catalog, resolver=resolver)
+            outage_routes = {route["alias"]: route for route in outage["routes"]}
+            self.assertEqual(outage_routes["api-chat"]["status"], "unavailable")
+            self.assertIn("vault_outage", outage_routes["api-chat"]["reasons"])
+            self.assertIn("vault_outage", outage_routes["restricted-api"]["reasons"])
+            self.assertEqual(outage_routes["local-free"]["status"], "available")
+            self.assertEqual(outage["status"], "ready")
+
+            server.store[("providers/personal", "key")] = {
+                "value": provider_secret, "version": 1,
+            }
+            del server.store[("providers/restricted", "key")]
+            missing = build(catalog=catalog, resolver=resolver)
+            missing_routes = {route["alias"]: route for route in missing["routes"]}
+            self.assertEqual(missing_routes["api-chat"]["status"], "available")
+            self.assertEqual(missing_routes["restricted-api"]["status"], "unavailable")
+            self.assertIn("credential_missing", missing_routes["restricted-api"]["reasons"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 class AllowanceTests(unittest.TestCase):
     def test_different_schedules_currencies_and_cycle_bounds(self):
@@ -1050,6 +1248,9 @@ class AllowanceTests(unittest.TestCase):
     def test_cli_and_tooling_registration(self):
         self.assertTrue(affects_cli("gateway/gateway_accounts.py"))
         self.assertTrue(affects_cli("gateway/test_gateway_accounts.py"))
+        self.assertTrue(affects_cli(
+            "gateway/opencode/test_gateway_accounts_integration.py"
+        ))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan_path = root / "plan.json"

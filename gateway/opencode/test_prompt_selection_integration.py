@@ -284,8 +284,18 @@ def main():
             "user_text": EXAMPLE_PROMPT,
             "project_overrides": list(OVERRIDES),
         }
-        spec_path = root / "active-spec.json"
-        spec_path.write_text(json.dumps({
+
+        def run_harness(name, spec):
+            spec_path = root / name
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            done = subprocess.run(
+                [node, str(harness), str(spec_path)],
+                cwd=root, env=env, capture_output=True, text=True, timeout=90,
+            )
+            assert done.returncode == 0, done.stdout + done.stderr
+            return json.loads(done.stdout)
+
+        active = run_harness("active-spec.json", {
             "options": entry["options"],
             "config": activation.config,
             "project": str(project),
@@ -294,13 +304,7 @@ def main():
                 {"op": "call", "request": request, "sessionID": "ses_A"},
                 {"op": "call", "request": request, "sessionID": "ses_A"},
             ],
-        }), encoding="utf-8")
-        done = subprocess.run(
-            [node, str(harness), str(spec_path)],
-            cwd=root, env=env, capture_output=True, text=True, timeout=90,
-        )
-        assert done.returncode == 0, done.stdout + done.stderr
-        active = json.loads(done.stdout)
+        })
         assert active["toolCount"] == 1, active
         assert not active["optionsMutated"], active
         assert not active["configMutated"], active
@@ -331,9 +335,42 @@ def main():
         assert bridge_rows[0] == {
             "request": request, "guidance_version": "1",
         }, bridge_rows
-        controls.append("bridge-guidance-once")
 
-        ledger = SelectionHandoff(permissions=activation.config["permissions"])
+        restarted = run_harness("active-restart.json", {
+            "options": entry["options"],
+            "config": activation.config,
+            "project": str(project),
+            "stateDir": str(state_dir),
+            "steps": [
+                {"op": "call", "request": request, "sessionID": "ses_B"},
+            ],
+        })
+        assert restarted["toolCount"] == 1, restarted
+        assert not restarted["optionsMutated"], restarted
+        assert not restarted["configMutated"], restarted
+        assert len(restarted["results"]) == 1, restarted["results"]
+        after_restart = restarted["results"][0]
+        assert after_restart["id"] == request["id"], after_restart
+        assert after_restart["original"] == request, after_restart
+        assert after_restart["duplicate"] is True, after_restart
+        assert after_restart["outcome"] == "draft", after_restart
+        assert after_restart["structured_guidance"] == guidance, after_restart
+        assert len(restarted["receipts"]) == 1, restarted["receipts"]
+        assert restarted["receipts"][0]["content"]["terminal"] is True
+        bridge_rows = [
+            json.loads(line)
+            for line in bridge_log.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        assert len(bridge_rows) == 1, bridge_rows
+        controls.append("bridge-guidance-once")
+        controls.append("durable-plugin-restart")
+
+        handoff_state = root / "handoff-state"
+        ledger = SelectionHandoff(
+            permissions=activation.config["permissions"],
+            state_dir=handoff_state,
+        )
         prepared_calls = []
         prepared = ledger.prepare(
             request,
@@ -343,31 +380,63 @@ def main():
         assert prepared["duplicate"] is False, prepared
         assert prepared["outcome"] == {"code": "attempted"}, prepared
         assert prepared["handoff"]["original"] == request
+        assert prepared["handoff"]["scope"] == {
+            "task_boundaries": first["advice"]["task_boundaries"],
+            "acceptance_criteria": first["advice"]["acceptance_criteria"],
+            "constraints": first["advice"]["constraints"],
+        }, prepared["handoff"]
         assert prepared["handoff"]["permissions"] == activation.config["permissions"]
         assert prepared["handoff"]["format_guidance"] == guidance["format_guidance"]
         assert prepared["handoff"]["sequencing_guidance"] == guidance["sequencing_guidance"]
-        resumed = ledger.prepare(
+
+        restarted_ledger = SelectionHandoff(
+            permissions=activation.config["permissions"],
+            state_dir=handoff_state,
+        )
+        resumed = restarted_ledger.prepare(
             request,
             lambda value: prepared_calls.append(value) or first,
         )
-        assert resumed["duplicate"] is True and len(prepared_calls) == 1
+        assert resumed["duplicate"] is True and len(prepared_calls) == 1, resumed
+        assert resumed["handoff"] == prepared["handoff"], resumed
+        assert resumed["outcome"] == {"code": "attempted"}, resumed
+
         child_calls = []
-        dispatched = ledger.dispatch(
+        dispatched = restarted_ledger.dispatch(
             request,
             lambda handoff: child_calls.append(handoff) or {"applied": "fixture-child"},
         )
         assert dispatched["duplicate"] is False, dispatched
         assert dispatched["child"] == {"applied": "fixture-child"}, dispatched
         assert len(child_calls) == 1, child_calls
-        assert child_calls[0] == prepared["handoff"]
-        repeated_dispatch = ledger.dispatch(
+        assert child_calls[0] == prepared["handoff"], child_calls
+        assert child_calls[0]["format_guidance"] == guidance["format_guidance"]
+        assert child_calls[0]["sequencing_guidance"] == guidance["sequencing_guidance"]
+
+        restarted_after_dispatch = SelectionHandoff(
+            permissions=activation.config["permissions"],
+            state_dir=handoff_state,
+        )
+        repeated_dispatch = restarted_after_dispatch.dispatch(
             request, lambda handoff: child_calls.append(handoff) or {})
         assert repeated_dispatch["duplicate"] is True, repeated_dispatch
         assert len(child_calls) == 1, child_calls
-        accepted = ledger.accept(request)
+        assert repeated_dispatch["child"] == {
+            "applied": "fixture-child"}, repeated_dispatch
+        accepted = restarted_after_dispatch.accept(request)
         assert accepted["accepted"] is True and accepted["outcome"] == {
             "code": "attempted"}, accepted
+        accepted_resume = SelectionHandoff(
+            permissions=activation.config["permissions"],
+            state_dir=handoff_state,
+        ).resume(request)
+        assert accepted_resume["dispatched"] is True, accepted_resume
+        assert accepted_resume["accepted"] is True, accepted_resume
+        assert accepted_resume["child"] == {
+            "applied": "fixture-child"}, accepted_resume
+        assert accepted_resume["handoff"] == prepared["handoff"], accepted_resume
         controls.append("one-handoff")
+        controls.append("durable-handoff-restart")
 
         uncertain_request = {**request, "id": "integration-uncertain-r1"}
         uncertain_prepared = deepcopy(first)
@@ -384,8 +453,12 @@ def main():
         else:
             raise AssertionError("missing child result was accepted")
         assert len(uncertain_calls) == 1, uncertain_calls
+        restarted_uncertain = SelectionHandoff(
+            permissions=activation.config["permissions"],
+            state_dir=handoff_state,
+        )
         try:
-            ledger.dispatch(
+            restarted_uncertain.dispatch(
                 uncertain_request,
                 lambda handoff: uncertain_calls.append(handoff) or {
                     "applied": "must-not-run"})
@@ -395,7 +468,7 @@ def main():
             raise AssertionError("uncertain dispatch was repeated")
         assert len(uncertain_calls) == 1, uncertain_calls
         try:
-            ledger.accept(uncertain_request)
+            restarted_uncertain.accept(uncertain_request)
         except ValueError:
             pass
         else:
@@ -463,7 +536,25 @@ def main():
             if line
         ]) == 1, "rollback or ordinary check invoked preparation"
         assert disable_selection(activation.config) == base_config()
+        reactivation = selection_activation(
+            rolled_back["config"],
+            graph_python=graph,
+            state_dir=state_dir,
+            bridge=BRIDGE,
+            plugin=PLUGIN,
+            timeout_ms=10_000,
+        )
+        assert reactivation.config == activation.config, reactivation.config
+        assert reactivation.baseline == base_config(), reactivation.baseline
+        assert disable_selection(
+            reactivation.config, baseline=reactivation.baseline) == base_config()
+        assert len([
+            json.loads(line)
+            for line in bridge_log.read_text(encoding="utf-8").splitlines()
+            if line
+        ]) == 1, "reactivation or disablement invoked preparation"
         controls.append("rollback-ordinary")
+        controls.append("reversible-reactivation")
 
     print("Prompt-selection isolated fixture passed: " + ", ".join(controls) + ".")
 
