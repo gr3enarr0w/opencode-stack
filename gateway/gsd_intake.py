@@ -511,6 +511,18 @@ def intake(document, existing: GsdPlan | None = None) -> IntakeResult:
         existing = GsdPlan()
     if not isinstance(existing, GsdPlan):
         raise IntakeError("existing plan must be a GsdPlan")
+    # Validate directly constructed plans with the same closed shape required
+    # for serialized plans so callers cannot bypass approval or plan integrity
+    # checks by building a GsdPlan dataclass themselves.
+    try:
+        restored = plan_from_dict(existing.as_dict())
+    except IntakeError:
+        raise
+    except (AttributeError, TypeError):
+        raise IntakeError("invalid existing plan") from None
+    if restored != existing:
+        raise IntakeError("invalid existing plan")
+    existing = restored
     data = _mapping(document, "intake document")
     _fields(
         data,

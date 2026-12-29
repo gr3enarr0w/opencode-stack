@@ -104,7 +104,9 @@ Request shape:
 `existing` is optional. Pass the previous response's `result.plan` unchanged to
 continue a plan. The adapter validates source keys, derived acceptance criteria
 and unresolved questions, and rejects a tampered or structurally inconsistent
-plan. Repeating the same document or source returns the identity in
+plan. The pure `intake` API applies the same validation to a directly supplied
+`GsdPlan`, so constructing a plan dataclass cannot bypass approval or integrity
+checks. Repeating the same document or source returns the identity in
 `duplicates` and does not duplicate sources, criteria, conflicts or questions.
 A changed record or conflict under the same identity is rejected as
 `conflicting_evidence`.

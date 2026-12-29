@@ -1,5 +1,6 @@
 """Regressions for pure GSD intake and routing contracts."""
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -9,8 +10,10 @@ import unittest
 
 from gsd_intake import (
     DeepRecon,
+    GsdPlan,
     IntakeError,
     IntakePath,
+    PlanCriterion,
     RouteDecision,
     UntrustedSourceError,
     intake,
@@ -517,6 +520,23 @@ class IntakeContractTests(unittest.TestCase):
         tampered["sources"][0]["key"] = "local_file:wrong#A"
         with self.assertRaises(IntakeError):
             plan_from_dict(tampered)
+
+    def test_direct_plan_bypass_cannot_skip_integrity_or_approval_checks(self):
+        first = intake(document(record())).plan
+        other = record(locator="docs/other.md", id="REQ-2", title="Other")
+        key = first.sources[0].key
+        bypasses = (
+            replace(first, sources=(replace(first.sources[0], approved=False),)),
+            replace(
+                first,
+                acceptance_criteria=(PlanCriterion(key, "Injected criterion."),),
+            ),
+            replace(first, schema_version=2),
+            GsdPlan(sources=(object(),)),
+        )
+        for bypass in bypasses:
+            with self.subTest(bypass=bypass), self.assertRaises(IntakeError):
+                intake(document(other), existing=bypass)
 
     def test_issue_161_planning_example_separates_existing_and_proposed(self):
         existing = record(
