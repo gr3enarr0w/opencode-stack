@@ -23,6 +23,15 @@ TIER_MODELS = MODELS
 KEY_NAME = "claude-sdk-key"
 LOCK_NAME = "claude-sdk.lock"
 ACCOUNT_NAME = "claude-sdk-account"
+REMOTE_MARKER_NAME = "forge-claude.enabled"
+REMOTE_MARKER_VALUE = "forge-v1"
+REMOTE_TIMEOUT = 130
+REMOTE_COMMAND = [
+    "/usr/bin/ssh", "-T",
+    "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=8", "-oClearAllForwardings=yes",
+    "forge", "~/.local/share/forge-auto/consult-stdin",
+]
 MAX_QUESTION = 2048
 MAX_EVIDENCE = 4096
 MAX_PROMPT = 8192
@@ -63,11 +72,66 @@ def _session_preflight():
         pass
 
 
+def _remote_marker_error(reason):
+    return ValueError(
+        "Configured ~/.config/rex/gateway-private/forge-claude.enabled " + reason
+    )
+
+
+def _remote_enabled(private):
+    path = private / REMOTE_MARKER_NAME
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise _remote_marker_error("could not be inspected") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise _remote_marker_error("is not a regular nonsymlink file")
+    if info.st_uid != os.getuid():
+        raise _remote_marker_error("is not owned by the current user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise _remote_marker_error("is not owner-only")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise _remote_marker_error("could not be opened") from None
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(opened.st_mode)):
+            raise _remote_marker_error("is not a regular nonsymlink file")
+        if opened.st_uid != os.getuid():
+            raise _remote_marker_error("is not owned by the current user")
+        if stat.S_IMODE(opened.st_mode) & 0o077:
+            raise _remote_marker_error("is not owner-only")
+        handle = os.fdopen(fd, "rb")
+        fd = None
+        with handle:
+            raw = handle.read(64)
+    except ValueError:
+        raise
+    except OSError:
+        raise _remote_marker_error("could not be read") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    expected = REMOTE_MARKER_VALUE.encode("ascii")
+    if raw not in (expected, expected + b"\n"):
+        raise _remote_marker_error("has invalid contents")
+    return True
+
+
 def key_present():
     """Return whether the private scoped fallback key exists and is readable."""
     try:
         pc = _calibration()
         private = Path(pc.ROOT) / "gateway-private"
+        if _remote_enabled(private):
+            return True
         key = pc.private_file(private / KEY_NAME)
         return isinstance(key, str) and bool(key)
     except Exception:
@@ -76,6 +140,16 @@ def key_present():
 
 def preflight():
     """Best-effort native session warning; never raises into Auto dispatch."""
+    try:
+        pc = _calibration()
+        private = Path(pc.ROOT) / "gateway-private"
+        enabled = _remote_enabled(private)
+    except ValueError:
+        return
+    except Exception:
+        enabled = False
+    if enabled:
+        return
     _session_preflight()
 
 
@@ -344,12 +418,50 @@ def _completed_text(pc, completed, model, empty_message):
     return result
 
 
+def _remote(model, system, prompt, empty_message, finalize=None):
+    if model not in MODELS.values():
+        raise ValueError("Unsupported model for Claude fallback")
+    if not isinstance(system, str) or not isinstance(prompt, str):
+        raise ValueError("Invalid input for remote Claude fallback")
+    try:
+        payload = json.dumps(
+            {"model": model, "system": system, "prompt": prompt},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+    except (TypeError, ValueError, UnicodeError):
+        raise ValueError("Invalid input for remote Claude fallback") from None
+    try:
+        completed = subprocess.run(
+            list(REMOTE_COMMAND), input=payload, text=True,
+            capture_output=True, timeout=REMOTE_TIMEOUT, shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("Remote Claude planning fallback failed (timeout).") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError("Remote Claude planning fallback failed (transport).") from None
+    if completed.returncode:
+        raise ValueError("Remote Claude planning fallback failed (remote).")
+    try:
+        data = json.loads(completed.stdout)
+    except (TypeError, ValueError):
+        raise ValueError("Remote Claude planning fallback returned invalid output") from None
+    if (not isinstance(data, dict) or set(data) != {"text"}
+            or not isinstance(data.get("text"), str)):
+        raise ValueError("Remote Claude planning fallback returned invalid output")
+    text = data["text"]
+    if not text.strip():
+        raise ValueError(empty_message)
+    return finalize(text) if finalize is not None else text
+
+
 def _run(model, system, prompt, empty_message, finalize=None):
     try:
         pc = _calibration()
     except Exception:
         raise ValueError("Native Claude fallback helpers are unavailable") from None
     private = Path(pc.ROOT) / "gateway-private"
+    if _remote_enabled(private):
+        return _remote(model, system, prompt, empty_message, finalize)
     try:
         key = pc.private_file(private / KEY_NAME)
     except Exception:
