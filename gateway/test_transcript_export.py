@@ -21,6 +21,8 @@ TOOL_READ = "TOOL-READ-" + TOKEN
 TOOL_WRITE = "TOOL-WRITE-" + TOKEN
 CHILD_BRIEF = "CHILD-BRIEF-" + TOKEN
 CHILD_REPLY = "CHILD-REPLY-" + TOKEN
+CHILD_TOOL_READ = "CHILD-TOOL-READ-" + TOKEN
+CHILD_CODE = "fixture_child_code_" + TOKEN
 
 
 def fixture_transcript():
@@ -78,10 +80,30 @@ def fixture_transcript():
         "children": [{
             "session": {"id": "ses_child", "parentID": "ses_parent", "title": "Helper"},
             "messages": [{
-                "role": "assistant",
+                "role": "user",
                 "parts": [{
                     "type": "text",
-                    "text": CHILD_REPLY + " credential=" + FAKE_CREDENTIAL,
+                    "text": "Child task " + CHILD_BRIEF,
+                }],
+            }, {
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "fixture-child-input.txt"},
+                        "output": (
+                            CHILD_TOOL_READ + "\ncredential=" + FAKE_CREDENTIAL
+                            + "\n```sh\necho fixture-child-tool-code\n```\n"
+                        ),
+                    },
+                }, {
+                    "type": "text",
+                    "text": (
+                        CHILD_REPLY + "\n\n```python\nprint('" + CHILD_CODE
+                        + "')\n# credential=" + FAKE_CREDENTIAL + "\n```\n"
+                    ),
                 }],
             }],
         }],
@@ -93,13 +115,15 @@ class RenderTests(unittest.TestCase):
         rendered = exporter.render_markdown(fixture_transcript())
         for marker in (
             USER_CODE, FINAL_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF,
-            CHILD_REPLY, FAKE_CREDENTIAL,
+            CHILD_REPLY, CHILD_TOOL_READ, CHILD_CODE, FAKE_CREDENTIAL,
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, rendered)
         self.assertIn("```python", rendered)
         self.assertIn("print('" + USER_CODE + "')", rendered)
         self.assertIn("echo fixture-tool-code", rendered)
+        self.assertIn("echo fixture-child-tool-code", rendered)
+        self.assertIn("print('" + CHILD_CODE + "')", rendered)
         self.assertIn("ses_child", rendered)
         self.assertIn("Child Session", rendered)
         self.assertIn("credential=" + FAKE_CREDENTIAL, rendered)
@@ -150,17 +174,22 @@ class SanitizationTests(unittest.TestCase):
     def test_sanitize_removes_credential_in_all_surfaces_but_keeps_details(self):
         original = exporter.render_markdown(fixture_transcript())
         sanitized = exporter.render_markdown(fixture_transcript(), sanitize=True)
-        self.assertEqual(original.count(FAKE_CREDENTIAL), 4)
+        self.assertEqual(original.count(FAKE_CREDENTIAL), 5)
         self.assertNotIn(FAKE_CREDENTIAL, sanitized)
         self.assertNotIn("sk-proj-FAKE", sanitized)
         self.assertIn(exporter.REDACTED, sanitized)
         for marker in (
             USER_CODE, FINAL_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF,
-            CHILD_REPLY, "echo fixture-tool-code",
+            CHILD_REPLY, CHILD_TOOL_READ, CHILD_CODE, "echo fixture-tool-code",
+            "echo fixture-child-tool-code",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, sanitized)
         self.assertEqual(sanitized.count("```"), original.count("```"))
+        # The child code block keeps its fence while the credential value
+        # inside the code block is replaced.
+        self.assertIn("print('" + CHILD_CODE + "')", sanitized)
+        self.assertIn("# credential=" + exporter.REDACTED, sanitized)
 
     def test_redact_text_covers_common_credential_shapes(self):
         values = [
@@ -301,6 +330,15 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
         self.assertIn(TOOL_READ, destination.read_text())
+
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        code, _, stderr = self.run_cli(
+            str(self.source), "--output", str(destination), "--confirm",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertIn(CHILD_CODE, destination.read_text())
 
     def test_cli_reports_missing_input_without_traceback(self):
         code, _, stderr = self.run_cli(str(self.root / "missing.json"))
