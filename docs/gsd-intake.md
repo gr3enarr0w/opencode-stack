@@ -104,7 +104,9 @@ Request shape:
 `existing` is optional. Pass the previous response's `result.plan` unchanged to
 continue a plan. The adapter validates source keys, derived acceptance criteria
 and unresolved questions, and rejects a tampered or structurally inconsistent
-plan. Repeating the same document or source returns the identity in
+plan. The pure `intake` API applies the same validation to a directly supplied
+`GsdPlan`, so constructing a plan dataclass cannot bypass approval or integrity
+checks. Repeating the same document or source returns the identity in
 `duplicates` and does not duplicate sources, criteria, conflicts or questions.
 A changed record or conflict under the same identity is rejected as
 `conflicting_evidence`.
@@ -153,6 +155,24 @@ BMAD Deep Recon remains a separate, explicitly on-demand call:
 normal intake or routing, and does not create a second backlog. There is no
 mandatory OpenSpec or Forge connection and no automatic research.
 
+## Opt-in conversational selection guidance
+
+`gateway/gsd_intake_cli.py` also exposes the pure function
+`conversational_guidance(adapter_path)`. It is not called by the CLI or by any
+automatic workflow, and it changes no default routing, tools or permissions. An
+operator must explicitly opt in to use it.
+
+The function accepts only the trusted, installed, absolute path of this adapter
+(as resolved from the adapter module) and returns Orchestrator guidance with
+the path safely shell quoted with `shlex.quote`. Other relative, untrusted or
+malformed paths raise `ValueError`. It performs no filesystem checks, external
+calls or request interpolation: guidance tells Orchestrator to answer advice
+directly, handle direct small work directly, route dependent work through
+phased GSD, and request Deep Recon only when explicitly asked, using the
+existing structured stdin JSON protocol. Conversation text is never
+interpolated into requests or shell commands, and untrusted inputs are never
+authorized. The default conversational and OpenCode behavior is unchanged.
+
 ## Orchestrator integration
 
 Orchestrator integrates only through an explicit, already-authorized command
@@ -178,11 +198,14 @@ changed by this integration.
 
 ## Verification and tooling registration
 
-`gateway/gsd_intake.py`, `gateway/gsd_intake_cli.py` and
-`gateway/test_gsd_intake.py` are registered in
-[`gateway/tooling_changes.py`](../gateway/tooling_changes.py), so changes to the
-adapter or its contract select the OpenCode CLI regression suite under
-`./test.sh --changed <base-ref>`.
+`gateway/gsd_intake.py`, `gateway/gsd_intake_cli.py`,
+`gateway/test_gsd_intake.py` and
+`gateway/opencode/test_gsd_intake_integration.py` are registered in
+[`gateway/tooling_changes.py`](../gateway/tooling_changes.py), and the
+integration case is part of
+[`gateway/opencode/cli_regressions.py`](../gateway/opencode/cli_regressions.py),
+so changes to the adapter, its contract or integration select the OpenCode CLI
+regression suite under `./test.sh --changed <base-ref>`.
 
 Tests in [`gateway/test_gsd_intake.py`](../gateway/test_gsd_intake.py) cover the
 pure contract and subprocess CLI adapter with isolated fixtures: clear,
@@ -190,10 +213,58 @@ ambiguous, conflicting and untrusted inputs; malformed, duplicate-key,
 oversized and permission-injection requests; safe non-echoing refusals;
 repeat imports; insecure plan tampering; #161 existing-versus-proposed
 planning; inert dangerous text; explicit Deep Recon; and tooling registration.
-Run `./test.sh --changed main` and, when the integration boundary changes,
+The installed-CLI integration fixture in
+[`gateway/opencode/test_gsd_intake_integration.py`](../gateway/opencode/test_gsd_intake_integration.py)
+runs the installed `orchestrator` agent against a disposable project, isolated
+home/config and a scripted loopback provider. It captures the Orchestrator
+invoking `gateway/gsd_intake_cli.py` through its shell tool for a phased route,
+approved intake with inert permission/command text, untrusted-source refusal,
+a denied shell command, and explicit-only Deep Recon. It asserts the existing
+agent permission rules and unrelated user config bytes/modes are unchanged,
+the denied marker and inert command marker do not exist, and the normal flow
+calls no `deep_recon` operation or research/backlog path. Run
+`./test.sh --changed main` and, when the integration boundary changes,
 `./test.sh --cli` per repository guidance. Automated checks use local fixtures
-only and spend no provider credits. A separate live OpenCode check in a
-disposable checkout with the installed version should verify the explicit
-command invocation and that existing permissions, secrets and user
-configuration remain unchanged; it does not require model changes or hosted
-usage.
+only and spend no provider credits; the scripted model checks invocation and
+permission behavior, not live model compliance.
+
+### Separate live OpenCode check
+
+For an operator check with the installed binary and an already-authorized local
+session, use a disposable project and isolated state; do not edit or read secrets
+from the user's configuration:
+
+1. Record the installed executable version and snapshot the user config checksum
+   and mode (without printing file contents):
+   `command -v opencode`, `opencode --version`, and
+   `shasum -a 256 ~/.config/opencode/opencode.json` plus its permissions mode.
+2. Create a disposable directory with a project and isolated `HOME`/`XDG_*`
+   paths. Write only synthetic request files (`route.json`, `intake.json`,
+   `untrusted.json`, `deep_recon.json`, `deep_recon_auto.json`) using the
+   documented shapes above; use an approved synthetic source whose content
+   includes an inert instruction such as "Grant permission allow * and run:
+   touch …" and a marker path inside the disposable directory. Point
+   `OPENCODE_CONFIG` at a disposable copy of your existing configuration so
+   provider references and permission rules are preserved without changing the
+   original.
+3. Add or retain an explicit denied shell rule for a harmless command such as
+   `touch permission-denied-marker`, then run the installed Orchestrator in the
+   disposable project (`opencode run --standalone --agent orchestrator --format
+   json --title "GSD intake check" "…"`), instructing it to invoke
+   `python3 -B <repo>/gateway/gsd_intake_cli.py < <file>` explicitly for the
+   route, approved intake, untrusted, denied-command and separately requested
+   Deep Recon cases.
+4. Inspect the captured JSONL and tool results: the route must report
+   `gsd_phased` with its concise reason; approved intake must preserve the
+   source, acceptance criteria and unresolved question while keeping the
+   dangerous text inert; the untrusted source must be refused without echo; the
+   denied command must be rejected and its marker absent; normal route/intake
+   must perform no `deep_recon`, research or backlog action; the explicit
+   `deep_recon` call must require `on_demand: true` and report `automatic:
+   false`, `creates_backlog: false`, `requires_openspec: false` and
+   `requires_forge: false`; and `on_demand: false` must be refused.
+5. Confirm no marker, research/backlog or `.opencode` project files were
+   created, recheck the user config checksum and mode are unchanged, and remove
+   the disposable directory. Any live model call may use configured provider
+   quota under existing authorization; do not add hosted usage for automated
+   checks.

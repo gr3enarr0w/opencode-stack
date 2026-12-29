@@ -19,9 +19,11 @@ import os
 from pathlib import Path
 import re
 from secrets import token_hex
+import sqlite3
 import stat
 import sys
 import tarfile
+import urllib.parse
 import urllib.request
 
 from managed_jobs import absolute_directory
@@ -1579,14 +1581,1118 @@ def uninstall(target):
         )
 
 
+COMPANY_PROVIDER = "local-gateway"
+COMPANY_ADAPTER = "@opencode/ai/providers/openai-compatible"
+COMPANY_MODEL = "local-gateway/auto"
+COMPANY_POLICIES = (
+    {"action": "provider.use", "resource": "*", "effect": "deny"},
+    {"action": "provider.use", "resource": "local-gateway", "effect": "allow"},
+)
+_COMPANY_CHECKS = (
+    "client_default",
+    "client_model",
+    "orchestrator_primary",
+    "worker_models",
+    "company_provider",
+    "provider_settings",
+    "provider_policies",
+    "mcp_empty",
+    "company_roster",
+    "gateway_deployments",
+    "gateway_mcp",
+    "no_forge",
+)
+_MAX_CONFIG = 4 * 1024 * 1024
+_MAX_SESSION_JSON = 2 * 1024 * 1024
+_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_MODEL_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"
+)
+
+
+def _safe_label(value):
+    if isinstance(value, str) and _LABEL_RE.fullmatch(value):
+        return value
+    return "<invalid>" if value is not None else None
+
+
+def _safe_model(value):
+    if isinstance(value, str) and _MODEL_RE.fullmatch(value):
+        return value
+    return "<invalid>" if value is not None else None
+
+
+def _company_url_ok(value):
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return False
+    if any(ch.isspace() or ch == "\\" for ch in value):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    return not (parsed.scheme == "http"
+                and parsed.hostname.lower() not in ("localhost", "127.0.0.1", "::1"))
+
+
+def _mentions_forge(value):
+    try:
+        serialized = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+    except (TypeError, ValueError, RecursionError):
+        return True
+    return "forge" in serialized.casefold()
+
+
+def _empty_company_report(failures=()):
+    return {
+        "mode": "company-only-config-check",
+        "read_only": True,
+        "ok": False,
+        "checks": {name: False for name in _COMPANY_CHECKS},
+        "observed": {
+            "default_agent": None,
+            "model": None,
+            "providers": [],
+            "models": [],
+            "gateway_models": [],
+        },
+        "failures": sorted(set(failures)),
+    }
+
+
+def validate_company_config(client_config, gateway_config=None, *, expected_models=None):
+    """Validate parsed company-only OpenCode and LiteLLM configuration objects."""
+    expected = None
+    if expected_models is not None:
+        if isinstance(expected_models, (str, bytes)):
+            raise ValueError("expected_models must be a collection of model aliases.")
+        try:
+            names = list(expected_models)
+        except TypeError:
+            raise ValueError("expected_models must be a collection of model aliases.") from None
+        if not names or any(
+            not isinstance(name, str) or not _LABEL_RE.fullmatch(name) for name in names
+        ):
+            raise ValueError("expected_models must contain safe model aliases.")
+        expected = set(names)
+
+    checks = {name: True for name in _COMPANY_CHECKS}
+    failures = set()
+    observed = {
+        "default_agent": None,
+        "model": None,
+        "providers": [],
+        "models": [],
+        "gateway_models": [],
+    }
+
+    def fail(code, check=None):
+        failures.add(code)
+        if check is not None:
+            checks[check] = False
+
+    client_aliases = set()
+    if not isinstance(client_config, dict):
+        fail("invalid_client_config")
+        for name in (
+            "client_default", "client_model", "orchestrator_primary", "worker_models",
+            "company_provider", "provider_settings", "provider_policies", "mcp_empty",
+            "company_roster", "no_forge",
+        ):
+            checks[name] = False
+    else:
+        default_agent = client_config.get("default_agent")
+        observed["default_agent"] = _safe_label(default_agent)
+        if default_agent != "orchestrator":
+            fail("client_default_agent", "client_default")
+        model = client_config.get("model")
+        observed["model"] = _safe_model(model)
+        if model != COMPANY_MODEL:
+            fail("client_model", "client_model")
+
+        agents = client_config.get("agents")
+        orchestrator = agents.get("orchestrator") if isinstance(agents, dict) else None
+        if not isinstance(orchestrator, dict) or orchestrator.get("mode") != "primary":
+            fail("orchestrator_primary", "orchestrator_primary")
+        orchestrator_model = (
+            orchestrator.get("model") if isinstance(orchestrator, dict) else None
+        )
+        if orchestrator_model is not None and not (
+            isinstance(orchestrator_model, str)
+            and orchestrator_model.startswith(COMPANY_PROVIDER + "/")
+            and _LABEL_RE.fullmatch(orchestrator_model[len(COMPANY_PROVIDER) + 1:])
+        ):
+            fail("orchestrator_model", "orchestrator_primary")
+        for worker in ("general", "explore"):
+            entry = agents.get(worker) if isinstance(agents, dict) else None
+            if not isinstance(entry, dict) or entry.get("model") != COMPANY_MODEL:
+                fail("worker_model", "worker_models")
+
+        providers = client_config.get("providers")
+        provider = None
+        if isinstance(providers, dict):
+            observed["providers"] = sorted(
+                _safe_label(name) or "<invalid>" for name in providers
+            )
+            provider = providers.get(COMPANY_PROVIDER)
+        if not isinstance(providers, dict) or set(providers) != {COMPANY_PROVIDER}:
+            fail("client_providers", "company_provider")
+        enabled = client_config.get("enabled_providers")
+        if enabled is not None and not (
+            isinstance(enabled, list)
+            and enabled
+            and all(item == COMPANY_PROVIDER for item in enabled)
+        ):
+            fail("client_enabled_providers", "company_provider")
+        if not isinstance(provider, dict):
+            fail("gateway_provider", "provider_settings")
+            fail("gateway_model_roster", "company_roster")
+        else:
+            models = provider.get("models")
+            if isinstance(models, dict):
+                observed["models"] = sorted(
+                    _safe_label(name) or "<invalid>" for name in models
+                )
+                client_aliases = {name for name in models if isinstance(name, str)}
+            if (
+                not isinstance(models, dict)
+                or not models
+                or any(not isinstance(name, str) for name in models)
+                or not {"auto", "work"} <= client_aliases
+            ):
+                fail("gateway_model_roster", "company_roster")
+            elif expected is not None and client_aliases != expected:
+                fail("gateway_model_roster", "company_roster")
+            settings = provider.get("settings")
+            if not (
+                isinstance(settings, dict)
+                and _company_url_ok(settings.get("baseURL"))
+                and settings.get("apiKey") == "{env:OPENCODE_GATEWAY_KEY}"
+                and provider.get("package") == COMPANY_ADAPTER
+                and provider.get("env") == ["OPENCODE_GATEWAY_KEY"]
+            ):
+                fail("gateway_provider_settings", "provider_settings")
+
+        if isinstance(agents, dict):
+            for entry in agents.values():
+                if not isinstance(entry, dict) or entry.get("model") is None:
+                    continue
+                model_ref = entry.get("model")
+                valid_ref = (
+                    isinstance(model_ref, str)
+                    and model_ref.startswith(COMPANY_PROVIDER + "/")
+                )
+                alias = (
+                    model_ref[len(COMPANY_PROVIDER) + 1:]
+                    if valid_ref else ""
+                )
+                if (
+                    not valid_ref
+                    or not _LABEL_RE.fullmatch(alias)
+                    or (client_aliases and alias not in client_aliases)
+                ):
+                    fail("agent_model", "company_provider")
+
+        policies = client_config.get("policies")
+        if not isinstance(policies, list) or any(
+            not isinstance(entry, dict) for entry in policies
+        ):
+            fail("provider_policies", "provider_policies")
+        else:
+            provider_policies = [
+                entry for entry in policies if entry.get("action") == "provider.use"
+            ]
+            if provider_policies != list(COMPANY_POLICIES):
+                fail("provider_policies", "provider_policies")
+
+        mcp = client_config.get("mcp")
+        if mcp is not None and not (
+            isinstance(mcp, dict)
+            and set(mcp) <= {"servers"}
+            and isinstance(mcp.get("servers", {}), dict)
+            and not mcp.get("servers", {})
+        ):
+            fail("client_mcp", "mcp_empty")
+        if _mentions_forge(client_config):
+            fail("forge_reference", "no_forge")
+
+    gateway_aliases = set()
+    if gateway_config is not None:
+        if not isinstance(gateway_config, dict):
+            fail("invalid_gateway_config")
+            checks["gateway_deployments"] = False
+            checks["gateway_mcp"] = False
+            checks["no_forge"] = False
+        else:
+            mcp_servers = gateway_config.get("mcp_servers", {})
+            if not (mcp_servers == {} or mcp_servers == []):
+                fail("gateway_mcp", "gateway_mcp")
+            rows = gateway_config.get("model_list")
+            seen = set()
+            if not isinstance(rows, list) or not rows:
+                fail("gateway_deployments", "gateway_deployments")
+            else:
+                for row in rows:
+                    if not isinstance(row, dict):
+                        fail("gateway_deployments", "gateway_deployments")
+                        continue
+                    alias = row.get("model_name")
+                    params = row.get("litellm_params")
+                    valid_alias = isinstance(alias, str) and _LABEL_RE.fullmatch(alias)
+                    if not valid_alias or alias in seen:
+                        fail("gateway_deployments", "gateway_deployments")
+                        if valid_alias:
+                            seen.add(alias)
+                        continue
+                    seen.add(alias)
+                    if (
+                        not isinstance(params, dict)
+                        or not isinstance(params.get("model"), str)
+                        or not params["model"].strip()
+                    ):
+                        fail("gateway_deployments", "gateway_deployments")
+                        continue
+                    if params["model"].startswith("auto_router/"):
+                        if params.get("api_base") is not None and not _company_url_ok(
+                            params.get("api_base")
+                        ):
+                            fail("gateway_deployments", "gateway_deployments")
+                    elif not _company_url_ok(params.get("api_base")):
+                        fail("gateway_deployments", "gateway_deployments")
+            gateway_aliases = set(seen)
+            router = gateway_config.get("router_settings")
+            if isinstance(router, dict):
+                aliases_map = router.get("model_group_alias")
+                if isinstance(aliases_map, dict):
+                    for alias, target in aliases_map.items():
+                        if (
+                            isinstance(alias, str)
+                            and _LABEL_RE.fullmatch(alias)
+                            and isinstance(target, str)
+                            and target
+                        ):
+                            gateway_aliases.add(alias)
+                        else:
+                            fail("gateway_deployments", "gateway_deployments")
+            if not {"auto", "work"} <= gateway_aliases:
+                fail("gateway_deployments", "gateway_deployments")
+            if client_aliases and not client_aliases <= gateway_aliases:
+                fail("gateway_model_roster", "company_roster")
+            observed["gateway_models"] = sorted(
+                _safe_label(name) or "<invalid>" for name in gateway_aliases
+            )
+            if _mentions_forge(gateway_config):
+                fail("forge_reference", "no_forge")
+
+    failures = sorted(failures)
+    return {
+        "mode": "company-only-config-check",
+        "read_only": True,
+        "ok": not failures and all(checks.values()),
+        "checks": checks,
+        "observed": observed,
+        "failures": failures,
+    }
+
+
+def _load_json_readonly(path):
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unreadable", None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return "unsafe", None
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        opened = os.fstat(descriptor)
+        if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
+            return "unsafe", None
+        if opened.st_size > _MAX_CONFIG:
+            return "invalid", None
+        chunks = []
+        remaining = _MAX_CONFIG + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return "unreadable", None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if len(raw) > _MAX_CONFIG:
+        return "invalid", None
+    try:
+        value = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_pairs
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "invalid", None
+    return "ok", value
+
+
+def _default_home(home, environ):
+    if home is not None:
+        return Path(home)
+    value = environ.get("HOME")
+    return Path(value) if isinstance(value, str) and value else Path.home()
+
+
+def _default_client_path(home, environ):
+    configured = environ.get("OPENCODE_CONFIG")
+    if isinstance(configured, str) and configured:
+        return Path(configured)
+    xdg = environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if isinstance(xdg, str) and xdg else home / ".config"
+    return base / "opencode" / "opencode.json"
+
+
+def _default_gateway_path(home):
+    base = home / ".config" / "rex" / "gateway"
+    runtime = base / "runtime" / "profile-litellm.json"
+    legacy = base / "litellm.json"
+    if not runtime.exists() and not runtime.is_symlink():
+        if legacy.exists() or legacy.is_symlink():
+            return legacy
+    return runtime
+
+
+def _default_database_path(home, environ):
+    xdg = environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if isinstance(xdg, str) and xdg else home / ".local" / "share"
+    return base / "opencode" / "opencode.db"
+
+
+def check_company_config(client_path=None, gateway_path=None, *, home=None,
+                         environ=None, expected_models=None):
+    """Read-only validation of live OpenCode and gateway company-only files."""
+    env = os.environ if environ is None else environ
+    home_path = _default_home(home, env)
+    client_file = (
+        Path(client_path) if client_path is not None
+        else _default_client_path(home_path, env)
+    )
+    gateway_file = (
+        Path(gateway_path) if gateway_path is not None
+        else _default_gateway_path(home_path)
+    )
+    client_status, client_config = _load_json_readonly(client_file)
+    gateway_status, gateway_config = _load_json_readonly(gateway_file)
+    failures = []
+    if client_status != "ok":
+        failures.append(client_status + "_client_config")
+    if gateway_status != "ok":
+        failures.append(gateway_status + "_gateway_config")
+    if failures:
+        return _empty_company_report(failures)
+    return validate_company_config(
+        client_config, gateway_config, expected_models=expected_models
+    )
+
+
+def _session_key(value):
+    if not isinstance(value, str):
+        return None
+    return "".join(ch for ch in value.casefold() if ch.isalnum())
+
+
+def _session_json_text(value):
+    return isinstance(value, str) and value.lstrip()[:1] in ("{", "[", '"')
+
+
+def _session_items(sources, keys):
+    wanted = [_session_key(key) for key in keys]
+    for target in wanted:
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            for key, value in source.items():
+                if _session_key(key) == target and value is not None:
+                    yield value
+
+
+def _session_value(sources, keys):
+    for value in _session_items(sources, keys):
+        return value
+    return None
+
+
+def _session_time(sources):
+    values = []
+    for value in _session_items(sources, (
+        "time_updated", "timeUpdated", "updatedAt", "updated",
+        "time_created", "timeCreated", "createdAt", "created",
+        "timestamp",
+    )):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(value)
+    for nested in _session_items(sources, ("time", "times")):
+        if isinstance(nested, dict):
+            for key in ("updated", "created", "start", "completed"):
+                for value in _session_items((nested,), (key,)):
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        values.append(value)
+    return max(values) if values else None
+
+
+def _session_stamp(time_value, ordinal):
+    return (time_value is not None, time_value if time_value is not None else 0, ordinal)
+
+
+_SESSION_PROVIDER_KEYS = (
+    "providerID", "providerId", "provider_id", "provider",
+    "providerName", "provider_name", "modelProvider", "model_provider",
+)
+_SESSION_MODEL_ID_KEYS = (
+    "modelID", "modelId", "model_id", "modelIDValue", "modelIdentifier",
+)
+_SESSION_MODEL_OBJECT_KEYS = (
+    "model", "modelRef", "model_ref", "modelSelection", "model_selection",
+    "modelConfig", "model_config",
+)
+_SESSION_AGENT_KEYS = (
+    "agent", "agentID", "agentId", "agent_id", "agentName", "agent_name",
+    "mode", "modeID", "modeId", "mode_id",
+)
+_SESSION_SKIP_KEYS = frozenset({
+    "parts", "content", "text", "title", "prompt", "output", "input",
+    "system", "tools", "args", "arguments", "reasoning", "thinking",
+    "description", "summary", "error", "messages", "events", "history",
+})
+_SESSION_ENVELOPE_KEYS = frozenset({"content"})
+_SESSION_NATIVE_WRAPPERS = frozenset({"data", "info", "message", "metadata", "payload"})
+_SESSION_SELECTION_KEYS = frozenset(map(
+    _session_key, _SESSION_MODEL_ID_KEYS + _SESSION_MODEL_OBJECT_KEYS + _SESSION_PROVIDER_KEYS
+))
+_SESSION_AGENT_FIELDS = frozenset(map(_session_key, _SESSION_AGENT_KEYS))
+_SESSION_MAX_JSON_DEPTH = 10
+_SESSION_MAX_JSON_ITEMS = 96
+_SESSION_NESTED_METADATA_KEYS = (
+    "agent", "info", "metadata", "config", "selection", "value", "data",
+    "message", "context", "options", "state", "mode",
+)
+
+
+def _session_string(sources, keys):
+    for value in _session_items(sources, keys):
+        if isinstance(value, str) and value and not _session_json_text(value):
+            return value
+    return None
+
+
+def _session_decoded(value, depth=0):
+    if depth > 5:
+        return None
+    if isinstance(value, str) and value:
+        if not _session_json_text(value):
+            return value
+        try:
+            return _session_decoded(
+                json.loads(value, object_pairs_hook=_unique_pairs), depth + 1
+            )
+        except (ValueError, RecursionError):
+            return None
+    return value
+
+
+def _session_provider(sources):
+    for value in _session_items(sources, _SESSION_PROVIDER_KEYS):
+        if isinstance(value, str) and value and not _session_json_text(value):
+            return value
+        if isinstance(value, str) and _session_json_text(value):
+            decoded = _session_decoded(value)
+            nested = _session_string(
+                (decoded,),
+                ("id", "name", "providerID", "providerId", "provider_id", "provider"),
+            ) if isinstance(decoded, dict) else None
+            if nested:
+                return nested
+        if isinstance(value, dict):
+            nested = _session_string(
+                (value,),
+                ("id", "name", "providerID", "providerId", "provider_id", "provider"),
+            )
+            if nested:
+                return nested
+    return None
+
+
+def _session_agent_value(value, depth=0):
+    if depth > 5:
+        return None
+    if isinstance(value, str) and value:
+        if _session_json_text(value):
+            decoded = _session_decoded(value)
+            if decoded is not None and decoded != value:
+                return _session_agent_value(decoded, depth + 1)
+            return None
+        return value
+    if isinstance(value, dict):
+        nested = _session_string(
+            (value,),
+            ("id", "slug", "agentID", "agentId", "agent_id", "name",
+             "agent", "agentName", "agent_name", "mode"),
+        )
+        if nested:
+            return nested
+        for key in _SESSION_NESTED_METADATA_KEYS:
+            for child in _session_items((value,), (key,)):
+                if isinstance(child, (dict, str)):
+                    nested = _session_agent_value(child, depth + 1)
+                    if nested:
+                        return nested
+    return None
+
+
+def _session_agent(sources):
+    for value in _session_items(sources, _SESSION_AGENT_KEYS):
+        agent = _session_agent_value(value)
+        if agent:
+            return agent
+    return None
+
+
+def _session_model_value(value, depth=0):
+    if depth > 5:
+        return None
+    if isinstance(value, str) and value:
+        if _session_json_text(value):
+            decoded = _session_decoded(value)
+            if decoded is not None and decoded != value:
+                return _session_model_value(decoded, depth + 1)
+            return None
+        return value
+    if isinstance(value, dict):
+        direct = _session_string(
+            (value,), ("modelID", "modelId", "model_id", "id", "model", "name")
+        )
+        if direct:
+            return direct
+        for key in _SESSION_NESTED_METADATA_KEYS:
+            for child in _session_items((value,), (key,)):
+                if isinstance(child, (dict, str)):
+                    nested = _session_model_value(child, depth + 1)
+                    if nested:
+                        return nested
+    return None
+
+
+def _session_role(sources):
+    for key in (
+        "role", "roleType", "roleName", "messageRole", "messageType",
+        "type", "kind", "sender", "author", "speaker",
+    ):
+        for value in _session_items(sources, (key,)):
+            if not isinstance(value, str):
+                continue
+            role = value.strip().lower()
+            if role in ("user", "assistant"):
+                return role
+    return None
+
+
+def _session_session_id(sources):
+    value = _session_string(
+        sources, ("sessionID", "sessionId", "session_id", "session")
+    )
+    if value:
+        return value
+    for value in _session_items(sources, ("session", "sessionRef", "session_ref")):
+        if isinstance(value, dict):
+            nested = _session_string(
+                (value,), ("id", "sessionID", "sessionId", "session_id")
+            )
+            if nested:
+                return nested
+        elif isinstance(value, str) and _session_json_text(value):
+            decoded = _session_decoded(value)
+            if isinstance(decoded, dict):
+                nested = _session_string(
+                    (decoded,), ("id", "sessionID", "sessionId", "session_id")
+                )
+                if nested:
+                    return nested
+    return None
+
+
+def _session_model(sources):
+    provider = _session_provider(sources)
+    model = _session_string(sources, _SESSION_MODEL_ID_KEYS)
+    if not model:
+        for value in _session_items(sources, _SESSION_MODEL_OBJECT_KEYS):
+            value = _session_decoded(value)
+            candidate = _session_model_value(value)
+            if candidate:
+                if provider is None and isinstance(value, dict):
+                    provider = _session_provider((value,))
+                model = candidate
+                break
+    if isinstance(provider, str) and isinstance(model, str) and model.startswith(provider + "/"):
+        model = model[len(provider) + 1:]
+    elif (not isinstance(provider, str) or not provider) and isinstance(model, str) and "/" in model:
+        provider, model = model.split("/", 1)
+    return (
+        provider if isinstance(provider, str) and provider else None,
+        model if isinstance(model, str) and model else None,
+    )
+
+
+def _session_sources(record, *, native=False):
+    parsed = []
+    seen = set()
+
+    def add(value, depth):
+        if depth > _SESSION_MAX_JSON_DEPTH:
+            return
+        for _ in range(3):
+            if not isinstance(value, str) or not _session_json_text(value):
+                break
+            if len(value) > _MAX_SESSION_JSON:
+                return
+            try:
+                value = json.loads(value, object_pairs_hook=_unique_pairs)
+            except (ValueError, RecursionError):
+                return
+        if isinstance(value, list):
+            for item in value[:_SESSION_MAX_JSON_ITEMS]:
+                if isinstance(item, (dict, list, str)):
+                    add(item, depth + 1)
+            return
+        if not isinstance(value, dict):
+            return
+        marker = id(value)
+        if marker in seen:
+            return
+        seen.add(marker)
+        parsed.append(value)
+        for key, child in value.items():
+            if not isinstance(key, str) or key.casefold() in _SESSION_SKIP_KEYS:
+                continue
+            if native and _session_key(key) not in _SESSION_NATIVE_WRAPPERS:
+                continue
+            if isinstance(child, (dict, list, str)):
+                add(child, depth + 1)
+
+    def parse_column(raw):
+        if not isinstance(raw, str) or len(raw) > _MAX_SESSION_JSON:
+            return
+        if not _session_json_text(raw):
+            return
+        try:
+            value = json.loads(raw, object_pairs_hook=_unique_pairs)
+        except (ValueError, RecursionError):
+            return
+        add(value, 0)
+
+    if native:
+        parse_column(record.get("data"))
+        return [record, *parsed]
+
+    # Trusted metadata columns precede a message-envelope content column, and
+    # none of the skipped fields is traversed as nested message metadata.
+    for key, raw in record.items():
+        if not isinstance(key, str):
+            continue
+        lowered = key.casefold()
+        if lowered in _SESSION_SKIP_KEYS:
+            continue
+        parse_column(raw)
+    for key, raw in record.items():
+        if not isinstance(key, str):
+            continue
+        if key.casefold() in _SESSION_ENVELOPE_KEYS:
+            parse_column(raw)
+    # Keep outer message metadata ahead of arbitrary nested payloads so a
+    # prompt or tool payload cannot override the persisted selection.
+    sources = [record]
+    sources.extend(parsed)
+    return sources
+
+
+_SESSION_V2_MESSAGE_COLUMNS = frozenset({
+    "id", "session_id", "type", "seq", "time_created", "time_updated", "data",
+})
+
+
+def _empty_session_result(code):
+    return {
+        "store_present": False,
+        "session_found": False,
+        "user_messages": 0,
+        "assistant_messages": 0,
+        "agent": None,
+        "provider": None,
+        "model": None,
+    }, {
+        "session_store": False,
+        "session_found": False,
+        "session_agent": False,
+        "session_model": False,
+        "session_assistant_model": False,
+    }, [code]
+
+
+def _inspect_session_store(database_path, session_id):
+    if session_id is not None and (
+        not isinstance(session_id, str)
+        or not session_id
+        or len(session_id) > 256
+        or any(ch.isspace() for ch in session_id)
+    ):
+        raise ValueError("Expected a non-empty session identifier without whitespace.")
+    path = Path(database_path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return _empty_session_result("missing_session_store")
+    except OSError:
+        return _empty_session_result("unreadable_session_store")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return _empty_session_result("unsafe_session_store")
+
+    connection = None
+    sessions = {}
+    users = []
+    assistants = []
+    ordinal = 0
+    try:
+        connection = sqlite3.connect(
+            path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2
+        )
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("BEGIN")  # Keep session and message rows in one WAL snapshot.
+        raw_tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        tables = sorted(row[0] for row in raw_tables if isinstance(row[0], str))
+
+        def is_part_table(name):
+            lowered = name.casefold()
+            return "part" in lowered and "message" not in lowered
+
+        native_tables = {"session_message", "session_v2"}
+        if native_tables <= set(tables):
+            native_columns = {
+                row[1] for row in connection.execute('PRAGMA table_info("session_message")')
+            }
+            if _SESSION_V2_MESSAGE_COLUMNS <= native_columns:
+                # Other tables in this store (parts, tool state or legacy data)
+                # cannot provide evidence of a native turn.
+                tables = sorted(native_tables)
+
+        ordered = [name for name in tables if not is_part_table(name)]
+        ordered += [name for name in tables if is_part_table(name)]
+        for table in ordered:
+            if is_part_table(table) and users:
+                break
+            quoted = '"' + table.replace('"', '""') + '"'
+            try:
+                columns = [
+                    row[1] for row in connection.execute(f"PRAGMA table_info({quoted})")
+                ]
+            except sqlite3.Error:
+                continue
+            if not columns:
+                continue
+            table_key = table.casefold()
+            native_message = (
+                table_key == "session_message"
+                and _SESSION_V2_MESSAGE_COLUMNS <= set(columns)
+            )
+            native_session = table_key == "session_v2"
+            try:
+                cursor = connection.execute(f"SELECT rowid, * FROM {quoted}")
+                has_rowid = True
+                column_names = [item[0] for item in cursor.description][1:]
+            except sqlite3.Error:
+                try:
+                    cursor = connection.execute(f"SELECT * FROM {quoted}")
+                except sqlite3.Error:
+                    continue
+                has_rowid = False
+                column_names = [item[0] for item in cursor.description]
+            try:
+                for row in cursor:
+                    ordinal += 1
+                    if ordinal > 500000:
+                        break
+                    values = row[1:] if has_rowid else row
+                    record = {}
+                    for column, value in zip(column_names, values):
+                        if isinstance(value, bytes):
+                            try:
+                                value = value.decode("utf-8")
+                            except UnicodeDecodeError:
+                                continue
+                        if value is None or isinstance(value, (str, int, float)):
+                            record[column] = value
+                    if native_session:
+                        sources = [record]
+                        role = None
+                    else:
+                        # The native discriminator is SQL type, not payload type.
+                        if native_message:
+                            role = _session_role(({"type": record.get("type")},))
+                            if role is None:
+                                continue
+                        sources = _session_sources(record, native=native_message)
+                        if not native_message:
+                            role = _session_role(sources)
+                    time_value = _session_time(sources)
+                    stamp = _session_stamp(time_value, ordinal)
+                    if role is None:
+                        record_id = _session_value(sources, ("id",))
+                        session_table = (
+                            native_session or table_key in ("session", "sessions")
+                            or table_key.endswith(("_session", "_sessions"))
+                        )
+                        if isinstance(record_id, str) and (
+                            record_id.startswith("ses_") or session_table
+                        ):
+                            parent = _session_value(
+                                sources, ("parentID", "parentId", "parent_id", "parent")
+                            )
+                            previous = sessions.get(record_id)
+                            if previous is None or (
+                                (native_session, stamp) > (previous["native"], previous["stamp"])
+                            ):
+                                sessions[record_id] = {
+                                    "stamp": stamp,
+                                    "native": native_session,
+                                    "agent": _session_agent(sources) if native_session else None,
+                                    "selection": (
+                                        _session_model(sources) if native_session else (None, None)
+                                    ),
+                                    "parent": (
+                                        parent if isinstance(parent, str) and parent
+                                        else None
+                                    ),
+                                }
+                        continue
+                    session = (
+                        record.get("session_id") if native_message else _session_session_id(sources)
+                    )
+                    agent_sources = model_sources = sources
+                    if native_message:
+                        # Keep explicit outer selections (including invalid ones)
+                        # ahead of aliases in nested metadata.
+                        agent_sources, model_sources = (), ()
+                        for source in sources:
+                            fields = {_session_key(key) for key in source}
+                            if not agent_sources and not fields.isdisjoint(_SESSION_AGENT_FIELDS):
+                                agent_sources = (source,)
+                            if not model_sources and not fields.isdisjoint(_SESSION_SELECTION_KEYS):
+                                model_sources = (source,)
+                    agent = _session_agent(agent_sources)
+                    provider, model = _session_model(model_sources)
+                    seq = record.get("seq") if native_message else None
+                    can_use_session_selection = native_message and role == "user" and len(sources) > 1
+                    entry = {
+                        "session": session if isinstance(session, str) and session else None,
+                        "stamp": stamp,
+                        "seq": seq if isinstance(seq, int) else None,
+                        "agent": agent if isinstance(agent, str) and agent else None,
+                        "provider": provider,
+                        "model": model,
+                        "session_agent": can_use_session_selection and not agent_sources,
+                        "session_model": can_use_session_selection and not model_sources,
+                    }
+                    (users if role == "user" else assistants).append(entry)
+            except sqlite3.Error:
+                continue
+    except (sqlite3.Error, OSError):
+        return _empty_session_result("unreadable_session_store")
+    finally:
+        if connection is not None:
+            connection.close()
+
+    candidates = set(sessions)
+    candidates.update(entry["session"] for entry in users if entry["session"])
+    candidates.update(entry["session"] for entry in assistants if entry["session"])
+    target = session_id
+    if target is None:
+        def latest_for(candidate):
+            stamps = []
+            if candidate in sessions:
+                stamps.append(sessions[candidate]["stamp"])
+            stamps.extend(
+                entry["stamp"]
+                for entry in users + assistants
+                if entry["session"] == candidate
+            )
+            return max(stamps) if stamps else (-1, 0, -1)
+
+        if candidates:
+            roots = [
+                candidate for candidate in candidates
+                if candidate in sessions and not sessions[candidate]["parent"]
+            ]
+            if not roots:
+                roots = [
+                    candidate for candidate in candidates
+                    if not (sessions.get(candidate) or {}).get("parent")
+                ]
+            pool = roots or list(candidates)
+            target = max(sorted(pool), key=lambda item: (latest_for(item), item))
+
+    failures = []
+    checks = {
+        "session_store": True,
+        "session_found": False,
+        "session_agent": False,
+        "session_model": False,
+        "session_assistant_model": False,
+    }
+    session_report = {
+        "store_present": True,
+        "session_found": False,
+        "user_messages": 0,
+        "assistant_messages": 0,
+        "agent": None,
+        "provider": None,
+        "model": None,
+    }
+    user_messages = [entry for entry in users if target and entry["session"] == target]
+    assistant_messages = [
+        entry for entry in assistants if target and entry["session"] == target
+    ]
+    if not user_messages:
+        failures.append(
+            "missing_session_messages" if target in candidates
+            else "missing_session"
+        )
+        return session_report, checks, sorted(set(failures))
+
+    use_seq = all(entry["seq"] is not None for entry in user_messages + assistant_messages)
+
+    def turn_order(entry):
+        return entry["seq"] if use_seq else entry["stamp"]
+
+    latest = max(user_messages, key=turn_order)
+    agent, provider, model = latest["agent"], latest["provider"], latest["model"]
+    stored = sessions.get(target)
+    if stored and stored["native"]:
+        # Native user rows can omit selection metadata. Only use the same
+        # session's persisted selection, never config or the assistant's model.
+        if latest["session_agent"]:
+            agent = stored["agent"]
+        if latest["session_model"]:
+            provider, model = stored["selection"]
+    checks["session_found"] = True
+    session_report["session_found"] = True
+    session_report["user_messages"] = len(user_messages)
+    session_report["assistant_messages"] = len(assistant_messages)
+    session_report["agent"] = _safe_label(agent)
+    session_report["provider"] = _safe_label(provider)
+    session_report["model"] = _safe_label(model)
+    checks["session_agent"] = agent == "orchestrator"
+    checks["session_model"] = provider == COMPANY_PROVIDER and model == "auto"
+    if not checks["session_agent"]:
+        failures.append("session_agent")
+    if not checks["session_model"]:
+        failures.append("session_model")
+    after_user = [
+        entry for entry in assistant_messages if turn_order(entry) > turn_order(latest)
+    ]
+    assistant_ok = bool(after_user)
+    for entry in after_user:
+        if entry["provider"] is None and entry["model"] is None:
+            assistant_ok = False
+            break
+        if entry["provider"] != COMPANY_PROVIDER or entry["model"] != "auto":
+            assistant_ok = False
+            break
+    checks["session_assistant_model"] = assistant_ok
+    if not assistant_ok:
+        failures.append("session_assistant_model")
+    return session_report, checks, sorted(set(failures))
+
+
+def check_desktop_session(config_path=None, gateway_path=None, database_path=None, *,
+                          session_id=None, home=None, environ=None,
+                          expected_models=None):
+    """Read-only check of company-only config and a persisted OpenCode session."""
+    env = os.environ if environ is None else environ
+    home_path = _default_home(home, env)
+    company = check_company_config(
+        config_path,
+        gateway_path,
+        home=home_path,
+        environ=env,
+        expected_models=expected_models,
+    )
+    database = (
+        Path(database_path) if database_path is not None
+        else _default_database_path(home_path, env)
+    )
+    session_report, session_checks, session_failures = _inspect_session_store(
+        database, session_id
+    )
+    checks = {"company_config": company["ok"], **session_checks}
+    failures = sorted(set(company["failures"]) | set(session_failures))
+    return {
+        "mode": "desktop-session-check",
+        "read_only": True,
+        "ok": not failures and all(checks.values()),
+        "checks": checks,
+        "failures": failures,
+        "company": company,
+        "session": session_report,
+    }
+
+
+check_desktop = check_desktop_session
+
+
 def main(argv=None):
     if __name__ == "__main__":
         sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "install", "uninstall", "rollback"))
-    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument(
+        "action",
+        choices=("check", "install", "uninstall", "rollback",
+                 "check-company", "check-desktop"),
+    )
+    parser.add_argument("--target", type=Path)
     parser.add_argument("--tarball", type=Path, help="Verified pinned package archive for install")
+    parser.add_argument("--config", type=Path, help="OpenCode client config for company checks")
+    parser.add_argument("--gateway", type=Path, help="LiteLLM gateway profile for company checks")
+    parser.add_argument("--database", type=Path, help="Read-only OpenCode session database")
+    parser.add_argument("--session", dest="session_id", help="Persisted session identifier to inspect")
+    parser.add_argument(
+        "--model-alias", action="append", default=[],
+        help="Require an exact company client model roster (repeatable)",
+    )
     args = parser.parse_args(argv)
+    package_action = args.action in ("check", "install", "uninstall", "rollback")
+    if package_action:
+        if args.target is None:
+            parser.error(f"{args.action} requires --target")
+        if any((args.config, args.gateway, args.database, args.session_id, args.model_alias)):
+            parser.error("config and session options are only valid for company checks")
+    else:
+        if args.target is not None or args.tarball is not None:
+            parser.error("--target and --tarball are not valid for company checks")
+        if args.action == "check-company" and (args.database or args.session_id):
+            parser.error("--database and --session are only valid for check-desktop")
     if args.tarball is not None and args.action != "install":
         parser.error("--tarball is only valid for install")
     try:
@@ -1596,8 +2702,19 @@ def main(argv=None):
             report = install(args.target, args.tarball)
         elif args.action == "uninstall":
             report = uninstall(args.target)
-        else:
+        elif args.action == "rollback":
             report = rollback(args.target)
+        elif args.action == "check-company":
+            report = check_company_config(
+                args.config, args.gateway,
+                expected_models=args.model_alias or None,
+            )
+        else:
+            report = check_desktop_session(
+                args.config, args.gateway, args.database,
+                session_id=args.session_id,
+                expected_models=args.model_alias or None,
+            )
     except (GsdInstallError, OSError, ValueError, RecursionError) as exc:
         print(f"Cannot {args.action} GSD Core: {exc}", file=sys.stderr)
         return 1
