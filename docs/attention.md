@@ -108,9 +108,21 @@ control. It produces one redacted JSON document (`opencode-attention-v1`) with:
   navigable `target` so a pending child can be resolved to its owner session and
   worktree while the parent remains active;
 - stable event deduplication, including replaying the same events with a previous
-  report after reconnect, which suppresses duplicate alerts;
+  report after reconnect, which suppresses duplicate alerts. An explicit
+  `id`/`event_id`/`dedupe_key` is the stable identity even when reconnect replay
+  refreshes presentation fields or omits fields carried by the first event;
+  events without an explicit id fall back to a composite identity;
+- cancellation/resolution: an event whose kind is `cancel`/`cancelled`/`dismissed`/
+  `resolved` (or carries a matching suffix such as `approval_cancelled`,
+  `failed_test_resolved`, `job_resolved`) clears the matching item. With a
+  `target_id`/`resolved_id`/`cancels` field it removes the matching item by its
+  explicit event id (or hashed id); without one it removes all items of the implied
+  kind (`approval`, `failed_test` or `completed_job`; bare `cancel`/`resolve`
+  aliases use `target_kind`/`item_kind`, else `approval`). Cancelling an unknown id
+  is a no-op; replaying a cancel after reconnect does not recreate an item;
 - bounded single-line `preview`/`label` redaction for `sk-` tokens, bearer values,
-  password/key fields and explicitly supplied secrets.
+  password/key fields and explicitly supplied secrets passed as either one string
+  or a sequence of strings.
 
 The index accepts a JSON event array (or `{"events": [...]}`) from a file or stdin:
 
@@ -122,10 +134,13 @@ python3 -B -m unittest discover -s gateway -p 'test_attention.py'
 
 Exit `0` prints the report; exit `2` reports malformed input without echoing raw
 input or preview secrets. The integration probe appends `fallback_attention_indicator`,
-`fallback_pending_located`, `fallback_pending_navigation_target`,
-`fallback_failed_test_indicator`, `fallback_completed_job_indicator`,
-`fallback_preview_omits_fake_credential` and reconnect dedupe fields. These are
-local fixture observations, not live-profile or native-UI success claims.
+`fallback_pending_located`, `fallback_pending_located_by_parent_and_worktree`,
+`fallback_pending_navigation_target`, `fallback_failed_test_indicator`,
+`fallback_completed_job_indicator`, `fallback_preview_omits_fake_credential`,
+`fallback_reconnect_duplicate_alerts_avoided`,
+`fallback_reconnect_refreshed_alerts` and
+`fallback_reconnect_refreshed_duplicate_avoided`. These are local fixture
+observations, not live-profile or native-UI success claims.
 
 ## Observed native controls and gaps
 
@@ -135,7 +150,7 @@ The following is the known evidence boundary before a run:
 
 | Story need | Evidence available before the probe run | Status / open verification |
 | --- | --- | --- |
-| Child approval prompt in the installed TUI | The existing `test_scope_prompt.py` fixture observes `Allow once`/`Reject` markers and one-time approval in native **Mini**, not the full TUI. The probe records the same prompt shape in the installed TUI fixture. | Unverified for installed TUI and for the effective profile. The fallback index locates the pending item and fixture session/worktree target. |
+| Child approval prompt in the installed TUI | The existing `test_scope_prompt.py` fixture observes `Allow once`/`Reject` markers and one-time approval in native **Mini**, not the full TUI; prior mini approval checks pass. The probe records the same prompt shape in the installed TUI fixture. | Unverified for installed full TUI and for the effective profile. The fallback index locates the pending item and fixture session/worktree target. |
 | Locate/navigate to the right child session and worktree while parent stays active | Candidate native child/parent cycle chords and project basename/`worktree` text are recorded by `approval`. Existing development fixtures exercise `opencode_worktree_remove`, which does not establish TUI worktree visibility. | Native navigation/worktree labels unverified. The fallback target carries the fixture child, parent and disposable worktree. |
 | Unread tabs / inactive session activity | The `unread` scenario records candidate new-session and session-list controls plus any textual unread or inactive-title indicators after removing fixture markers from the text check. | Unverified; absence of text does not rule out icon-only UI. No separate unread indicator was added. |
 | Find failed test and completed job quickly | `failed_job` records time until each marker first appears in a complete screen frame and records the compact fallback indicator for each. | Native timing remains unverified until a run is recorded; the fallback indicator is executable and unit-tested. |
@@ -147,6 +162,41 @@ Native controls that later evidence may show sufficient must be recorded with th
 exact binary version, chord or gesture, terminal size, scenario and observed field
 values. If recorded native visibility falls short, describe the gap first; the local
 fallback indicator is the smallest executable indicator added here.
+
+## Manual verification (non-destructive)
+
+The installed TUI and effective-profile checks stay manual because automatic checks
+must not open personal sessions, personal memory or hosted credentials. Use a
+disposable project directory, synthetic fixture files and disposable `HOME`/`XDG_*`
+directories; never point these steps at personal session data.
+
+1. Copy only the parts of the effective profile needed for the check into the
+   disposable `XDG_CONFIG_HOME`/`XDG_DATA_HOME` directories. Replace providers with
+   the loopback fixture and remove external MCP servers, plugins and instructions
+   that could write memory or reach the network. Keep edit/write permission `ask`
+   for the approval scenario.
+2. Run the automated probe against the installed binary with the isolated profile:
+   `python3 -B gateway/opencode/test_attention_integration.py --binary /absolute/path/to/opencode --scenario approval --scenario unread --scenario failed_job --scenario redaction --scenario reconnect`.
+   Record the output JSON and exit status; `unverified` or false observations remain
+   evidence rather than failures to hide.
+3. In the `approval` fixture, confirm `parent_process_alive_while_approval_pending`
+   and `parent_waiting_visible_at_prompt` while the prompt is visible, then record
+   which candidate chords (if any) reach `child_session_navigated`,
+   `project_basename_visible_in_child_view` and `native_worktree_label_observed`.
+   Verify the fallback target resolves the child, parent and disposable worktree via
+   `fallback_pending_located_by_parent_and_worktree`.
+4. In `failed_job`, record `failed_test_elapsed_ms` and
+   `completed_job_elapsed_ms`; separately time from prompt submission to locating each
+   marker using native TUI controls. Keep the compact fallback indicator only where
+   native visibility or navigation is confirmed insufficient.
+5. In `reconnect`, compare `completion_marker_stats_before`/`after`,
+   `provider_requests_during_resume`, screen marker counts and any alert surface after
+   `--continue`/`--session`; verify the refreshed fallback replay reports
+   `fallback_reconnect_refreshed_duplicate_avoided: true`.
+6. In `redaction`, confirm the synthetic `sk-ant-FAKE-...` token is absent from every
+   observed preview frame and persisted session store, and inspect the fallback JSON
+   for `fallback_preview_omits_fake_credential: true`. Delete the disposable
+   directories when finished.
 
 ## Evidence links
 
