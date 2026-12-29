@@ -3,6 +3,10 @@ from tooling_changes import affects_cli
 
 
 class ToolingChangeTests(unittest.TestCase):
+    def test_desktop_parity_selects_cli_regressions(self):
+        for name in ("desktop_parity.py", "test_desktop_parity.py"):
+            self.assertTrue(affects_cli("gateway/" + name))
+
     def test_tool_and_runtime_changes_select_cli_regressions(self):
         for path in ["test.sh", "gateway/account_recovery.py", "gateway/recover_account.py", "gateway/recovery_evidence.py", "gateway/handoff_verification.py", "gateway/delivery_revision.py", "gateway/development_agents.py", "gateway/install_development_agents.py", "gateway/trial.py", "gateway/resolve-python.sh", "gateway/stage_launchagents.py", "gateway/resolve-postgres.sh", "gateway/run-catalog.sh", "gateway/opencode/plugins/new-tool/index.ts", "gateway/opencode/opencode.json",
                      "gateway/opencode/upstream-skills/example/SKILL.md", "gateway/litellm.json",
