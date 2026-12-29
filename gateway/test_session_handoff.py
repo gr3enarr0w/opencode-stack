@@ -129,6 +129,14 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertIn("cancel_command", rows[0]["recovery_path"])
         self.assertNotIn(other["job"], json.dumps(summary))
 
+        active_brief = session_handoff.reconnect_brief(
+            self.owner, {}, summary=summary)
+        self.assertTrue(active_brief["active_jobs"])
+        self.assertIn(
+            "Do not retry an active job", active_brief["retry_guidance"])
+        self.assertIn(
+            "still active", rows[0]["recovery_path"]["instruction"])
+
         background_jobs.cancel_job(self.jobs, self.owner, owned["job"], grace=0.5)
         refreshed = session_handoff.refresh_summary(
             self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
@@ -137,8 +145,23 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertFalse(row["active"])
         self.assertTrue(row["retry_allowed"])
         self.assertNotIn("cancel_command", row["recovery_path"])
+        self.assertIn("no automatic retry", row["recovery_path"]["instruction"])
+        terminal_brief = session_handoff.reconnect_brief(
+            self.owner, {}, summary=refreshed)
+        self.assertFalse(terminal_brief["active_jobs"])
+        self.assertNotIn(
+            "Do not retry an active job", terminal_brief["retry_guidance"])
         self.assertEqual(session_handoff.read_summary(
             self.owner, state_dir=self.summaries), refreshed)
+        repeated = session_handoff.refresh_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        self.assertEqual(repeated, refreshed)
+        self.assertEqual(
+            [row["job"] for row in repeated["lost_state"]["background_jobs"]["jobs"]],
+            [owned["job"]],
+        )
+        self.assertEqual(
+            repeated["lost_state"]["background_jobs"]["unavailable_jobs"], [])
 
     def test_reconnect_brief_identifies_native_state_without_persisting_it(self):
         summary = session_handoff.write_summary(

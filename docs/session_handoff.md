@@ -127,8 +127,9 @@ terminal bytes and credentials.
 - **Worktree and pending work:** runs a scripted turn in a temporary Git
   worktree that writes `app.py` and `test_app.py`, runs the test through the
   native shell tool, and opens a native question approval. After reconnecting,
-  it checks changed files, the retained test evidence, and whether the pending
-  approval is still present.
+  it checks changed files, the retained test evidence, whether the pending
+  approval is still present, and that reconnect did not add provider worktree
+  requests or change the written file digests.
 - **Background job state:** dispatches a native background subagent whose
   loopback provider response is held open, then disconnects the server. The
   report records whether the child session, parent reply, and subagent tool

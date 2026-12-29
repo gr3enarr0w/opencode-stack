@@ -891,6 +891,10 @@ def worktree_observation(git, git_env_values, project, worktree, root, worktree_
         test_result = {"exit": None, "error": type(error).__name__}
     return {
         "changed_files": changed,
+        "file_digests": {
+            name: hashlib.sha256((worktree / name).read_bytes()).hexdigest()
+            for name in ("app.py", "test_app.py")
+        },
         "worktree_app_is_new": (worktree / "app.py").read_text() == APP_NEW,
         "project_app_is_old": (project / "app.py").read_text() == APP_OLD,
         "independent_test": test_result,
@@ -1379,6 +1383,8 @@ def collect(binary):
                 ) if native_fork else None
 
             worktree_before = {}
+            worktree_requests_before = 0
+            worktree_file_state_before = {}
             approval_form = None
             approval_question_listed = False
             job_before = {"created": False, "child_request_seen": False}
@@ -1404,6 +1410,10 @@ def collect(binary):
                         api_c, worktree_session, TEST_MARKER, 8))
                     files_before = worktree_observation(
                         git, git_env_values, project, worktree, root, provider)
+                    worktree_requests_before = len([
+                        row for row in provider_requests(provider)
+                        if row["label"] == "worktree"])
+                    worktree_file_state_before = files_before["file_digests"]
                     worktree_before = {
                         "session_created": True,
                         "approval_form_found": bool(approval_form),
@@ -1459,6 +1469,9 @@ def collect(binary):
                             and "Approve the fixture handoff?" in json.dumps(form_data_after))
                 files_after = worktree_observation(
                     git, git_env_values, project, worktree, root, provider)
+                worktree_requests_after = len([
+                    row for row in provider_requests(provider)
+                    if row["label"] == "worktree"])
                 job_reply_after = bool(
                     job_session and wait_session_message(
                         api_d, job_session, scenario.job_parent_reply, 8))
@@ -1492,6 +1505,15 @@ def collect(binary):
                     "after_reconnect": {
                         "test_result_in_session": test_after,
                         "files": files_after,
+                        "file_state_unchanged": bool(
+                            worktree_file_state_before
+                            and worktree_file_state_before
+                            == files_after.get("file_digests")),
+                        "provider_requests_before_reconnect": worktree_requests_before,
+                        "provider_requests_after_reconnect": worktree_requests_after,
+                        "no_repeated_provider_write": bool(
+                            worktree_requests_before
+                            and worktree_requests_after == worktree_requests_before),
                     },
                 },
                 "open_approvals": {
