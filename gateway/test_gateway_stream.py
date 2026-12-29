@@ -1425,6 +1425,36 @@ class StreamingAndToolTests(GatewayStreamTestCase):
         self.assertTrue(all(row["dispatch_attempts"] == 1 for row in rows))
         self.assertEqual(len(upstream.requests), len(prompts))
 
+    def test_malformed_stream_raw_http_is_terminal(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+
+        upstream, adapter = self.make_stack()
+        credential = adapter.issue("worker", "desktop")
+        endpoint = urlsplit(adapter.endpoint)
+        connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body='{"model":"work","stream":true,"messages":[{"role":"user","content":"malformed-json"}]}',
+                headers={"Authorization": f"Bearer {credential.token}"},
+            )
+            response = connection.getresponse()
+            body = response.read()
+        finally:
+            connection.close()
+        self.assertEqual(response.status, 502)
+        self.assertEqual(response.getheader("x-should-retry"), "false")
+        self.assertEqual(response.getheader(gs.IDENTITY_HEADER), IDENTITY)
+        self.assertEqual(json.loads(body)["error"]["code"], "malformed_stream")
+        self.assertEqual(len(upstream.requests), 1)
+        rows = adapter.ledger.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "malformed_stream")
+        self.assertTrue(rows[0]["terminal"])
+        self.assertEqual(rows[0]["dispatch_attempts"], 1)
+
     def test_upstream_denial_is_reported_and_accounted(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")

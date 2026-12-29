@@ -948,12 +948,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def adapter(self):
         return self.server.adapter
 
-    def _reply(self, status, payload):
+    def _reply(self, status, payload, *, stop_retry=False):
         data = _encode_json(payload)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if stop_retry:
+                self.send_header("x-should-retry", "false")
             self.send_header("Cache-Control", "no-store")
             self.send_header(IDENTITY_HEADER, self.adapter.identity)
             self.end_headers()
@@ -1117,16 +1119,32 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self._reply(200, payload)
             return
 
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(IDENTITY_HEADER, self.adapter.identity)
-            self.end_headers()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            upstream.close()
-            finish("cancelled", error="client_disconnected", upstream_cancelled=True)
-            return
+        headers_sent = False
+
+        def send_headers():
+            nonlocal headers_sent
+            if headers_sent:
+                return False
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(IDENTITY_HEADER, self.adapter.identity)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
+            headers_sent = True
+            return True
+
+        # Desktop retries a protocol error delivered under a 200 response.
+        # Validate its first event before committing the stream. Terminal
+        # consumers use the early headers to cancel an idle upstream.
+        if credential.client != "desktop":
+            started = send_headers()
+            if started is None:
+                upstream.close()
+                finish("cancelled", error="client_disconnected", upstream_cancelled=True)
+                return
 
         done_event = threading.Event()
         client_gone = threading.Event()
@@ -1173,6 +1191,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             cancelled = True
 
         def stream_error(code, message):
+            if not headers_sent:
+                self._reply(502, {"error": {
+                    "type": "upstream_error", "code": code, "message": message,
+                }}, stop_retry=True)
+                return
             error_payload = {
                 "error": {
                     "type": "gateway_error",
@@ -1213,6 +1236,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     saw_done = True
                     status = "completed"
                     finish("completed")
+                if not headers_sent:
+                    started = send_headers()
+                    if started is None:
+                        if status != "completed":
+                            status = "cancelled"
+                            error_code = "client_disconnected"
+                            cancelled = True
+                        break
                 try:
                     self.wfile.write(block)
                     self.wfile.flush()
