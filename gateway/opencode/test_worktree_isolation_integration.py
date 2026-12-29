@@ -23,8 +23,10 @@ import traceback
 HERE = Path(__file__).resolve().parent
 if __package__:
     from .test_cli_ux import KEY, Provider, gateway_session, user_text
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
 else:
     from test_cli_ux import KEY, Provider, gateway_session, user_text
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 
 sys.path.insert(0, str(HERE.parent))
 from handoff_verification import snapshot  # noqa: E402
@@ -460,9 +462,8 @@ def probe(binary):
         version = (version_result.stdout + version_result.stderr).strip()
         if version_result.returncode != 0:
             raise AssertionError(f"opencode --version failed: {version!r}")
-        # Native OpenCode reports either "2.6.7" or "opencode v2.6.7".
-        if not re.search(r"(?<![\w.])v?2\.6\.7(?![\w.])", version):
-            raise AssertionError(f"Expected native OpenCode 2.6.7, observed version {version!r}")
+        if canonical_version(version) not in SUPPORTED_VERSIONS:
+            raise AssertionError(f"Expected native OpenCode in {SUPPORTED_VERSIONS}, observed version {version!r}")
         root_help = subprocess_output([str(binary), "--help"], env=base_env, timeout=30)
         run_help = subprocess_output([str(binary), "run", "--help"], env=base_env, timeout=30)
         if run_help.returncode != 0:
@@ -660,7 +661,7 @@ def probe(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path,
-                        help="Path to the installed native OpenCode 2.6.7 executable")
+                        help="Path to the installed native OpenCode executable")
     args = parser.parse_args()
     binary = args.binary.expanduser().absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
