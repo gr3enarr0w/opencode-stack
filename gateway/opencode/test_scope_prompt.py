@@ -150,7 +150,7 @@ class ScopeProvider(DevelopmentProvider):
                     elif any("fixture-child-rejected" in u or 'state="cancelled"' in u for u in child_results):
                         stage, text = "reported-rejection", FAILURE
         elif any(OFFER_CHILD + path in text for text in users):
-            if not {"read", "edit"} <= tools or tools - {"read", "edit", "write", "opencode_worktree_remove"}:
+            if not {"read", "edit"} <= tools or tools - {"read", "edit", "write"}:
                 return self.send_error(403)
             if not calls:
                 stage, text = "read", None
@@ -200,6 +200,11 @@ def check(gateway, allow, alias="auto", *, write_path="candidate.json", offer_so
         models = config["providers"]["local-gateway"]["models"]
         models[alias] = {**models["auto"], "name": alias}
         config["permissions"] = [{"action": "*", "resource": "*", "effect": "deny"}]
+        # The installed routing plugin removes native worktree tools from scoped roles.
+        config["plugins"] = [{
+            "package": str(Path(__file__).resolve().parent / "plugins/local-routing"),
+            "options": {"routingSignals": True},
+        }]
         conf = root / "config/opencode/opencode.json"
         conf.write_text(json.dumps(config))
         env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "TERM": "xterm-256color",

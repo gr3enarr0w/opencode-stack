@@ -1469,7 +1469,7 @@ def exercise(gateway, role, wrong_permission=False, *, mcp=None, direct=False):
             return
         results = children[-1]["results"]
         for record in children:
-            assert set(record["tools"]) <= {"read", "edit", "write", "opencode_worktree_remove", "shell"}
+            assert set(record["tools"]) <= {"read", "edit", "write", "shell"}, (role,record["tools"])
             if role not in ("stack-tester", "stack-reviewer"):
                 assert "shell" not in record["tools"]
         if wrong_permission:
