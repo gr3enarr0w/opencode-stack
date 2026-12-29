@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "outage_recovery.py",
     "test_verified_versions.py",
     "test_compaction.py",
     "test_containment.py",
@@ -11,6 +12,7 @@ GATEWAY_FILES = {
     "test_upgrade_rollback.py",
     "update_journal.py",
     "upgrade_rollback.py",
+    "test_outage_recovery.py",
     "remote_tasks.py",
     "test_remote_tasks.py",
     "gsd_waves.py",
