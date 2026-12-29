@@ -69,6 +69,16 @@ _SECRET_PATTERNS = (
 )
 
 
+def _secret_values(secrets):
+    if isinstance(secrets, bytes):
+        secrets = secrets.decode("utf-8", "replace")
+    if isinstance(secrets, str):
+        secrets = (secrets,)
+    return sorted(
+        (value for value in (secrets or ()) if isinstance(value, str) and value),
+        key=len, reverse=True)
+
+
 def redact_preview(text, *, secrets=(), limit=240):
     """Return one bounded, single-line preview with credential-shaped values removed."""
     if text is None:
@@ -77,9 +87,7 @@ def redact_preview(text, *, secrets=(), limit=240):
         text = text.decode("utf-8", "replace")
     elif not isinstance(text, str):
         text = str(text)
-    for secret in sorted(
-            (value for value in (secrets or ()) if isinstance(value, str) and value),
-            key=len, reverse=True):
+    for secret in _secret_values(secrets):
         text = text.replace(secret, REDACTED)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
@@ -168,18 +176,23 @@ def _worktree_name(worktree):
 
 def _item_id(kind, record):
     explicit = _raw_text(record, "id", "event_id", "dedupe_key")
-    parts = [
-        kind,
-        explicit or "",
-        _raw_text(record, "session", "session_id", "owner", "child_session",
-                  "owner_session") or "",
-        _raw_text(record, "parent_session", "parent_session_id", "parent",
-                  "parent_id") or "",
-        _raw_text(record, "worktree", "worktree_path", "workspace", "cwd",
-                  "project") or "",
-        _raw_text(record, "resource", "file", "path", "job", "job_id", "test",
-                  "marker", "description", "label", "command") or "",
-    ]
+    if explicit:
+        # An explicit event id is the stable reconnect identity; replay may
+        # refresh presentation fields or omit fields carried by the first event.
+        parts = [kind, explicit]
+    else:
+        parts = [
+            kind,
+            "",
+            _raw_text(record, "session", "session_id", "owner", "child_session",
+                      "owner_session") or "",
+            _raw_text(record, "parent_session", "parent_session_id", "parent",
+                      "parent_id") or "",
+            _raw_text(record, "worktree", "worktree_path", "workspace", "cwd",
+                      "project") or "",
+            _raw_text(record, "resource", "file", "path", "job", "job_id", "test",
+                      "marker", "description", "label", "command") or "",
+        ]
     digest = hashlib.sha256(
         json.dumps(parts, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:16]

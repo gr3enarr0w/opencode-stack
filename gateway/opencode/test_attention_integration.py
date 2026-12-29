@@ -361,6 +361,12 @@ def last_event_ms(fixture, scenario, stage):
     return None
 
 
+def elapsed_ms(start_ms, end_ms):
+    if start_ms is None or end_ms is None:
+        return None
+    return max(0, int(end_ms - start_ms))
+
+
 class PtySession:
     def __init__(self, binary, project, env, extra_args=None):
         self.raw = bytearray()
@@ -821,12 +827,22 @@ def scenario_approval(gateway):
             pending_item = (fallback_report["items"][0]
                             if fallback_report["items"] else None)
             obs["fallback_attention_indicator"] = fallback_report["indicator"]
+            expected_target = {
+                "session": APPROVAL_CHILD,
+                "parent_session": APPROVAL_PARENT,
+                "worktree": str(project),
+            }
             obs["fallback_pending_located"] = bool(
                 pending_item
                 and pending_item["kind"] == "approval"
-                and pending_item["target"]["session"] == APPROVAL_CHILD
-                and pending_item["target"]["parent_session"] == APPROVAL_PARENT
-                and pending_item["target"]["worktree"] == str(project))
+                and pending_item["target"] == expected_target)
+            locate_index = attention.AttentionIndex()
+            locate_index.ingest(fallback_events)
+            located_by_parent = locate_index.locate(
+                kind="approval", session=APPROVAL_PARENT, worktree=str(project))
+            obs["fallback_pending_located_by_parent_and_worktree"] = bool(
+                located_by_parent
+                and located_by_parent.get("target") == expected_target)
             obs["fallback_pending_navigation_target"] = (
                 pending_item["target"] if pending_item else None)
             obs["status"] = "collected" if obs["tui_started"] else "unverified"
@@ -960,8 +976,7 @@ def scenario_failed_job(gateway):
                 "provider dispatched fixture shell test to complete screen frame "
                 "containing the failure marker")
             obs["failed_test_elapsed_ms"] = (
-                max(0, int(detected_ms - dispatch_ms))
-                if visible and detected_ms is not None and dispatch_ms is not None else None)
+                elapsed_ms(dispatch_ms, detected_ms) if visible else None)
             obs["failure_status_visible"] = (
                 any(token in session.screen_text().lower()
                     for token in ("exit code 1", "failed", "error"))
@@ -988,8 +1003,7 @@ def scenario_failed_job(gateway):
                 "provider sent child completion response to complete screen frame "
                 "showing parent completed-job marker")
             obs["completed_job_elapsed_ms"] = (
-                max(0, int(done_ms - child_ms))
-                if done and done_ms is not None and child_ms is not None else None)
+                elapsed_ms(child_ms, done_ms) if done else None)
             obs["job_output_marker_visible_at_completion"] = (
                 session.contains(JOB_OUTPUT) if done else None)
             job_report = attention.build_report([{
@@ -1071,6 +1085,7 @@ def scenario_redaction(gateway):
                 "id": f"redaction-{RUN}",
                 "session": SECRET_PROMPT,
                 "worktree": str(project),
+                "description": f"{PREVIEW_PREFIX}-label {FAKE_CREDENTIAL}",
                 "preview": f"{PREVIEW_PREFIX} {FAKE_CREDENTIAL}",
             }])
             preview_json = json.dumps(preview_report, sort_keys=True)
@@ -1196,10 +1211,27 @@ def scenario_reconnect(gateway):
                 replay_attention["alerts"] == []
                 and replay_attention["duplicates_suppressed"] == 1
                 and len(replay_attention["items"]) == 1)
+            refreshed_event = dict(
+                completion_event,
+                description=f"{RECONNECT_CHILD_DESC} refreshed",
+                preview=f"refreshed {RECONNECT_OUTPUT}",
+                at="reconnect-replay",
+            )
+            refreshed_attention = attention.build_report(
+                [refreshed_event], previous=first_attention)
+            obs["fallback_reconnect_refreshed_alerts"] = len(
+                refreshed_attention["alerts"])
+            obs["fallback_reconnect_refreshed_duplicate_avoided"] = bool(
+                refreshed_attention["alerts"] == []
+                and refreshed_attention["duplicates_suppressed"] == 1
+                and len(refreshed_attention["items"]) == 1
+                and refreshed_attention["items"][0]["preview"] == RECONNECT_OUTPUT)
         else:
             obs["fallback_reconnect_alerts"] = None
             obs["fallback_reconnect_duplicates_suppressed"] = None
             obs["fallback_reconnect_duplicate_alerts_avoided"] = None
+            obs["fallback_reconnect_refreshed_alerts"] = None
+            obs["fallback_reconnect_refreshed_duplicate_avoided"] = None
         obs["native_alert_surface_verified"] = None
         obs["unverified"].append(
             "No native alert/notification surface was observed directly; duplicate alert "
