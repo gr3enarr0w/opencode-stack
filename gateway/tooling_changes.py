@@ -10,6 +10,9 @@ GATEWAY_FILES = {
     "test_compaction.py",
     "test_gsd_recovery.py",
     "test_gsd_waves.py",
+    "remote_tasks.py",
+    "test_remote_tasks.py",
+    "test_containment.py",
 
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
@@ -62,7 +65,7 @@ GATEWAY_FILES = {
 
 
 def affects_cli(path):
-    return (path in {"docs/background_jobs.md", "docs/extension_trust.md", "docs/gsd_recovery.md", "docs/prompt_selection.md", "docs/session_handoff.md", "docs/transcript_export.md", "docs/worktree_isolation.md", "test.sh"} or path.startswith("gateway/opencode/") or
+    return (path in {"docs/background_jobs.md", "docs/extension_trust.md", "docs/gsd_recovery.md", "docs/prompt_selection.md", "docs/remote_tasks.md", "docs/session_handoff.md", "docs/transcript_export.md", "docs/worktree_isolation.md", "test.sh"} or path.startswith("gateway/opencode/") or
             path.startswith("gateway/SkillRouter/") or
             (path.startswith("gateway/") and path[8:] in GATEWAY_FILES))
 

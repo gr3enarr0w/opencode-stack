@@ -2,7 +2,7 @@
 
 Use the installed OpenCode native controls when they satisfy the need, and use the local exporter as a small readable fallback around native export output. This work addresses [#435](https://github.com/gr3enarr0w/opencode-stack/issues/435) and its prerequisite [#438](https://github.com/gr3enarr0w/opencode-stack/issues/438). It does not claim that the native TUI or CLI behavior has been live-verified on the installed binary.
 
-**Current status:** the local exporter and its offline fixture regressions are implemented and exercised by isolated tests. The separate native capability probe targets installed OpenCode **2.6.7** and has not been recorded as live evidence in this change. Do not treat native export, sanitization, child-coverage, formatting or overwrite behavior as verified until the probe is run against the installed binary and its evidence is recorded.
+**Current status:** the local exporter and its offline fixture regressions are implemented and exercised by isolated tests. The native capability probe targets installed OpenCode **2.6.7** and records CLI JSON/sanitized output, code-fence and child tool/code coverage, the sanitization scope, output-file handling, non-interactive overwrite refusal and a pseudo-terminal decline of an interactive overwrite. Its evidence still must be recorded against the installed binary for this change. TUI transcript copy, TUI export to the editor, effective-profile behavior and confirming an interactive overwrite remain operator-driven manual checks. Do not treat any of them as verified until the steps below are run and recorded.
 
 ## Native controls to check first
 
@@ -14,7 +14,7 @@ The confirmed native CLI entry point is `opencode session export`; the TUI also 
 - output destination flags and interactive overwrite confirmation;
 - child-session coverage and whether code fences or tool output are lost in rendered text.
 
-The standalone probe below collects those facts and keeps observed capability gaps in its evidence report. Local Markdown rendering is only justified for details that native output demonstrably loses.
+The standalone probe below collects the CLI facts and keeps observed capability gaps in its evidence report. Local Markdown rendering is only justified for details that native output demonstrably loses. Use the native control that the recorded check shows suffices: native copy/editor output when it keeps code fences, tool output and child activity; native JSON when a machine-readable transcript is needed; `--sanitize` only within the observed redaction scope; otherwise the local Markdown renderer. The local renderer does not replace the TUI checks.
 
 ## Local exporter
 
@@ -30,11 +30,11 @@ With no destination, or with `-`, the rendered result is printed to standard out
 
 ### Sensitive data
 
-`--sanitize` redacts common credential forms in user text, code blocks, tool inputs/outputs and child-session text. It replaces only matching values with `[redacted]`; surrounding prose, code fences and tool output remain in place. Credential-shaped JSON keys such as `apiKey` or `authorization` are redacted for JSON output as well. It is a pattern-based aid, not a guarantee that every possible secret or personal detail is removed: review the exported file before sharing it, and prefer not to export secrets at all.
+`--sanitize` redacts common credential forms in user text, code blocks, tool inputs/outputs and child-session text, including child tool results and code in the isolated fixtures. It replaces only matching values with `[redacted]`; surrounding prose, code fences and tool output remain in place. Credential-shaped JSON keys such as `apiKey` or `authorization` are redacted for JSON output as well. It is a pattern-based aid, not a guarantee that every possible secret or personal detail is removed: review the exported file before sharing it, and prefer not to export secrets at all. The probe also asserts that its evidence line does not contain the synthetic fixture credential.
 
 ### Existing destinations
 
-An existing destination is never replaced silently. Without `--force` (or `confirm=True` from Python) the exporter exits with status 3, reports that the destination already exists, and leaves the original bytes and mode unchanged. `--force` is the explicit overwrite confirmation. Writes are private, atomic when replacing, and refuse symbolic links or non-regular destinations.
+An existing destination is never replaced silently. Without `--force` or `--confirm` (or `confirm=True` from Python) the exporter exits with status 3, reports that the destination already exists, and leaves the original bytes and mode unchanged. `--force` and `--confirm` are explicit overwrite confirmations. Writes are private, atomic when replacing, and refuse symbolic links or non-regular destinations. Native interactive overwrite confirmation is a separate manual check below.
 
 ## Native capability probe
 
@@ -65,37 +65,74 @@ The loopback scripted provider creates one native session containing:
 - a user prompt with a fenced code block and an obviously synthetic `sk-proj-FAKE...` credential;
 - native `read` tool output from `fixture-input.txt`, including another fenced code block and the fake credential;
 - a native `write` tool call creating `exported-note.txt`;
-- one native `subagent` child task with unique child prompt and reply markers (the child reply also carries the fake credential);
+- one native `subagent` child task with unique child prompt, child read-tool and code-block markers (the child attempts a native `read` of `fixture-child-input.txt`, or records that no read tool was offered, then returns a fenced code block with the fake credential);
 - a final assistant response with a second fenced code block and the fake credential.
 
-The check verifies that the fixture itself was built (loopback provider stages, written file, session-store markers and a distinct child session) before collecting export evidence. The `TRANSCRIPT_EXPORT_EVIDENCE` line contains only booleans, counts, synthetic marker names and help flag names, not raw transcript text or the fixture credential value. It also records the local exporter's fixture result: preserved code/tool/child markers, credential redaction scope, and blocked overwrite recovery.
+The check verifies that the fixture itself was built (loopback provider stages, written file, session-store markers and a distinct child session) before collecting export evidence. The `TRANSCRIPT_EXPORT_EVIDENCE` line contains only booleans, counts, synthetic marker names and help flag names, not raw transcript text or the fixture credential value; the probe asserts that the synthetic credential is absent from the evidence line. It also records the local exporter's fixture result: preserved parent/child code, tool output and child markers, code-fence counts, credential redaction scope, and blocked overwrite recovery.
 
 ### Evidence output
 
 The command prints one `TRANSCRIPT_EXPORT_EVIDENCE {...}` JSON line and a short summary. The report records:
 
 - observed binary version and the help-advertised `opencode session export` flags (including whether `--sanitize`, `--format`, and an output destination flag are advertised);
-- fixture completeness: provider stages, database markers and discovered child session count;
-- raw CLI export: exit status, output byte count, detected format, JSON validity, code-fence presence, marker presence and occurrence counts, and whether the parent/child session identifiers appear;
-- `--sanitize` export even when the flag is absent from help, with the help advertisement recorded; exit status, format and a per-marker comparison of raw versus sanitized occurrences show the actual scope of redaction (user text, code blocks, tool output, child activity and credential occurrences separately);
-- output-file destination attempt when the help advertises one, followed by a non-interactive overwrite attempt against an existing `0600` sentinel file in the fixture; the report records whether the file remained unchanged, its mode and whether output mentioned existing/confirmation language;
+- fixture completeness: provider stages, database markers, discovered child session count, and whether the child read-tool stage or its absence was recorded;
+- raw CLI export: exit status, output byte count, detected format, JSON validity, code-fence presence and occurrence count, marker presence and occurrence counts (including child tool output and child code), and whether the parent/child session identifiers appear;
+- `--sanitize` export even when the flag is absent from help, with the help advertisement recorded; exit status, format, per-marker raw-versus-sanitized occurrence counts and code-fence counts show the actual scope of redaction (user text, code blocks, tool output, child activity and credential occurrences separately);
+- output-file destination attempt when the help advertises one, followed by a non-interactive overwrite attempt against an existing `0600` sentinel file in the fixture and then a pseudo-terminal overwrite attempt answered with a decline using the same successful command; the report records whether each file remained unchanged, its mode, whether output mentioned existing/confirmation language, whether the interactive command timed out and whether a response was sent;
 - Markdown-format export if the CLI help advertises that format, with the same marker and code-fence checks;
 - the number of additional provider requests observed during export, to show whether the export path stayed local.
 
 Without `--strict`, collection exits 0 once the fixture and raw export succeed even when the observed capabilities have gaps; the gaps remain in the JSON evidence. Exit is nonzero for a missing/wrong binary, an unavailable `opencode session export` command, failure to construct the fixture, or failure to complete the raw export.
 
-`--strict` is an optional later acceptance gate. It applies expectations after observation: JSON raw export, preserved code fences/tool output/child activity, credential redaction without dropping those details under `--sanitize`, and an unchanged existing file with an existing/confirmation/refusal message. Do not enable it as a release claim until the installed 2.6.7 behavior has been observed and the blocked decision in #438 is resolved.
+`--strict` is an optional later acceptance gate. It applies expectations after observation: JSON raw export, preserved code fences/code-block occurrence count/tool output/child activity (including child prompt, child read tool and child code), credential redaction without dropping those details or changing code-fence coverage under `--sanitize`, and an unchanged existing file with an existing/confirmation/refusal message for both the non-interactive attempt and the interactive decline. Do not enable it as a release claim until the installed 2.6.7 behavior has been observed and the blocked decision in #438 is resolved.
 
-## Open verification
+## Manual TUI and interactive verification
 
-The local exporter fixtures do not establish native or live behavior. Record these separately with the effective profile and disposable fixtures:
+These checks remain manual because they need the real TUI, the effective profile and an operator terminal; the isolated probe covers only CLI output and a pseudo-terminal decline of the output-flag overwrite attempt. Keep all fixtures disposable and never record raw transcript text or credential values.
 
-- transcript copy in the real OpenCode 2.6.7 TUI;
-- TUI export to the editor and its export binding/keybind;
-- clipboard or editor destination behavior and any interactive overwrite confirmation;
-- rendered-text completeness and formatting gaps compared with the exported content;
-- child-session inclusion or omission beyond the fixture's child prompt/reply markers, especially when the child performs tools or grows longer than the parent context;
-- exact sanitization patterns beyond the synthetic credential and whether sanitized exports preserve tool output, code blocks and child activity;
-- behavior with the user's effective profile, configured plugins, MCP servers or real credentials (must not be exercised by automatic checks).
+### Prepare disposable fixtures
+
+- Record the absolute binary path, `--version` output and effective config path without printing secret values. Use a disposable temporary root and scratch project. If the effective profile holds hosted credentials, personal memory, MCP servers or plugins, prefer a disposable `HOME`/`XDG_*` profile copy with those entries removed and the provider redirected to the loopback fixture, and record that it was not the live effective profile. Otherwise an operator-authorized run in the effective profile must stay in the scratch project and must not ask the model to save memory or edit personal files.
+- Put only synthetic markers and one fake `sk-proj-FAKE...` credential in the scratch fixture files (`fixture-input.txt`, `fixture-child-input.txt`) with fenced code blocks. Prompt one turn that reads the file, starts one child task whose child reads the child fixture and returns a fenced code block with the fake credential, then returns a final fenced code block with the fake credential.
+- Redirect TUI editor export into a disposable capture script so no real editor or user file is touched:
+
+```sh
+fixture_root=${fixture_root:?Set fixture_root to a new disposable directory under TMPDIR}
+export CAPTURE_DIR="$fixture_root/editor-capture"
+mkdir -p "$CAPTURE_DIR"
+cat > "$fixture_root/capture-editor.sh" <<'SH'
+#!/bin/sh
+for path in "$@"; do
+  if [ -f "$path" ]; then
+    dest=$(mktemp "$CAPTURE_DIR/editor.XXXXXX")
+    cp "$path" "$dest"
+  fi
+done
+exit 0
+SH
+chmod 700 "$fixture_root/capture-editor.sh"
+export EDITOR="$fixture_root/capture-editor.sh"
+```
+
+### Run the checks
+
+1. **TUI transcript copy:** launch the TUI in the scratch project with the disposable or effective profile, let the fixture turn finish, and locate the current transcript-copy control from the TUI help/command palette (record the binding actually shown; do not assume one). Copy the transcript and write the clipboard to a new file under `$fixture_root` (for example `pbpaste > "$fixture_root/tui-copy.md"` on macOS, or paste into a temporary editor). Check for the parent/child code blocks, read-tool output, child brief/reply markers, code fences, fake-credential occurrences and any omitted or flattened text compared with native JSON export. Do not write over the repository or user documents.
+2. **TUI export to the editor:** with the capture wrapper as `EDITOR`, trigger export to the editor from the TUI and record the binding actually shown. Inspect the newest `editor.*` snapshot under `$CAPTURE_DIR` for the same code, tool, child and fake-credential markers and compare it with `tui-copy.md` and native JSON. Record formatting or content gaps.
+3. **CLI interactive overwrite protection:** use the successful `opencode session export` command/output flag reported by the probe. Pre-create a private fixture file with sentinel bytes and mode `0600`, then run the export to that existing path in a real terminal without redirecting stdin and without any force flag. Decline the prompt if one appears, and verify the sentinel bytes and mode are unchanged. If the command overwrites without asking, record that failure; repeat to a fresh fixture path to confirm normal export. Never point it at a real user file.
+4. **TUI destination overwrite:** if the TUI export destination prompt accepts an existing path, point it at an existing sentinel under `$fixture_root` and decline; verify unchanged bytes/mode, then export to a fresh fixture path to confirm success. If editor export only writes a temporary file and opens the editor, record that no destination overwrite prompt exists and rely on the explicit CLI confirmation and the local exporter refusal.
+5. **Child/code coverage and sanitization scope:** run native CLI raw JSON and `--sanitize` against the same fixture (the probe does this) and compare with the TUI copy/editor snapshots. Confirm the child session identifier, child prompt/reply, child read-tool output and child code block are present; confirm `--sanitize` removes the fake credential from every surface while preserving code fences, tool output and child activity. Record whether TUI copy/editor output is unsanitized and keep those fixture files private.
+6. **Record the result:** note the binary version, effective-versus-disposable profile choice, observed bindings/commands, marker and code-fence counts, overwrite outcomes and any remaining gaps. Do not include raw transcript text or the credential value.
+
+### Isolated commands
+
+Run the offline regressions and the native probe separately from the manual TUI checks:
+
+```sh
+python3 -B -m unittest discover -s gateway -p 'test_transcript_export.py'
+python3 -B gateway/opencode/test_transcript_export_integration.py --local
+python3 -B gateway/opencode/test_transcript_export_integration.py --unit
+python3 -B gateway/opencode/test_transcript_export_integration.py --binary /absolute/path/to/opencode
+./test.sh --cli
+```
 
 The installed version's own `--help` output is the source for command flags during a run; external OpenCode documentation and TUI bindings were not checked by this procedure. Existing general verification guidance is in the [verification matrix](reference/verification.md). Offline regressions are in [gateway/test_transcript_export.py](../gateway/test_transcript_export.py) and the native probe is [test_transcript_export_integration.py](../gateway/opencode/test_transcript_export_integration.py).
