@@ -28,12 +28,14 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 if __package__:
     from .mini_screen import COLUMNS, ROWS, MiniScreen
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
 else:
     from mini_screen import COLUMNS, ROWS, MiniScreen
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 
 HERE = Path(__file__).resolve().parent
 SUPERVISOR = HERE.parent / "background_jobs.py"
-BASELINE = "2.6.7"
+BASELINE = SUPPORTED_VERSIONS[0]
 SESSION_ID = re.compile(r"ses_[\w-]+")
 PARENT_KEYS = ("parentID", "parentId", "parentSessionID", "parentSessionId")
 LABELS = ("build", "sibling", "completed")
@@ -81,11 +83,6 @@ for tick in range(240):
 
 def report(probe, outcome, **details):
     print("JOBS_442 " + json.dumps(dict(probe=probe, outcome=outcome, **details), sort_keys=True), flush=True)
-
-
-def canonical_version(value):
-    # Strip only the known CLI banner, not an arbitrary version-looking substring.
-    return value.strip().removeprefix("opencode ").removeprefix("v")
 
 
 def response_data(value):
@@ -342,7 +339,7 @@ def diagnostic_text(text, api):
 
 
 def attach_command(binary, api, session):
-    # OpenCode 2.6.7 connects from the root TUI command; auth stays in the fixture env.
+    # OpenCode connects from the root TUI command; auth stays in the fixture env.
     return [binary, "--server", api.url, "--session", session]
 
 
@@ -833,7 +830,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--inventory-only", action="store_true", help="Read capabilities without starting workers")
     mode.add_argument("--manual-tui", action="store_true", help="Attach the real TUI to your terminal; see the operator guide")
-    mode.add_argument("--suite", action="store_true", help="Run 2.6.7 baseline; inventory other versions only")
+    mode.add_argument("--suite", action="store_true", help="Run supported versions; inventory other versions only")
     parser.add_argument("--temp-parent", type=Path,
                         default=Path(os.environ.get("OPENCODE_442_TEMP_PARENT", "/tmp")),
                         help="Existing disposable parent outside the repository and personal profile")
@@ -856,7 +853,7 @@ def main():
                services=["isolated loopback OpenCode serve", "scripted loopback OpenAI-compatible provider"])
         require(args.suite or args.expect_version == "any" or canonical_version(args.expect_version) == version,
                 f"Expected OpenCode {args.expect_version}; found {banner}")
-        inventory_only = args.inventory_only or (args.suite and version != BASELINE)
+        inventory_only = args.inventory_only or (args.suite and version not in SUPPORTED_VERSIONS)
         if args.suite and inventory_only:
             report("workflow", "not_exercised_outside_baseline_version", version=version)
         worker = project / "fixture_build.py"
