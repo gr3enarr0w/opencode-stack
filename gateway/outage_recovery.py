@@ -172,6 +172,41 @@ def _public_error(exc) -> str:
     return type(exc).__name__
 
 
+def reconcile_existing(
+    path,
+    request_id: str,
+    client,
+    *,
+    account=None,
+    provider=None,
+    enabled: bool | None = None,
+    environ=None,
+) -> RecoveryReport:
+    """Reconcile one record in an existing journal and return its safe action.
+
+    This is the read/reconnect client entrypoint. It never creates a journal,
+    never resumes or replays work, and fails closed when the stored destination
+    or authorization was denied. Only model discovery is called; dispatch stays
+    an explicit caller decision based on the returned ``next_action``.
+    """
+    journal = Path(path)
+    try:
+        os.lstat(journal)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"outage journal does not exist: {journal}") from None
+    with OutageRecovery(journal, enabled=enabled, environ=environ) as recovery:
+        report = recovery.report(request_id)
+        if report.route_status == "denied":
+            raise PermissionError(
+                f"route denied: {report.reason or 'authorization or destination changed'}"
+            )
+        if report.state in _TERMINAL:
+            return report
+        return recovery.reconnect(
+            request_id, client, account=account, provider=provider
+        )
+
+
 class OutageRecovery:
     """Private local journal for opt-in outage reconciliation.
 

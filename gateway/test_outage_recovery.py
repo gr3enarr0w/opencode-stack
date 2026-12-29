@@ -25,7 +25,9 @@ try:
     from .delivery_revision import derive_revision_digest, derive_scope_digest
     from .paid_fallback import generate_guarded
     from .policy import PaidBudget, Route, TOKEN_MIX
-    from .outage_recovery import OutageConflict, OutageRecovery, OPT_IN_ENV
+    from .outage_recovery import (
+        OutageConflict, OutageRecovery, OPT_IN_ENV, reconcile_existing,
+    )
     from .recovery_evidence import Outcome, TrustedEvidence, recovery_confirmed
     from .tooling_changes import affects_cli
 except ImportError:  # Direct discovery from gateway/.
@@ -34,7 +36,9 @@ except ImportError:  # Direct discovery from gateway/.
     from delivery_evidence import Candidate, CriterionEvidence, ReviewEvidence
     from delivery_recovery import Journal, RecoveryConflict
     from delivery_revision import derive_revision_digest, derive_scope_digest
-    from outage_recovery import OutageConflict, OutageRecovery, OPT_IN_ENV
+    from outage_recovery import (
+        OutageConflict, OutageRecovery, OPT_IN_ENV, reconcile_existing,
+    )
     from paid_fallback import generate_guarded
     from policy import PaidBudget, Route, TOKEN_MIX
     from recovery_evidence import Outcome, TrustedEvidence, recovery_confirmed
@@ -1130,6 +1134,18 @@ class OutageRecoveryTests(unittest.TestCase):
     def recovery(self):
         return OutageRecovery(self.db, environ=self.env)
 
+    def _dispatch_during_stream(self, recovery, request_id, body, client=None):
+        client = client or _FakeClient()
+        recovery.prepare(request_id, client=client, body=body)
+        client.chat_error = _FakeClientError("synthetic interruption")
+        report = recovery.resume(request_id, client)
+        self.assertEqual(
+            (report.work, report.next_action, report.route_status),
+            ("uncertain", "reconcile", "authenticated"),
+        )
+        self.assertEqual((client.chat_calls, client.stream_calls), (1, 0))
+        return report
+
     def test_gateway_stream_and_outage_paths_select_cli_regressions(self):
         for path in (
             "gateway/gateway_stream.py",
@@ -1282,6 +1298,150 @@ class OutageRecoveryTests(unittest.TestCase):
             self.assertEqual(
                 self.session.read_text(encoding="utf-8"), self.session_text
             )
+
+    def test_client_entrypoint_reconciles_existing_journal_without_replay_for_both_clients(self):
+        missing = self.root / "missing.sqlite"
+        with self.assertRaises(FileNotFoundError):
+            reconcile_existing(
+                missing, "absent", _FakeClient(surface="terminal"), environ=self.env
+            )
+        self.assertFalse(missing.exists())
+
+        for surface in ("terminal", "desktop"):
+            with self.subTest(surface=surface):
+                request_id = f"interrupted-{surface}"
+                client = _FakeClient(surface=surface)
+                body = {
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "preserve me"}],
+                }
+                with self.recovery() as recovery:
+                    recovery.prepare(request_id, client=client, body=body)
+                    recovery.disconnect(request_id, "before_dispatch")
+                action = reconcile_existing(
+                    self.db, request_id, client, environ=self.env
+                )
+                self.assertEqual(action.next_action, "resume")
+                self.assertEqual((client.model_calls, client.chat_calls), (1, 0))
+
+                with self.recovery() as recovery:
+                    recovery.prepare(
+                        f"ack-{surface}", client=client, body=body
+                    )
+                    recovery.resume(
+                        f"ack-{surface}", client, disconnect_after_response=True
+                    )
+                acknowledged = reconcile_existing(
+                    self.db, f"ack-{surface}", client, environ=self.env
+                )
+                self.assertEqual(acknowledged.next_action, "acknowledge")
+                self.assertEqual(client.chat_calls, 1)
+
+        uncertain_original = _FakeClient()
+        with self.recovery() as recovery:
+            self._dispatch_during_stream(
+                recovery, "uncertain", body, client=uncertain_original
+            )
+        uncertain_client = _FakeClient(surface=uncertain_original.surface)
+        uncertain = reconcile_existing(
+            self.db, "uncertain", uncertain_client, environ=self.env
+        )
+        self.assertEqual(uncertain.next_action, "reconcile")
+        self.assertEqual(
+            (uncertain_client.model_calls, uncertain_client.chat_calls), (1, 0)
+        )
+
+    def test_dispatched_state_conflict_guards_stay_intact_during_dispatch(self):
+        client = _FakeClient(surface="terminal")
+        body = {
+            "model": "auto",
+            "stream": True,
+            "messages": [{"role": "user", "content": "work"}],
+        }
+        with self.recovery() as recovery:
+            recovery.prepare("guarded", client=client, body=body)
+            with self.assertRaisesRegex(
+                OutageConflict,
+                "only dispatched or streaming work can be interrupted",
+            ):
+                recovery.disconnect("guarded", "during_stream")
+            report = recovery.report("guarded")
+            self.assertEqual((report.work, report.attempts), ("unsent", 0))
+
+            observed = []
+
+            def on_event(_event):
+                with self.assertRaisesRegex(
+                    OutageConflict, "only unsent work can resume"
+                ):
+                    recovery.resume("guarded", _FakeClient())
+                with self.assertRaisesRegex(
+                    OutageConflict,
+                    "dispatched work cannot be reported as unsent",
+                ):
+                    recovery.disconnect("guarded", "before_dispatch")
+                in_flight = recovery.report("guarded")
+                observed.append((in_flight.work, in_flight.attempts))
+
+            final = recovery.resume("guarded", client, on_event=on_event)
+            self.assertEqual(observed, [("uncertain", 1)])
+            self.assertEqual(
+                (final.work, final.acknowledgement, final.attempts),
+                ("completed", "confirmed", 1),
+            )
+            self.assertEqual(
+                (client.model_calls, client.stream_calls), (1, 1)
+            )
+            with self.assertRaisesRegex(
+                OutageConflict, "terminal work cannot record a new disconnect"
+            ):
+                recovery.disconnect("guarded", "during_stream")
+
+    def test_client_entrypoint_fails_closed_on_auth_and_destination_changes(self):
+        body = {"model": "auto", "messages": [{"role": "user", "content": "work"}]}
+        original = _FakeClient(surface="terminal")
+        with self.recovery() as recovery:
+            self._dispatch_during_stream(recovery, "changed", body, client=original)
+        changed = _FakeClient(surface="desktop")
+        with self.assertRaises(PermissionError):
+            reconcile_existing(self.db, "changed", changed, environ=self.env)
+        self.assertEqual((changed.model_calls, changed.chat_calls), (0, 0))
+        with self.recovery() as recovery:
+            report = recovery.report("changed")
+        self.assertEqual(
+            (report.route_status, report.reason), ("denied", "destination_changed")
+        )
+        still_changed = _FakeClient(surface="terminal")
+        with self.assertRaises(PermissionError):
+            reconcile_existing(self.db, "changed", still_changed, environ=self.env)
+        self.assertEqual(still_changed.model_calls, 0)
+
+        for surface in ("terminal", "desktop"):
+            with self.subTest(surface=surface):
+                request_id = f"auth-{surface}"
+                client = _FakeClient(surface=surface)
+                with self.recovery() as recovery:
+                    self._dispatch_during_stream(
+                        recovery, request_id, body, client=client
+                    )
+                calls_before = client.model_calls, client.chat_calls
+                client.models_error = _FakeClientError(
+                    "synthetic revoked credential", status=401, code="invalid_credentials"
+                )
+                with self.assertRaises(PermissionError):
+                    reconcile_existing(self.db, request_id, client, environ=self.env)
+                self.assertEqual((client.model_calls, client.chat_calls),
+                                 (calls_before[0] + 1, calls_before[1]))
+                with self.recovery() as recovery:
+                    report = recovery.report(request_id)
+                self.assertEqual(
+                    (report.route_status, report.reason),
+                    ("denied", "invalid_credentials"),
+                )
+                retry = _FakeClient(surface=surface)
+                with self.assertRaises(PermissionError):
+                    reconcile_existing(self.db, request_id, retry, environ=self.env)
+                self.assertEqual(retry.model_calls, 0)
 
     def test_uncertain_writes_are_not_replayed_and_local_work_is_preserved(self):
         with self.recovery() as recovery:
