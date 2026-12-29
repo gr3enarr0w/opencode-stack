@@ -1,6 +1,10 @@
 """Pure-Python active-time budget with pause, resume, and recovery semantics."""
 
+import json
 import math
+import os
+import stat
+import tempfile
 from numbers import Real
 
 ACTIVE = "active"
@@ -195,6 +199,172 @@ class RunSupervisor:
         self._runs = {}
         self._next_id = 0
 
+    CHECKPOINT_KEYS = frozenset(("version", "owner", "project", "runs"))
+    RUN_KEYS = frozenset((
+        "run_id", "owner", "project", "budget", "permissions", "remote",
+        "revision", "completed_steps",
+    ))
+    BUDGET_KEYS = frozenset((
+        "limit", "used", "lease_expires", "state", "authorization",
+    ))
+
+    @staticmethod
+    def _checkpoint_path(directory, owner, project):
+        import hashlib
+        if not isinstance(owner, str) or not isinstance(project, str) or not owner or not project:
+            raise ValueError("owner and project must be non-empty strings")
+        digest = hashlib.sha256(
+            (owner + "\0" + project).encode("utf-8")
+        ).hexdigest()
+        return os.path.join(directory, digest + ".json")
+
+    @staticmethod
+    def _ensure_private_directory(directory, create=False):
+        if not isinstance(directory, (str, bytes, os.PathLike)):
+            raise ValueError("directory must be a path")
+        if create:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            raise ValueError("checkpoint directory not found") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("checkpoint directory must be a real directory")
+        if info.st_uid != os.geteuid():
+            raise ValueError("checkpoint directory is not owned by caller")
+        if info.st_mode & 0o077:
+            raise ValueError("checkpoint directory permissions are too broad")
+
+    def save_checkpoint(self, directory, owner, project):
+        self._ensure_private_directory(directory, create=True)
+        path = self._checkpoint_path(directory, owner, project)
+        if os.path.lexists(path):
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise ValueError("checkpoint must be a regular file")
+        runs = []
+        for run_id in sorted(self._runs):
+            run = self._runs[run_id]
+            if run.owner != owner or run.project != project:
+                continue
+            saved = run.budget.save()
+            if set(saved) != self.BUDGET_KEYS:
+                raise ValueError("unexpected budget checkpoint fields")
+            runs.append({
+                "run_id": run.run_id,
+                "owner": owner,
+                "project": project,
+                "budget": {key: saved[key] for key in sorted(saved)},
+                "permissions": sorted(run.permissions),
+                "remote": bool(run.remote),
+                "revision": run.revision,
+                "completed_steps": sorted(run.completed_steps),
+            })
+        payload = {
+            "version": 1,
+            "owner": owner,
+            "project": project,
+            "runs": runs,
+        }
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fd, temp_path = tempfile.mkstemp(prefix=".checkpoint-", dir=directory)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+        except BaseException:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+        return path
+
+    def load_checkpoint(self, directory, owner, project, expected_revisions=None):
+        self._ensure_private_directory(directory)
+        path = self._checkpoint_path(directory, owner, project)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            raise ValueError("checkpoint not found") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("checkpoint must be a regular file")
+        if info.st_mode & 0o077:
+            raise ValueError("checkpoint permissions are too broad")
+        with open(path, "rb") as handle:
+            payload = json.loads(handle.read().decode("utf-8"))
+        if not isinstance(payload, dict) or set(payload) != self.CHECKPOINT_KEYS:
+            raise ValueError("invalid checkpoint fields")
+        if payload["version"] != 1:
+            raise ValueError("unsupported checkpoint version")
+        if payload["owner"] != owner or payload["project"] != project:
+            raise ValueError("checkpoint scope mismatch")
+        if not isinstance(payload["runs"], list):
+            raise ValueError("invalid checkpoint runs")
+        if expected_revisions is not None and not isinstance(expected_revisions, dict):
+            raise ValueError("expected_revisions must be a mapping")
+        staged = []
+        seen = set()
+        for item in payload["runs"]:
+            if not isinstance(item, dict) or set(item) != self.RUN_KEYS:
+                raise ValueError("invalid run checkpoint fields")
+            run_id = item["run_id"]
+            if not isinstance(run_id, str) or not run_id or run_id in seen:
+                raise ValueError("invalid or duplicate run id")
+            seen.add(run_id)
+            if item["owner"] != owner or item["project"] != project:
+                raise ValueError("run ownership mismatch")
+            revision = item["revision"]
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+                raise ValueError("invalid revision")
+            if expected_revisions is not None:
+                if run_id not in expected_revisions or expected_revisions[run_id] != revision:
+                    raise ValueError("stale checkpoint revision")
+            existing = self._runs.get(run_id)
+            if existing is not None:
+                if (existing.owner != owner or existing.project != project
+                        or existing.revision != revision):
+                    raise ValueError("stale or conflicting run state")
+                continue
+            budget_data = item["budget"]
+            if not isinstance(budget_data, dict) or set(budget_data) != self.BUDGET_KEYS:
+                raise ValueError("invalid budget checkpoint fields")
+            budget = RunBudget.restore(budget_data, self._clock)
+            if budget.state in (ACTIVE, PAUSE_REQUESTED):
+                budget.state = UNCERTAIN
+            permissions = item["permissions"]
+            completed = item["completed_steps"]
+            if not isinstance(permissions, list) or any(
+                not isinstance(value, str) for value in permissions
+            ):
+                raise ValueError("invalid checkpoint permissions")
+            if not isinstance(completed, list) or any(
+                not isinstance(value, str) for value in completed
+            ):
+                raise ValueError("invalid checkpoint completed steps")
+            if len(set(completed)) != len(completed):
+                raise ValueError("duplicate completed steps")
+            if not isinstance(item["remote"], bool):
+                raise ValueError("invalid remote flag")
+            staged.append(_Run(
+                owner, project, run_id, budget, frozenset(permissions),
+                item["remote"], revision,
+            ))
+            staged[-1].completed_steps = set(completed)
+        if expected_revisions is not None and set(expected_revisions) != seen:
+            raise ValueError("checkpoint revision scope mismatch")
+        for run in staged:
+            existing = self._runs.get(run.run_id)
+            if existing is None:
+                self._runs[run.run_id] = run
+            suffix = run.run_id.rsplit("-", 1)
+            if len(suffix) == 2 and suffix[1].isdigit():
+                self._next_id = max(self._next_id, int(suffix[1]))
+        return [run.run_id for run in staged]
+
     def add(self, owner, project, budget, permissions=(), remote=False):
         if not isinstance(budget, RunBudget):
             raise TypeError("budget must be a RunBudget")
@@ -247,7 +417,7 @@ class RunSupervisor:
 
     def reconcile(self, owner, project, run_id):
         run = self._get(owner, project, run_id)
-        if run is None or run.budget.state != UNCERTAIN:
+        if run is None or run.budget.state not in (UNCERTAIN, PAUSED):
             return False
         if run.budget.reconcile():
             run.revision += 1

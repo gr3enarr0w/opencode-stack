@@ -1,3 +1,6 @@
+import os
+import stat
+import tempfile
 import unittest
 
 from gateway.run_pause import (
@@ -350,6 +353,257 @@ class RunSupervisorTests(unittest.TestCase):
         self.assertNotIn(other, [r["run_id"] for r in summary["runs"]])
         self.assertNotIn("owner", row)
         self.assertNotIn("permissions", row)
+
+
+class RunCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = Clock()
+        self.supervisor = RunSupervisor(self.clock, lambda run_id: True)
+
+    def add(self, owner="alice", project="p", remote=False,
+            permissions=("read",), limit=100):
+        return self.supervisor.add(
+            owner, project,
+            RunBudget(limit, self.clock, lease_expires=500),
+            permissions, remote,
+        )
+
+    def reload(self, supervisor, expected=None, owner="alice", project="p"):
+        restored = RunSupervisor(self.clock, lambda run_id: True)
+        restored.load_checkpoint(self.tmp.name, owner, project, expected)
+        return restored
+
+    def test_paused_checkpoint_round_trip_requires_reconcile_before_dispatch(self):
+        run_id = self.add()
+        ran = []
+        self.assertTrue(self.supervisor.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.clock.advance(25)
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        expected = {run_id: rev}
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        other = self.add(owner="bob", project="q")
+        self.supervisor.save_checkpoint(self.tmp.name, "bob", "q")
+        self.clock.advance(1000)
+        restored = self.reload(self.supervisor, expected)
+        self.assertIsNone(restored.revision("bob", "q", other))
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], PAUSED
+        )
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["remaining"], 75.0
+        )
+        with self.assertRaises(ValueError):
+            restored.run_step("alice", "p", run_id, "two", lambda: ran.append("two"))
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 1200
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("write",), 1, 1200
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 1200
+        ))
+        self.assertFalse(restored.run_step(
+            "alice", "p", run_id, "one", lambda: ran.append("one")
+        ))
+        self.assertTrue(restored.run_step(
+            "alice", "p", run_id, "two", lambda: ran.append("two")
+        ))
+        self.assertEqual(ran, ["one", "two"])
+
+    def test_checkpoint_restored_active_requires_reconcile_and_fresh_authorization(self):
+        run_id = self.add()
+        self.supervisor.run_step("alice", "p", run_id, "one", lambda: None)
+        self.clock.advance(10)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor)
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["remaining"], 90.0
+        )
+        ran = []
+        with self.assertRaisesRegex(ValueError, "not active"):
+            restored.run_step("alice", "p", run_id, "two", lambda: ran.append("two"))
+        self.assertEqual(ran, [])
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.run_step(
+            "alice", "p", run_id, "two", lambda: ran.append("two")
+        ))
+        self.assertEqual(ran, ["two"])
+
+    def test_checkpoint_restored_pause_requested_becomes_uncertain(self):
+        run_id = self.add()
+        self.supervisor._runs[run_id].budget.request_pause()
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor, {run_id: rev})
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        ran = []
+        with self.assertRaisesRegex(ValueError, "not active"):
+            restored.run_step("alice", "p", run_id, "step", lambda: ran.append("step"))
+        self.assertEqual(ran, [])
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+
+    def test_checkpoint_preserves_uncertain_remote_ownership_and_cancel(self):
+        run_id = self.add(remote=True, permissions=("read", "write"))
+        self.supervisor.pause("alice", "p")
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        restored = self.reload(self.supervisor)
+        self.assertEqual(
+            restored.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+        rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        self.assertFalse(restored.reconcile("bob", "p", run_id))
+        self.assertFalse(restored.reconcile("alice", "q", run_id))
+        self.assertTrue(restored.reconcile("alice", "p", run_id))
+        self.assertEqual(
+            restored.resume("alice", "p", run_id, 1, ("read", "write"),
+                            1, 600),
+            False,
+        )
+        rev = restored.revision("alice", "p", run_id)
+        self.assertTrue(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        restored._runs[run_id].budget.cancel()
+        restored.save_checkpoint(self.tmp.name, "alice", "p")
+        again = self.reload(self.supervisor)
+        self.assertEqual(
+            again.summary("alice", "p")["runs"][0]["state"], CANCELLED
+        )
+        self.assertFalse(again.resume(
+            "alice", "p", run_id, again.revision("alice", "p", run_id),
+            ("read", "write"), 2, 700,
+        ))
+
+    def test_checkpoint_rejects_stale_tampered_and_unsafe_state(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        path = self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+        for expected in ({run_id: rev + 1}, {}):
+            with self.assertRaises(ValueError):
+                self.reload(self.supervisor, expected)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="bob")
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        for data in (
+            raw.replace(b'"version":1', b'"version":2'),
+            raw.replace(b'"owner":"alice"', b'"owner":"bob"'),
+            raw.replace(b'"permissions":["read"]', b'"command":"rm -rf"'),
+            raw.replace(b'"permissions":["read"]', b'"permissions":[1]'),
+            raw + b" token",
+        ):
+            if data == raw:
+                continue
+            with open(path, "wb") as handle:
+                handle.write(data)
+            os.chmod(path, 0o600)
+            with self.assertRaises((ValueError, UnicodeDecodeError)):
+                self.reload(self.supervisor)
+        os.chmod(path, 0o644)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor)
+        os.chmod(path, 0o600)
+        target = os.path.join(self.tmp.name, "target.json")
+        with open(path, "rb") as source, open(target, "wb") as dest:
+            dest.write(source.read())
+        os.unlink(path)
+        os.symlink(target, path)
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="alice", project="p")
+
+    def test_checkpoint_rejects_missing_and_omitted_expected_revisions(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, owner="bob")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, {})
+        self.add(owner="alice", project="p")
+        second_id = sorted(self.supervisor._runs)[-1]
+        rev2 = self.supervisor.revision("alice", "p", second_id)
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        with self.assertRaises(ValueError):
+            self.reload(self.supervisor, {run_id: rev})
+        self.reload(self.supervisor, {run_id: rev, second_id: rev2})
+
+    def test_checkpoint_directory_is_not_modified_or_chmodded(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        broad = os.path.join(self.tmp.name, "broad")
+        os.mkdir(broad, 0o755)
+        os.chmod(broad, 0o755)
+        with self.assertRaises(ValueError):
+            self.supervisor.save_checkpoint(broad, "alice", "p")
+        self.assertEqual(os.stat(broad).st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(broad), [])
+        real = os.path.join(self.tmp.name, "real")
+        os.mkdir(real, 0o700)
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(real, link)
+        with self.assertRaises(ValueError):
+            self.supervisor.save_checkpoint(link, "alice", "p")
+        self.assertEqual(os.stat(real).st_mode & 0o777, 0o700)
+        self.assertEqual(os.listdir(real), [])
+        with self.assertRaises(ValueError):
+            self.supervisor.load_checkpoint(broad, "alice", "p")
+        fresh = os.path.join(self.tmp.name, "fresh")
+        path = self.supervisor.save_checkpoint(fresh, "alice", "p")
+        self.assertEqual(os.stat(fresh).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_checkpoint_contains_only_allowlisted_data_and_private_atomic_file(self):
+        run_id = self.add(permissions=("read",))
+        self.supervisor.run_step("alice", "p", run_id, "step-one", lambda: None)
+        path = self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        self.assertEqual(os.stat(self.tmp.name).st_mode & 0o077, 0)
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for forbidden in ("token", "command", "argv", "secret", "token-value"):
+            self.assertNotIn(forbidden, text.lower())
+        leftovers = [name for name in os.listdir(self.tmp.name) if name.startswith(".")]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":
