@@ -540,7 +540,7 @@ export default Plugin.define({
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const nativeAutoSelected = nativeBehaviorSelected()
     const signals = createTaskSignals(taskSignalsOptions(options))
-    const { createAdviser, adviserInput } = await import("./adviser.ts")
+    const { createAdviser, adviserInput, readForgeAdvice } = await import("./adviser.ts")
     const { LOCAL_LITELLM_ORIGIN } = await import("./task-signals.ts")
     const parseRoutingAlias = (value: unknown): { provider: RoutingProviderID; alias: string } | undefined => {
       if (typeof value !== "string") return undefined
@@ -655,8 +655,9 @@ export default Plugin.define({
                       "x-local-assignment": assignment,
                       "x-local-responsibility": "adviser",
                     },
-                    body: JSON.stringify({ ...body, model: bareAdviser }),
+                    body: JSON.stringify({ ...body, model: bareAdviser, ...(options.forgeStreaming === true ? { stream: true } : {}) }),
                   })
+                  if (options.forgeStreaming === true) return await readForgeAdvice(response)
                   if (!response.ok) throw new Error(`adviser request failed with status ${response.status}`)
                   return await response.json()
                 } finally {
@@ -810,6 +811,14 @@ export default Plugin.define({
         }
       }, { providerID: "local-gateway" })
       await registerForRoutingProviders("context", async (event) => {
+        // Edit permission for assigned paths does not authorize worktree changes.
+        if (event.agent?.startsWith("stack-") && event.tools) {
+          delete event.tools.opencode_worktree_create
+          delete event.tools.opencode_worktree_remove
+        }
+        if (options.forgeStreaming === true && event.agent === "general") {
+          event.system.push({ type: "text", text: "Use workspace-relative paths for assigned files. Shell starts in the project directory. Omit the shell workdir unless explicitly required. Never reconstruct absolute paths from temporary directory names." })
+        }
         const actorRole = actorRoleForAgent(event.agent)
         if (actorRole) rememberBounded(typedActorRoles, event.sessionID, actorRole)
         else typedActorRoles.delete(event.sessionID)
@@ -1093,6 +1102,10 @@ export default Plugin.define({
       })
     }
     await ctx.tool.hook("execute.before", async (event) => {
+      if (event.agent?.startsWith("stack-") &&
+          (event.tool === "opencode_worktree_create" || event.tool === "opencode_worktree_remove")) {
+        throw new Error("Scoped roles cannot manage worktrees")
+      }
       const scopedSubagentCall = event.tool === "subagent"
         && typeof event.sessionID === "string"
         && workers.isParent(event.sessionID)
