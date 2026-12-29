@@ -902,6 +902,7 @@ class CliAdapterTests(unittest.TestCase):
             "gateway/gsd_intake.py",
             "gateway/gsd_intake_cli.py",
             "gateway/test_gsd_intake.py",
+            "gateway/opencode/test_gsd_intake_integration.py",
         ):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
