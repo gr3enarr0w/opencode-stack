@@ -400,6 +400,16 @@ class RemoteTasksSimulatedPilotTests(unittest.TestCase):
         self.assertEqual(cli_report["mode"], "simulated-loopback-only")
         self.assertNotIn("worker-task-", output.getvalue())
 
+    def test_native_server_command_uses_server_flag_not_attach_subcommand(self):
+        command = remote_tasks.native_server_command(
+            "/fixture/opencode", "http://127.0.0.1:43210"
+        )
+        self.assertEqual(
+            command,
+            ["/fixture/opencode", "--server", "http://127.0.0.1:43210"],
+        )
+        self.assertNotIn("attach", command)
+
     def test_tooling_changes_registers_remote_task_paths(self):
         for path in (
             "gateway/remote_tasks.py",

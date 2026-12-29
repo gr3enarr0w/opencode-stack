@@ -479,6 +479,11 @@ class WorkerHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
+def native_server_command(binary, url):
+    """Return the native TUI command that attaches to an existing server."""
+    return [str(binary), "--server", url]
+
+
 def start_worker(store, port=0):
     server = WorkerServer((LOOPBACK_HOST, port), WorkerHandler)
     server.store = store
