@@ -13,6 +13,8 @@ GATEWAY_FILES = {
     "upgrade_rollback.py",
     "remote_tasks.py",
     "test_remote_tasks.py",
+    "gsd_waves.py",
+    "test_gsd_waves.py",
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
     "gateway_accounts.py", "test_gateway_accounts.py",
