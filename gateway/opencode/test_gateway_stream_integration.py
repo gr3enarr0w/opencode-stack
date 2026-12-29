@@ -4,9 +4,10 @@
 Uses a disposable HOME/XDG profile, a loopback GatewayAdapter prepared from a
 real install_plan preview, a scripted loopback upstream and disposable scoped
 credentials. No hosted provider, production profile, personal state or real
-secret is used. The second client is an independently launched OpenCode
-process using the prepared desktop settings and desktop credential; it is not
-the Desktop GUI application.
+secret is used. The terminal client is a real OpenCode TUI. The Desktop client
+uses a separate, explicit real-Desktop verification path; the OpenCode CLI is
+never substituted for the Desktop client, and an absent Desktop client leaves
+Desktop acceptance explicitly unverified.
 """
 
 import argparse
@@ -172,6 +173,12 @@ class StreamProvider(BaseHTTPRequestHandler):
                 "stop",
             )
 
+        if self.server.desktop_cancel_token in prompt:
+            return self.send_cancellable_stream(model)
+
+        if self.server.desktop_malformed_token in prompt:
+            return self.send_malformed_stream(model)
+
         if self.server.tui_token in prompt:
             if not results:
                 schema = tools.get("read")
@@ -213,10 +220,47 @@ class StreamProvider(BaseHTTPRequestHandler):
                 "stop",
             )
 
-        if self.server.worker_token in prompt:
+        if self.server.desktop_allowed_token in prompt:
+            if not results:
+                schema = tools.get("read")
+                if not isinstance(schema, dict):
+                    return self.fail(
+                        "Desktop request did not offer the permitted read tool"
+                    )
+                properties = (
+                    schema.get("properties", {})
+                    if isinstance(schema, dict)
+                    else {}
+                )
+                key = "filePath" if "filePath" in properties else "path"
+                arguments = {key: "evidence.txt"}
+                call = {
+                    "index": 0,
+                    "id": "call_desktop_read",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json.dumps(arguments),
+                    },
+                }
+                return self.send_stream(
+                    model,
+                    [{"role": "assistant", "tool_calls": [call]}],
+                    "tool_calls",
+                )
+            combined = "\n".join(results)
+            if self.server.desktop_evidence not in combined:
+                return self.fail(
+                    "Desktop read result did not contain the evidence sentinel"
+                )
+            final = self.server.desktop_final
             return self.send_stream(
                 model,
-                [{"role": "assistant", "content": self.server.worker_final}],
+                [
+                    {"role": "assistant", "content": final[:4]},
+                    {"content": final[4:8]},
+                    {"content": final[8:]},
+                ],
                 "stop",
             )
 
@@ -225,6 +269,47 @@ class StreamProvider(BaseHTTPRequestHandler):
             [{"role": "assistant", "content": "Fixture response"}],
             "stop",
         )
+
+    def send_malformed_stream(self, model):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b"data: {not valid json\n\n")
+        self.wfile.flush()
+        self.close_connection = True
+
+    def send_cancellable_stream(self, model):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        meta = {
+            "id": "chatcmpl-gateway-cancel-" + secrets.token_hex(6),
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model or "work",
+        }
+        try:
+            for index in range(100):
+                delta = (
+                    {"role": "assistant", "content": "partial"}
+                    if index == 0
+                    else {"content": f"chunk-{index}"}
+                )
+                chunk = {
+                    **meta,
+                    "choices": [
+                        {"index": 0, "delta": delta, "finish_reason": None}
+                    ],
+                }
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                self.wfile.flush()
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.server.aborted.set()
+        finally:
+            self.close_connection = True
 
 
 def default_binary():
@@ -238,6 +323,10 @@ def default_binary():
         if path.is_file():
             return str(path)
     return shutil.which("opencode")
+
+
+def default_desktop_client():
+    return os.environ.get(gs.DESKTOP_CLIENT_ENV, "")
 
 
 def free_port():
@@ -321,65 +410,20 @@ def prepare_client_root(base, name, prepared, surface, default_alias, token):
     return root, env, config_path, raw
 
 
-def run_cli(binary, root, env, prompt):
-    command = [
-        str(binary),
-        "run",
-        "--standalone",
-        "--format",
-        "json",
-        "--title",
-        "Gateway stream fixture",
-        prompt,
-    ]
+def run_desktop_client(executable, root, env, scenario):
+    """Invoke the explicit real-Desktop verification launcher contract."""
+    scenario_path = root / "desktop-scenario.json"
+    scenario_path.write_text(json.dumps(scenario, sort_keys=True), encoding="utf-8")
     result = subprocess.run(
-        command,
+        [str(executable), "--gateway-stream-verify", str(scenario_path)],
         cwd=root / "project",
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=120,
     )
-    events = []
-    for line in result.stdout.splitlines():
-        if not line.lstrip().startswith("{"):
-            continue
-        try:
-            events.append(json.loads(line))
-        except ValueError:
-            continue
-    return result, events
-
-
-def assert_cli_success(result, events, marker):
-    output = result.stdout + result.stderr
-    errors = [
-        event
-        for event in events
-        if isinstance(event, dict) and event.get("type") == "error"
-    ]
-    assert result.returncode == 0 and not errors and marker in output, (
-        result.returncode,
-        errors,
-        output[-1500:],
-    )
-
-
-def assert_cli_denied(result, events):
-    output = result.stdout + result.stderr
-    errors = [
-        event
-        for event in events
-        if isinstance(event, dict) and event.get("type") == "error"
-    ]
-    assert result.returncode != 0 or errors, (result.returncode, output[-1500:])
-    rendered = (output + "\n" + json.dumps(events)).lower()
-    assert (
-        "not scoped" in rendered
-        or "model_not_granted" in rendered
-        or "403" in rendered
-    ), rendered[-2000:]
+    return result, scenario_path
 
 
 def wait_for_rows(ledger, provider, timeout=10.0):
@@ -411,21 +455,58 @@ def provider_failure(provider):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=default_binary())
+    parser.add_argument(
+        "--desktop-client",
+        default=default_desktop_client(),
+        help=(
+            "Absolute path to a real Desktop client verification launcher. "
+            f"May also be set with {gs.DESKTOP_CLIENT_ENV}."
+        ),
+    )
+    parser.add_argument(
+        "--require-desktop",
+        action="store_true",
+        help="Fail closed instead of reporting Desktop verification unverified when absent",
+    )
     args = parser.parse_args(argv)
     if not args.binary:
         parser.error("Pass --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
     binary = Path(args.binary).absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"OpenCode binary not found: {binary}")
+    desktop_client = None
+    desktop_unverified = None
+    try:
+        desktop_client = gs.resolve_desktop_client(
+            args.desktop_client, cli_binary=binary
+        )
+    except gs.DesktopClientError as error:
+        if error.code == "desktop_client_absent" and not args.require_desktop:
+            desktop_unverified = str(error)
+        else:
+            parser.error(f"{error} ({error.code})")
 
     run = secrets.token_hex(4)
     tui_token = "tui-" + run
-    worker_token = "work-" + run
     tui_prompt = f"Read evidence.txt and report the sentinel {tui_token}."
     tui_evidence = "EVID-" + run
     tui_final = "TUI-OK-" + run
-    worker_prompt = f"Report the permitted worker route {worker_token}."
-    worker_final = "WORK-OK-" + run
+    desktop_allowed_token = "desktop-allowed-" + run
+    desktop_denied_token = "desktop-denied-" + run
+    desktop_cancel_token = "desktop-cancel-" + run
+    desktop_malformed_token = "desktop-malformed-" + run
+    desktop_allowed_prompt = (
+        f"Read evidence.txt and report the sentinel {desktop_allowed_token}."
+    )
+    desktop_denied_prompt = (
+        f"Request the lead model with the worker credential {desktop_denied_token}."
+    )
+    desktop_cancel_prompt = f"Stream until cancelled {desktop_cancel_token}."
+    desktop_malformed_prompt = (
+        f"Observe a malformed terminal stream {desktop_malformed_token}."
+    )
+    desktop_evidence = "DESK-EVID-" + run
+    desktop_final = "DESK-OK-" + run
 
     with tempfile.TemporaryDirectory(prefix="opencode-gateway-stream-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), StreamProvider) as provider:
@@ -435,11 +516,15 @@ def main(argv=None):
         provider.failure = None
         provider.failure_marker = "FIXTURE-FAILED-" + run
         provider.last_model = "auto"
+        provider.aborted = threading.Event()
         provider.tui_token = tui_token
-        provider.worker_token = worker_token
         provider.tui_evidence = tui_evidence
         provider.tui_final = tui_final
-        provider.worker_final = worker_final
+        provider.desktop_allowed_token = desktop_allowed_token
+        provider.desktop_cancel_token = desktop_cancel_token
+        provider.desktop_malformed_token = desktop_malformed_token
+        provider.desktop_evidence = desktop_evidence
+        provider.desktop_final = desktop_final
         worker = threading.Thread(target=provider.serve_forever, daemon=True)
         worker.start()
         adapter = None
@@ -491,28 +576,29 @@ def main(argv=None):
                 "auto",
                 terminal_credential.token,
             )
-            denied_root, denied_env, denied_config_path, denied_config_before = (
-                prepare_client_root(
+            evidence_path = tui_root / "project/evidence.txt"
+            evidence_path.write_text(tui_evidence + "\n", encoding="utf-8")
+            desktop_root = desktop_env = desktop_config_path = None
+            desktop_config_before = None
+            desktop_evidence_path = None
+            if desktop_client is not None:
+                (
+                    desktop_root,
+                    desktop_env,
+                    desktop_config_path,
+                    desktop_config_before,
+                ) = prepare_client_root(
                     base,
-                    "desktop-denied",
-                    prepared,
-                    "desktop",
-                    "auto",
-                    desktop_credential.token,
-                )
-            )
-            allowed_root, allowed_env, allowed_config_path, allowed_config_before = (
-                prepare_client_root(
-                    base,
-                    "desktop-allowed",
+                    "desktop-client",
                     prepared,
                     "desktop",
                     "work",
                     desktop_credential.token,
                 )
-            )
-            evidence_path = tui_root / "project/evidence.txt"
-            evidence_path.write_text(tui_evidence + "\n", encoding="utf-8")
+                desktop_evidence_path = desktop_root / "project/evidence.txt"
+                desktop_evidence_path.write_text(
+                    desktop_evidence + "\n", encoding="utf-8"
+                )
 
             # 1. Real OpenCode TUI using the terminal lead credential: one
             # permitted read tool and one terminal accounting row per request.
@@ -581,70 +667,207 @@ def main(argv=None):
                 flush=True,
             )
 
-            # 2. Independently launched OpenCode process using the prepared
-            # desktop settings and desktop worker credential: the default lead
-            # model is denied at the gateway before any upstream dispatch.
+            if desktop_client is None:
+                print(
+                    "DESKTOP UNVERIFIED (fail-closed): "
+                    + desktop_unverified
+                    + f". Set --desktop-client or {gs.DESKTOP_CLIENT_ENV} to a real "
+                    "Desktop client verification launcher; the OpenCode CLI is not "
+                    "accepted as a Desktop surrogate.",
+                    flush=True,
+                )
+                print(
+                    "TERMINAL PASS: real OpenCode TUI exercised the private "
+                    "streaming gateway; Desktop acceptance remains unverified.",
+                    flush=True,
+                )
+                return
+
+            # 2. Real Desktop client verification through the explicit launcher
+            # contract. The launcher must drive the installed Desktop client,
+            # not the OpenCode CLI, and emits strict JSON verification evidence.
             before_requests = snapshot_requests(provider)
             before_rows = adapter.ledger.rows()
-            denied_result, denied_events = run_cli(
-                binary,
-                denied_root,
-                denied_env,
-                "Request the lead model with the desktop worker credential.",
+            scenario = {
+                "schema_version": 1,
+                "surface": "desktop",
+                "endpoint": prepared["endpoint"],
+                "server_identity": prepared["server_identity"],
+                "identity_header": prepared["identity_header"],
+                "credential_ref": prepared["credential_ref"],
+                "allowed": {
+                    "model": "work",
+                    "prompt": desktop_allowed_prompt,
+                    "final_text": desktop_final,
+                    "evidence_file": "evidence.txt",
+                    "evidence_sentinel": desktop_evidence,
+                    "tool": "read",
+                },
+                "denied": {
+                    "model": "auto",
+                    "prompt": desktop_denied_prompt,
+                },
+                "cancellation": {
+                    "model": "work",
+                    "prompt": desktop_cancel_prompt,
+                    "first_text": "partial",
+                },
+                "malformed": {
+                    "model": "work",
+                    "prompt": desktop_malformed_prompt,
+                },
+                "boundaries": {
+                    "routes": list(gs.DESKTOP_DENIED_ROUTES),
+                    "expected_status": 404,
+                },
+            }
+            desktop_result, scenario_path = run_desktop_client(
+                desktop_client, desktop_root, desktop_env, scenario
             )
-            assert_cli_denied(denied_result, denied_events)
-            assert snapshot_requests(provider) == before_requests
-            assert adapter.ledger.rows() == before_rows
-            assert denied_config_path.read_bytes() == denied_config_before
-            assert provider_failure(provider) is None, provider_failure(provider)
-            print(
-                "Desktop credential: out-of-grant model denied with no upstream "
-                "dispatch or accounting row",
-                flush=True,
+            assert desktop_result.returncode == 0, (
+                desktop_result.returncode,
+                desktop_result.stdout[-1500:],
+                desktop_result.stderr[-1500:],
             )
-
-            # 3. The same desktop credential may use its granted work model.
-            before_count = len(before_requests)
-            before_row_count = len(before_rows)
-            allowed_result, allowed_events = run_cli(
-                binary,
-                allowed_root,
-                allowed_env,
-                worker_prompt,
+            rendered_output = desktop_result.stdout + desktop_result.stderr
+            assert desktop_credential.token not in rendered_output
+            assert terminal_credential.token not in rendered_output
+            assert desktop_credential.token not in scenario_path.read_text(
+                encoding="utf-8"
             )
-            assert_cli_success(allowed_result, allowed_events, worker_final)
+            try:
+                desktop_report = json.loads(desktop_result.stdout)
+            except ValueError as error:
+                raise AssertionError(
+                    "Desktop verification launcher must print one JSON object",
+                    str(error),
+                    desktop_result.stdout[-1500:],
+                ) from None
+            gs.validate_desktop_verification(
+                desktop_report,
+                expected_identity=IDENTITY,
+                allowed_model="work",
+                denied_model="auto",
+                final_text=desktop_final,
+                tool_name="read",
+            )
             assert provider_failure(provider) is None, provider_failure(provider)
             rows = wait_for_rows(adapter.ledger, provider)
             requests = snapshot_requests(provider)
-            new_requests = requests[before_count:]
-            new_rows = rows[before_row_count:]
-            assert new_requests and all(
-                record["model"] == "work" and "read" in record["tools"]
+            new_requests = requests[len(before_requests):]
+            new_rows = rows[len(before_rows):]
+            assert new_requests and len(new_rows) == len(new_requests), (
+                new_rows,
+                new_requests,
+            )
+            assert not any(
+                desktop_denied_token in record["prompt"] for record in new_requests
+            ), "Denied desktop model request reached the upstream"
+            assert not any(row["model"] == "auto" for row in new_rows), new_rows
+            assert all(
+                record["path"] == "/v1/chat/completions"
                 for record in new_requests
-            ), new_requests
-            assert len(new_rows) == len(new_requests), (new_rows, new_requests)
+            ), [record["path"] for record in new_requests]
+            allowed_requests = [
+                record
+                for record in new_requests
+                if desktop_allowed_token in record["prompt"]
+                and "read" in record["tools"]
+            ]
+            cancel_requests = [
+                record
+                for record in new_requests
+                if desktop_cancel_token in record["prompt"]
+            ]
+            malformed_requests = [
+                record
+                for record in new_requests
+                if desktop_malformed_token in record["prompt"]
+            ]
+            assert len(allowed_requests) == 2, allowed_requests
+            assert len(cancel_requests) == 1, cancel_requests
+            assert len(malformed_requests) == 1, malformed_requests
+            assert all(
+                record["model"] == "work" for record in new_requests
+            ), [record["model"] for record in new_requests]
+            assert all(
+                "read" in record["tools"]
+                and "shell" not in record["tools"]
+                and not (set(record["tools"]) & NETWORK_TOOLS)
+                for record in allowed_requests
+            ), [record["tools"] for record in allowed_requests]
+            completed_read = [
+                record
+                for record in allowed_requests
+                if desktop_evidence in "\n".join(record["tool_results"])
+            ]
+            assert completed_read, (
+                "Desktop permissioned read tool did not return the evidence sentinel",
+                [record["tool_results"] for record in allowed_requests],
+            )
+            assert (
+                desktop_evidence_path.read_text(encoding="utf-8")
+                == desktop_evidence + "\n"
+            )
+            assert desktop_config_path.read_bytes() == desktop_config_before
+            for record in new_requests:
+                assert "authorization" not in record["headers"], record["headers"]
+                assert desktop_credential.token not in json.dumps(record)
+                assert terminal_credential.token not in json.dumps(record)
             assert all(
                 row["client"] == "desktop"
                 and row["grant"] == "worker"
                 and row["model"] == "work"
-                and row["status"] == "completed"
                 and row["terminal"]
+                and row["upstream_dispatched"]
                 and row["dispatch_attempts"] == 1
                 for row in new_rows
             ), new_rows
-            assert allowed_config_path.read_bytes() == allowed_config_before
-            for record in new_requests:
-                assert "authorization" not in record["headers"], record["headers"]
-                assert desktop_credential.token not in json.dumps(record)
+            completed_rows = [
+                row for row in new_rows if row["status"] == "completed"
+            ]
+            assert len(completed_rows) >= 2, new_rows
+            assert any(
+                row["status"] == "completed" and row["tool_call_count"] == 1
+                for row in new_rows
+            ), new_rows
+            assert any(
+                row["prompt_tokens"] == 21 and row["completion_tokens"] == 5
+                for row in new_rows
+            ), new_rows
+            cancelled_rows = [
+                row for row in new_rows if row["status"] == "cancelled"
+            ]
+            assert len(cancelled_rows) == 1, new_rows
+            assert cancelled_rows[0]["upstream_cancelled"] is True
+            assert cancelled_rows[0]["error"] == "client_disconnected"
+            malformed_rows = [
+                row for row in new_rows if row["status"] == "malformed_stream"
+            ]
+            assert len(malformed_rows) == 1, new_rows
+            assert malformed_rows[0]["error"] == "malformed_stream"
+            assert malformed_rows[0]["upstream_cancelled"] is False
+            assert (
+                len(completed_rows) + len(cancelled_rows) + len(malformed_rows)
+                == len(new_rows)
+            ), new_rows
+            assert provider.aborted.wait(3.0)
+            assert len({row["dispatch"] for row in new_rows}) == len(new_rows)
+            rendered_rows = json.dumps(new_rows)
+            assert desktop_credential.token not in rendered_rows
+            assert terminal_credential.token not in rendered_rows
             print(
-                "Desktop credential: permitted work model completed with "
+                "Desktop client: identity, streaming tool turn, scoped model denial, "
+                "in-flight cancellation, malformed terminal stream and unreachable "
+                "admin/data routes verified with "
                 f"{len(new_rows)} accounting rows for {len(new_requests)} upstream requests",
                 flush=True,
             )
             print(
-                "PASS: real OpenCode TUI and independently launched desktop-credential "
-                "client exercised the private streaming gateway with scoped denial, "
-                "permitted tools and one accounting row per request.",
+                "PASS: real OpenCode TUI and real Desktop client exercised the private "
+                "streaming gateway with scoped denial, permitted tools, cancellation, "
+                "malformed-stream handling, unreachable admin/data routes and one "
+                "accounting row per request.",
                 flush=True,
             )
         finally:

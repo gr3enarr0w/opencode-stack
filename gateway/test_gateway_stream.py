@@ -1003,7 +1003,11 @@ class ConfigTests(GatewayStreamTestCase):
             self.assertEqual(tree_snapshot(home), before)
 
     def test_gateway_stream_paths_select_cli_regressions(self):
-        for path in ("gateway/gateway_stream.py", "gateway/test_gateway_stream.py"):
+        for path in (
+            "gateway/gateway_stream.py",
+            "gateway/test_gateway_stream.py",
+            "gateway/opencode/test_gateway_stream_integration.py",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
         self.assertFalse(affects_cli("docs/gateway_stream.md"))
@@ -1844,6 +1848,185 @@ class ClientToolPermissionTests(GatewayStreamTestCase):
                 "bash": "deny",
                 "webfetch": "deny",
             })
+
+
+class DesktopClientVerificationTests(unittest.TestCase):
+    def valid_evidence(self):
+        return {
+            "schema_version": gs.DESKTOP_EVIDENCE_SCHEMA,
+            "surface": "desktop",
+            "client": {
+                "kind": "desktop",
+                "name": "OpenCode Desktop",
+                "version": "fixture-version",
+            },
+            "identity": {"expected": IDENTITY, "verified": True},
+            "streaming": {
+                "model": "work",
+                "incremental": True,
+                "final_text": "DESK-OK",
+                "tool_calls": ["read"],
+                "usage": {
+                    "prompt_tokens": 21,
+                    "completion_tokens": 5,
+                    "total_tokens": 26,
+                },
+            },
+            "denied": {
+                "model": "auto",
+                "rejected": True,
+                "reason": "model_not_granted",
+            },
+            "cancellation": {
+                "in_flight": True,
+                "cancelled": True,
+                "terminal": True,
+            },
+            "malformed_stream": {
+                "model": "work",
+                "terminal": True,
+                "error_code": "malformed_stream",
+            },
+            "boundaries": {
+                "unreachable": True,
+                "statuses": {
+                    route: 404 for route in gs.DESKTOP_DENIED_ROUTES
+                },
+            },
+        }
+
+    def validate(self, evidence):
+        return gs.validate_desktop_verification(
+            evidence,
+            expected_identity=IDENTITY,
+            allowed_model="work",
+            denied_model="auto",
+            final_text="DESK-OK",
+            tool_name="read",
+        )
+
+    def test_desktop_client_resolution_never_falls_back_to_cli(self):
+        for absent in (None, "", "   "):
+            with self.subTest(absent=absent):
+                with self.assertRaises(gs.DesktopClientError) as error:
+                    gs.resolve_desktop_client(absent)
+                self.assertEqual(error.exception.code, "desktop_client_absent")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cli = root / "opencode"
+            cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cli.chmod(0o700)
+            desktop = root / "OpenCodeDesktop"
+            desktop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            desktop.chmod(0o700)
+            non_executable = root / "not-executable"
+            non_executable.write_text("fixture\n", encoding="utf-8")
+            non_executable.chmod(0o600)
+            directory = root / "bundle"
+            directory.mkdir()
+            link = root / "desktop-cli-link"
+            os.symlink(cli, link)
+
+            cases = (
+                ("desktop-client", "desktop_client_invalid"),
+                (str(root / "missing"), "desktop_client_missing"),
+                (str(directory), "desktop_client_invalid"),
+                (str(non_executable), "desktop_client_not_executable"),
+                (str(cli), "cli_surrogate_rejected"),
+                (str(link), "cli_surrogate_rejected"),
+                (str(desktop), None),
+            )
+            for value, expected_code in cases:
+                with self.subTest(value=value):
+                    if expected_code is None:
+                        self.assertEqual(
+                            gs.resolve_desktop_client(value, cli_binary=cli),
+                            str(desktop),
+                        )
+                    else:
+                        with self.assertRaises(gs.DesktopClientError) as error:
+                            gs.resolve_desktop_client(value, cli_binary=cli)
+                        self.assertEqual(error.exception.code, expected_code)
+            self.assertEqual(
+                gs.resolve_desktop_client(str(desktop), cli_binary=None),
+                str(desktop),
+            )
+            with self.assertRaises(gs.DesktopClientError) as error:
+                gs.resolve_desktop_client(str(desktop), cli_binary=desktop)
+            self.assertEqual(error.exception.code, "cli_surrogate_rejected")
+
+    def test_desktop_verification_evidence_fails_closed_on_missing_claims(self):
+        self.assertEqual(self.validate(self.valid_evidence()), self.valid_evidence())
+        with self.assertRaises(gs.DesktopClientError) as error:
+            self.validate([])
+        self.assertEqual(error.exception.code, "desktop_verification_failed")
+        mutations = {
+            "schema": lambda item: item.update(schema_version=2),
+            "surface": lambda item: item.update(surface="terminal"),
+            "cli kind": lambda item: item["client"].update(kind="cli"),
+            "missing client name": lambda item: item["client"].update(name=""),
+            "missing client version": lambda item: item["client"].pop("version"),
+            "identity expected": lambda item: item["identity"].update(
+                expected="other-gateway"
+            ),
+            "identity unverified": lambda item: item["identity"].update(verified=False),
+            "streaming not incremental": lambda item: item["streaming"].update(
+                incremental=False
+            ),
+            "wrong model": lambda item: item["streaming"].update(model="auto"),
+            "wrong final text": lambda item: item["streaming"].update(
+                final_text="other"
+            ),
+            "missing tool": lambda item: item["streaming"].update(tool_calls=[]),
+            "missing usage": lambda item: item["streaming"].pop("usage"),
+            "zero usage": lambda item: item["streaming"]["usage"].update(
+                prompt_tokens=0
+            ),
+            "boolean usage": lambda item: item["streaming"]["usage"].update(
+                total_tokens=True
+            ),
+            "wrong denied model": lambda item: item["denied"].update(model="work"),
+            "denial not rejected": lambda item: item["denied"].update(rejected=False),
+            "empty denial reason": lambda item: item["denied"].update(reason=""),
+            "cancel not in flight": lambda item: item["cancellation"].update(
+                in_flight=False
+            ),
+            "cancel not observed": lambda item: item["cancellation"].update(
+                cancelled=False
+            ),
+            "cancel not terminal": lambda item: item["cancellation"].update(
+                terminal=False
+            ),
+            "malformed wrong model": lambda item: item["malformed_stream"].update(
+                model="auto"
+            ),
+            "malformed not terminal": lambda item: item["malformed_stream"].update(
+                terminal=False
+            ),
+            "malformed wrong error": lambda item: item["malformed_stream"].update(
+                error_code="completed"
+            ),
+            "boundaries reachable": lambda item: item["boundaries"].update(
+                unreachable=False
+            ),
+            "boundaries missing route": lambda item: item["boundaries"][
+                "statuses"
+            ].pop("/admin"),
+            "boundaries non-404": lambda item: item["boundaries"]["statuses"].update(
+                {"/v1/admin": 200}
+            ),
+            "boundaries statuses not object": lambda item: item["boundaries"].update(
+                statuses=[]
+            ),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                evidence = self.valid_evidence()
+                mutate(evidence)
+                with self.assertRaises(gs.DesktopClientError) as error:
+                    self.validate(evidence)
+                self.assertEqual(error.exception.code, "desktop_verification_failed")
 
 
 if __name__ == "__main__":
