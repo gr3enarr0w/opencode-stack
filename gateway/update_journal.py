@@ -22,6 +22,7 @@ The workflow is preview-first:
 Only explicit ``apply=True`` paths mutate host state or the deployment journal.
 """
 
+import argparse
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
@@ -31,6 +32,7 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import stat
+import sys
 
 import install_plan
 import linux_services
@@ -1505,3 +1507,184 @@ def status(directory):
             },
             'failure': journal['failure'],
         }
+
+
+def _load_cli_json(path, limit, label):
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except OSError:
+        raise UpdateJournalError(f'{label} is unreadable') from None
+    _require(stat.S_ISREG(info.st_mode), f'{label} must be a regular file')
+    _require(info.st_size <= limit, f'{label} is too large')
+
+    def unique_object(items):
+        result = {}
+        for key, value in items:
+            _require(key not in result, f'{label} contains duplicate keys')
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise UpdateJournalError(f'{label} contains a non-finite number')
+
+    try:
+        raw = target.read_bytes()
+        _require(len(raw) <= limit, f'{label} is too large')
+        return json.loads(
+            raw.decode('utf-8'), object_pairs_hook=unique_object,
+            parse_constant=reject_constant)
+    except UpdateJournalError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raise UpdateJournalError(f'invalid JSON in {label}') from None
+
+
+def _systemd_manager(host_name):
+    """Return the local systemctl --user transport for CLI Linux runtimes."""
+    return linux_services.Systemctl()
+
+
+def _local_launchctl(domain, host_name):
+    match = re.fullmatch(r'gui/([0-9]{1,10})', domain)
+    _require(match is not None,
+             f'CLI managed_jobs runtime requires a local gui/<uid> domain on {host_name}')
+    return service_lifecycle.Launchctl(('launchctl',), int(match.group(1)))
+
+
+def _cli_runtime_host(plan, hosts):
+    """Build existing local managed runtimes from explicit validated JSON."""
+    _require(isinstance(hosts, dict), 'runtime configuration must be a JSON object')
+    _require(set(hosts) == set(plan['hosts']),
+             'host configuration differs from release plan')
+    runtimes = {}
+    for host_name in sorted(plan['hosts']):
+        spec = hosts[host_name]
+        _require(isinstance(spec, dict), f'invalid host runtime: {host_name}')
+        kind = spec.get('kind', 'managed_jobs')
+        _require(kind in ('managed_jobs', 'linux_services'),
+                 f'invalid host runtime kind: {host_name}')
+        allowed = {'kind', 'home', 'stage'}
+        if kind == 'linux_services':
+            allowed.update({'placement', 'check_local'})
+        unknown = sorted(set(spec) - allowed)
+        _require(not unknown,
+                 f'unsupported runtime field "{unknown[0] if unknown else ""}" '
+                 f'for {host_name}')
+        for field in ('home', 'stage'):
+            value = spec.get(field)
+            _require(isinstance(value, str) and value and Path(value).is_absolute()
+                     and '..' not in Path(value).parts,
+                     f'invalid host {field}: {host_name}')
+        if kind == 'linux_services':
+            _require(isinstance(spec.get('placement'), dict),
+                     f'invalid host placement: {host_name}')
+            check_local = spec.get('check_local', True)
+            _require(type(check_local) is bool, f'invalid host runtime: {host_name}')
+            runtimes[host_name] = {
+                'kind': kind,
+                'home': spec['home'],
+                'stage': spec['stage'],
+                'manager': _systemd_manager(host_name),
+                'placement': spec['placement'],
+                'credential_check': None,
+                'check_local': check_local,
+            }
+            continue
+        runtimes[host_name] = {
+            'home': spec['home'],
+            'stage': spec['stage'],
+            'launchctl': _local_launchctl(
+                plan['hosts'][host_name]['domain'], host_name),
+        }
+    return runtimes
+
+
+def _load_cli_runtimes(path, plan):
+    hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration')
+    return _cli_runtime_host(plan, hosts)
+
+
+def _cli_parser():
+    parser = argparse.ArgumentParser(
+        prog='update_journal.py',
+        description='Plan and drive a local managed update journal. '
+                    'Runtimes come from explicit validated JSON; no code is loaded from it.')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    plan = commands.add_parser('plan', help='validate and store an immutable release plan')
+    plan.add_argument('--deployment', required=True)
+    plan.add_argument('--plan', required=True, help='explicit release plan JSON file')
+
+    status_command = commands.add_parser('status', help='print the journal summary')
+    status_command.add_argument('--deployment', required=True)
+
+    for name in ('preview', 'apply'):
+        command = commands.add_parser(name, help=f'{name} the stored release plan')
+        command.add_argument('--deployment', required=True)
+        command.add_argument('--runtimes', required=True,
+                             help='explicit per-host runtime JSON file')
+
+    for name in ('resume', 'rollback'):
+        command = commands.add_parser(name, help=f'{name} an existing update journal')
+        command.add_argument('--deployment', required=True)
+        command.add_argument('--runtimes', required=True,
+                             help='explicit per-host runtime JSON file')
+        command.add_argument('--apply', action='store_true',
+                             help='perform changes; otherwise preview only')
+    return parser
+
+
+def _emit(value, stream=None):
+    text = json.dumps(
+        value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    print(text, file=sys.stdout if stream is None else stream)
+
+
+def main(argv=None):
+    """Command-line entry point returning an exit status instead of raising."""
+    args = _cli_parser().parse_args(argv)
+    try:
+        if args.command == 'plan':
+            plan = validate_plan(_load_cli_json(args.plan, PLAN_LIMIT, 'release plan'))
+            identifier = write_plan(args.deployment, plan)
+            _emit({
+                'status': 'planned',
+                'plan': identifier,
+                'deployment': plan['deployment'],
+                'revision': plan['revision'],
+            })
+            return 0
+        if args.command == 'status':
+            summary = status(args.deployment)
+            _emit({
+                'status': 'ok',
+                'phase': summary['phase'],
+                'journal': None if summary['phase'] == 'absent' else summary,
+            })
+            return 0
+        plan = read_plan(args.deployment)
+        hosts = _load_cli_runtimes(args.runtimes, plan)
+        if args.command == 'preview':
+            result = preview(args.deployment, hosts)
+        elif args.command == 'apply':
+            result = apply(args.deployment, hosts)
+        elif args.command == 'resume':
+            result = resume(args.deployment, hosts, apply=args.apply)
+        else:
+            result = rollback(args.deployment, hosts, apply=args.apply)
+        _emit(result)
+        return 0
+    except (UpdateJournalError, OSError, ValueError, KeyError, TypeError,
+            RecursionError) as exc:
+        message = str(exc) or exc.__class__.__name__
+        _emit({
+            'status': 'error',
+            'message': message,
+            'failure': getattr(exc, 'failure', None),
+        }, stream=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
