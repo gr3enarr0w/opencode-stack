@@ -13,8 +13,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import pty
 import secrets
+import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -156,6 +160,76 @@ def fixture_env(root):
     env.update({f"XDG_{name.upper()}_HOME": str(root / name)
                 for name in ("config", "data", "cache", "state")})
     return env
+
+
+def probe_command_palette(binary, root, env):
+    """Open the native command palette in a disposable PTY and inspect drawn text."""
+    master, slave = pty.openpty()
+    try:
+        import fcntl
+        import termios
+        import tty
+        tty.setraw(slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        process = subprocess.Popen(
+            [str(binary), "--standalone"], cwd=root / "project", env=env,
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        slave = None
+        captured = bytearray()
+
+        def drain(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.1)
+                if master in ready:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+
+        try:
+            drain(2.0)
+            opened_with = "ctrl+p"
+            start = len(captured)
+            os.write(master, b"\x10")
+            drain(1.5)
+            # Only output drawn after the palette keypress is palette evidence;
+            # startup/session output before it must be ignored.
+            report = context_usage.palette_budget_actions(bytes(captured[start:]))
+            if report["status"] == "not_observed":
+                opened_with = "ctrl+k"
+                start = len(captured)
+                os.write(master, b"\x0b")
+                drain(1.0)
+                report = context_usage.palette_budget_actions(bytes(captured[start:]))
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+        return {
+            "status": report["status"],
+            "visible_actions": report["visible_actions"],
+            "opened_with": opened_with,
+        }
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
 
 
 def run_cli(binary, root, env, prompt, model=None, agent=None):
@@ -524,6 +598,14 @@ def main():
         assert UNSUPPORTED_VARIANT in bad_output.lower(), bad_output[-1200:]
         assert len(provider.requests) == before, "Unsupported variant reached provider"
 
+        # Native disposable PTY command-palette probe for budget/cost controls.
+        palette = probe_command_palette(binary, root, env)
+        assert palette["status"] in ("supported", "not_observed"), palette
+        assert isinstance(palette["visible_actions"], list), palette
+        if palette["status"] == "not_observed":
+            assert palette["visible_actions"] == [], palette
+        assert palette["opened_with"] in ("ctrl+p", "ctrl+k"), palette
+
         # Native API message history also exposes the same token accounting.
         session, history = probe_api_usage(binary, root, env, provider)
         api_usage = context_usage.token_usage_from_messages(history)
@@ -643,7 +725,10 @@ def main():
             "Recap changed the observed compaction state")
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
               "supported/unsupported variants, agent body, model switch status, CLI/API "
-              "tokens, latest compaction, advisory stop and local recap without compaction.")
+              "tokens, native palette budget/cost controls "
+              f"{palette['status']} ({len(palette['visible_actions'])} visible actions via "
+              f"{palette['opened_with']}), latest compaction, advisory stop and local recap "
+              "without compaction.")
 
 
 if __name__ == "__main__":

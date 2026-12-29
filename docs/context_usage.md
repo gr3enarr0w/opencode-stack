@@ -101,8 +101,11 @@ agent/model, used and remaining capacity (or reports unknown limits) both
 through the library and the `status` CLI, CLI and API token usage normalize
 from native shapes, redacted compaction receipts expose the latest summary
 request and matching response, parent/child aggregation can produce an
-advisory stop, and recap makes no provider request and leaves compaction
-receipts unchanged. For an agent-level request body, OpenCode 2.6.7 forwards
+advisory stop, a disposable PTY command-palette probe inspects only output drawn after
+`Ctrl+P`/`Ctrl+K`, requires a visible palette search prompt and reports only visible
+budget/cost controls (otherwise `not_observed`, not `unsupported`, for blank,
+slow, empty-search or unrelated output), and recap makes no provider
+request and leaves compaction receipts unchanged. For an agent-level request body, OpenCode 2.6.7 forwards
 the variant `reasoning_effort` and implicit output cap but omits a configured
 agent-body `temperature`; the audit reports that missing configured field as a
 mismatch, while a synthetic request body containing it verifies the exact-match
