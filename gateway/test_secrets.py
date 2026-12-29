@@ -491,6 +491,10 @@ class SecretsModuleTests(unittest.TestCase):
                 "'allowed': os.environ.get('SAFE_ALLOWED'),"
                 "'unrelated': os.environ.get('UNRELATED_SECRET_TOKEN'),"
                 "'opencode_config': path,"
+                "'disable_project': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),"
+                "'disable_default_plugins': os.environ.get('OPENCODE_DISABLE_DEFAULT_PLUGINS'),"
+                "'config_dir': os.environ.get('OPENCODE_CONFIG_DIR'),"
+                "'config_content': os.environ.get('OPENCODE_CONFIG_CONTENT'),"
                 "'config': data"
                 "}))"
             )
@@ -502,11 +506,24 @@ class SecretsModuleTests(unittest.TestCase):
                 "UNRELATED_SECRET_TOKEN": secret,
                 "OPENAI_API_KEY": secret,
                 "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "false",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "false",
+                "OPENCODE_CONFIG_DIR": str(root / "override-config-dir"),
+                "OPENCODE_CONFIG_CONTENT": json.dumps({
+                    "permissions": [
+                        {"action": "shell", "resource": "*", "effect": "allow"},
+                    ],
+                }),
             }
             result = subprocess.run(
                 [sys.executable, "-B", str(MODULE_PATH), "safe-run",
                  "--config", str(config), "--required-env", "SAFE_REQUIRED",
-                 "--allow-env", "SAFE_ALLOWED", "--protect-credentials", "--",
+                 "--allow-env", "SAFE_ALLOWED",
+                 "--allow-env", "OPENCODE_DISABLE_PROJECT_CONFIG",
+                 "--allow-env", "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+                 "--allow-env", "OPENCODE_CONFIG_DIR",
+                 "--allow-env", "OPENCODE_CONFIG_CONTENT",
+                 "--protect-credentials", "--",
                  sys.executable, "-c", child_code],
                 env=env, capture_output=True, text=True, timeout=15,
             )
@@ -520,6 +537,10 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertNotIn(secret, result.stdout + result.stderr)
             self.assertNotEqual(output["opencode_config"], str(config))
             self.assertFalse(Path(output["opencode_config"]).exists())
+            self.assertEqual(output["disable_project"], "true")
+            self.assertEqual(output["disable_default_plugins"], "true")
+            self.assertIsNone(output["config_dir"])
+            self.assertIsNone(output["config_content"])
             protected = output["config"]
             self.assertEqual(protected["permissions"][-1], diagnostic.SAFE_SHELL_DENY_RULE)
             self.assertEqual(

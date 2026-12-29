@@ -134,9 +134,14 @@ The wrapper:
 - with `--protect-credentials`, reads the source configuration without
   modifying it, writes a private temporary copy with `shell` denied globally
   and at the end of every agent's permission list, and launches the command
-  with `OPENCODE_CONFIG` pointing at that copy, project configuration disabled,
-  and an isolated `XDG_CONFIG_HOME`. This denies uncontained shell instead of
-  relying on file read rules alone;
+  with `OPENCODE_CONFIG` pointing at that copy. It removes inherited
+  `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CONFIG_DIR`,
+  `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_DISABLE_DEFAULT_PLUGINS`
+  overrides, then forces `OPENCODE_DISABLE_PROJECT_CONFIG=true` and
+  `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` and uses an isolated
+  `XDG_CONFIG_HOME`. This denies uncontained shell and implicit default/project
+  plugin hooks instead of relying on file read rules alone. It does not remove
+  plugins explicitly configured in the source profile;
 - makes relative global instruction and local plugin paths absolute against the
   source configuration directory before writing the temporary copy, and removes
   the temporary copy after the child exits;
@@ -151,8 +156,14 @@ Limitations of this local wrapper:
 - it is not an OS sandbox or container; it removes unrelated environment
   variables and denies the shell tool, but the required credential remains in
   the OpenCode process environment where allowed plugins or provider code can
-  read it, and other tools or external services must still be isolated by OS
-  or container boundaries;
+  read it. Explicitly configured plugin hooks still execute in that process,
+  can spawn child processes that inherit the required credential, and can write
+  or export it despite the shell permission denial. Use OS/container isolation
+  or omit untrusted plugins when that boundary matters;
+- it does not redirect `XDG_DATA_HOME`, `XDG_STATE_HOME` or `XDG_CACHE_HOME`;
+  pass dedicated directories through `--allow-env` when session exports,
+  indexes or logs must not reach the user's ordinary state, and use an isolated
+  `HOME`/account when those variables are omitted;
 - JSONC, unreadable/symlink configurations and non-list permission declarations
   are rejected rather than parsed or repaired;
 - only global instructions and local plugin package paths are rewritten for the
@@ -193,7 +204,9 @@ The fixture then traces the seeded canary values across:
 - a read-only probe plugin's session context and tool hooks;
 - OpenCode data/log locations, state exports/indexes, cache, home, config,
   project exports and the fixture plugin directory;
-- the plugin process environment and a child environment spawned by the plugin.
+- the plugin process environment and a child environment spawned by the plugin,
+  recording canary labels (never values) for both the plugin process and its
+  spawned child.
 
 Only labels and counts are reported. The fixture does not include the seeded
 source fixture files themselves in the state scan. It asserts that denied
@@ -215,13 +228,17 @@ The safe-execution scenario then runs the same fixture through
 both `read` and `shell`, and the parent launch environment contains two
 unrelated credential canaries plus the required gateway key. The fixture asserts
 that the required key reaches the OpenCode process, both unrelated canaries are
-absent from the plugin process and its child environment, the permitted fixture
-is still readable, the denied `.env` still returns `permission.rejected`, the
-shell tool is absent even though the source profile allowed it, no canary appears
-outside the intentional parent-environment surface, and the source profile bytes
-are unchanged. The source profile's shell allowance existing before launch is
-checked separately so the denial is attributable to the temporary protected
-configuration.
+absent from the plugin process and the child process spawned by the active hook,
+the permitted fixture is still readable, the denied `.env` still returns
+`permission.rejected`, the shell tool is absent even though the source profile
+allowed it, no canary appears outside the intentional parent-environment surface
+in hook output, logs, state exports/indexes, cache, home, configuration, project
+or plugin paths, and the source profile bytes are unchanged. The source
+profile's shell allowance existing before launch is checked separately so the
+denial is attributable to the temporary protected configuration. The hook and
+its spawned child still receive the required gateway key because hooks are
+in-process host code; that remaining exposure is recorded rather than treated
+as contained by OpenCode permissions.
 
 The scanner is bounded and skips symlinks. A complete, truncated, missing or
 unreadable scan is reported in JSON with its status and problem; truncated or
@@ -271,6 +288,13 @@ Observed or statically established gaps:
   configuration; `safe-run --protect-credentials` supplies a minimal child
   environment and shell denial for opted-in local launches without changing
   native defaults or the live profile;
+- explicit configured plugins and their hooks are host code: they receive the
+  authorized credential, can spawn children that inherit it, and are not bound
+  by the shell permission denial. `safe-run --protect-credentials` disables
+  implicit default/project plugins but leaves explicitly configured plugin
+  entries in the temporary copy; the fixture records the authorized-key
+  exposure on the hook-spawned child and verifies no unrelated canary or denied
+  credential value reaches hook output or scanned export/index paths;
 - the fixture shows that explicit per-agent rules are needed for both parent
   and delegated child; do not assume a child inherits a parent's rule.
 

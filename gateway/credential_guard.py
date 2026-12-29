@@ -83,6 +83,7 @@ _SAFE_RUNTIME_OVERRIDES = (
     "OPENCODE_CONFIG_CONTENT",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_DISABLE_PROJECT_CONFIG",
+    "OPENCODE_DISABLE_DEFAULT_PLUGINS",
 )
 
 
@@ -1008,6 +1009,7 @@ def prepare_protected_runtime(plan, *, config_path, xdg_config_home):
         environment.pop(name, None)
     environment["OPENCODE_CONFIG"] = str(config_path)
     environment["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
+    environment["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
     environment["XDG_CONFIG_HOME"] = str(xdg_config_home)
     return environment
 

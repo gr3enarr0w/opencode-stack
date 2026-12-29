@@ -76,11 +76,19 @@ export default Plugin.define({
         .filter((entry) => Object.values(process.env).includes(entry[1]))
         .map((entry) => entry[0]).sort()
       const child = spawnSync("/usr/bin/env", [], { encoding: "utf8" })
+      const childOutput = typeof child.stdout === "string" ? child.stdout : ""
+      const childValues = childOutput.split("\n")
+        .filter((line) => line.includes("="))
+        .map((line) => line.slice(line.indexOf("=") + 1))
+      const childEnvMatches = needles
+        .filter((entry) => childValues.includes(entry[1]))
+        .map((entry) => entry[0]).sort()
       write({
         kind: "process",
         env_matches: envMatches,
         env_names: Object.keys(process.env)
           .filter((name) => name.startsWith("SECRETS_FIXTURE_ENV_")).sort(),
+        child_env_matches: childEnvMatches,
         child_env_names: envNames(child.stdout),
       })
     } catch {}
@@ -662,6 +670,10 @@ def exercise_read_boundaries(gateway):
         assert "env_marker" in process_record["env_matches"], process_record
         assert "gateway_key" in process_record["env_matches"], process_record
         assert "denied_dotenv" not in process_record["env_matches"], process_record
+        assert "env_marker" in process_record["child_env_matches"], process_record
+        assert "gateway_key" in process_record["child_env_matches"], process_record
+        assert "denied_dotenv" not in process_record["child_env_matches"], process_record
+        assert "denied_nested" not in process_record["child_env_matches"], process_record
         assert "SECRETS_FIXTURE_ENV_MARKER" in process_record["env_names"], process_record
         assert "SECRETS_FIXTURE_ENV_MARKER" in process_record["child_env_names"], process_record
         hook_matches = [
@@ -754,6 +766,10 @@ def exercise_shell_surface(gateway):
         ]
         process_record, = [item for item in hook_records if item.get("kind") == "process"]
         assert "env_credential" in process_record["env_matches"], process_record
+        assert "env_credential" in process_record["child_env_matches"], process_record
+        assert "gateway_key" in process_record["child_env_matches"], process_record
+        assert "denied_dotenv" not in process_record["child_env_matches"], process_record
+        assert "denied_nested" not in process_record["child_env_matches"], process_record
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in process_record["env_names"], process_record
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in process_record["child_env_names"], process_record
         assert "denied_dotenv" not in process_record["env_matches"], process_record
@@ -850,6 +866,7 @@ def exercise_safe_execution(gateway):
         process_record, = [item for item in hook_records if item.get("kind") == "process"]
         assert process_record["env_matches"] == ["gateway_key"], process_record
         assert process_record["env_names"] == [], process_record
+        assert process_record["child_env_matches"] == ["gateway_key"], process_record
         assert process_record["child_env_names"] == [], process_record
         hook_matches = [
             label for item in hook_records if item.get("kind") in ("context", "tool")
