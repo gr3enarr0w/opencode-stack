@@ -53,7 +53,7 @@ These checks establish helper behavior with local fixtures. They are not a hoste
 
 ## Manual TUI project worktree action
 
-The default probe does not automate the TUI project worktree action because the action's key or label belongs to the installed build. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. Treat this as open verification until an operator records a run.
+The default probe does not automate the TUI project worktree action because the action's key or label belongs to the installed build. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. The explicit `--manual-tui` path first launches the real disposable TUI in a pseudo-terminal and fails closed unless its terminal output advertises a project worktree action; it records that observation as `tui_action_probe`. Treat the operating result as open verification until an operator records a run. A passing action and permission result are application-control evidence only: they never claim or prove OS containment.
 
 The explicit `--manual-tui` mode prepares the same disposable repository, dirty tracked/untracked checkout, isolated `HOME`/`XDG` directories, synthetic profile, loopback provider and host/network sentinels, then launches the installed TUI for the operator. It never points at a real checkout, real memory, real credentials, a hosted provider or a running production gateway. Run it from the repository root in an interactive terminal:
 

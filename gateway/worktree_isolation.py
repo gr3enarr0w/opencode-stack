@@ -557,6 +557,71 @@ def verify_controls(original, worktrees, *, env=None):
     }
 
 
+def assess_tui_worktree_controls(observation):
+    """Evaluate a real TUI worktree probe without equating app policy to a sandbox.
+
+    Application permission outcomes and rendered action discovery are not an OS
+    containment boundary. The result always records that distinction so a
+    passing probe can never be cited as host-level containment on its own.
+    """
+    if not isinstance(observation, dict):
+        raise ValueError("TUI worktree observation must be a mapping")
+    controls = observation.get("controls") or {}
+    all_persisted = bool(controls.get("all_persisted"))
+    network_control = observation.get("network_control")
+    checks = {
+        "action_available": observation.get("action_available") is True,
+        "action_invoked": observation.get("action_invoked") is True,
+        "worktree_created": observation.get("worktree_created") is True,
+        "worktree_isolated": observation.get("worktree_isolated") is True,
+        "configured_controls_persisted": all_persisted,
+        "host_write_rejected": observation.get("host_write_rejected") is True,
+        "host_sentinel_absent": observation.get("host_sentinel_absent") is True,
+        "network_control_observed": network_control in ("permission_rejected", "tool_absent"),
+        "network_sentinel_untouched": observation.get("network_sentinel_untouched") is True,
+        "tools_preserved": observation.get("tools_preserved") is True,
+        "limit_preserved": observation.get("limit_preserved") is True,
+    }
+    messages = {
+        "action_available": "action_unavailable",
+        "action_invoked": "action_not_invoked",
+        "worktree_created": "worktree_not_created",
+        "worktree_isolated": "worktree_not_isolated",
+        "configured_controls_persisted": "configured_controls_not_persisted",
+        "host_write_rejected": "host_write_not_rejected",
+        "host_sentinel_absent": "host_write_sentinel_present",
+        "network_control_observed": "network_control_unverified",
+        "network_sentinel_untouched": "network_sentinel_reached",
+        "tools_preserved": "worktree_tools_changed",
+        "limit_preserved": "worktree_output_limit_changed",
+    }
+    issues = [messages[name] for name, passed in checks.items() if not passed]
+    ok = not issues
+    unverified = [
+        "OS containment is not proven by TUI or application permission outcomes alone.",
+    ]
+    if observation.get("action_available") is not True:
+        unverified.append("The TUI project worktree action was not observed as available.")
+    elif observation.get("action_invoked") is not True:
+        unverified.append("The TUI worktree action was observed but not invoked.")
+    return {
+        "mode": "tui-worktree-control-probe",
+        "ok": ok,
+        "app_controls_verified": ok,
+        "os_containment_claimed": False,
+        "os_containment_verified": False,
+        "control_scope": "application_permissions_only",
+        "action_available": observation.get("action_available") is True,
+        "action_invoked": observation.get("action_invoked") is True,
+        "action": observation.get("action"),
+        "network_control": network_control,
+        "configured_controls_persisted": all_persisted,
+        "checks": checks,
+        "issues": issues,
+        "unverified": unverified,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)

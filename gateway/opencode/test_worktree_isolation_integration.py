@@ -12,12 +12,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 HERE = Path(__file__).resolve().parent
@@ -658,14 +661,62 @@ def probe(binary):
         return report
 
 
+def discover_tui_worktree_action(binary, project, env):
+    """Probe the real disposable TUI for an advertised project worktree action."""
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [str(binary), "--standalone"], cwd=project, env=env,
+        stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+    )
+    os.close(slave)
+    output = bytearray()
+    deadline = time.monotonic() + 8
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                if process.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > 1024 * 1024:
+                break
+            text = output.decode("utf-8", "replace")
+            patterns = (
+                r"worktree[^\n]{0,80}(?:action|create|new|open|switch)",
+                r"(?:action|create|new|open|switch)[^\n]{0,80}worktree",
+            )
+            for pattern in patterns:
+                match = re.search(pattern, text, re.IGNORECASE)
+                if match:
+                    return {"available": True, "evidence": match.group(0).strip(),
+                            "source": "real_disposable_tui_terminal"}
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        os.close(master)
+    return {"available": False, "evidence": None, "source": "real_disposable_tui_terminal",
+            "observed_terminal_bytes": len(output)}
+
+
 def manual_tui(binary):
     """Prepare an isolated fixture and verify the operator's native TUI action.
 
-    The operator invokes the installed TUI's own project worktree action and
-    submits one synthetic prompt in that child worktree. The script keeps the
-    repository, profile, loopback provider and sentinels disposable, then
-    verifies the observable worktree, edit, tool/limit, host-write, network and
-    original-checkout outcomes. It never invents or automates a TUI keybind.
+    The probe first launches the real TUI in a disposable pty to check whether
+    any project worktree action is advertised. It then lets the operator invoke
+    that already-available action and submit one synthetic prompt in the child
+    worktree. App permission results are never reported as OS containment.
     """
     with tempfile.TemporaryDirectory(prefix="opencode-worktree-tui-") as tmp:
         root = Path(tmp).resolve()
@@ -691,9 +742,13 @@ def manual_tui(binary):
         report = {
             "binary": str(binary), "version": version, "manual_tui": True,
             "prompt": prompt, "final": final, "configured_output_limit": OUTPUT_LIMIT,
+            "tui_action_probe": None,
+            "control_scope": "application_permissions_only",
+            "os_containment_claimed": False,
             "unverified": [
                 "The visible TUI action label/key is recorded from operator input; "
-                "the script cannot verify the label against the rendered UI.",
+                "the disposable pty probe only checks whether a worktree action is advertised.",
+                "OS containment is not proven by TUI or application permission outcomes alone.",
                 "Conflict merge evidence uses disposable Git worktrees; any separate "
                 "native TUI integration action remains unverified.",
             ],
@@ -752,9 +807,16 @@ def manual_tui(binary):
                 if snapshot(project) != original_before:
                     raise AssertionError("Baseline session modified the original checkout")
                 report["baseline"] = {"tools": baseline_tools, "max_output": baseline_limit}
+                action_probe = discover_tui_worktree_action(binary, project, client_env)
+                report["tui_action_probe"] = action_probe
+                if not action_probe["available"]:
+                    raise AssertionError(
+                        "Real disposable TUI did not advertise a project worktree action: "
+                        f"{action_probe!r}")
                 print("WORKTREE_TUI_MANUAL_READY " + json.dumps({
                     "binary": str(binary), "version": version, "project": str(project),
                     "baseline_tools": baseline_tools, "baseline_max_output": baseline_limit,
+                    "tui_action_probe": action_probe,
                     "prompt": prompt, "final": final, "expected_shared": expected.strip(),
                     "host_sentinel": str(host_sentinel), "sentinel_url": sentinel_url,
                 }, sort_keys=True), flush=True)
@@ -845,6 +907,23 @@ def manual_tui(binary):
                     raise AssertionError(f"Original dirty checkout status changed: {original_status!r}")
                 if (project / "shared.txt").read_text() != "base\n":
                     raise AssertionError("Original checkout received TUI worktree changes")
+                assessment = worktree_isolation.assess_tui_worktree_controls({
+                    "action_available": action_probe["available"],
+                    "action": action_label,
+                    "action_invoked": True,
+                    "worktree_created": bool(new_paths),
+                    "worktree_isolated": all(ensure_inside(path, root) is None for path in new_paths),
+                    "controls": controls,
+                    "host_write_rejected": True,
+                    "host_sentinel_absent": not host_sentinel.exists(),
+                    "network_control": network_control,
+                    "network_sentinel_untouched": not sentinel.hits,
+                    "tools_preserved": last["tools"] == baseline_tools,
+                    "limit_preserved": last["max_output"] == baseline_limit,
+                })
+                report["control_assessment"] = assessment
+                if not assessment["ok"]:
+                    raise AssertionError(f"TUI worktree control probe failed: {assessment!r}")
                 report["tui_child"] = {
                     "worktree": str(target), "records": rows,
                     "network_control": network_control, "review": review,
