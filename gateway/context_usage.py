@@ -663,14 +663,11 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
     if invalid_count:
         problems["invalid_row"] = invalid_count
 
-    entries = []
     alias_map = {}
     rows_by_key = OrderedDict()
     for index, row in enumerate(valid_rows):
         key = _row_key(row, group)
-        synthetic = False
         if key is None:
-            synthetic = True
             key = f"#unattributed-{index + 1}"
         rows_by_key.setdefault(key, []).append(row)
         identifiers = set()
@@ -680,39 +677,50 @@ def aggregate_usage(rows, *, root=None, group_by="auto", limit_usd=None,
                 identifiers.add(value.strip())
         for identifier in identifiers:
             alias_map.setdefault(identifier, set()).add(key)
-        entries.append((key, row, synthetic))
 
     parents = {}
     stubs = set()
-    for key, row, synthetic in entries:
-        if key in parents:
-            continue
-        parent = _row_parent(row, group)
-        if parent is None:
-            parents[key] = None
-            continue
-        if parent == key:
+    for key in list(rows_by_key):
+        candidates = []
+        for row in rows_by_key[key]:
+            parent = _row_parent(row, group)
             # A row may name its own task/session as the parent marker; it is a root.
+            # Another row for the same unit may still carry the real parent link.
+            if parent is not None and parent != key and parent not in candidates:
+                candidates.append(parent)
+        if not candidates:
             parents[key] = None
             continue
-        if parent in rows_by_key:
-            parents[key] = parent
-        else:
-            matches = alias_map.get(parent, set())
-            if len(matches) == 1:
-                target = next(iter(matches))
-                if target == key:
-                    parents[key] = None
-                else:
-                    parents[key] = target
-            elif len(matches) > 1:
-                problems["ambiguous_parent"] = problems.get("ambiguous_parent", 0) + 1
-                parents[key] = None
+        resolved = []
+        ambiguous = False
+        for parent in candidates:
+            if parent in rows_by_key:
+                target = parent
             else:
-                parents[key] = parent
+                matches = alias_map.get(parent, set())
+                if len(matches) == 1:
+                    target = next(iter(matches))
+                elif len(matches) > 1:
+                    ambiguous = True
+                    target = None
+                else:
+                    target = parent
+            if target == key:
+                target = None
+            if target is not None and target not in resolved:
+                resolved.append(target)
+        if ambiguous or len(resolved) > 1:
+            problems["ambiguous_parent"] = problems.get("ambiguous_parent", 0) + 1
+            parents[key] = None
+        elif len(resolved) == 1:
+            parent = resolved[0]
+            parents[key] = parent
+            if parent not in rows_by_key:
                 stubs.add(parent)
-                rows_by_key.setdefault(parent, [])
+                rows_by_key[parent] = []
                 parents.setdefault(parent, None)
+        else:
+            parents[key] = None
     for key in list(parents):
         if key not in rows_by_key:
             rows_by_key[key] = []

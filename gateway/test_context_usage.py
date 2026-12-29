@@ -312,6 +312,34 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(unknown_root["scope"], "unknown_root")
         self.assertIsNone(unknown_root["total"]["tokens"]["prompt_tokens"]["total"])
 
+    def test_aggregate_parent_link_from_any_unit_row_and_parent_conflict(self):
+        rows = [
+            {"session": "parent", "prompt_tokens": 100, "billed_usd": 0.2},
+            {"session": "child", "prompt_tokens": 10, "billed_usd": 0.1},
+            {"session": "child", "parent_session": "parent",
+             "prompt_tokens": 20, "billed_usd": 0.2},
+            {"session": "other_parent", "prompt_tokens": 5, "billed_usd": 0.05},
+            {"session": "conflicted", "parent_session": "parent",
+             "prompt_tokens": 7, "billed_usd": 0.07},
+            {"session": "conflicted", "parent_session": "other_parent",
+             "prompt_tokens": 3, "billed_usd": 0.03},
+        ]
+        report = aggregate_usage(rows, root="parent", group_by="session")
+        parent_ref = reference("unit", "parent")
+        child_ref = reference("unit", "child")
+        self.assertTrue(report["root_known"])
+        self.assertEqual(report["scope"], "root")
+        self.assertEqual(report["total"]["row_count"], 3)
+        self.assertEqual(report["total"]["tokens"]["prompt_tokens"]["total"], 130)
+        self.assertAlmostEqual(report["total"]["costs"]["billed_usd"]["total"], 0.5)
+        self.assertEqual(report["units"][parent_ref]["children"], [child_ref])
+        self.assertEqual(report["units"][child_ref]["parent"], parent_ref)
+        self.assertEqual(report["units"][child_ref]["direct_rows"], 2)
+        self.assertEqual(report["problems"]["ambiguous_parent"], 1)
+        conflicted_ref = reference("unit", "conflicted")
+        self.assertIsNone(report["units"][conflicted_ref]["parent"])
+        self.assertNotIn(conflicted_ref, report["units"][parent_ref]["children"])
+
     def test_dispatch_decisions_unknown_and_fallbacks(self):
         from context_usage import _field_summary
 
