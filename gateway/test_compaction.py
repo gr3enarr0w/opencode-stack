@@ -1085,5 +1085,145 @@ print(json.dumps({
         self.assertEqual(answer["fields"], {field: True for field in probe.FIELDS})
 
 
+class TuiProbeCheckTests(unittest.TestCase):
+    def generated_audit(self):
+        return compaction.audit(
+            probe.generated_client("http://127.0.0.1:1/v1", "fixture-key")
+        )
+
+    def test_tui_automatic_case_requires_buffer_crossing_handoff_and_accounting(self):
+        present = dict.fromkeys(probe.FIELDS, True)
+        records = [
+            {"stage": "checkpoint", "usage": probe.commit_tokens(200000, 16)},
+            {"stage": "summary", "usage": probe.commit_tokens(14000, 700),
+             "used": True, "unused": False},
+            {"stage": "resume", "usage": probe.commit_tokens(24000, 80)},
+        ]
+        case = {
+            "config_audit": self.generated_audit(),
+            "interface": "tui",
+            "checkpoint_marker_visible": True,
+            "result_marker_visible": True,
+            "summary_calls": 1,
+            "used_summary_calls": 1,
+            "abandoned_summary_calls": 0,
+            "accounting": compaction.summary_accounting(records),
+            "answer": {
+                "scope": "handoff",
+                "fields": present,
+                "handoff": present,
+                "raw": dict.fromkeys(probe.FIELDS, False),
+                "recovered_matches": True,
+            },
+            "length_rejections": 0,
+        }
+        self.assertTrue(probe.tui_automatic_passed(case))
+        wrong_buffer = copy.deepcopy(case["config_audit"])
+        wrong_buffer["compaction"]["buffer"] = "20%"
+        checks = (
+            ("buffer", dict(case, config_audit=wrong_buffer)),
+            ("marker", dict(case, result_marker_visible=False)),
+            ("summary", dict(case, used_summary_calls=0)),
+            ("scope", dict(case, answer=dict(case["answer"], scope="raw"))),
+            ("field", dict(case, answer=dict(
+                case["answer"],
+                fields=dict(present, constraints=False),
+                recovered_matches=False,
+            ))),
+            ("rejection", dict(case, length_rejections=1)),
+            ("accounting", dict(
+                case, accounting=dict(case["accounting"], complete=False),
+            )),
+        )
+        for label, mutated in checks:
+            with self.subTest(label=label):
+                self.assertFalse(probe.tui_automatic_passed(mutated))
+
+    def test_tui_abandoned_case_counts_unreused_summary_tokens(self):
+        present = dict.fromkeys(probe.FIELDS, True)
+        records = [
+            {"stage": "checkpoint", "usage": probe.commit_tokens(200000, 16)},
+            {"stage": "summary", "usage": probe.commit_tokens(14000, 700),
+             "used": False, "unused": True},
+        ]
+        case = {
+            "config_audit": self.generated_audit(),
+            "interface": "tui",
+            "checkpoint_marker_visible": True,
+            "triggered_without_next_prompt": True,
+            "summary_calls": 1,
+            "used_summary_calls": 0,
+            "abandoned_summary_calls": 1,
+            "calls": [
+                {"stage": "checkpoint", "status": 200, "input_fields": present},
+                {"stage": "summary", "status": 200, "input_fields": present},
+            ],
+            "accounting": compaction.summary_accounting(records),
+            "length_rejections": 0,
+        }
+        self.assertTrue(probe.tui_abandoned_summary_passed(case))
+        missing_field_calls = copy.deepcopy(case["calls"])
+        missing_field_calls[1]["input_fields"]["constraints"] = False
+        checks = (
+            ("used", dict(case, used_summary_calls=1)),
+            ("abandoned", dict(case, abandoned_summary_calls=0)),
+            ("background", dict(case, triggered_without_next_prompt=False)),
+            ("summary_fields", dict(case, calls=missing_field_calls)),
+            ("resume", dict(case, calls=case["calls"] + [
+                {"stage": "resume", "status": 200, "input_fields": present},
+            ])),
+            ("accounting", dict(
+                case, accounting=dict(case["accounting"], complete=False),
+            )),
+        )
+        for label, mutated in checks:
+            with self.subTest(label=label):
+                self.assertFalse(probe.tui_abandoned_summary_passed(mutated))
+
+    def test_unreplayed_summary_is_abandoned_with_known_fixture_tokens(self):
+        state = probe.FixtureState("fixture-token")
+        state.calls = [
+            {
+                "index": 1, "stage": "checkpoint", "status": 200,
+                "usage": probe.commit_tokens(200000, 16),
+                "summary_marker": None,
+                "_message_texts": [("user", "checkpoint")],
+            },
+            {
+                "index": 2, "stage": "summary", "status": 200,
+                "usage": probe.commit_tokens(14000, 700),
+                "summary_marker": "HANDOFF-fixture-2",
+                "_message_texts": [("user", "Provide a detailed prompt.")],
+            },
+        ]
+        probe.annotate_summary_usage(state)
+        accounting = compaction.summary_accounting(probe.accounting_records(state))
+        self.assertTrue(accounting["complete"])
+        self.assertEqual(accounting["summary"]["calls"], 1)
+        self.assertEqual(accounting["summary"]["used_calls"], 0)
+        self.assertEqual(accounting["summary"]["abandoned_calls"], 1)
+        self.assertEqual(accounting["summary"]["abandoned"]["tokens"], {
+            "input": 14000, "output": 700, "total": 14700,
+        })
+        self.assertEqual(probe.tui_result_marker("n"), "TUI-RESULT-n")
+        self.assertTrue(probe.is_prompt("  prompt\n", "prompt"))
+        self.assertFalse(probe.is_prompt("title: prompt", "prompt"))
+
+    def test_title_requests_are_not_task_continuations(self):
+        title = [{
+            "role": "system",
+            "content": "Generate a short title for this conversation.",
+        }]
+        self.assertTrue(probe.is_title_request(title, []))
+        self.assertTrue(probe.is_title_request([{
+            "role": "system",
+            "content": "Summarize the conversation and return a short title.",
+        }], []))
+        self.assertFalse(probe.is_title_request(title, [{"type": "function"}]))
+        self.assertFalse(probe.is_title_request([
+            {"role": "user", "content": probe.checkpoint_prompt("n")},
+        ], []))
+
+
 if __name__ == "__main__":
     unittest.main()

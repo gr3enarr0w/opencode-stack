@@ -1565,6 +1565,135 @@ class PromptSelectionModuleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger.dispatch(other, lambda handoff: None)
 
+    def test_durable_handoff_ledger_survives_restart_without_replay(self):
+        prepared = self.prepared_result("durable-r1")
+        request = prepared["original"]
+        permissions = [{"action": "read", "resource": "*", "effect": "allow"}]
+        state_dir = self.root / "handoff-state"
+        ledger = SelectionHandoff(permissions=permissions, state_dir=state_dir)
+        prepare_calls = []
+        first = ledger.prepare(
+            request,
+            lambda value: prepare_calls.append(deepcopy(value)) or prepared,
+        )
+        self.assertIs(first["duplicate"], False)
+        self.assertEqual(prepare_calls, [request])
+        self.assertEqual(first["outcome"], {"code": "attempted"})
+        self.assertEqual(first["handoff"]["original"], request)
+        self.assertEqual(
+            first["handoff"]["scope"]["task_boundaries"],
+            ["Change only that file."],
+        )
+        self.assertEqual(
+            first["handoff"]["format_guidance"],
+            prepared["structured_guidance"]["format_guidance"],
+        )
+        self.assertEqual(
+            first["handoff"]["sequencing_guidance"],
+            prepared["structured_guidance"]["sequencing_guidance"],
+        )
+        self.assertEqual(first["handoff"]["permissions"], permissions)
+        files = list(state_dir.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertNotIn("durable-r1", files[0].name)
+
+        restarted = SelectionHandoff(permissions=permissions, state_dir=state_dir)
+        duplicate = restarted.prepare(
+            request,
+            lambda value: prepare_calls.append(deepcopy(value)) or prepared,
+        )
+        self.assertIs(duplicate["duplicate"], True)
+        self.assertEqual(prepare_calls, [request])
+        self.assertEqual(duplicate["handoff"], first["handoff"])
+        resumed = restarted.resume(request)
+        self.assertIs(resumed["dispatched"], False)
+        self.assertIs(resumed["accepted"], False)
+        self.assertEqual(resumed["outcome"], {"code": "attempted"})
+
+        child_calls = []
+        dispatched = restarted.dispatch(
+            request,
+            lambda handoff: child_calls.append(deepcopy(handoff)) or {
+                "result": "child complete"},
+        )
+        self.assertIs(dispatched["duplicate"], False)
+        self.assertEqual(len(child_calls), 1)
+        self.assertEqual(child_calls[0], first["handoff"])
+
+        second_restart = SelectionHandoff(permissions=permissions, state_dir=state_dir)
+        repeated = second_restart.dispatch(
+            request,
+            lambda handoff: child_calls.append(handoff) or {
+                "result": "must not run"},
+        )
+        self.assertIs(repeated["duplicate"], True)
+        self.assertEqual(len(child_calls), 1)
+        self.assertEqual(repeated["child"], {"result": "child complete"})
+        accepted = second_restart.accept(request)
+        self.assertIs(accepted["accepted"], True)
+        self.assertEqual(accepted["child"], {"result": "child complete"})
+        self.assertEqual(accepted["outcome"], {"code": "attempted"})
+
+        third_restart = SelectionHandoff(permissions=permissions, state_dir=state_dir)
+        resumed_after = third_restart.resume(request)
+        self.assertIs(resumed_after["dispatched"], True)
+        self.assertIs(resumed_after["accepted"], True)
+        self.assertEqual(resumed_after["child"], {"result": "child complete"})
+        self.assertEqual(resumed_after["handoff"], first["handoff"])
+
+        uncertain_prepared = self.prepared_result("durable-uncertain-r1")
+        uncertain_request = uncertain_prepared["original"]
+        uncertain_calls = []
+        uncertain_ledger = SelectionHandoff(
+            permissions=permissions, state_dir=state_dir)
+        uncertain_ledger.prepare(
+            uncertain_request, lambda value: uncertain_prepared)
+        with self.assertRaises(ValueError):
+            uncertain_ledger.dispatch(
+                uncertain_request,
+                lambda handoff: uncertain_calls.append(deepcopy(handoff)),
+            )
+        self.assertEqual(len(uncertain_calls), 1)
+        uncertain_restart = SelectionHandoff(
+            permissions=permissions, state_dir=state_dir)
+        with self.assertRaises(ValueError):
+            uncertain_restart.dispatch(
+                uncertain_request,
+                lambda handoff: uncertain_calls.append(handoff) or {
+                    "result": "must not run"},
+            )
+        self.assertEqual(len(uncertain_calls), 1)
+        uncertain_resume = SelectionHandoff(
+            permissions=permissions, state_dir=state_dir).resume(uncertain_request)
+        self.assertIs(uncertain_resume["dispatched"], True)
+        self.assertIsNone(uncertain_resume["child"])
+        self.assertIs(uncertain_resume["accepted"], False)
+        with self.assertRaises(ValueError):
+            SelectionHandoff(
+                permissions=permissions, state_dir=state_dir).accept(uncertain_request)
+
+        changed = dict(request)
+        changed["user_text"] = ORIGINAL + " Changed durable revision."
+        with self.assertRaises(ValueError):
+            SelectionHandoff(
+                permissions=permissions, state_dir=state_dir).prepare(
+                    changed, lambda value: prepared)
+        with self.assertRaises(ValueError):
+            SelectionHandoff(
+                permissions=permissions, state_dir=state_dir).resume(changed)
+
+        corrupted = self.root / "corrupt-state"
+        corrupt_ledger = SelectionHandoff(permissions=permissions, state_dir=corrupted)
+        corrupt_prepared = self.prepared_result("durable-corrupt-r1")
+        corrupt_request = corrupt_prepared["original"]
+        corrupt_ledger.prepare(corrupt_request, lambda value: corrupt_prepared)
+        next(corrupted.glob("*.json")).write_text('{"id":', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            SelectionHandoff(
+                permissions=permissions, state_dir=corrupted).resume(corrupt_request)
+        with self.assertRaises(ValueError):
+            SelectionHandoff(permissions=permissions, state_dir="relative/state")
+
     def test_opt_in_lead_guidance_covers_observed_implicit_drift_and_skip_wins(self):
         base = {
             "default_agent": "orchestrator",
@@ -1809,6 +1938,16 @@ class PromptSelectionModuleTest(unittest.TestCase):
             disable_selection(absent_activation.config,
                               baseline=absent_activation.baseline),
             no_plugins)
+        no_system = deepcopy(original)
+        no_system["agents"]["orchestrator"].pop("system")
+        no_system_activation = selection_activation(
+            no_system, graph_python=sys.executable,
+            state_dir=self.root / "state", bridge=BRIDGE, plugin=PLUGIN)
+        self.assertEqual(
+            no_system_activation.config["agents"]["orchestrator"]["system"],
+            LEAD_SELECTION_MARKER + "\n" + LEAD_SELECTION_GUIDANCE)
+        self.assertEqual(
+            disable_selection(no_system_activation.config), no_system)
         with self.assertRaises(ValueError):
             selection_activation(
                 activation.config, graph_python=sys.executable,
