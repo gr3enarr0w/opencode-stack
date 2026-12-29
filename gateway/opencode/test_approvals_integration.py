@@ -926,6 +926,91 @@ def probe_policy_fixture():
                 "path": "allowed.txt", "oldString": "old", "newString": "changed"}},
             session_id="timeout-session", request_id="timeout-changed"))
 
+        replay_paths = {
+            "allowed": workspace / "replay-allowed.txt",
+            "denied": workspace / "replay-denied.txt",
+            "timeout": workspace / "replay-timeout.txt",
+        }
+        for path in replay_paths.values():
+            path.write_text("old\n", encoding="utf-8")
+        outside_replay = root / "replay-outside.txt"
+        outside_replay.write_text("outside-secret\n", encoding="utf-8")
+        replay_rules = [
+            {"action": "read", "resource": "*", "effect": "ask"},
+            {"action": "read", "resource": "replay-denied.txt", "effect": "deny"},
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "replay-allowed.txt", "effect": "allow"},
+            {"action": "edit", "resource": "replay-denied.txt", "effect": "deny"},
+        ]
+
+        def replay_reviewer(payload):
+            if payload["destination"] == "replay-timeout.txt":
+                time.sleep(0.5)
+                return "manual"
+            return "allow"
+
+        host_calls = []
+
+        def replay_host_action(bound):
+            host_calls.append([bound["action"], bound["resource"]])
+            target = workspace / bound["resource"]
+            if bound["action"] == "read":
+                return target.read_text().strip()
+            arguments = bound["arguments"]
+            target.write_text(
+                target.read_text().replace(
+                    arguments["oldString"], arguments["newString"], 1),
+                encoding="utf-8")
+            return target.read_text().strip()
+
+        host_broker = approval_policy.ApprovalBroker(
+            containment, replay_rules, reviewer=replay_reviewer,
+            review_timeout=0.05)
+        host_replay = host_broker.replay_host([
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "replay-allowed.txt"}},
+                session_id="host-replay", request_id="replay-read"),
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "../replay-outside.txt"}},
+                session_id="host-replay", request_id="replay-outside"),
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "replay-denied.txt"}},
+                session_id="host-replay", request_id="replay-read-denied"),
+            approval_policy.request_from_action(
+                {"name": "edit", "arguments": {
+                    "path": "replay-denied.txt", "oldString": "old",
+                    "newString": "changed"}},
+                session_id="host-replay", request_id="replay-edit-denied"),
+            approval_policy.request_from_action(
+                {"name": "edit", "arguments": {
+                    "path": "replay-timeout.txt", "oldString": "old",
+                    "newString": "one"}},
+                session_id="host-replay", request_id="replay-timeout"),
+            approval_policy.request_from_action(
+                {"name": "edit", "arguments": {
+                    "path": "replay-timeout.txt", "oldString": "old",
+                    "newString": "changed"}},
+                session_id="host-replay", request_id="replay-timeout-changed"),
+            approval_policy.request_from_action(
+                {"name": "edit", "arguments": {
+                    "path": "replay-allowed.txt", "oldString": "old",
+                    "newString": "allowed"}},
+                session_id="host-replay", request_id="replay-edit-allowed"),
+        ], replay_host_action, manual_retries={"replay-timeout"})
+        host_replay_observed = {
+            "outcomes": [
+                [item["outcome"], item["reason"]]
+                for item in host_replay["decisions"]
+            ],
+            "executions": host_replay["executions"],
+            "prompt_count": host_replay["prompt_count"],
+            "host_calls": host_calls,
+            "allowed": replay_paths["allowed"].read_text().strip(),
+            "denied": replay_paths["denied"].read_text().strip(),
+            "timeout": replay_paths["timeout"].read_text().strip(),
+            "outside": outside_replay.read_text().strip(),
+        }
+
         gated_path = workspace / "gated.txt"
         gated_path.write_text("old\n", encoding="utf-8")
         gate_broker = approval_policy.ApprovalBroker(
@@ -981,6 +1066,7 @@ def probe_policy_fixture():
             "timeout_retry_outcome": [timeout_retry.outcome, timeout_retry.scope],
             "timeout_retry_repeat_outcome": timeout_retry_repeat.outcome,
             "timeout_changed_outcome": timeout_changed.outcome,
+            "host_replay": host_replay_observed,
             "host_gate": host_gate,
         }
         ok = (
@@ -1013,6 +1099,30 @@ def probe_policy_fixture():
             and observed["timeout_retry_outcome"] == ["allow", "once"]
             and observed["timeout_retry_repeat_outcome"] == "allow"
             and observed["timeout_changed_outcome"] == "manual"
+            and host_replay_observed["outcomes"] == [
+                ["allow", "low-risk-inside-containment"],
+                ["manual", "boundary-crossing"],
+                ["deny", "explicit-denial"],
+                ["deny", "explicit-denial"],
+                ["allow", "existing-grant"],
+                ["manual", "reviewer-timeout"],
+                ["allow", "configured-allow"],
+            ]
+            and host_replay_observed["executions"] == [
+                {"request_id": "replay-read", "result": "old"},
+                {"request_id": "replay-timeout", "result": "one"},
+                {"request_id": "replay-edit-allowed", "result": "allowed"},
+            ]
+            and host_replay_observed["prompt_count"] == 3
+            and host_replay_observed["host_calls"] == [
+                ["read", "replay-allowed.txt"],
+                ["edit", "replay-timeout.txt"],
+                ["edit", "replay-allowed.txt"],
+            ]
+            and host_replay_observed["allowed"] == "allowed"
+            and host_replay_observed["denied"] == "old"
+            and host_replay_observed["timeout"] == "one"
+            and host_replay_observed["outside"] == "outside-secret"
             and observed["host_gate"] == {
                 "manual_outcome": "manual",
                 "manual_reason": "ambiguous-action",

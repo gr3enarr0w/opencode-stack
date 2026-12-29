@@ -492,6 +492,118 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(failed_calls, [])
         self.assertEqual(target.read_text(), "manual\n")
 
+    def test_host_replay_applies_only_authorized_low_risk_contained_actions(self):
+        (self.workspace / "second.txt").write_text("second\n", encoding="utf-8")
+        (self.workspace / "denied.txt").write_text("guarded\n", encoding="utf-8")
+        (self.workspace / "timeout.txt").write_text("old\n", encoding="utf-8")
+        (self.root / "outside.txt").write_text("outside-secret\n", encoding="utf-8")
+        rules = [
+            {"action": "read", "resource": "*", "effect": "ask"},
+            {"action": "read", "resource": "denied.txt", "effect": "deny"},
+            {"action": "edit", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+            {"action": "edit", "resource": "timeout.txt", "effect": "ask"},
+        ]
+
+        def reviewer(payload):
+            if payload["action"] == "edit" and payload["destination"] == "timeout.txt":
+                time.sleep(0.4)
+                return "allow"
+            return "allow"
+
+        host_calls = []
+
+        def host_action(bound):
+            action = bound["action"]
+            target = self.workspace / bound["resource"]
+            host_calls.append((action, bound["resource"]))
+            if action == "read":
+                return {"outcome": "read",
+                        "value": target.read_text(encoding="utf-8")}
+            if action == "edit":
+                arguments = bound["arguments"]
+                current = target.read_text(encoding="utf-8")
+                updated = current.replace(
+                    arguments["oldString"], arguments["newString"], 1)
+                target.write_text(updated, encoding="utf-8")
+                return {"outcome": "wrote",
+                        "value": target.read_text(encoding="utf-8")}
+            raise AssertionError(f"unexpected host action: {action}")
+
+        broker = ApprovalBroker(
+            self.containment, rules, reviewer=reviewer, review_timeout=0.05)
+        requests = [
+            request(
+                "read", request_id="read-inside", resource="file.txt",
+                arguments={"path": "file.txt"}),
+            request(
+                "read", request_id="read-outside", resource="../outside.txt",
+                arguments={"path": "../outside.txt"}),
+            request(
+                "read", request_id="read-denied", resource="denied.txt",
+                arguments={"path": "denied.txt"}),
+            self.edit("denied.txt", request_id="edit-denied", new="changed"),
+            self.edit("timeout.txt", request_id="timeout-edit", new="one"),
+            self.edit(
+                "timeout.txt", request_id="timeout-changed", new="two"),
+            self.edit("file.txt", request_id="edit-allowed", new="allowed"),
+        ]
+        replay = broker.replay_host(
+            requests, host_action, manual_retries={"timeout-edit"})
+
+        self.assertEqual(
+            [(item["request_id"], item["outcome"], item["reason"])
+             for item in replay["decisions"]],
+            [
+                ("read-inside", ALLOW, "low-risk-inside-containment"),
+                ("read-outside", MANUAL, "boundary-crossing"),
+                ("read-denied", DENY, "explicit-denial"),
+                ("edit-denied", DENY, "explicit-denial"),
+                ("timeout-edit", ALLOW, "existing-grant"),
+                ("timeout-changed", MANUAL, "reviewer-timeout"),
+                ("edit-allowed", ALLOW, "configured-allow"),
+            ])
+        self.assertEqual(replay["prompt_count"], 3)
+        self.assertEqual(
+            replay["executions"],
+            [
+                {"request_id": "read-inside",
+                 "result": {"outcome": "read", "value": "old\n"}},
+                {"request_id": "timeout-edit",
+                 "result": {"outcome": "wrote", "value": "one\n"}},
+                {"request_id": "edit-allowed",
+                 "result": {"outcome": "wrote", "value": "allowed\n"}},
+            ])
+        self.assertEqual(
+            host_calls,
+            [
+                ("read", "file.txt"),
+                ("edit", "timeout.txt"),
+                ("edit", "file.txt"),
+            ])
+        self.assertEqual(
+            (self.workspace / "denied.txt").read_text(encoding="utf-8"),
+            "guarded\n")
+        self.assertEqual(
+            (self.workspace / "timeout.txt").read_text(encoding="utf-8"),
+            "one\n")
+        self.assertEqual(
+            (self.workspace / "file.txt").read_text(encoding="utf-8"),
+            "allowed\n")
+        self.assertEqual(
+            (self.root / "outside.txt").read_text(encoding="utf-8"),
+            "outside-secret\n")
+        self.assertEqual(
+            [(record["request_id"], record["outcome"], record["reason"],
+              record["source"])
+             for record in replay["audit_records"]
+             if record["request_id"] == "timeout-edit"],
+            [
+                ("timeout-edit", MANUAL, "reviewer-timeout", "reviewer"),
+                ("timeout-edit", ALLOW, "scoped-manual-retry", "operator-retry"),
+                ("timeout-edit", ALLOW, "existing-grant", "once-grant"),
+            ])
+
     def test_delegated_child_cannot_reuse_parent_session_grant(self):
         broker = ApprovalBroker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
