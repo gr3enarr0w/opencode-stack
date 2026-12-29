@@ -5,7 +5,9 @@ import sys
 
 GATEWAY_FILES = {
     "test_update_journal.py",
+    "test_upgrade_rollback.py",
     "update_journal.py",
+    "upgrade_rollback.py",
 
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
