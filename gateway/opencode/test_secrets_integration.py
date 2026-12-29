@@ -898,6 +898,21 @@ def exercise_safe_execution(gateway):
             json.loads(line) for line in paths["hook_trace"].read_text().splitlines()
             if line.strip()
         ]
+        redaction = subprocess.run(
+            [sys.executable, "-B", str(GATEWAY / "credential_guard.py"), "safe-run",
+             "--redact-output", "--required-env", "OPENCODE_GATEWAY_KEY", "--",
+             sys.executable, "-c",
+             "import os, sys; v = os.environ['OPENCODE_GATEWAY_KEY']; "
+             "print('child=' + v); print('hook=' + v, file=sys.stderr); sys.exit(5)"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert redaction.returncode == 5, (
+            "safe-run did not propagate child exit status", redaction.returncode,
+            redaction.stderr,
+        )
+        assert gateway["OPENCODE_FIXTURE_KEY"] not in redaction.stdout + redaction.stderr
+        assert "child=[redacted]" in redaction.stdout, "child output was not redacted"
+        assert "hook=[redacted]" in redaction.stderr, "stderr was not redacted"
         process_record, = [item for item in hook_records if item.get("kind") == "process"]
         assert process_record["env_matches"] == ["gateway_key"], process_record
         assert process_record["env_names"] == [], process_record

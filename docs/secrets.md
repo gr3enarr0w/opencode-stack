@@ -154,11 +154,23 @@ The wrapper:
 - makes relative global instruction and local plugin paths absolute against the
   source configuration directory before writing the temporary copy, and removes
   the temporary copy and default state directories after the child exits;
-- propagates the child's exit status and passes through stdio.
+- leaves the child's stdout and stderr inherited by default, so existing
+  interactive command execution is neither buffered nor redirected, and
+  propagates the child's exit status. This also keeps non-credential required
+  values such as `SAFE_REQUIRED` visible;
+- with explicit opt-in `--redact-output` (intended for bounded noninteractive
+  helpers), captures the child's stdout and stderr, replaces the values of
+  required credentials and allowed credential-like variables with `[redacted]`,
+  writes the filtered streams, and propagates the child's exit status. The
+  wrapper seeds the redaction values only from authorized credential-like
+  names in the minimal child environment, never from non-credential values or
+  unrelated parent variables. Capturing buffers output until the child exits
+  and does not preserve relative stdout/stderr timing.
 
 Without `--protect-credentials`, the command still uses the minimal environment
 but does not create a protected configuration or deny shell. Use the flag when
-any credential is present in the child environment.
+any credential is present in the child environment. Add `--redact-output` only
+for bounded noninteractive helpers where credential output filtering is needed.
 
 Limitations of this local wrapper:
 
@@ -176,9 +188,14 @@ Limitations of this local wrapper:
   container or sandbox when state must not persist or reach the user's home.
   Default redirection also does not prove where every client version stores
   logs or exports;
-- child stdio is passed through without filtering; a wrapped command that prints
-  a required credential is not redacted. Use the canary scanner for fixture
-  evidence and do not wrap commands that echo secrets;
+- opt-in `--redact-output` filtering targets exact authorized credential values
+  in stdout and stderr. It does not redact non-credential required values,
+  transformed encodings, partial fragments, data written directly to files,
+  logs, sockets or other descriptors, nor does it prevent a process from using
+  its authorized credential. Capturing output also buffers it until the child
+  exits and does not preserve relative stdout/stderr timing, which is why it is
+  opt-in rather than the default for interactive clients. Use the canary
+  scanner and OS/container isolation for stronger boundaries;
 - JSONC, unreadable/symlink configurations and non-list permission declarations
   are rejected rather than parsed or repaired;
 - only global instructions and local plugin package paths are rewritten for the
