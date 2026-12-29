@@ -55,7 +55,7 @@ def run(binary, *, live=False):
         for mode in ("run", "probe"):
             subprocess.run([sys.executable, "-B", HERE / "test_cli_ux.py", "--binary", binary,
                             "--mode", mode], check=True, env={**env, **gateway_env}, stdin=subprocess.DEVNULL, timeout=120)
-    for name in ("routing", "recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
+    for name in ("routing", "recovery", "gsd_recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "auto_cache_recovery", "lsp", "decision_review", "prompt_prefix",
                  "context_usage", "question", "role_developer", "containment", "extension_trust", "secrets", "steering", "compaction", "code_mode", "engram_form", "attention", "worktree_isolation", "index_comparison", "prompt_selection", "approvals", "gsd_waves", "rollback"):
         args = [sys.executable, "-B", HERE / f"test_{name}_integration.py"]
