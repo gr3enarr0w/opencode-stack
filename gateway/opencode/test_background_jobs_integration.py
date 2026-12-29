@@ -41,9 +41,14 @@ SUPERVISED_LABELS = ("sup-build", "sup-sibling", "sup-complete", "sup-timeout")
 OWNERS = tuple(f"442 {label} owner" for label in LABELS)
 ROOT_PROMPTS = tuple(f"442-delegate-{label}" for label in LABELS)
 CHILD_PROMPTS = tuple(f"442-run-{label}" for label in LABELS)
+TIMEOUT_CALL_ID = "call_442_timeout"
+TIMEOUT_MESSAGE = re.compile(
+    r"\btimed\s+out\b|\btimeout\s+(?:exceeded|after)\b|\bexceed(?:ed|ing)\s+(?:the\s+)?timeout\b", re.I,
+)
 # All commands issued by the scripted provider are assembled here, not from input.
 WORKER = '''\
 from pathlib import Path
+import fcntl
 import os
 import select
 import sys
@@ -64,6 +69,9 @@ if label == "pty":
 assert label in ("build", "sibling", "completed", "timeout",
                  "sup-build", "sup-sibling", "sup-complete", "sup-timeout")
 root = Path(__file__).resolve().parent
+# Keep the lock until process exit, including when the worker is killed.
+liveness = (root / f"{label}.alive").open("a")
+fcntl.flock(liveness, fcntl.LOCK_SH)
 with (root / f"{label}.starts").open("a") as starts:
     starts.write(f"{os.getpid()}\\n")
 print(f"442-RECENT-{label}", flush=True)
@@ -86,6 +94,17 @@ def report(probe, outcome, **details):
 def canonical_version(value):
     # Strip only the known CLI banner, not an arbitrary version-looking substring.
     return value.strip().removeprefix("opencode ").removeprefix("v")
+
+
+def timeout_tool_result(messages):
+    return any(m.get("role") == "tool" and m.get("tool_call_id") == TIMEOUT_CALL_ID
+               and TIMEOUT_MESSAGE.search(text_content(m.get("content"))) for m in messages)
+
+
+def text_content(content):
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return content if isinstance(content, str) else ""
 
 
 def response_data(value):
@@ -163,14 +182,9 @@ class ScriptedModel(BaseHTTPRequestHandler):
         tools = {row["function"]["name"]: row["function"].get("parameters", {}).get("properties", {})
                  for row in data.get("tools", [])}
 
-        def text(content):
-            if isinstance(content, list):
-                return "".join(part.get("text", "") for part in content if isinstance(part, dict))
-            return content if isinstance(content, str) else ""
-
-        users = [text(m.get("content")) for m in messages if m.get("role") == "user"]
+        users = [text_content(m.get("content")) for m in messages if m.get("role") == "user"]
         last_prompt = max((i for i, m in enumerate(messages) if m.get("role") == "user"
-                           and not text(m.get("content")).lstrip().startswith("<background-result")), default=-1)
+                           and not text_content(m.get("content")).lstrip().startswith("<background-result")), default=-1)
         tools_used = any(m.get("tool_calls") or m.get("role") == "tool" for m in messages[last_prompt + 1:])
         tool, args = None, None
         answer = "442 fixture reply" if tools else "442 fixture"
@@ -190,7 +204,7 @@ class ScriptedModel(BaseHTTPRequestHandler):
                     # Report only markers the native shell actually returned to
                     # the model. This is separate from raw tool output recovery.
                     markers = (f"442-RECENT-{label}", f"442-DONE-{label}")
-                    outputs = [text(m.get("content")) for m in messages[last_prompt + 1:]
+                    outputs = [text_content(m.get("content")) for m in messages[last_prompt + 1:]
                                if m.get("role") == "tool"]
                     received = [marker for marker in markers if any(marker in output for output in outputs)]
                     if received:
@@ -203,20 +217,30 @@ class ScriptedModel(BaseHTTPRequestHandler):
                 else:
                     answer = "442-PARENT-RESULT-" + label
                 break
-        if "442-timeout" in users and "shell" in tools and not tools_used:
-            properties = tools["shell"]
-            self.server.timeout_fields = sorted(k for k in properties if "timeout" in k.lower())
-            field = next((k for k in ("timeout", "timeoutMs") if k in properties), None)
-            if field and properties[field].get("type") in ("number", "integer"):
-                # Only exercise a field with a known milliseconds contract.
-                description = properties[field].get("description", "").lower()
-                if field == "timeoutMs" or "millisecond" in description:
+        call_id = "call_442"
+        if "442-timeout" in users:
+            if "shell" in tools and not tools_used:
+                properties = tools["shell"]
+                self.server.timeout_fields = sorted(k for k in properties if "timeout" in k.lower())
+                for field in ("timeoutMs", "timeout"):
+                    schema = properties.get(field, {})
+                    if schema.get("type") not in ("number", "integer"):
+                        continue
+                    if field == "timeout" and "millisecond" not in schema.get("description", "").lower():
+                        continue
+                    # Only exercise a field with a known milliseconds contract.
                     tool, args = "shell", {"command": self.server.commands["timeout"], field: 2000}
                     if "description" in properties:
                         args["description"] = "Run 442 timeout fixture"
-                    self.server.timeout_requested = True
+                    call_id = TIMEOUT_CALL_ID
+                    self.server.timeout_field = field
+                    break
+            elif timeout_tool_result(messages[last_prompt + 1:]):
+                self.server.timeout_returned = True
+            if not tools_used and tool is None:
+                answer = "442-TIMEOUT-FIELD-UNAVAILABLE"
         if tool:
-            delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function", "id": "call_442",
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, "type": "function", "id": call_id,
                      "function": {"name": tool, "arguments": json.dumps(args)}}]}
         else:
             delta = {"role": "assistant", "content": answer}
@@ -449,6 +473,21 @@ def starts(project, label):
     return len(file.read_text().splitlines()) if file.exists() else 0
 
 
+def worker_status(project, label):
+    # The worker locks before publishing its first heartbeat. Absence of a
+    # heartbeat is not evidence of exit, and a flat heartbeat is not liveness.
+    if heartbeat(project, label) < 0:
+        return "unknown"
+    try:
+        with (project / f"{label}.alive").open("rb") as witness:
+            fcntl.flock(witness, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "active"
+    except OSError:
+        return "unknown"
+    return "stopped"
+
+
 def history(api, session):
     code, value = api.request(f"/api/session/{session}/message")
     rows = response_data(value)
@@ -515,30 +554,29 @@ def create_session(api, title):
 def timeout_probe(api, project, model):
     owner = create_session(api, "442 timeout owner")
     api.prompt(owner, "442-timeout")
-    wait_for(lambda: model.timeout_requested or "442 fixture reply" in result_text(api, owner),
+    wait_for(lambda: model.timeout_field or "442-TIMEOUT-FIELD-UNAVAILABLE" in result_text(api, owner),
              "Timeout fixture did not reach the native session")
-    if not model.timeout_requested:
-        report("shell_timeout", "not_exercised", schema_fields=model.timeout_fields)
+    if not model.timeout_field:
+        report("shell_timeout", "not_exercised", schema_fields=model.timeout_fields, retry_issued=False)
         return False
     wait_for(lambda: heartbeat(project, "timeout") >= 0, "Timeout fixture never started")
-    def timeout_in_history():
-        transcript = result_text(api, owner).lower()
-        return any(word in transcript for word in ("timed out", "timeout exceeded"))
-
     try:
-        wait_for(timeout_in_history, "No timeout marker in native session history", seconds=8)
+        wait_for(lambda: model.timeout_returned, "No timeout in the correlated native tool result", seconds=8)
+        confirmed = True
     except AssertionError:
-        report("shell_timeout", "timeout_not_observed", owner=owner, retry_issued=False)
-        return False
-    # Start the progress sample only after the timeout appears in history.
+        confirmed = False
+    # Sample only after timeout evidence or after the observation window. The
+    # latter does not establish that native OpenCode reported a timeout.
     first = heartbeat(project, "timeout")
     time.sleep(.9)
-    active = heartbeat(project, "timeout") > first
+    process_status = worker_status(project, "timeout")
     require(starts(project, "timeout") == 1, "Native timeout fixture started more than once")
-    report("shell_timeout", "sampled", owner=owner, heartbeat_advancing=active,
-           process_status="active" if active else "unknown",
-           timeout_word_in_transcript=True, retry_issued=False)
-    return True
+    outcome = "timeout_not_observed" if not confirmed else "sampled" if process_status != "unknown" else "liveness_unknown"
+    report("shell_timeout", outcome, owner=owner, heartbeat_advancing=heartbeat(project, "timeout") > first,
+           process_status=process_status, timeout_field=model.timeout_field,
+           timeout_in_correlated_tool_result=confirmed,
+           timeout_word_in_transcript=bool(TIMEOUT_MESSAGE.search(result_text(api, owner))), retry_issued=False)
+    return confirmed and process_status != "unknown"
 
 
 def supervised_scenario(owner_ids, project):
@@ -602,19 +640,32 @@ def supervised_scenario(owner_ids, project):
         report("supervisor_cross_owner_denied", "observed", exit=denied.returncode,
                target_active=True)
 
-        recovered = json.loads(cli("output", "--owner", owner_ids[0], "--job",
-                                   build["job"], "--tail", "4096").stdout)
-        require("442-RECENT-sup-build" in recovered["output"],
-                "Supervised recent output was not recovered")
-        report("supervisor_output_recovery", "observed", owner=owner_ids[0], job=build["job"],
-               tail_chars=len(recovered["output"]), truncated=recovered["truncated"])
+        # Fresh CLI processes recover both jobs using their persisted owner and job IDs.
+        for owner, row, label in ((owner_ids[0], build, "sup-build"),
+                                  (owner_ids[1], sibling, "sup-sibling")):
+            job = row["job"]
+            current = status(owner, job)
+            require(current["owner"] == owner and current["job"] == job
+                    and current["state"] == "running" and current["active"],
+                    f"Supervised {label} was not rediscovered as running")
+            recovered = json.loads(cli("output", "--owner", owner, "--job", job, "--tail", "4096").stdout)
+            require(f"442-RECENT-{label}" in recovered["output"],
+                    f"Supervised {label} recent output was not recovered")
+            after_read = heartbeat(project, label)
+            wait_for(lambda: heartbeat(project, label) > after_read,
+                     f"Supervised {label} stopped progressing after output recovery")
+            report("supervisor_output_recovery", "observed", owner=owner, job=job, label=label,
+                   state=current["state"], heartbeat_progressed_after_read=True,
+                   tail_chars=len(recovered["output"]), truncated=recovered["truncated"])
 
-        before_sibling = heartbeat(project, "sup-sibling")
         cancelled = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
                                    build["job"], "--grace", "1").stdout)
         require(cancelled["outcome"] == "cancelled" and cancelled["signalled"]
                 and not cancelled["restarted"], "Supervised build cancellation failed")
-        wait_for(lambda: heartbeat(project, "sup-sibling") > before_sibling,
+        require(worker_status(project, "sup-build") == "stopped",
+                "Supervised build worker remained live after cancellation")
+        after_cancel = heartbeat(project, "sup-sibling")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > after_cancel,
                  "Supervised build cancellation interrupted sibling")
         require(starts(project, "sup-build") == 1, "Supervised build restarted on cancellation")
         report("supervisor_cancel_scope", "observed", job=build["job"], sibling=sibling["job"],
@@ -627,13 +678,13 @@ def supervised_scenario(owner_ids, project):
         completed = wait_status(owner_ids[2], complete["job"],
                                 lambda row: row["state"] == "completed" and not row["active"],
                                 "Supervised completed job did not report completion")
-        before_sibling = heartbeat(project, "sup-sibling")
         completed_cancel = json.loads(cli("cancel", "--owner", owner_ids[2], "--job",
                                           complete["job"]).stdout)
         require(completed_cancel["outcome"] == "already_terminal"
                 and not completed_cancel["signalled"] and not completed_cancel["restarted"],
                 "Supervised completed cancellation was not a no-op")
-        wait_for(lambda: heartbeat(project, "sup-sibling") > before_sibling,
+        after_cancel = heartbeat(project, "sup-sibling")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > after_cancel,
                  "Supervised completed cancellation interrupted sibling")
         require(starts(project, "sup-complete") == 1,
                 "Supervised completed job restarted on cancellation")
@@ -645,8 +696,9 @@ def supervised_scenario(owner_ids, project):
             owner_ids[0], timed["job"],
             lambda row: row["state"] == "timed_out" and row["active"],
             "Supervised timeout did not report an active process")
-        require(not timed_status["retry_allowed"],
-                "Supervised timeout allowed retry while process remained active")
+        require(timed_status["timed_out"] and not timed_status["retry_allowed"]
+                and worker_status(project, "sup-timeout") == "active",
+                "Supervised timeout did not block retry for a live worker")
         before_timeout = heartbeat(project, "sup-timeout")
         wait_for(lambda: heartbeat(project, "sup-timeout") > before_timeout,
                  "Supervised timeout fixture did not remain active")
@@ -659,6 +711,7 @@ def supervised_scenario(owner_ids, project):
         require(timed_cancel["outcome"] == "cancelled", "Supervised timeout cancellation failed")
         after_timeout = status(owner_ids[0], timed["job"])
         require(not after_timeout["active"] and after_timeout["retry_allowed"]
+                and worker_status(project, "sup-timeout") == "stopped"
                 and starts(project, "sup-timeout") == 1,
                 "Supervised timeout did not stop cleanly without a blind retry")
         report("supervisor_timeout_cancel", "observed", job=timed["job"],
@@ -716,13 +769,15 @@ def exercise(binary, api, project, env, model, abort_path):
     optional_snapshot(api, owner_ids, "started")
     (project / "completed.finish").touch()
     wait_for(lambda: (project / "completed.finished").exists(), "Completed fixture did not reach its exit marker")
-    before = {label: heartbeat(project, label) for label in LABELS[:2]}
+    with tui(binary, api, owner_ids[1], project, env) as term:
+        sibling_visible = observe_owner(term, "tui_sibling_reconnect", 1)
     with tui(binary, api, owner_ids[0], project, env) as term:
         visible = observe_owner(term, "tui_reconnect", 0)
-        wait_for(lambda: all(heartbeat(project, label) > before[label] for label in LABELS[:2]),
-                 "An active fixture descendant did not continue after client disconnect")
+        after_attach = {label: heartbeat(project, label) for label in LABELS[:2]}
+        wait_for(lambda: all(heartbeat(project, label) > after_attach[label] for label in LABELS[:2]),
+                 "An active fixture descendant did not continue after client reconnect")
         report("client_disconnect", "both_processes_still_progressing", owners=owner_ids[:2],
-               tui_owner_rendered=visible)
+               tui_owner_rendered=visible, tui_sibling_owner_rendered=sibling_visible)
         children = [child_id(api, owner) for owner in owner_ids]
         bound = all(children) and len(set(children)) == len(children) and not set(children) & set(owner_ids)
         report("descendant_binding", "observed" if bound else "incomplete", owners=owner_ids, children=children)
@@ -781,17 +836,19 @@ def exercise(binary, api, project, env, model, abort_path):
             before = {label: heartbeat(project, label) for label in LABELS[:2]}
             wait_for(lambda: all(heartbeat(project, label) > before[label] for label in before),
                      "Active fixtures did not both progress before abort")
+            require(worker_status(project, "build") == "active", "Native build was not live before abort")
             code, path = abort_child(build)
             time.sleep(1)
             last = {label: heartbeat(project, label) for label in LABELS[:2]}
             wait_for(lambda: heartbeat(project, "sibling") > last["sibling"], "Active build abort interrupted sibling")
             time.sleep(1.2)
             advancing = heartbeat(project, "build") > last["build"]
+            target_status = worker_status(project, "build")
             report("active_child_abort", "rejected_or_unavailable" if not 200 <= code < 300 else
-                   "target_still_progressing" if advancing else "target_progress_stopped_in_sample",
-                   http=code, path=path, child=build, sibling=sibling, sibling_progressed=True,
+                   f"target_worker_{target_status}", http=code, path=path, child=build,
+                   sibling=sibling, sibling_progressed=True, target_worker_status=target_status,
                    target_heartbeat_advancing=advancing)
-            if advancing or not 200 <= code < 300:
+            if advancing or target_status != "stopped" or not 200 <= code < 300:
                 gaps.append("active_child_abort")
         else:
             report("active_child_abort", "not_exercised", reason="no unique verified owner binding")
@@ -865,7 +922,9 @@ def main():
                           for label in (*LABELS, "timeout", "pty")}
         model.tool_names, model.shell_fields = set(), set()
         model.shell_results = {}
-        model.timeout_fields, model.timeout_requested = [], False
+        model.timeout_fields = []
+        model.timeout_field = None
+        model.timeout_returned = False
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

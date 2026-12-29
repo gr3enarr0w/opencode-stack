@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,9 @@ import tempfile
 import time
 import unittest
 
-from opencode.test_background_jobs_integration import WORKER, supervised_scenario
+from opencode.test_background_jobs_integration import (
+    TIMEOUT_CALL_ID, WORKER, supervised_scenario, timeout_tool_result, worker_status,
+)
 
 SCRIPT = Path(__file__).with_name("background_jobs.py").resolve()
 
@@ -141,6 +144,30 @@ class BackgroundJobsTests(unittest.TestCase):
         path = self.root / f"{name}.starts"
         return len(path.read_text().splitlines()) if path.exists() else 0
 
+    def test_native_timeout_requires_a_correlated_tool_result(self):
+        marker = "Command aborted after exceeding timeout"
+        self.assertFalse(timeout_tool_result([
+            {"role": "assistant", "content": marker},
+            {"role": "tool", "tool_call_id": "call_other", "content": marker},
+            {"role": "tool", "tool_call_id": TIMEOUT_CALL_ID, "content": "Permission denied"},
+        ]))
+        self.assertTrue(timeout_tool_result([
+            {"role": "tool", "tool_call_id": TIMEOUT_CALL_ID,
+             "content": [{"type": "text", "text": marker}]},
+        ]))
+
+    def test_native_worker_status_distinguishes_flat_heartbeat_from_exit(self):
+        label = "timeout"
+        witness = self.root / f"{label}.alive"
+        with witness.open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertEqual(worker_status(self.root, label), "unknown")
+            (self.root / f"{label}.heartbeat").write_text("0")
+            self.assertEqual(worker_status(self.root, label), "active")
+        self.assertEqual(worker_status(self.root, label), "stopped")
+        witness.unlink()
+        self.assertEqual(worker_status(self.root, label), "unknown")
+
     def test_supervised_scenario_reports_cancellation_outcomes(self):
         (self.root / "fixture_build.py").write_text(WORKER)
         output = io.StringIO()
@@ -148,10 +175,18 @@ class BackgroundJobsTests(unittest.TestCase):
             supervised_scenario((self.owner, self.other_owner, "ses_fixture_completed_owner"), self.root)
 
         records = {}
+        recovered = {}
         for line in output.getvalue().splitlines():
             self.assertTrue(line.startswith("JOBS_442 "), line)
             row = json.loads(line.removeprefix("JOBS_442 "))
             records[row["probe"]] = row
+            if row["probe"] == "supervisor_output_recovery":
+                recovered[row["label"]] = row
+        self.assertEqual(set(recovered), {"sup-build", "sup-sibling"})
+        for label, owner in (("sup-build", self.owner), ("sup-sibling", self.other_owner)):
+            self.assertEqual(recovered[label]["owner"], owner)
+            self.assertEqual(recovered[label]["state"], "running")
+            self.assertTrue(recovered[label]["heartbeat_progressed_after_read"])
         for probe, cancel_outcome in (
             ("supervisor_cancel_scope", "cancelled"),
             ("supervisor_completed_cancel", "already_terminal"),
