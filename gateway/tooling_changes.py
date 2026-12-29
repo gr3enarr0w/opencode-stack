@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "desktop_parity.py", "test_desktop_parity.py",
     "test_verified_versions.py",
     "test_compaction.py",
 

@@ -307,6 +307,45 @@ class ParityEvidenceTest(unittest.TestCase):
 
 
 class ParityCliTest(unittest.TestCase):
+    def test_check_inventory_repository_root_passes(self):
+        root = SCRIPT.resolve().parents[1]
+        report = desktop_parity.inventory_completeness(root)
+        self.assertEqual(report["status"], "passed")
+
+    def test_enabled_opt_in_plugin_fails_inventory_when_unmapped(self):
+        from unittest import mock
+
+        shipped = {
+            "plugin_packages": [],
+            "plugin_dirs": ["prompt-preparation"],
+            "skills": [],
+        }
+        with mock.patch.object(
+            desktop_parity, "repository_shipped_capabilities", return_value=shipped
+        ), mock.patch.object(desktop_parity, "PLUGIN_CAPABILITIES", {}):
+            report = desktop_parity.inventory_completeness(".")
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(
+            any(gap["code"] == "uncovered_shipped_plugin" for gap in report["gaps"])
+        )
+
+    def test_unknown_external_plugin_fails_inventory(self):
+        from unittest import mock
+
+        shipped = {
+            "plugin_packages": ["unknown-external-package"],
+            "plugin_dirs": [],
+            "skills": [],
+        }
+        with mock.patch.object(
+            desktop_parity, "repository_shipped_capabilities", return_value=shipped
+        ):
+            report = desktop_parity.inventory_completeness(".")
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(
+            any(gap["code"] == "uncovered_shipped_plugin" for gap in report["gaps"])
+        )
+
     def run_cli(self, *args, payload=None):
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), *map(str, args)],

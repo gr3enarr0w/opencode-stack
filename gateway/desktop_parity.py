@@ -53,6 +53,15 @@ OBSERVATION_FIELDS = {
 }
 OPTIONAL_OBSERVATION_FIELDS = {"related_issues"}
 DESKTOP_GUI_FIELDS = ("gui_observed", "shell_bootstrap", "app_window_observed")
+OBSERVATION_RESULTS = ("passed", "incomplete", "failed")
+
+# Capabilities that are documented and tracked but deliberately not enabled in
+# the shipped normal profile. They stay in the inventory so their absence is
+# explicit, but they are marked shipped=False and excluded from the shipped
+# completeness obligation.
+OPT_IN_CAPABILITIES = {
+    "plugin.prompt-preparation": "documented opt-in candidate; not enabled in gateway/opencode/opencode.json",
+}
 
 NOT_ESTABLISHED = [
     "evidence_provenance",
@@ -815,6 +824,196 @@ CAPABILITIES = [
 ]
 
 
+# Local plugin directories shipped and enabled by the normal profile map to one
+# inventory capability each. The pinned DCP npm package maps to its own row.
+# Any new plugin directory, or a package added to the normal profile, that is
+# not in this map is an uncovered shipped capability.
+PLUGIN_CAPABILITIES = {
+    "local-routing": "plugin.local-routing",
+    "engram-memory": "plugin.engram-memory",
+    "engram-decision-review": "plugin.engram-decision-review",
+    "prompt-preparation": "plugin.prompt-preparation",
+    "local-skill-router": "plugin.local-skill-router",
+    "tracker-reconciliation": "plugin.tracker-reconciliation",
+}
+DCP_PACKAGE_PREFIX = "@tarquinen/opencode-dcp@"
+DCP_CAPABILITY = "plugin.dcp-compaction"
+# The curated skills shipped in gateway/opencode/upstream-skills/catalog.json
+# are tracked collectively by skill.catalog-selection. A newly shipped skill is
+# not covered until it appears here with an explicit capability row.
+CURATED_SKILL_CAPABILITY = "skill.catalog-selection"
+SHIPPED_SKILL_IDS = (
+    "acquire-codebase-knowledge",
+    "context-map",
+    "bug-reproduction-brief",
+    "create-specification",
+    "create-technical-spike",
+    "create-architectural-decision-record",
+    "create-implementation-plan",
+    "threat-model-analyst",
+    "frontend-design",
+    "docker-expert",
+    "mcp-builder",
+    "test-gap-audit",
+    "webapp-testing",
+    "bug-receipt",
+    "code-review",
+    "pr-address-feedback",
+    "security-review",
+    "postgresql-code-review",
+    "sql-object-impact-analysis",
+    "diagnose-ci-gate",
+    "github-actions-hardening",
+    "devops-rollout-plan",
+    "github-release",
+    "incident-postmortem",
+    "web-performance-investigation",
+    "dependabot",
+    "documentation-writer",
+    "docs-sync-audit",
+    "doc-coauthoring",
+    "lean-comments",
+    "internal-comms",
+    "meeting-minutes",
+    "docx",
+    "pptx",
+    "xlsx",
+    "pdf",
+    "harness-engineering",
+    "create-agentsmd",
+    "agent-skill-stack",
+    "suggest-agent-roles",
+    "suggest-repo-instructions",
+    "skill-creator",
+    "skill-distribution-audit",
+    "eval-driven-dev",
+    "verify-agent-action",
+    "mcp-release-qa",
+    "jira-manage",
+    "confluence-manage",
+    "slack-integration",
+    "google-drive-search",
+    "google-docs-edit",
+    "google-sheets-work",
+    "google-calendar-schedule",
+    "gmail-draft",
+    "grounded-docs-research",
+    "artificial-analysis-compare",
+    "engram-memory-review",
+    "litellm-routing-maintenance",
+    "strands-selection-eval",
+)
+
+
+def repository_shipped_capabilities(root):
+    """Read the shipped plugin and skill inventory from the repository tree.
+
+    This is read-only and never imports or executes the repository code.
+    """
+    root = Path(root)
+    opencode = root / "gateway" / "opencode"
+    config_path = opencode / "opencode.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    plugins = []
+    for entry in config.get("plugins", []):
+        package = entry.get("package") if isinstance(entry, dict) else None
+        if not isinstance(package, str):
+            continue
+        plugins.append(package)
+    catalog_path = opencode / "upstream-skills" / "catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    skills = [
+        entry["id"] for entry in catalog
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    ]
+    plugin_dirs = sorted(
+        path.name for path in (opencode / "plugins").iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    )
+    return {
+        "plugin_packages": sorted(plugins),
+        "plugin_dirs": plugin_dirs,
+        "skills": sorted(skills),
+    }
+
+
+def inventory_completeness(root, rows=None):
+    """Fail closed when a shipped plugin or skill has no inventory capability."""
+    shipped = repository_shipped_capabilities(root)
+    known = {row["id"] for row in (rows if rows is not None else CAPABILITIES)}
+    uncovered_plugins = []
+    uncovered_skills = []
+    opt_in_enabled = []
+    enabled_dirs = set()
+    for package in shipped["plugin_packages"]:
+        if package.startswith("./plugins/"):
+            name = package[len("./plugins/"):].strip("/")
+            enabled_dirs.add(name)
+            capability = PLUGIN_CAPABILITIES.get(name)
+            if capability in OPT_IN_CAPABILITIES:
+                opt_in_enabled.append(package)
+            if capability is None or capability not in known:
+                uncovered_plugins.append(package)
+        elif package.startswith(DCP_PACKAGE_PREFIX):
+            if DCP_CAPABILITY not in known:
+                uncovered_plugins.append(package)
+        else:
+            uncovered_plugins.append(package)
+    for name in shipped["plugin_dirs"]:
+        if name in enabled_dirs:
+            continue
+        capability = PLUGIN_CAPABILITIES.get(name)
+        if capability in OPT_IN_CAPABILITIES:
+            if capability not in known:
+                uncovered_plugins.append("./plugins/" + name)
+            continue
+        # A local plugin directory that is neither enabled nor declared opt-in
+        # is an unrouted shipped artifact until covered.
+        if capability is None:
+            uncovered_plugins.append("./plugins/" + name)
+    expected_skills = set(SHIPPED_SKILL_IDS)
+    for skill in shipped["skills"]:
+        if skill not in expected_skills or CURATED_SKILL_CAPABILITY not in known:
+            uncovered_skills.append(skill)
+    for skill in sorted(expected_skills - set(shipped["skills"])):
+        # A declared shipped skill absent from the repository is stale mapping.
+        uncovered_skills.append(skill + " (missing from catalog)")
+    problems = []
+    for package in sorted(uncovered_plugins):
+        problems.append(
+            _gap(
+                "<inventory>",
+                "<both>",
+                "uncovered_shipped_plugin",
+                "shipped plugin has no inventory capability: " + package,
+            )
+        )
+    for package in sorted(opt_in_enabled):
+        problems.append(
+            _gap(
+                "<inventory>",
+                "<both>",
+                "opt_in_plugin_enabled",
+                "opt-in plugin must be promoted before enabling in the normal profile: " + package,
+            )
+        )
+    for skill in sorted(uncovered_skills):
+        problems.append(
+            _gap(
+                "<inventory>",
+                "<both>",
+                "uncovered_shipped_skill",
+                "shipped skill has no inventory capability: " + skill,
+            )
+        )
+    return {
+        "status": "failed" if problems else "passed",
+        "shipped_plugins": shipped["plugin_packages"],
+        "shipped_skills": shipped["skills"],
+        "gaps": problems,
+    }
+
+
 def inventory():
     """Return a fresh, deterministic copy of the versioned capability matrix."""
     rows = []
@@ -822,6 +1021,7 @@ def inventory():
         rows.append(
             {
                 **row,
+                "shipped": row["id"] not in OPT_IN_CAPABILITIES,
                 "related_issues": sorted(set([row["source_issue"], *row["related_issues"]])),
                 "steps": {
                     "terminal": list(row["steps"]["terminal"]),
@@ -1265,6 +1465,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--inventory", action="store_true", help="print the versioned capability inventory")
+    mode.add_argument(
+        "--check-inventory",
+        action="store_true",
+        help="check repository inventory completeness",
+    )
     mode.add_argument("--fixture", action="store_true", help="validate the built-in synthetic fixture")
     mode.add_argument(
         "--evidence",
@@ -1280,6 +1485,14 @@ def main(argv=None):
     if args.inventory:
         print(json.dumps(inventory(), indent=2, sort_keys=True))
         return 0
+    if args.check_inventory:
+        try:
+            report = inventory_completeness(Path(__file__).resolve().parents[1])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            print(json.dumps({"status": "error"}, sort_keys=True))
+            return 2
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["status"] == "passed" else 1
     if args.fixture:
         report = check_evidence(fixture_document(), fixture=True)
         print(json.dumps(report, indent=2, sort_keys=True))
