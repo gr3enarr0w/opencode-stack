@@ -13,6 +13,7 @@ python3 -B -m unittest discover -s gateway -p test_prompt_preparation.py
 python3 -B -m unittest discover -s gateway -p test_prompt_preparation_bridge.py
 node --test gateway/opencode/plugins/prompt-preparation/index.test.ts
 python3 -B gateway/prompt_preparation_cli.py --binary "$OPENCODE_TEST_BINARY"
+python3 -B gateway/opencode/test_prompt_preparation_integration.py --binary "$OPENCODE_TEST_BINARY"
 ```
 
 The parent-run gates remain:
@@ -23,6 +24,8 @@ The parent-run gates remain:
 ```
 
 `gateway/prompt_preparation_cli.py` uses disposable HOME/config/state and a synthetic loopback provider. It runs the configured local executable fixture, or `gateway/prompt_preparation_bridge.py` against a temporary fixture `agent_prompt` package. It never calls a real model, hosted service or production graph. `gateway/opencode/test_question_integration.py` runs an installed OpenCode binary with a synthetic provider. Record the actual binary and service versions used when reporting results; fixture results do not populate the manual acceptance record below.
+
+`gateway/opencode/test_prompt_preparation_integration.py` is an isolated full-sequence regression registered in `gateway/opencode/cli_regressions.py` for `./test.sh --cli`. It uses one disposable manual-acceptance workspace, the installed OpenCode binary, a synthetic loopback provider, the real candidate plugin and bridge, and a temporary fixture `agent_prompt` module. It drives the ordinary `orchestrator` lead configuration through direct handling, actionable guidance with context reuse, one material clarification, a real failing local check and one scoped correcting verification, cancellation, denied access, an interrupted pending receipt requiring reconcile, and disabling then ordinary execution. It checks the redacted counters and rejects raw prompts, file contents and absolute paths. It is automated isolated evidence only, not a live model, hosted service or real graph run.
 
 ## Criteria and automated evidence
 
@@ -35,7 +38,9 @@ The parent-run gates remain:
 | Correction after a real failing check | CLI `check-correction`: preparation runs once, a real local shell check fails (`CHECK_FAILED`, exit 1), one scoped correction write follows, and the check passes once (`CHECK_PASSED`, exit 0) | Exactly one correction and one passing verification occur; only the scoped file changes and the supporting guide file is untouched. |
 | Cancellation, denied access and interrupted resume | CLI `interrupted-cancelled`, `pending-reconcile`, `denied-zero-edit`, `unavailable-tool`; plugin timeout/cancellation, denied-execution and interrupted-write tests; native question escape case | Cancellation or denial leaves zero dispatches/edits. A pending or interrupted receipt forces `reconcile` and is never resubmitted or replayed automatically. |
 | Redacted counters | CLI `check-correction` and `disable-verify` retain only `redacted`/`offline` flags and separate `preparation`, `interruptions` and `completion` counters/outcomes; assertions reject raw prompts, file names/content and check markers | Integration evidence separates preparation, interruptions and completion without raw content or private reasoning. Durable per-run receipts are isolated state, not copied into evidence. |
-| Normal profile unchanged; disable and verify | `test_prompt_preparation.py` ordinary-profile check; CLI `ordinary-bypass` and `disable-verify`; CLI `pending-reconcile` preserved pending receipt | Disabling removes only the candidate plugin and preserves earlier settings. Ordinary execution completes with no preparation tool, invocation or state change, and recovery never replays work. |
+| Normal profile unchanged; disable and verify | `test_prompt_preparation.py` ordinary-profile check; CLI `ordinary-bypass` and `disable-verify`; CLI `pending-reconcile` preserved pending receipt; full-sequence integration sections 6–9 | Disabling removes only the candidate plugin and preserves earlier settings. Ordinary execution completes with no preparation tool, invocation or state change, and recovery never replays work. |
+
+The full-sequence integration exercises the ordinary lead configuration with a synthetic provider and fixture graph only. The separate live manual run below must still observe the same sequence through the ordinary lead with the actual #399 graph and OpenCode; fixture or synthetic results cannot replace it.
 
 ## Disable and verify ordinary execution
 
@@ -48,7 +53,7 @@ Keep the normal profile unchanged. The candidate plugin is opt-in only through a
 
 ## Manual acceptance record (separate from fixtures)
 
-Status: awaiting the separate parent/operator run with the actual graph and OpenCode. Nothing in this fixture change establishes live acceptance.
+Status: awaiting the separate parent/operator live run with the actual graph and OpenCode through the ordinary lead. Automated fixture and isolated full-sequence integration checks are implemented separately; nothing in them establishes live acceptance.
 
 Use an isolated HOME/config/state and an explicitly selected isolated graph Python environment with the #399 `agent_prompt` package plus `gateway/prompt_preparation_bridge.py`. Do not modify the installed normal profile. Any hosted model or provider use needs separate explicit authorization; do not spend provider credits as part of automatic checks.
 
@@ -147,6 +152,19 @@ python3 -B gateway/prompt_preparation_cli.py \
 ```
 
 The report contains `redacted`/`offline` flags and separate `preparation`, `interruptions`, `completion` and `disable` outcome counters. It never includes raw prompts, file contents, advice text, private reasoning, secrets or absolute paths. Fixture runs and helper output are still not live evidence; the parent/operator records the actual graph/OpenCode run and redacted versions only after completing it.
+
+### 5. Full live sequence through the ordinary lead
+
+The isolated integration scenario and the scripted synthetic-provider controls above do not establish live acceptance and do not show that the ordinary lead completes the sequence. After creating the isolated workspace in step 1 and obtaining separate hosted-use authorization where applicable, run the real OpenCode binary with the ordinary `orchestrator` lead selected by the isolated candidate profile — not a scripted provider — in `$WORKSPACE/project`. Keep the tracked profile unchanged, use unique opaque revision ids, and record only redacted versions/digests and outcomes. If the ordinary lead does not call `prepare_prompt` for a step, record that observed bypass or failure honestly instead of scripting the call or editing the normal profile.
+
+1. **Direct handling:** ask for a clear direct edit. Confirm the ordinary lead completes it without calling `prepare_prompt`, running the preparation executable, or creating preparation state.
+2. **Actionable preparation and context reuse:** ask the ordinary lead to prepare the broken-link request for revision `<id>` (or test an explicitly authorized material-implicit request and record whether it chooses preparation). Confirm the receipt is terminal `draft` with structured guidance, guidance contains no technique labels or digests, and any edit stays within `README.md`. Continue the same session and ask it to reuse that preparation without repeating it; confirm no new executable invocation, repeated question or repeated edit.
+3. **One material question:** use a fresh revision id for an incomplete request. Confirm the ordinary lead pauses for one material question with no edit; answer it and use a new revision id. Confirm the `clarify` receipt and the answered `draft` receipt.
+4. **Actual failure and correction:** make `./check.sh` fail before correction (for example point `project/README.md` at a missing link or let the lead make an incomplete first edit), run `./check.sh` and observe `CHECK_FAILED` with nonzero exit. Have the ordinary lead make one scoped correction, rerun `./check.sh`, and observe `CHECK_PASSED` exit 0. Confirm `project/prompting-guide.md` is unchanged. Record failure, correction and verification separately, without raw content.
+5. **Cancellation, denial and interrupted resume:** drive the cancellation, denied-access and interrupted-resume/recovery checks in step 2 through the ordinary lead using the cancel config, pause trigger, pending receipt, isolated denial config and relaunch with the same revision id. Confirm the cancelled receipt terminal `cancelled`, `denied.txt` absent with the observed denial, `reconcile` for the pending receipt, zero executable resubmission and zero edits; never delete a pending receipt or force a replay.
+6. **Disable and ordinary operation:** run `--disable-manual-workspace "$WORKSPACE"`, start a fresh real OpenCode session with the restored config, confirm `prepare_prompt` is not offered, ask for the ordinary direct edit, and run `./ordinary-check.sh` expecting `ORDINARY_PASSED` exit 0 with no preparation invocation or new state. Then run `--report-manual-workspace "$WORKSPACE"` and record only the redacted counters plus actual versions/digests.
+
+Until this sequence is observed and recorded, the live acceptance remains open; the `test_prompt_preparation_integration.py` result is isolated automated evidence only.
 
 ## Local isolated manual observations — 2026-12-27 (not hosted acceptance)
 

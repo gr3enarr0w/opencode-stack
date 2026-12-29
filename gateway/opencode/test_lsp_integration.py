@@ -1,4 +1,4 @@
-"""Exercise local LSP diagnostics, navigation and fallback in OpenCode 2.6.7.
+"""Exercise local LSP diagnostics, navigation and fallback in OpenCode.
 
 The CLI/TUI sessions use a disposable home, a scripted loopback provider and
 a deterministic local Python language-server fixture. No hosted provider,
@@ -21,6 +21,10 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 from lsp import LspBridge, running_server
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 from test_cli_ux import terminal
 from test_lsp import BROKEN_APP, GOOD_APP, LIBRARY, write_fixture_server
 from trial import client_config
@@ -227,9 +231,9 @@ def check_version(binary):
             timeout=20,
         )
     output = (result.stdout + result.stderr).strip()
-    if result.returncode != 0 or not re.search(r"(?<!\d)2\.6\.7(?!\d)", output):
+    if result.returncode != 0 or canonical_version(output) not in SUPPORTED_VERSIONS:
         raise AssertionError(
-            f"Expected installed OpenCode 2.6.7, got exit {result.returncode}: {output[-500:]}"
+            f"Expected installed OpenCode in {SUPPORTED_VERSIONS}, got exit {result.returncode}: {output[-500:]}"
         )
     return output
 
@@ -518,7 +522,7 @@ def main(argv=None):
             provider.shutdown()
             worker.join(timeout=5)
     print(
-        "OpenCode 2.6.7 local LSP fixture passed CLI/TUI diagnostics, navigation, "
+        "OpenCode local LSP fixture passed CLI/TUI diagnostics, navigation, "
         "clearing and missing/failing-server fallback checks.",
         flush=True,
     )

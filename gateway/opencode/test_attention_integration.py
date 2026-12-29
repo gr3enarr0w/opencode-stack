@@ -1,7 +1,7 @@
 """Collect independent evidence for attention/navigation in a real OpenCode TUI.
 
 This is a capability probe, not an activation or feature test. It runs only an
-explicitly supplied OpenCode 2.6.7 executable in disposable HOME/XDG and
+explicitly supplied OpenCode executable in disposable HOME/XDG and
 project directories, with a loopback synthetic provider and no real services,
 accounts, memory writes, or credentials. False and unverified observations are
 reported as evidence, never converted into claims about native behavior.
@@ -33,6 +33,10 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import attention
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 from mini_screen import COLUMNS, ROWS, MiniScreen
 from test_cli_ux import KEY, Provider, gateway_session
 
@@ -1307,8 +1311,8 @@ def validate_binary(value):
     output = clean_version_output(result.stdout + result.stderr)
     if result.returncode != 0:
         raise SetupError(f"opencode --version exited {result.returncode}: {output}")
-    if "2.6.7" not in output:
-        raise SetupError(f"Expected OpenCode 2.6.7 from --version, observed {output!r}")
+    if canonical_version(output) not in SUPPORTED_VERSIONS:
+        raise SetupError(f"Expected OpenCode in {SUPPORTED_VERSIONS} from --version, observed {output!r}")
     return str(path), output
 
 
@@ -1321,7 +1325,7 @@ def scrub_error(exc):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=os.environ.get("OPENCODE_TEST_BINARY"),
-                        help="absolute path to the installed OpenCode 2.6.7 executable")
+                        help="absolute path to the installed OpenCode executable")
     parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS),
                         dest="scenarios", help="collect only this scenario; repeatable")
     args = parser.parse_args(argv)
