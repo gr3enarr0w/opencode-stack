@@ -222,6 +222,65 @@ class SanitizationTests(unittest.TestCase):
         self.assertIn(FINAL_CODE, cleaned["messages"][0]["text"])
         self.assertNotIn(FAKE_CREDENTIAL, json.dumps(cleaned))
 
+    def test_rendered_json_and_nested_sensitive_values_are_redacted(self):
+        plain = "fixture-plain-secret-" + TOKEN
+        transcript = {
+            "session": {"id": "ses_plain", "title": "Plain credential fixture"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"apiKey": {"nested": {"value": plain}}},
+                        "output": '{"credential": "' + plain + '"}',
+                    },
+                }],
+            }],
+        }
+        markdown = exporter.render_markdown(transcript, sanitize=True)
+        self.assertNotIn(plain, markdown)
+        self.assertIn(
+            '{"credential": "' + exporter.REDACTED + '"}', markdown,
+        )
+        self.assertIn(exporter.REDACTED, markdown)
+        self.assertIn('"value": "' + exporter.REDACTED + '"', markdown)
+
+        rendered_json = exporter.render_json(transcript, sanitize=True)
+        self.assertNotIn(plain, rendered_json)
+        payload = json.loads(rendered_json)
+        tool_input = payload["messages"][0]["parts"][0]["state"]["input"]
+        self.assertEqual(
+            tool_input["apiKey"], {"nested": {"value": exporter.REDACTED}},
+        )
+        self.assertIn(exporter.REDACTED, rendered_json)
+        self.assertEqual(payload["session"]["id"], "ses_plain")
+
+        quoted = {
+            "role": "user",
+            "content": (
+                'credential="' + plain + '" and \'password\': \''
+                + plain + "'"
+            ),
+        }
+        cleaned = exporter.sanitize_data(quoted)
+        self.assertNotIn(plain, cleaned["content"])
+        self.assertIn('credential="' + exporter.REDACTED + '"', cleaned["content"])
+        self.assertIn("'password': '" + exporter.REDACTED + "'", cleaned["content"])
+
+        # Non-sensitive nested structures are still preserved.
+        preserved = exporter.sanitize_data({"metadata": {"note": plain}})
+        self.assertEqual(preserved, {"metadata": {"note": plain}})
+        self.assertEqual(
+            exporter.redact_text("authorization=" + plain + " keep"),
+            "authorization=" + exporter.REDACTED + " keep",
+        )
+        self.assertEqual(
+            exporter.redact_text("password=" + plain + " keep"),
+            "password=" + exporter.REDACTED + " keep",
+        )
+
 
 class WriteTests(unittest.TestCase):
     def setUp(self):
