@@ -4,14 +4,15 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
-    "remote_tasks.py",
     "test_verified_versions.py",
     "test_compaction.py",
-    "test_update_journal.py",
-    "update_journal.py",
-    "test_remote_tasks.py",
     "test_containment.py",
-
+    "test_update_journal.py",
+    "test_upgrade_rollback.py",
+    "update_journal.py",
+    "upgrade_rollback.py",
+    "remote_tasks.py",
+    "test_remote_tasks.py",
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
     "gateway_accounts.py", "test_gateway_accounts.py",
