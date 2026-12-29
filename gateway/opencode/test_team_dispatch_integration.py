@@ -26,6 +26,10 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 import team_dispatch  # noqa: E402
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 from test_cli_ux import KEY, Provider, gateway_session, terminal, user_text
 from test_delegation_integration import (
     completed_results,
@@ -1264,9 +1268,22 @@ def check_version(binary, expected):
             timeout=30,
         )
         output = (result.stdout + result.stderr).strip()
-        assert result.returncode == 0 and re.search(
-            r"(?<!\d)" + re.escape(expected) + r"(?!\d)", output
-        ), (result.returncode, output)
+        assert result.returncode == 0, (result.returncode, output)
+        actual = canonical_version(output)
+        assert actual in SUPPORTED_VERSIONS, (
+            result.returncode,
+            output,
+            actual,
+            sorted(SUPPORTED_VERSIONS),
+        )
+        if expected is not None:
+            expected_version = canonical_version(expected)
+            assert actual == expected_version, (
+                result.returncode,
+                output,
+                actual,
+                expected_version,
+            )
         return output.splitlines()[0].strip()
 
 
@@ -1277,7 +1294,7 @@ def print_summary(summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=default_binary())
-    parser.add_argument("--expected-version", default=VERSION)
+    parser.add_argument("--expected-version", default=None)
     parser.add_argument(
         "--require-team-controls",
         action="store_true",
@@ -1285,7 +1302,7 @@ def main():
     )
     args = parser.parse_args()
     if not args.binary:
-        parser.error("Supply --binary /path/to/opencode for the installed 2.6.7 binary")
+        parser.error("Supply --binary /path/to/opencode for the installed OpenCode binary")
     binary = Path(args.binary).expanduser().absolute()
     if not binary.is_file():
         parser.error(f"OpenCode binary not found: {binary}")
