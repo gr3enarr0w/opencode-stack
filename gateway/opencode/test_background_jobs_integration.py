@@ -47,28 +47,20 @@ TIMEOUT_CALL_ID = "call_442_timeout"
 TIMEOUT_MESSAGE = re.compile(
     r"\btimed\s+out\b|\btimeout\s+(?:exceeded|after)\b|\bexceed(?:ed|ing)\s+(?:the\s+)?timeout\b", re.I,
 )
+PTY_LABELS = ("pty-replay", "pty-input")
+PTY_PREFIX = {"pty-replay": "442-PTY-REPLAY:", "pty-input": "442-PTY-INPUT:"}
 # All commands issued by the scripted provider are assembled here, not from input.
 WORKER = '''\
 from pathlib import Path
 import fcntl
 import os
+import secrets
 import select
 import sys
 import time
 
 label = sys.argv[1]
-if label in ("pty-replay", "pty-input"):
-    print("442-PTY-REPLAY" if label == "pty-replay" else "442-PTY-INPUT-READY", flush=True)
-    for _ in range(180):
-        if (Path(__file__).resolve().parent / f"{label}.finish").exists():
-            break
-        ready, _, _ = select.select([sys.stdin], [], [], .5)
-        if ready:
-            if sys.stdin.readline().strip() == "fixture-input" and label == "pty-input":
-                print("442-PTY-INPUT:fixture-input", flush=True)
-            break
-    raise SystemExit
-assert label in ("build", "sibling", "completed", "timeout",
+assert label in ("build", "sibling", "completed", "timeout", "pty-replay", "pty-input",
                  "sup-build", "sup-sibling", "sup-complete", "sup-timeout")
 root = Path(__file__).resolve().parent
 # Keep the lock until process exit, including when the worker is killed.
@@ -76,6 +68,30 @@ liveness = (root / f"{label}.alive").open("a")
 fcntl.flock(liveness, fcntl.LOCK_SH)
 with (root / f"{label}.starts").open("a") as starts:
     starts.write(f"{os.getpid()}\\n")
+if label in ("pty-replay", "pty-input"):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("442: run this worker in the native terminal pane")
+    token = secrets.token_hex(8)
+    (root / f"{label}.token").write_text(token)
+    (root / f"{label}.heartbeat").write_text("0")
+    if label == "pty-replay":
+        print(f"442-PTY-REPLAY:{token}", flush=True)
+        for _ in range(240):
+            if (root / f"{label}.finish").exists():
+                break
+            time.sleep(.5)
+        raise SystemExit
+    print("442-PTY-INPUT-READY", flush=True)
+    for _ in range(240):
+        if (root / f"{label}.finish").exists():
+            break
+        if select.select([sys.stdin], [], [], .5)[0]:
+            if sys.stdin.readline().rstrip("\\r\\n") != "fixture-input":
+                break
+            (root / f"{label}.received").write_text(token)
+            print(f"442-PTY-INPUT:{token}", flush=True)
+            break
+    raise SystemExit
 print(f"442-RECENT-{label}", flush=True)
 for tick in range(240):
     sample = root / f"{label}.{os.getpid()}.tick"
@@ -86,6 +102,8 @@ for tick in range(240):
         (root / f"{label}.finished").touch()
         break
     time.sleep(.5)
+else:
+    (root / f"{label}.expired").touch()
 '''
 
 
@@ -800,6 +818,22 @@ def exercise(binary, api, project, env, model, abort_path):
             gaps.append("descendant_binding")
         optional_snapshot(api, [*owner_ids, *(child for child in children if child)], "reattached")
         build, sibling, completed = children
+        if bound:
+            # Exercise direct attachment to the bound child, independently of
+            # whether the parent TUI offers a child/job selector.
+            code, row = api.request(f"/api/session/{build}")
+            row = response_data(row)
+            title = (row.get("title") if code == 200 and session_id(row) == build
+                     and has_parent(row, owner_ids[0]) else None)
+            rendered = False
+            if isinstance(title, str) and title.strip() and title not in OWNERS:
+                with tui(binary, api, build, project, env) as child_term:
+                    rendered = child_term.see(title, seconds=4)
+            report("tui_child_attach", "rendered" if rendered else "not_verified",
+                   owner=owner_ids[0], child=build, title=title,
+                   worker_status=worker_status(project, "build"))
+            if not rendered:
+                gaps.append("direct_child_attach")
         for label, owner, child in zip(LABELS[:2], owner_ids, children):
             transcript = history(api, child) if child else None
             after_snapshot = heartbeat(project, label)
@@ -879,24 +913,91 @@ def exercise(binary, api, project, env, model, abort_path):
     return gaps
 
 
+def pty_receipt(project, label, rendered):
+    """Corroborate a marker reported by the operator, not by terminal echo."""
+    prefix = PTY_PREFIX[label]
+    if not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{16}", rendered):
+        return False
+    try:
+        token = (project / f"{label}.token").read_text()
+        if rendered != prefix + token or starts(project, label) != 1:
+            return False
+        if label == "pty-input":
+            # Input is independent of whether the pane survives a client exit.
+            return (project / f"{label}.received").read_text() == token
+        return worker_status(project, label) == "active"
+    except FileNotFoundError:
+        return False
+
+
+def replay_matches(previous, owner, pane, marker, attachment):
+    return bool(previous and previous[:3] == (owner, pane, marker) and previous[3] < attachment)
+
+
 def manual_tui(binary, api, project, env, model):
     owner_ids = [create_session(api, title) for title in OWNERS]
     print("Use the #442 manual steps in docs/background_jobs.md. Fixture workspace:", project, flush=True)
-    for index, (owner, title, prompt, label) in enumerate(zip(owner_ids, OWNERS, ROOT_PROMPTS, LABELS), 1):
-        print(f"{index}: {title} ({owner}); chat prompt: {prompt}; terminal command: {model.commands[label]}", flush=True)
-    for label in ("pty-replay", "pty-input"):
+    for index, (owner, title, prompt) in enumerate(zip(owner_ids, OWNERS, ROOT_PROMPTS), 1):
+        print(f"{index}: {title} ({owner}); chat prompt: {prompt}", flush=True)
+    for label in PTY_LABELS:
         print(f"{label}: run once in a separate fixture pane: {model.commands[label]}", flush=True)
     current = 0
+    replay = None
+    cancel = None
+    attachment = 0
     while True:
-        with process(attach_command(binary, api, owner_ids[current]),
-                     cwd=project, env=env, own_session=False) as child:
+        owner = owner_ids[current]
+        with process(attach_command(binary, api, owner), cwd=project, env=env, own_session=False) as child:
             code = child.wait()
-        report("manual_tui_exit", "observed", owner=owner_ids[current], exit=code)
-        choice = input("Enter: reattach same session; 1/2/3: attach selected fixture; q: finish: ").strip().lower()
+        attachment += 1
+        report("manual_tui_exit", "observed", owner=owner, exit=code, attachment=attachment)
+        # Receipts are entered from the launcher, never sent to an unverified pane.
+        choice = input("Enter: reattach; 1/2/3: switch; replay-before/replay-after/input: PTY receipt; "
+                       "cancel-before/cancel-after: worker check; q: finish: ").strip().lower()
         if choice == "q":
             return
         if choice in ("1", "2", "3"):
             current = int(choice) - 1
+        elif choice in ("replay-before", "replay-after", "input"):
+            label = "pty-input" if choice == "input" else "pty-replay"
+            pane = input("Native pane identifier or distinct selector label (blank if unavailable): ").strip()
+            marker = input("Exact worker marker seen in pane output (blank if not seen): ").strip()
+            valid = bool(pane and pty_receipt(project, label, marker))
+            if choice == "replay-before":
+                replay = (owner, pane, marker, attachment) if valid else None
+            if choice == "replay-after":
+                valid = valid and replay_matches(replay, owner, pane, marker, attachment)
+                replay = None
+            report("manual_" + choice.replace("-", "_"),
+                   "operator_report_corroborated" if valid else "not_verified",
+                   owner=owner, attachment=attachment, pane=pane or None)
+        elif choice == "cancel-before":
+            # The operator must verify a scoped native control; the launcher never invokes it.
+            job = input("Exact native build job ID shown under this owner (blank if unavailable): ").strip()
+            child = child_id(api, owner) if current == 0 and job else None
+            sibling = child_id(api, owner_ids[1]) if child else None
+            valid = bool(child and sibling and child != sibling
+                         and all(starts(project, label) == 1 and worker_status(project, label) == "active"
+                                 for label in LABELS[:2]))
+            cancel = (child, sibling, job, attachment) if valid else None
+            report("manual_cancel_before", "workers_active" if valid else "not_verified", owner=owner,
+                   child=child, sibling=sibling, operator_job=job or None, attachment=attachment)
+        elif choice == "cancel-after":
+            job = input("Exact native build job ID targeted (blank if no action was taken): ").strip()
+            receipt_matches = (current == 0 and cancel and cancel[2] == job and attachment > cancel[3]
+                               and (child_id(api, owner), child_id(api, owner_ids[1])) == cancel[:2])
+            target = worker_status(project, "build")
+            before = heartbeat(project, "sibling")
+            time.sleep(1.1)
+            progressed = heartbeat(project, "sibling") > before and worker_status(project, "sibling") == "active"
+            no_restart = all(starts(project, label) == 1 for label in LABELS[:2])
+            natural_exit = any((project / f"build.{suffix}").exists() for suffix in ("finished", "expired"))
+            corroborated = receipt_matches and target == "stopped" and progressed and no_restart and not natural_exit
+            report("manual_cancel_after", "operator_action_corroborated" if corroborated else "not_verified",
+                   owner=owner, operator_job=job or None, attachment=attachment,
+                   target_worker_status=target, sibling_progressed=progressed, no_restart_sample=no_restart,
+                   fixture_completed_or_expired=natural_exit)
+            cancel = None
 
 
 def main():
