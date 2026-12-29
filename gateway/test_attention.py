@@ -530,6 +530,56 @@ class AttentionProbeHelperTests(unittest.TestCase):
             self.assertIsNone(
                 probe.last_event_ms(root, "failed_job", "missing-stage"))
 
+    def test_visible_elapsed_only_reports_time_for_visible_markers(self):
+        probe = self._probe()
+        self.assertEqual(probe.visible_elapsed_ms(1000, True, 1350), 350)
+        self.assertIsNone(probe.visible_elapsed_ms(1000, False, 1350))
+        self.assertIsNone(probe.visible_elapsed_ms(1000, True, None))
+        self.assertIsNone(probe.visible_elapsed_ms(None, True, 1350))
+
+    def test_duplicate_replay_detection_requires_observable_growth_or_requests(self):
+        probe = self._probe()
+        before = {"rows_with_marker": 1, "occurrences": 1}
+        same = {"rows_with_marker": 1, "occurrences": 1}
+        self.assertFalse(probe.duplicate_replay_observed(
+            resumed=True, provider_requests=0,
+            before_stats=before, after_stats=same,
+            before_occurrences=1, after_occurrences=1))
+        self.assertTrue(probe.duplicate_replay_observed(
+            resumed=True, provider_requests=1,
+            before_stats=before, after_stats=same,
+            before_occurrences=1, after_occurrences=1))
+        self.assertTrue(probe.duplicate_replay_observed(
+            resumed=True, provider_requests=0,
+            before_stats=before,
+            after_stats={"rows_with_marker": 2, "occurrences": 2},
+            before_occurrences=1, after_occurrences=1))
+        self.assertTrue(probe.duplicate_replay_observed(
+            resumed=True, provider_requests=0,
+            before_stats=before, after_stats=same,
+            before_occurrences=1, after_occurrences=2))
+        self.assertIsNone(probe.duplicate_replay_observed(
+            resumed=False, provider_requests=0,
+            before_stats=before, after_stats=same,
+            before_occurrences=1, after_occurrences=1))
+        self.assertIsNone(probe.duplicate_replay_observed(
+            resumed=True, provider_requests=0,
+            before_stats=None, after_stats=same,
+            before_occurrences=1, after_occurrences=1))
+
+    def test_duplicate_alert_requires_replay_duplicate_and_visible_alert_word(self):
+        probe = self._probe()
+        self.assertTrue(probe.duplicate_alert_observed(
+            duplicate_replay=True, alert_words_visible=True))
+        self.assertFalse(probe.duplicate_alert_observed(
+            duplicate_replay=False, alert_words_visible=True))
+        self.assertFalse(probe.duplicate_alert_observed(
+            duplicate_replay=True, alert_words_visible=False))
+        self.assertIsNone(probe.duplicate_alert_observed(
+            duplicate_replay=None, alert_words_visible=True))
+        self.assertIsNone(probe.duplicate_alert_observed(
+            duplicate_replay=True, alert_words_visible=None))
+
 
 class AttentionToolingPathTests(unittest.TestCase):
     def test_attention_paths_select_cli_regressions(self):

@@ -406,6 +406,36 @@ def elapsed_ms(start_ms, end_ms):
     return max(0, int(end_ms - start_ms))
 
 
+def visible_elapsed_ms(start_ms, visible, visible_ms):
+    """Return elapsed time only when the marker was actually visible on a complete frame."""
+    if not visible:
+        return None
+    return elapsed_ms(start_ms, visible_ms)
+
+
+def duplicate_replay_observed(*, resumed, provider_requests, before_stats, after_stats,
+                              before_occurrences, after_occurrences):
+    """Detect observable reconnect replay; unavailable measurements stay unverified."""
+    if not resumed:
+        return None
+    if (before_stats is None or after_stats is None
+            or before_occurrences is None or after_occurrences is None
+            or provider_requests is None):
+        return None
+    return bool(
+        provider_requests > 0
+        or after_stats.get("rows_with_marker", 0) > before_stats.get("rows_with_marker", 0)
+        or after_stats.get("occurrences", 0) > before_stats.get("occurrences", 0)
+        or after_occurrences > before_occurrences)
+
+
+def duplicate_alert_observed(*, duplicate_replay, alert_words_visible):
+    """Require both replay evidence and visible alert wording to claim a duplicate alert."""
+    if duplicate_replay is None or alert_words_visible is None:
+        return None
+    return bool(duplicate_replay and alert_words_visible)
+
+
 class PtySession:
     def __init__(self, binary, project, env, extra_args=None):
         self.raw = bytearray()
@@ -483,6 +513,43 @@ class PtySession:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             self.pump(min(0.15, max(0.0, deadline - time.monotonic())))
+
+    def monitor_marker(self, marker, timeout, *, settle=0.0, alert_words=()):
+        """Watch complete frames for marker visibility and any visible alert wording."""
+        deadline = time.monotonic() + timeout
+        seen = False
+        seen_ms = None
+        settle_deadline = None
+        max_occurrences = 0
+        words = tuple(alert_words)
+        seen_words = set()
+        while time.monotonic() < deadline:
+            self.pump(min(0.2, max(0.0, deadline - time.monotonic())))
+            if self.screen.ready:
+                occurrences = self.occurrences(marker)
+                max_occurrences = max(max_occurrences, occurrences)
+                if occurrences and not seen:
+                    seen = True
+                    seen_ms = time.time() * 1000
+                    settle_deadline = time.monotonic() + settle
+                text = self.screen_text().lower()
+                seen_words.update(word for word in words if word in text)
+                if (seen and settle <= 0) or (
+                        seen and settle_deadline is not None
+                        and time.monotonic() >= settle_deadline):
+                    break
+            if self.proc.poll() is not None:
+                try:
+                    if not select.select([self.master], [], [], 0)[0]:
+                        break
+                except (OSError, ValueError):
+                    break
+        return {
+            "visible": seen,
+            "visible_ms": seen_ms,
+            "max_occurrences": max_occurrences,
+            "alert_words": seen_words,
+        }
 
     def send(self, payload, label):
         if isinstance(payload, str):
@@ -1008,14 +1075,16 @@ def scenario_failed_job(gateway):
                 return obs
             select_orchestrator(session, obs)
             session.submit(TEST_PROMPT, "submit-failed-test")
-            visible, detected_ms = session.wait_for(lambda s: s.contains(TEST_FAIL), 35)
+            failed = session.monitor_marker(TEST_FAIL, 35)
+            visible = failed["visible"]
+            detected_ms = failed["visible_ms"]
             dispatch_ms = last_event_ms(fixture, "failed_job", "test-command-dispatched")
             obs["failed_test_output_visible"] = bool(visible)
             obs["failed_test_elapsed_basis"] = (
-                "provider dispatched fixture shell test to complete screen frame "
-                "containing the failure marker")
-            obs["failed_test_elapsed_ms"] = (
-                elapsed_ms(dispatch_ms, detected_ms) if visible else None)
+                "provider dispatched fixture shell test to first observed complete "
+                "screen frame containing the failure marker")
+            obs["failed_test_elapsed_ms"] = visible_elapsed_ms(
+                dispatch_ms, visible, detected_ms)
             obs["failure_status_visible"] = (
                 any(token in session.screen_text().lower()
                     for token in ("exit code 1", "failed", "error"))
@@ -1041,14 +1110,16 @@ def scenario_failed_job(gateway):
             if not visible:
                 obs["unverified"].append("Failed fixture test output was not visible on screen")
             session.submit(JOB_START, "submit-completed-job")
-            done, done_ms = session.wait_for(lambda s: s.contains(JOB_COMPLETE), 40)
+            completed = session.monitor_marker(JOB_COMPLETE, 40)
+            done = completed["visible"]
+            done_ms = completed["visible_ms"]
             child_ms = last_event_ms(fixture, "failed_job", "job-child-responded")
             obs["completed_job_visible"] = bool(done)
             obs["completed_job_elapsed_basis"] = (
-                "provider sent child completion response to complete screen frame "
-                "showing parent completed-job marker")
-            obs["completed_job_elapsed_ms"] = (
-                elapsed_ms(child_ms, done_ms) if done else None)
+                "provider sent child completion response to first observed complete "
+                "screen frame showing parent completed-job marker")
+            obs["completed_job_elapsed_ms"] = visible_elapsed_ms(
+                child_ms, done, done_ms)
             obs["job_output_marker_visible_at_completion"] = (
                 session.contains(JOB_OUTPUT) if done else None)
             job_report = attention.build_report([{
@@ -1179,21 +1250,24 @@ def scenario_reconnect(gateway):
         attempts = [("continue", ["--continue"])]
         if latest_id:
             attempts.append(("session", ["--session", str(latest_id)]))
+        alert_vocabulary = ("unread", "alert", "notification")
         for method, extra in attempts:
             second = PtySession(gateway["binary"], project, env, extra_args=extra)
             try:
-                visible, _ = second.wait_for(lambda s: s.contains(RECONNECT_DONE), 12)
+                resumed_observation = second.monitor_marker(
+                    RECONNECT_DONE, 12, settle=0.5,
+                    alert_words=alert_vocabulary)
+                visible = resumed_observation["visible"]
                 exited = second.proc.poll()
-                screen_occurrences = second.occurrences(RECONNECT_DONE)
-                alert_text = second.screen_text().lower()
-                alert_words = any(word in alert_text for word in
-                                  ("unread", "alert", "notification"))
+                screen_occurrences = resumed_observation["max_occurrences"]
+                alert_words = bool(resumed_observation["alert_words"])
                 obs["resume_attempts"].append({
                     "method": method,
                     "history_marker_visible": bool(visible),
                     "exit_status": exited,
                     "screen_marker_occurrences": screen_occurrences,
                     "alert_word_visible": alert_words,
+                    "alert_words_visible": sorted(resumed_observation["alert_words"]),
                 })
                 if visible:
                     resumed = True
@@ -1226,16 +1300,19 @@ def scenario_reconnect(gateway):
         else:
             obs["duplicate_completion_rows_created"] = None
             obs["duplicate_completion_occurrences_added"] = None
-        if (resumed and before_stats is not None and after_stats is not None
-                and obs.get("screen_marker_occurrences_before") is not None
-                and after_occurrences is not None):
-            obs["completion_replay_duplicate_observed"] = bool(
-                obs["provider_requests_during_resume"] > 0
-                or obs["duplicate_completion_rows_created"]
-                or obs["duplicate_completion_occurrences_added"] > 0
-                or after_occurrences > before_occurrences)
-        else:
-            obs["completion_replay_duplicate_observed"] = None
+        obs["completion_replay_duplicate_observed"] = duplicate_replay_observed(
+            resumed=resumed,
+            provider_requests=obs["provider_requests_during_resume"],
+            before_stats=before_stats,
+            after_stats=after_stats,
+            before_occurrences=(
+                obs["screen_marker_occurrences_before"] if resumed else None),
+            after_occurrences=after_occurrences,
+        )
+        obs["duplicate_alert_observed"] = duplicate_alert_observed(
+            duplicate_replay=obs["completion_replay_duplicate_observed"],
+            alert_words_visible=resume_alert_words if resumed else None,
+        )
         if obs.get("initial_completion_visible"):
             completion_event = {
                 "kind": "completed_job",
