@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "gsd_waves.py",
+    "test_verified_versions.py",
     "test_compaction.py",
     "test_gsd_waves.py",
 
