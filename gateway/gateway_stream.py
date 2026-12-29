@@ -784,8 +784,15 @@ def assemble_events(events):
 
 
 def _validate_chat_request(body):
-    if not isinstance(body, dict) or body.keys() - ALLOWED_CHAT_FIELDS:
+    allowed_fields = ALLOWED_CHAT_FIELDS | {"reasoning_effort"}
+    if not isinstance(body, dict) or body.keys() - allowed_fields:
         raise ValueError("unsupported chat request")
+    if "reasoning_effort" in body:
+        effort = body["reasoning_effort"]
+        if not isinstance(effort, str) or effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh",
+        }:
+            raise ValueError("invalid reasoning_effort")
     model = body.get("model")
     if not isinstance(model, str) or not MODEL_ALIAS.fullmatch(model):
         raise ValueError("missing or invalid model")

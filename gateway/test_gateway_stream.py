@@ -1351,6 +1351,38 @@ class StreamingAndToolTests(GatewayStreamTestCase):
                 "messages": [{"role": "user", "content": "x"}],
             })
 
+    def test_reasoning_effort_is_allowed_and_validated(self):
+        upstream, adapter = self.make_stack()
+        credential = adapter.issue("lead", "terminal")
+        client = self.client(adapter, credential)
+        base = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": "nonstream-simple"}],
+        }
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+            with self.subTest(effort=effort):
+                body = dict(base, reasoning_effort=effort)
+                self.assertEqual(gs._validate_chat_request(body), body)
+        response = client.chat(dict(base, reasoning_effort="medium"))
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(upstream.requests), 1)
+        self.assertEqual(upstream.requests[0]["body"]["reasoning_effort"], "medium")
+        invalid = (
+            None, True, 1, [], ["medium"], {}, {"level": "medium"},
+            "", "MEDIUM", "ultra", " medium",
+        )
+        for effort in invalid:
+            with self.subTest(invalid=effort):
+                with self.assertRaises(ValueError):
+                    gs._validate_chat_request(dict(base, reasoning_effort=effort))
+        with self.assertRaises(ValueError):
+            gs._validate_chat_request(dict(base, unsupported_field=True))
+        with self.assertRaises(gs.GatewayClientError) as rejected:
+            client.chat(dict(base, reasoning_effort="ultra"))
+        self.assertEqual(rejected.exception.status, 400)
+        self.assertEqual(rejected.exception.code, "invalid_request")
+        self.assertEqual(len(upstream.requests), 1)
+
     def test_nonstream_malformed_responses_are_terminal(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")
