@@ -230,15 +230,23 @@ gateway:
   adapter. Real terminal and desktop OpenCode sessions must still be checked
   for permission enforcement, MCP boundaries and tool behavior through the
   relevant CLI/integration suite.
-- The real Desktop verification path is an explicit launcher contract; this
-  repository does not bundle a Desktop GUI build, macOS accessibility/UI
-  automation, or an app-bundle locator. Automatic runs without a launcher
-  report Desktop acceptance unverified rather than substituting the CLI. A
-  complete live Desktop sign-off still needs an authorized operator run with
-  the actual installed Desktop client, its recorded version, app-specific
-  automation, real Desktop identity checks and real Desktop streaming,
-  fragmentation, cancellation, malformed-stream, permission and admin/data
-  boundary observations.
+- The supervised macOS executable
+  `gateway/opencode/desktop_stream_launcher.py` provides the opt-in real
+  Desktop path with no unattended GUI control. Quit an idle Desktop first, then
+  run:
+  `python3 -B gateway/opencode/test_gateway_stream_integration.py --binary "$HOME/.local/bin/opencode" --require-desktop --desktop-client "$PWD/gateway/opencode/desktop_stream_launcher.py"`.
+  It launches the actual `/Applications/OpenCode.app` isolated under a
+  generated temporary desktop-client folder and writes `instructions.json`
+  there. The operator uses the real GUI with new sessions per prompt and
+  clicks Stop during a partial stream; never substitute the CLI. Within 720
+  seconds the operator must atomically provide private `observations.json`
+  (`0600`) there with `streaming` (`model`, `incremental`, `final_text`,
+  `tool_calls`, `usage` containing `prompt_tokens`, `completion_tokens`,
+  `total_tokens`), `denied` (`model`, `rejected`, `reason`), `cancellation`
+  (`in_flight`, `cancelled`, `terminal`) and `malformed_stream` (`model`,
+  `terminal`, `error_code`). Observations must not be guessed or hardcoded.
+  Identity and boundary probes run via the launcher, and the ledger is checked
+  separately.
 - No real remote host, SSH trust, TLS certificate, keychain entry, provider
   endpoint, paid inference or actual desktop client was contacted by the
   automatic fixtures. Report actual binaries, simulated dependencies and

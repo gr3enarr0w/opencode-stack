@@ -68,7 +68,7 @@ class StreamProvider(BaseHTTPRequestHandler):
             "created": 1,
             "model": model or "auto",
         }
-        for delta in deltas:
+        for index, delta in enumerate(deltas):
             chunk = {
                 **meta,
                 "choices": [
@@ -77,6 +77,8 @@ class StreamProvider(BaseHTTPRequestHandler):
             }
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
+            if model == "work" and len(deltas) == 3 and index < 2:
+                time.sleep(1.2)
         chunk = {
             **meta,
             "choices": [
@@ -291,7 +293,7 @@ class StreamProvider(BaseHTTPRequestHandler):
             "model": model or "work",
         }
         try:
-            for index in range(100):
+            for index in range(1800):
                 delta = (
                     {"role": "assistant", "content": "partial"}
                     if index == 0
@@ -421,7 +423,7 @@ def run_desktop_client(executable, root, env, scenario):
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=900,
     )
     return result, scenario_path
 
@@ -778,11 +780,13 @@ def main(argv=None):
                 record
                 for record in new_requests
                 if desktop_cancel_token in record["prompt"]
+                and record["tools"]
             ]
             malformed_requests = [
                 record
                 for record in new_requests
                 if desktop_malformed_token in record["prompt"]
+                and record["tools"]
             ]
             assert len(allowed_requests) == 2, allowed_requests
             assert len(cancel_requests) == 1, cancel_requests
