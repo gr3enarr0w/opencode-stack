@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "run_pause.py", "test_run_pause.py",
     "test_verified_versions.py",
     "test_compaction.py",
 
