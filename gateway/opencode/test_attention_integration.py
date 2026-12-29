@@ -297,7 +297,30 @@ class AttentionProvider(Provider):
                     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
                     self.log("test-command-dispatched")
                     return self.operation(data, shell, {"command": command})
-                self.log("test-failure-result-observed")
+                def tool_result_has_failure():
+                    messages = data.get("messages", []) if isinstance(data, dict) else []
+                    for message in messages:
+                        if not isinstance(message, dict):
+                            continue
+                        if message.get("role") == "tool":
+                            content = message.get("content")
+                            if TEST_FAIL in json.dumps(content, ensure_ascii=False):
+                                return True
+                        for field in ("content", "parts"):
+                            parts = message.get(field)
+                            if not isinstance(parts, list):
+                                continue
+                            for part in parts:
+                                if (isinstance(part, dict)
+                                        and part.get("type") in ("tool-result", "tool_result")
+                                        and TEST_FAIL in json.dumps(part, ensure_ascii=False)):
+                                    return True
+                    return False
+
+                if tool_result_has_failure():
+                    self.log("test-failure-result-observed")
+                else:
+                    self.log("test-failure-result-missing")
                 return self.reply(data, TEST_REPLY)
             if JOB_CHILD in child_users(users, JOB_CHILD):
                 self.log("job-child-responded")
@@ -987,6 +1010,12 @@ def scenario_failed_job(gateway):
                 if visible else None)
             reported, _ = session.wait_for(lambda s: s.contains(TEST_REPLY), 25)
             obs["failed_test_report_visible"] = bool(reported)
+            confirmed_ms = last_event_ms(
+                fixture, "failed_job", "test-failure-result-observed")
+            missing_ms = last_event_ms(
+                fixture, "failed_job", "test-failure-result-missing")
+            obs["failed_test_result_confirmed"] = confirmed_ms is not None
+            obs["failed_test_result_missing"] = missing_ms is not None
             failed_report = attention.build_report([{
                 "kind": "failed_test",
                 "id": f"failed-test-{RUN}",
@@ -994,7 +1023,7 @@ def scenario_failed_job(gateway):
                 "worktree": str(project),
                 "description": "fixture failing test",
                 "preview": TEST_FAIL,
-            }] if visible else [])
+            }] if confirmed_ms is not None else [])
             obs["fallback_failed_test_indicator"] = failed_report["indicator"]
             obs["fallback_failed_test_located"] = bool(failed_report["items"])
             if not visible:
