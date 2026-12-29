@@ -21,6 +21,7 @@ import platform
 import re
 import socket
 import stat
+import subprocess
 from urllib.parse import urlsplit
 
 CONFIG_LIMIT = 1024 * 1024
@@ -93,6 +94,71 @@ def _clean(value, limit=300):
     if len(cleaned) > limit:
         cleaned = cleaned[:limit] + "..."
     return cleaned
+
+
+_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+_SANDBOX_PROFILE = """(version 1)
+(deny default)
+(allow process*)
+(allow sysctl-read)
+(allow mach-lookup)
+(allow file-read*)
+(allow file-write* (subpath (param "WRITE_ROOT")) (literal "/dev/null"))
+(deny network*)
+"""
+
+
+class SandboxUnavailable(RuntimeError):
+    """Raised when scoped macOS sandbox-exec containment cannot be applied."""
+
+
+def sandbox_exec_available():
+    if platform.system() != "Darwin":
+        return False
+    return os.path.isfile(_SANDBOX_EXEC) and os.access(_SANDBOX_EXEC, os.X_OK)
+
+
+def _resolved_write_root(root):
+    try:
+        path = os.fspath(root)
+    except TypeError as error:
+        raise ValueError("write root must be a path") from error
+    if not isinstance(path, str) or not path or "\x00" in path or _CONTROL.search(path):
+        raise ValueError("write root must be a clean absolute path")
+    if not os.path.isabs(path):
+        raise ValueError("write root must be absolute")
+    resolved = os.path.realpath(path)
+    if not os.path.isdir(resolved) or os.path.islink(resolved):
+        raise ValueError("write root must be an existing directory")
+    return resolved
+
+
+def sandboxed_argv(argv, write_root):
+    """Return a sandbox-exec argv list for a child limited to one write root."""
+    if not sandbox_exec_available():
+        raise SandboxUnavailable("macOS sandbox-exec is unavailable")
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple)):
+        raise ValueError("argv must be a sequence of arguments, not a shell string")
+    args = list(argv)
+    if not args or not all(isinstance(item, str) and item and "\x00" not in item for item in args):
+        raise ValueError("argv must contain non-empty string arguments")
+    root = _resolved_write_root(write_root)
+    return [
+        _SANDBOX_EXEC,
+        "-p", _SANDBOX_PROFILE,
+        "-D", f"WRITE_ROOT={root}",
+        "--",
+        *args,
+    ]
+
+
+def run_sandboxed(argv, write_root, **kwargs):
+    """Run a scoped child under macOS sandbox-exec without a shell string."""
+    if "shell" in kwargs and kwargs["shell"]:
+        raise ValueError("sandboxed execution never uses shell=True")
+    kwargs.pop("shell", None)
+    command = sandboxed_argv(argv, write_root)
+    return subprocess.run(command, shell=False, **kwargs)
 
 
 def _env_flag(environ, name):
