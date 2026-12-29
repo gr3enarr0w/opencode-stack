@@ -4,7 +4,10 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
-    "session_handoff.py", "test_session_handoff.py", "test_verified_versions.py",
+    "test_verified_versions.py",
+    "test_compaction.py",
+
+    "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
     "gateway_accounts.py", "test_gateway_accounts.py",
     "gateway_stream.py", "test_gateway_stream.py",
