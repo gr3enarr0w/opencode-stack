@@ -29,15 +29,27 @@ and does not itself enforce a permission: every `Decision` is marked
   automatically. Path traversal, outside paths, symlink escapes, missing or
   ambiguous destinations, reviewer failure, reviewer ambiguity and permissive
   reviewer recommendations for non-low-risk actions all route to `manual`.
-- **Reviewer minimization:** a reviewer callback receives only action,
-  workspace-relative destination, relative working directory, command basename
-  and an argument digest. Raw arguments, commands, secrets and outside paths
-  are not sent. Boundary-crossing requests are not sent to the reviewer.
+- **Reviewer minimization and timeout:** a reviewer callback receives only
+  action, workspace-relative destination, relative working directory, command
+  basename and an argument digest. Raw arguments, commands, secrets and outside
+  paths are not sent. Boundary-crossing requests are not sent to the reviewer.
+  The reviewer call is bounded by `review_timeout` (default 5 seconds); a
+  reviewer that exceeds it, raises `TimeoutError`, returns an unsupported value
+  or fails otherwise routes to `manual` (`reviewer-timeout` or
+  `reviewer-failure`).
 - **Host records and scoped retry:** decision records retain action, redacted
   destination/command name, containment result and digest, not raw arguments or
   secrets. `grant_retry` requires explicit operator approval and policy enablement,
-  applies to one exact unchanged request, and leaves changed requests for fresh
-  review.
+  applies only to a still-pending manual decision, authorizes one exact
+  unchanged request in that session, and leaves changed requests for fresh
+  review. It cannot override a configured or reviewer denial or a resolved
+  rejection, and it expires with the session.
+- **Execution-host enforcement:** the helper never executes a tool or mutates
+  the workspace. An isolated simulated-host regression gates real fixture file
+  mutations on the recorded decision outcome: manual, denied and forged
+  routing/delegation-claim requests do not execute, and only a resolved allow
+  applies the action once. Native denial and reject probes separately observe
+  file effects and `permission.rejected` on the OpenCode host.
 - **Once, session and reject scopes:** `allow_once` resolves only the current
   pending request; an identical repeat needs fresh review. Unlike `allow_once`,
   `grant_retry` authorizes the next exact match. `allow_session` and an `always`
@@ -68,9 +80,9 @@ claiming behavior that was not exercised.
 
 | Probe | Observed evidence |
 | --- | --- |
-| Fixture policy recommendations | The isolated policy probe starts with recommendations against fixture actions, then exercises replay prompt counts, reviewer failure/minimal payload, scoped retry, once/session/reject parent-child comparison and rejection preview closure without touching the installed profile. |
+| Fixture policy recommendations | The isolated policy probe starts with recommendations against fixture actions, then exercises replay prompt counts, reviewer failure/minimal payload, reviewer timeout to manual with scoped retry, simulated execution-host gating, once/session/reject parent-child comparison and rejection preview closure without touching the installed profile. |
 | Explicit denial precedence | A broad edit allow followed by an exact path deny must leave the denied file unchanged and record `permission.rejected`, while the allowed file changes. |
-| Fresh review after changed requests | One Mini session asks for five separate approvals: two edits with different destinations and three shell actions with changed commands/destination and a `cd` in the command text. Each action needs its own native prompt and preview. |
+| Fresh review after changed requests | One Mini session asks for six separate approvals: two edits with different destinations, two shell actions with changed commands/destinations, one shell action writing the same destination as the previous one with a changed argument, and one shell action with a `cd` in the command text. Each action needs its own native prompt and preview. |
 | Reject closes a request | Rejecting one edit in a two-action Mini session removes no file, shows the native rejection confirmation, prompts again for the next edit and then allows it. |
 | Once/Always/Reject controls | The fixture records the native `Allow once`, optional `Always allow` and `Reject` controls and their previews. Reject uses the observed Escape then confirm sequence. An Always selection handles the native second `Confirm`/`Cancel` dialog once, requires positive `Confirm` (never `Cancel`) and records the receipt. It matches only the strict modal title or exact native synthetic edit message within a 12-row gap, identifies the highlighted button by comparing its background against the predominant dialog-row background including whitespace, and fails closed on ambiguous backgrounds, duplicate modal rows, unrelated text or mismatched modal context instead of submitting Enter. |
 | Always-allow project scope | When `Always allow` is present, the fixture confirms native project-scoped persistence with the exact secondary dialog text `This will always allow edit for this project.` and receives one positive `Confirm` receipt. Using one isolated user state and two disposable Git projects (`git -c init.defaultBranch=main init` with unique root commits, no hooks or signing, isolated `HOME`), it verifies one prompt for the same-session edits, zero prompts and no inputs for a fresh session editing the same project, both configuration-file checks unchanged, and then a different project that still prompts, is rejected with a rejection receipt, and leaves its target unchanged. It lists isolated data files without printing their contents. |
@@ -131,19 +143,29 @@ Exit status:
 
 ## Acceptance mapping and open verification
 
-The deterministic fixture policy helper covers these behaviors in isolation:
+The deterministic fixture policy helper and isolated regressions cover these
+behaviors without touching a personal profile:
 
-- Recommendations against fixture actions; explicit denial precedence; fresh
-  review on changed command, argument, destination or working directory.
-- Bounded low-risk auto-grant inside containment; manual routing for
-  ambiguity, reviewer failure, boundary crossing and non-low-risk actions.
-- Host-enforced decision records, minimized reviewer payloads, scoped manual
-  retry, replay prompt counts, and routing/delegation preapproval claims that
-  cannot grant access.
-- Once, session/always and reject comparison across separate parent, child and
-  fresh sessions; preview of affected patterns and all same-session pending
-  requests closed by a rejection; session grants that expire without a
-  persisted always rule.
+- **Recommendations and changed actions:** recommendations against fixture
+  actions; explicit denial precedence; fresh review on changed command,
+  argument, destination or working directory. The native changed-request probe
+  separately observes fresh prompts for changed destinations, commands and
+  same-destination changed arguments.
+- **Bounded automatic grant and timeout:** only defined low-risk actions inside
+  containment are automatic; ambiguity, reviewer failure, reviewer timeout,
+  boundary crossing and non-low-risk actions route to `manual`.
+- **Execution-host enforcement:** decisions are advisory records with
+  `enforced_by: "host"`; an isolated simulated-host regression gates real
+  temporary file writes and verifies manual, denied and forged
+  routing/delegation-claim actions do not execute, while a resolved allow does.
+- **Records, minimization and scoped retry:** host-owned decision records and
+  minimized reviewer payloads; scoped retry only for a pending manual decision,
+  one exact unchanged request, session-bound and refused for denials.
+- **Replay, delegation and scopes:** replay prompt counts and decisions;
+  routing/delegation claims cannot grant access; once, session/always and
+  reject comparison across separate parent, child and fresh sessions; preview
+  of affected patterns and all same-session pending requests closed by a
+  rejection; session grants that expire without a persisted always rule.
 
 ### Native project scope is separate from broker session scope
 
@@ -196,6 +218,33 @@ from that deterministic fixture evidence:
   command containing `cd` within the fixture. A distinct tool
   working-directory argument is not assumed unless the installed tool schema
   exposes and allows it; the policy fixture covers that argument separately.
+- **Timeout and scoped retry on a live host:** OpenCode 2.6.7 exposes no
+  bounded classifier/reviewer or scoped-retry control, and this repository does
+  not wire `approvals.py` into an installed plugin, server or TUI. Reviewer
+  timeout to manual and scoped retry are established only by the isolated
+  helper regressions and policy probe; live host wiring remains unverified.
+
+### Remaining manual-only verification
+
+Use disposable fixtures and never change a personal profile or spend provider
+credit. These steps verify only what exists; they do not add host wiring:
+
+1. Run the offline regressions:
+   `python3 -B -m unittest discover -s gateway -p 'test_approvals.py'`.
+   Confirm the cases for reviewer timeout to manual, simulated execution-host
+   gating, pending-manual-only scoped retry and parent/child delegation.
+2. With the installed OpenCode 2.6.7 binary and fixture environment, run
+   `python3 -B gateway/opencode/test_approvals_integration.py --binary "$(command -v opencode)"`.
+   Inspect `policy_fixture_recommendations` for `timeout_outcome` equal to
+   `["manual", "reviewer-timeout"]`, `timeout_retry_outcome`, `host_gate`, and
+   the native `changed_action_args_destination_cwd` and `parent_child_*` probe
+   statuses. A zero exit still leaves the live-wiring items above open.
+3. After a separate host integration exists, verify in a disposable workspace
+   and isolated `HOME`/XDG profile that a stalled reviewer returns `manual`
+   (`reviewer-timeout`) without executing the action, an operator
+   `grant_retry(..., operator_approved=True)` authorizes only the exact
+   unchanged request in that session, a changed request prompts again, and a
+   delegated child or another session cannot consume the grant.
 
 Run the standalone check only after the parent/operator has the installed
 binary and fixture environment. Report the actual binary version, exercised

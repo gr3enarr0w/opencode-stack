@@ -55,6 +55,40 @@ _KIND_ALIASES = {
     "background_job_completed": "completed_job",
     "completed": "completed_job",
 }
+_CANCEL_ALIASES = {
+    "cancel",
+    "cancelled",
+    "canceled",
+    "cancellation",
+    "dismiss",
+    "dismissed",
+    "ack",
+    "acknowledged",
+    "resolve",
+    "resolved",
+    "resolution",
+}
+_CANCEL_SUFFIXES = (
+    "_cancelled",
+    "_canceled",
+    "_cancel",
+    "_dismissed",
+    "_dismiss",
+    "_acknowledged",
+    "_resolved",
+    "_resolve",
+    "_resolution",
+)
+_CANCEL_KIND_PREFIXES = (
+    ("approval", "approval"),
+    ("permission", "approval"),
+    ("blocked_child", "approval"),
+    ("failed_test", "failed_test"),
+    ("test", "failed_test"),
+    ("failed", "failed_test"),
+    ("completed_job", "completed_job"),
+    ("job", "completed_job"),
+)
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -69,6 +103,16 @@ _SECRET_PATTERNS = (
 )
 
 
+def _secret_values(secrets):
+    if isinstance(secrets, bytes):
+        secrets = secrets.decode("utf-8", "replace")
+    if isinstance(secrets, str):
+        secrets = (secrets,)
+    return sorted(
+        (value for value in (secrets or ()) if isinstance(value, str) and value),
+        key=len, reverse=True)
+
+
 def redact_preview(text, *, secrets=(), limit=240):
     """Return one bounded, single-line preview with credential-shaped values removed."""
     if text is None:
@@ -77,9 +121,7 @@ def redact_preview(text, *, secrets=(), limit=240):
         text = text.decode("utf-8", "replace")
     elif not isinstance(text, str):
         text = str(text)
-    for secret in sorted(
-            (value for value in (secrets or ()) if isinstance(value, str) and value),
-            key=len, reverse=True):
+    for secret in _secret_values(secrets):
         text = text.replace(secret, REDACTED)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
@@ -159,6 +201,32 @@ def _normalize_kind(record):
     return _KIND_ALIASES.get(key)
 
 
+def _cancel_target(record):
+    """Return (kind, target id) when an event resolves or cancels an item."""
+    raw = record.get("kind") or record.get("type") or record.get("event")
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if key not in _CANCEL_ALIASES and not key.endswith(_CANCEL_SUFFIXES):
+        return None
+    kind = None
+    for prefix, mapped in _CANCEL_KIND_PREFIXES:
+        if key.startswith(prefix):
+            kind = mapped
+            break
+    if kind is None:
+        explicit_kind = record.get("target_kind") or record.get("item_kind")
+        if isinstance(explicit_kind, str):
+            candidate = explicit_kind.strip().lower().replace("-", "_").replace(" ", "_")
+            kind = _KIND_ALIASES.get(candidate)
+    if kind is None:
+        kind = "approval"
+    target_id = _raw_text(
+        record, "target_id", "resolved_id", "resolve_id", "resolves",
+        "cancels", "item_id", "id", "event_id")
+    return kind, target_id
+
+
 def _worktree_name(worktree):
     if not worktree:
         return None
@@ -168,18 +236,23 @@ def _worktree_name(worktree):
 
 def _item_id(kind, record):
     explicit = _raw_text(record, "id", "event_id", "dedupe_key")
-    parts = [
-        kind,
-        explicit or "",
-        _raw_text(record, "session", "session_id", "owner", "child_session",
-                  "owner_session") or "",
-        _raw_text(record, "parent_session", "parent_session_id", "parent",
-                  "parent_id") or "",
-        _raw_text(record, "worktree", "worktree_path", "workspace", "cwd",
-                  "project") or "",
-        _raw_text(record, "resource", "file", "path", "job", "job_id", "test",
-                  "marker", "description", "label", "command") or "",
-    ]
+    if explicit:
+        # An explicit event id is the stable reconnect identity; replay may
+        # refresh presentation fields or omit fields carried by the first event.
+        parts = [kind, explicit]
+    else:
+        parts = [
+            kind,
+            "",
+            _raw_text(record, "session", "session_id", "owner", "child_session",
+                      "owner_session") or "",
+            _raw_text(record, "parent_session", "parent_session_id", "parent",
+                      "parent_id") or "",
+            _raw_text(record, "worktree", "worktree_path", "workspace", "cwd",
+                      "project") or "",
+            _raw_text(record, "resource", "file", "path", "job", "job_id", "test",
+                      "marker", "description", "label", "command") or "",
+        ]
     digest = hashlib.sha256(
         json.dumps(parts, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:16]
@@ -278,6 +351,10 @@ class AttentionIndex:
         if not isinstance(event, Mapping):
             self.invalid_events += 1
             return None
+        cancel = _cancel_target(event)
+        if cancel is not None:
+            self._apply_cancel(*cancel)
+            return None
         kind = _normalize_kind(event)
         if kind is None:
             self.invalid_events += 1
@@ -289,6 +366,21 @@ class AttentionIndex:
             return None
         self._items[item["id"]] = item
         return _copy_item(item)
+
+    def _apply_cancel(self, kind, target_id):
+        if target_id:
+            candidates = {target_id}
+            for item_kind in KIND_PRIORITY:
+                candidates.add(_item_id(item_kind, {
+                    "id": target_id, "event_id": target_id,
+                    "dedupe_key": target_id,
+                }))
+            for item_id in candidates:
+                self._items.pop(item_id, None)
+            return
+        for item_id, item in list(self._items.items()):
+            if item.get("kind") == kind:
+                del self._items[item_id]
 
     def ingest(self, events):
         alerts = []
