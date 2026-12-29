@@ -102,7 +102,12 @@ def _ensure_private_dir(path):
     parent = path.parent
     if parent != path and not parent.exists():
         _ensure_private_dir(parent)
-    os.mkdir(path, 0o700)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        # A concurrent start may have initialized this shared directory.
+        if path.is_symlink() or not path.is_dir():
+            raise
     return path
 
 
@@ -307,16 +312,20 @@ def _summary(meta, job_dir=None):
     }
 
 
-def _refresh_job(state, owner, job_id, require_owner=True):
+def _load_owned_meta_unlocked(job_dir, owner):
+    meta = _load_meta_unlocked(job_dir)
+    if meta.get("owner") != owner:
+        raise JobDenied("job is not owned by the supplied owner")
+    return meta
+
+
+def _refresh_job(state, owner, job_id):
     _require_owner(owner)
-    _require_job_id(job_id)
     job_dir = _job_dir(state, job_id)
     if not job_dir.is_dir():
         raise JobNotFound("job does not exist")
     with _meta_lock(job_dir):
-        meta = _load_meta_unlocked(job_dir)
-        if require_owner and meta.get("owner") != owner:
-            raise JobDenied("job is not owned by the supplied owner")
+        meta = _load_owned_meta_unlocked(job_dir, owner)
         before = meta.get("state")
         _reconcile_meta(job_dir, meta)
         if meta.get("state") != before:
@@ -383,15 +392,12 @@ def start_job(state, owner, command, *, label=None, timeout=None, cwd=None):
         return summary
     except BaseException:
         try:
-            current = _snapshot_meta(job_dir)
-        except (JobNotFound, BackgroundJobError, OSError):
-            current = {}
-        pgid = current.get("pgid")
-        if isinstance(pgid, int) and pgid > 1:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except OSError:
-                pass
+            with _meta_lock(job_dir):
+                current = _load_owned_meta_unlocked(job_dir, owner)
+                if current.get("state") == "running":
+                    _signal_job_group(job_dir, current, signal.SIGKILL)
+        except (BackgroundJobError, OSError):
+            pass
         raise
 
 
@@ -415,21 +421,26 @@ def list_jobs(state, owner):
 def read_output(state, owner, job_id, *, tail=DEFAULT_TAIL):
     if isinstance(tail, bool) or not isinstance(tail, int) or tail <= 0 or tail > MAX_TAIL:
         raise ValueError(f"tail must be between 1 and {MAX_TAIL} bytes")
-    summary = _refresh_job(state, owner, job_id)
-    path = _job_dir(state, job_id) / "output.log"
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return {"owner": owner, "job": summary["job"], "output": "", "truncated": False,
-                "total_bytes": 0, "tail_bytes": tail}
+    _require_owner(owner)
+    job_dir = _job_dir(state, job_id)
+    if not job_dir.is_dir():
+        raise JobNotFound("job does not exist")
+    # Log recovery does not depend on being able to inspect the process group.
+    with _meta_lock(job_dir):
+        _load_owned_meta_unlocked(job_dir, owner)
+        try:
+            fd = os.open(job_dir / "output.log", os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return {"owner": owner, "job": job_id, "output": "", "truncated": False,
+                    "total_bytes": 0, "tail_bytes": tail}
     with os.fdopen(fd, "rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         offset = max(0, size - tail)
         stream.seek(offset)
-        data = stream.read(tail)
+        data = stream.read(size - offset)
     return {
         "owner": owner,
-        "job": summary["job"],
+        "job": job_id,
         "output": data.decode("utf-8", errors="replace"),
         "truncated": offset > 0,
         "total_bytes": size,
@@ -446,6 +457,23 @@ def _wait_workers_stopped(pgid, seconds):
     return True
 
 
+def _signal_job_group(job_dir, meta, sig):
+    pid, pgid, identity = (meta.get(key) for key in ("pid", "pgid", "identity"))
+    if type(pid) is not int or type(pgid) is not int or pgid <= 1 or pid != pgid or not identity:
+        raise BackgroundJobError("job has no verified process group")
+    if _process_identity(pid) != identity:
+        raise BackgroundJobError("process identity changed; refusing to signal")
+    if not _lock_held(job_dir / "alive.lock"):
+        raise BackgroundJobError("supervisor unavailable; refusing to signal")
+    try:
+        if os.getpgid(pid) != pgid:
+            raise BackgroundJobError("process group changed; refusing to signal")
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def cancel_job(state, owner, job_id, *, grace=DEFAULT_GRACE):
     owner = _require_owner(owner)
     _require_job_id(job_id)
@@ -458,39 +486,26 @@ def cancel_job(state, owner, job_id, *, grace=DEFAULT_GRACE):
     if not job_dir.is_dir():
         raise JobNotFound("job does not exist")
     with _meta_lock(job_dir):
-        meta = _load_meta_unlocked(job_dir)
-        if meta.get("owner") != owner:
-            raise JobDenied("job is not owned by the supplied owner")
+        meta = _load_owned_meta_unlocked(job_dir, owner)
+        before = meta.get("state")
         _reconcile_meta(job_dir, meta)
         if meta.get("state") in TERMINAL_STATES:
-            summary = _summary(meta, job_dir)
-            _write_json_atomic(_meta_path(job_dir), meta)
+            if meta["state"] != before:
+                _write_json_atomic(_meta_path(job_dir), meta)
             return {"outcome": "already_terminal", "signalled": False, "escalated": False,
-                    "restarted": False, "job": summary}
+                    "restarted": False, "job": _summary(meta, job_dir)}
         pgid = meta.get("pgid")
-        if not isinstance(pgid, int) or pgid <= 1:
+        if type(pgid) is not int or pgid <= 1:
             raise BackgroundJobError("job has no verified process group")
-
-        def send(sig):
-            identity = meta.get("identity")
-            if identity is not None and _process_identity(meta.get("pid")) != identity:
-                raise BackgroundJobError("process identity changed; refusing to signal")
-            if not _lock_held(job_dir / "alive.lock"):
-                raise BackgroundJobError("supervisor unavailable; refusing to signal")
-            try:
-                os.killpg(pgid, sig)
-            except ProcessLookupError:
-                return False
-            return True
 
         # Let the supervisor publish the command's actual exit if it won the
         # race. Never report a cancellation when no signal was sent.
-        if not _group_has_workers(pgid) or not send(signal.SIGTERM):
+        if not _group_has_workers(pgid) or not _signal_job_group(job_dir, meta, signal.SIGTERM):
             return {"outcome": "not_active", "signalled": False, "escalated": False,
                     "restarted": False, "job": _summary(meta, job_dir)}
         escalated = False
         if not _wait_workers_stopped(pgid, grace):
-            escalated = send(signal.SIGKILL)
+            escalated = _signal_job_group(job_dir, meta, signal.SIGKILL)
             if not _wait_workers_stopped(pgid, 2.0):
                 meta["error"] = "job process group did not stop after cancellation"
                 _write_json_atomic(_meta_path(job_dir), meta)
@@ -561,6 +576,10 @@ def _supervise(state_str, job_id):
 
             _update_meta(job_dir, mark_finished)
         except OSError as exc:
+            # Once the command has started, a supervisor I/O failure does not
+            # establish that the command or its descendants have stopped.
+            if target is not None:
+                raise
             ended = _now()
 
             def mark_failed(current):

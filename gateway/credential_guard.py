@@ -83,6 +83,7 @@ _SAFE_RUNTIME_OVERRIDES = (
     "OPENCODE_CONFIG_CONTENT",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_DISABLE_PROJECT_CONFIG",
+    "OPENCODE_DISABLE_DEFAULT_PLUGINS",
 )
 
 
@@ -659,7 +660,8 @@ def scan_path(
     """Scan one file or directory tree for canaries without following symlinks.
 
     Only counts and canary labels are reported; file contents and filenames are
-    not included in the result.
+    not included in the result.  Skipped symlinks or non-regular entries inside
+    the tree mark the surface unreadable instead of clean.
     """
     canary_map = _normalize_canaries(canaries)
     safe_surface = _redact_label(label, canary_map)
@@ -740,7 +742,10 @@ def scan_path(
                     except OSError:
                         problems.add("unreadable")
                         continue
-                    if stat.S_ISLNK(child_info.st_mode) or _excluded(child, excludes):
+                    if _excluded(child, excludes):
+                        continue
+                    if stat.S_ISLNK(child_info.st_mode):
+                        problems.add("symbolic link directory was not followed")
                         continue
                     kept.append(directory)
                 directories[:] = kept
@@ -751,7 +756,13 @@ def scan_path(
                     except OSError:
                         problems.add("unreadable")
                         continue
+                    if _excluded(child, excludes):
+                        continue
+                    if stat.S_ISLNK(child_info.st_mode):
+                        problems.add("symbolic link file was not followed")
+                        continue
                     if not stat.S_ISREG(child_info.st_mode):
+                        problems.add("non-regular file was not scanned")
                         continue
                     if not scan_one(child):
                         stop = True
@@ -791,7 +802,7 @@ def scan_path(
         "truncated": truncated,
     }
     if problems:
-        report["problem"] = "one or more paths could not be read"
+        report["problem"] = "one or more entries could not be fully scanned"
     return report
 
 
@@ -917,38 +928,40 @@ def _absolutize_config_paths(config, base):
                 entry["package"] = _resolve_config_reference(package, base)
 
 
-def _append_shell_deny(container, scope):
+def _append_protected_permissions(container, scope):
     rules = container.get("permissions")
-    deny = dict(SAFE_SHELL_DENY_RULE)
+    additions = recommended_credential_read_deny_rules() + [dict(SAFE_SHELL_DENY_RULE)]
     if rules is None:
-        container["permissions"] = [deny]
+        container["permissions"] = additions
     elif isinstance(rules, list):
-        container["permissions"] = list(rules) + [deny]
+        container["permissions"] = list(rules) + additions
     else:
-        raise ValueError(f"{scope} permissions are not a list; cannot deny shell safely")
+        raise ValueError(f"{scope} permissions are not a list; cannot protect credentials safely")
 
 
 def protect_config(config, *, source_dir=None):
-    """Return a copy of config with shell denied globally and in every agent.
+    """Return a copy of config with credential read denials and shell denial.
 
-    The input configuration is never modified.  Relative instruction and local
-    plugin paths are made absolute against ``source_dir`` because the protected
-    copy is written to a temporary directory.
+    Deny rules are appended globally and at the end of every agent's permission
+    list, after any existing allows, so earlier grants cannot override them in
+    the protected copy.  The input configuration is never modified.  Relative
+    instruction and local plugin paths are made absolute against ``source_dir``
+    because the protected copy is written to a temporary directory.
     """
     if not isinstance(config, dict):
         raise ValueError("configuration root is not an object")
     protected = copy.deepcopy(config)
     if source_dir is not None:
         _absolutize_config_paths(protected, Path(source_dir))
-    _append_shell_deny(protected, "global")
+    _append_protected_permissions(protected, "global")
     agents = protected.get("agents")
     if agents is not None:
         if not isinstance(agents, dict):
-            raise ValueError("agents configuration is not an object; cannot deny shell safely")
+            raise ValueError("agents configuration is not an object; cannot protect credentials safely")
         for name, agent in agents.items():
             if not isinstance(agent, dict):
-                raise ValueError(f"agent {name} is not an object; cannot deny shell safely")
-            _append_shell_deny(agent, f"agent:{name}")
+                raise ValueError(f"agent {name} is not an object; cannot protect credentials safely")
+            _append_protected_permissions(agent, f"agent:{name}")
     return protected
 
 
@@ -968,7 +981,7 @@ def safe_execution_plan(
     allowed=(),
     protect_credentials=True,
 ):
-    """Plan a minimal-environment launch and an optional shell-denied config copy."""
+    """Plan a minimal-environment launch and optional credential-protected config copy."""
     required_names = _validated_env_names(required, "required environment names")
     allowed_names = _validated_env_names(allowed, "allowed environment names")
     environment = build_minimal_environment(
@@ -1000,7 +1013,15 @@ def safe_execution_plan(
     return plan
 
 
-def prepare_protected_runtime(plan, *, config_path, xdg_config_home):
+def prepare_protected_runtime(
+    plan,
+    *,
+    config_path,
+    xdg_config_home,
+    xdg_data_home=None,
+    xdg_state_home=None,
+    xdg_cache_home=None,
+):
     if not plan.get("protected_credentials") or "protected_config" not in plan:
         raise ValueError("protected configuration is not available")
     environment = dict(plan["environment"])
@@ -1008,7 +1029,15 @@ def prepare_protected_runtime(plan, *, config_path, xdg_config_home):
         environment.pop(name, None)
     environment["OPENCODE_CONFIG"] = str(config_path)
     environment["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
+    environment["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
     environment["XDG_CONFIG_HOME"] = str(xdg_config_home)
+    for name, directory in (
+        ("XDG_DATA_HOME", xdg_data_home),
+        ("XDG_STATE_HOME", xdg_state_home),
+        ("XDG_CACHE_HOME", xdg_cache_home),
+    ):
+        if directory is not None and not environment.get(name):
+            environment[name] = str(directory)
     return environment
 
 
@@ -1052,8 +1081,23 @@ def _safe_run_command(args):
             config_file, xdg_config = _write_protected_config(
                 directory, plan["protected_config"],
             )
+            runtime_root = Path(directory)
+            isolated_xdg = {}
+            for name, subdirectory in (
+                ("XDG_DATA_HOME", "xdg-data"),
+                ("XDG_STATE_HOME", "xdg-state"),
+                ("XDG_CACHE_HOME", "xdg-cache"),
+            ):
+                path = runtime_root / subdirectory
+                path.mkdir(mode=0o700)
+                isolated_xdg[name] = path
             environment = prepare_protected_runtime(
-                plan, config_path=config_file, xdg_config_home=xdg_config,
+                plan,
+                config_path=config_file,
+                xdg_config_home=xdg_config,
+                xdg_data_home=isolated_xdg["XDG_DATA_HOME"],
+                xdg_state_home=isolated_xdg["XDG_STATE_HOME"],
+                xdg_cache_home=isolated_xdg["XDG_CACHE_HOME"],
             )
             try:
                 return subprocess.run(command, env=environment).returncode
@@ -1152,7 +1196,7 @@ def main(argv=None):
     scan_parser.add_argument("--fail-on-exposure", action="store_true")
     safe_parser = subcommands.add_parser(
         "safe-run",
-        help="run a command with a minimal environment and optional shell denial",
+        help="run a command with a minimal environment and optional credential protection",
     )
     safe_parser.add_argument("--config", help="OpenCode configuration to protect in a temporary copy")
     safe_parser.add_argument("--required-env", action="append", default=[])
@@ -1160,7 +1204,10 @@ def main(argv=None):
     safe_parser.add_argument(
         "--protect-credentials",
         action="store_true",
-        help="strip unrelated inherited variables and deny uncontained shell in a temporary config",
+        help=(
+            "strip unrelated inherited variables, isolate default XDG state dirs and "
+            "append credential read denials plus shell denial in a temporary config"
+        ),
     )
     safe_parser.add_argument("safe_command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
