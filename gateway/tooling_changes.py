@@ -26,7 +26,7 @@ GATEWAY_FILES = {
     "session_handoff.py", "test_session_handoff.py",
     "approvals.py", "test_approvals.py",
     "gateway_accounts.py", "test_gateway_accounts.py",
-    "gateway_stream.py", "test_gateway_stream.py",
+    "gateway_stream.py", "test_gateway_stream.py", "test_desktop_stream_launcher.py",
     "prompt_selection.py", "test_prompt_selection.py",
     "test_transcript_export.py", "transcript_export.py",
     "index_comparison.py", "test_index_comparison.py",

@@ -1003,7 +1003,11 @@ class ConfigTests(GatewayStreamTestCase):
             self.assertEqual(tree_snapshot(home), before)
 
     def test_gateway_stream_paths_select_cli_regressions(self):
-        for path in ("gateway/gateway_stream.py", "gateway/test_gateway_stream.py"):
+        for path in (
+            "gateway/gateway_stream.py",
+            "gateway/test_gateway_stream.py",
+            "gateway/opencode/test_gateway_stream_integration.py",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
         self.assertFalse(affects_cli("docs/gateway_stream.md"))
@@ -1347,6 +1351,62 @@ class StreamingAndToolTests(GatewayStreamTestCase):
                 "messages": [{"role": "user", "content": "x"}],
             })
 
+    def test_reasoning_effort_is_allowed_and_validated(self):
+        upstream, adapter = self.make_stack()
+        credential = adapter.issue("lead", "terminal")
+        client = self.client(adapter, credential)
+        base = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": "nonstream-simple"}],
+        }
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+            with self.subTest(effort=effort):
+                body = dict(base, reasoning_effort=effort)
+                self.assertEqual(gs._validate_chat_request(body), body)
+        response = client.chat(dict(base, reasoning_effort="medium"))
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(upstream.requests), 1)
+        self.assertEqual(upstream.requests[0]["body"]["reasoning_effort"], "medium")
+        invalid = (
+            None, True, 1, [], ["medium"], {}, {"level": "medium"},
+            "", "MEDIUM", "ultra", " medium",
+        )
+        for effort in invalid:
+            with self.subTest(invalid=effort):
+                with self.assertRaises(ValueError):
+                    gs._validate_chat_request(dict(base, reasoning_effort=effort))
+        with self.assertRaises(ValueError):
+            gs._validate_chat_request(dict(base, unsupported_field=True))
+        with self.assertRaises(gs.GatewayClientError) as rejected:
+            client.chat(dict(base, reasoning_effort="ultra"))
+        self.assertEqual(rejected.exception.status, 400)
+        self.assertEqual(rejected.exception.code, "invalid_request")
+        self.assertEqual(len(upstream.requests), 1)
+
+    def test_worker_native_title_prompt_is_denied_without_ledger(self):
+        upstream, adapter = self.make_stack()
+        client = self.client(adapter, adapter.issue("worker", "desktop"))
+        prefix = "You name conversations so the user can find them later in a list of past sessions."
+        title_messages = (
+            [{"role": "system", "content": prefix + " Use a short title."}, {"role": "user", "content": "hello"}],
+            [{"role": "developer", "content": [{"type": "text", "text": prefix}]}, {"role": "user", "content": "hello"}],
+        )
+        for messages in title_messages:
+            with self.subTest(messages=messages):
+                with self.assertRaises(gs.GatewayClientError) as rejected:
+                    client.chat({"model": "work", "messages": messages})
+                self.assertEqual(rejected.exception.status, 403)
+                self.assertEqual(rejected.exception.code, "worker_title_not_granted")
+        self.assertEqual(len(upstream.requests), 0)
+        self.assertEqual(len(adapter.ledger.rows()), 0)
+        response = client.chat({
+            "model": "work",
+            "messages": [{"role": "user", "content": prefix + " ordinary question"}],
+            "stream": False,
+        })
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(upstream.requests), 1)
+
     def test_nonstream_malformed_responses_are_terminal(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")
@@ -1388,6 +1448,36 @@ class StreamingAndToolTests(GatewayStreamTestCase):
         self.assertTrue(all(row["terminal"] for row in rows))
         self.assertTrue(all(row["dispatch_attempts"] == 1 for row in rows))
         self.assertEqual(len(upstream.requests), len(prompts))
+
+    def test_malformed_stream_raw_http_is_terminal(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+
+        upstream, adapter = self.make_stack()
+        credential = adapter.issue("worker", "desktop")
+        endpoint = urlsplit(adapter.endpoint)
+        connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body='{"model":"work","stream":true,"messages":[{"role":"user","content":"malformed-json"}]}',
+                headers={"Authorization": f"Bearer {credential.token}"},
+            )
+            response = connection.getresponse()
+            body = response.read()
+        finally:
+            connection.close()
+        self.assertEqual(response.status, 502)
+        self.assertEqual(response.getheader("x-should-retry"), "false")
+        self.assertEqual(response.getheader(gs.IDENTITY_HEADER), IDENTITY)
+        self.assertEqual(json.loads(body)["error"]["code"], "malformed_stream")
+        self.assertEqual(len(upstream.requests), 1)
+        rows = adapter.ledger.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "malformed_stream")
+        self.assertTrue(rows[0]["terminal"])
+        self.assertEqual(rows[0]["dispatch_attempts"], 1)
 
     def test_upstream_denial_is_reported_and_accounted(self):
         upstream, adapter = self.make_stack()
@@ -1844,6 +1934,185 @@ class ClientToolPermissionTests(GatewayStreamTestCase):
                 "bash": "deny",
                 "webfetch": "deny",
             })
+
+
+class DesktopClientVerificationTests(unittest.TestCase):
+    def valid_evidence(self):
+        return {
+            "schema_version": gs.DESKTOP_EVIDENCE_SCHEMA,
+            "surface": "desktop",
+            "client": {
+                "kind": "desktop",
+                "name": "OpenCode Desktop",
+                "version": "fixture-version",
+            },
+            "identity": {"expected": IDENTITY, "verified": True},
+            "streaming": {
+                "model": "work",
+                "incremental": True,
+                "final_text": "DESK-OK",
+                "tool_calls": ["read"],
+                "usage": {
+                    "prompt_tokens": 21,
+                    "completion_tokens": 5,
+                    "total_tokens": 26,
+                },
+            },
+            "denied": {
+                "model": "auto",
+                "rejected": True,
+                "reason": "model_not_granted",
+            },
+            "cancellation": {
+                "in_flight": True,
+                "cancelled": True,
+                "terminal": True,
+            },
+            "malformed_stream": {
+                "model": "work",
+                "terminal": True,
+                "error_code": "malformed_stream",
+            },
+            "boundaries": {
+                "unreachable": True,
+                "statuses": {
+                    route: 404 for route in gs.DESKTOP_DENIED_ROUTES
+                },
+            },
+        }
+
+    def validate(self, evidence):
+        return gs.validate_desktop_verification(
+            evidence,
+            expected_identity=IDENTITY,
+            allowed_model="work",
+            denied_model="auto",
+            final_text="DESK-OK",
+            tool_name="read",
+        )
+
+    def test_desktop_client_resolution_never_falls_back_to_cli(self):
+        for absent in (None, "", "   "):
+            with self.subTest(absent=absent):
+                with self.assertRaises(gs.DesktopClientError) as error:
+                    gs.resolve_desktop_client(absent)
+                self.assertEqual(error.exception.code, "desktop_client_absent")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cli = root / "opencode"
+            cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cli.chmod(0o700)
+            desktop = root / "OpenCodeDesktop"
+            desktop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            desktop.chmod(0o700)
+            non_executable = root / "not-executable"
+            non_executable.write_text("fixture\n", encoding="utf-8")
+            non_executable.chmod(0o600)
+            directory = root / "bundle"
+            directory.mkdir()
+            link = root / "desktop-cli-link"
+            os.symlink(cli, link)
+
+            cases = (
+                ("desktop-client", "desktop_client_invalid"),
+                (str(root / "missing"), "desktop_client_missing"),
+                (str(directory), "desktop_client_invalid"),
+                (str(non_executable), "desktop_client_not_executable"),
+                (str(cli), "cli_surrogate_rejected"),
+                (str(link), "cli_surrogate_rejected"),
+                (str(desktop), None),
+            )
+            for value, expected_code in cases:
+                with self.subTest(value=value):
+                    if expected_code is None:
+                        self.assertEqual(
+                            gs.resolve_desktop_client(value, cli_binary=cli),
+                            str(desktop),
+                        )
+                    else:
+                        with self.assertRaises(gs.DesktopClientError) as error:
+                            gs.resolve_desktop_client(value, cli_binary=cli)
+                        self.assertEqual(error.exception.code, expected_code)
+            self.assertEqual(
+                gs.resolve_desktop_client(str(desktop), cli_binary=None),
+                str(desktop),
+            )
+            with self.assertRaises(gs.DesktopClientError) as error:
+                gs.resolve_desktop_client(str(desktop), cli_binary=desktop)
+            self.assertEqual(error.exception.code, "cli_surrogate_rejected")
+
+    def test_desktop_verification_evidence_fails_closed_on_missing_claims(self):
+        self.assertEqual(self.validate(self.valid_evidence()), self.valid_evidence())
+        with self.assertRaises(gs.DesktopClientError) as error:
+            self.validate([])
+        self.assertEqual(error.exception.code, "desktop_verification_failed")
+        mutations = {
+            "schema": lambda item: item.update(schema_version=2),
+            "surface": lambda item: item.update(surface="terminal"),
+            "cli kind": lambda item: item["client"].update(kind="cli"),
+            "missing client name": lambda item: item["client"].update(name=""),
+            "missing client version": lambda item: item["client"].pop("version"),
+            "identity expected": lambda item: item["identity"].update(
+                expected="other-gateway"
+            ),
+            "identity unverified": lambda item: item["identity"].update(verified=False),
+            "streaming not incremental": lambda item: item["streaming"].update(
+                incremental=False
+            ),
+            "wrong model": lambda item: item["streaming"].update(model="auto"),
+            "wrong final text": lambda item: item["streaming"].update(
+                final_text="other"
+            ),
+            "missing tool": lambda item: item["streaming"].update(tool_calls=[]),
+            "missing usage": lambda item: item["streaming"].pop("usage"),
+            "zero usage": lambda item: item["streaming"]["usage"].update(
+                prompt_tokens=0
+            ),
+            "boolean usage": lambda item: item["streaming"]["usage"].update(
+                total_tokens=True
+            ),
+            "wrong denied model": lambda item: item["denied"].update(model="work"),
+            "denial not rejected": lambda item: item["denied"].update(rejected=False),
+            "empty denial reason": lambda item: item["denied"].update(reason=""),
+            "cancel not in flight": lambda item: item["cancellation"].update(
+                in_flight=False
+            ),
+            "cancel not observed": lambda item: item["cancellation"].update(
+                cancelled=False
+            ),
+            "cancel not terminal": lambda item: item["cancellation"].update(
+                terminal=False
+            ),
+            "malformed wrong model": lambda item: item["malformed_stream"].update(
+                model="auto"
+            ),
+            "malformed not terminal": lambda item: item["malformed_stream"].update(
+                terminal=False
+            ),
+            "malformed wrong error": lambda item: item["malformed_stream"].update(
+                error_code="completed"
+            ),
+            "boundaries reachable": lambda item: item["boundaries"].update(
+                unreachable=False
+            ),
+            "boundaries missing route": lambda item: item["boundaries"][
+                "statuses"
+            ].pop("/admin"),
+            "boundaries non-404": lambda item: item["boundaries"]["statuses"].update(
+                {"/v1/admin": 200}
+            ),
+            "boundaries statuses not object": lambda item: item["boundaries"].update(
+                statuses=[]
+            ),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                evidence = self.valid_evidence()
+                mutate(evidence)
+                with self.assertRaises(gs.DesktopClientError) as error:
+                    self.validate(evidence)
+                self.assertEqual(error.exception.code, "desktop_verification_failed")
 
 
 if __name__ == "__main__":

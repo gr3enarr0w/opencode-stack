@@ -34,6 +34,11 @@ from delivery_accounting import tokens as valid_token_count, valid_id
 import install_plan
 
 SCHEMA_VERSION = 1
+DESKTOP_EVIDENCE_SCHEMA = 1
+DESKTOP_CLIENT_ENV = "OPENCODE_DESKTOP_TEST_CLIENT"
+DESKTOP_DENIED_ROUTES = (
+    "/v1/admin", "/v1/data", "/v1/usage", "/v1/accounts", "/admin",
+)
 IDENTITY_HEADER = "X-OpenCode-Gateway-Identity"
 CLIENT_SURFACES = ("terminal", "desktop")
 GRANT_NAMES = ("lead", "worker")
@@ -89,6 +94,10 @@ class GatewayClientError(GatewayError):
 
 class GatewayTransportError(GatewayError):
     """A client could not reach the configured endpoint."""
+
+
+class DesktopClientError(GatewayError):
+    """The real Desktop client could not be resolved or verified."""
 
 
 class SSEProtocolError(ValueError):
@@ -775,8 +784,15 @@ def assemble_events(events):
 
 
 def _validate_chat_request(body):
-    if not isinstance(body, dict) or body.keys() - ALLOWED_CHAT_FIELDS:
+    allowed_fields = ALLOWED_CHAT_FIELDS | {"reasoning_effort"}
+    if not isinstance(body, dict) or body.keys() - allowed_fields:
         raise ValueError("unsupported chat request")
+    if "reasoning_effort" in body:
+        effort = body["reasoning_effort"]
+        if not isinstance(effort, str) or effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh",
+        }:
+            raise ValueError("invalid reasoning_effort")
     model = body.get("model")
     if not isinstance(model, str) or not MODEL_ALIAS.fullmatch(model):
         raise ValueError("missing or invalid model")
@@ -932,12 +948,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def adapter(self):
         return self.server.adapter
 
-    def _reply(self, status, payload):
+    def _reply(self, status, payload, *, stop_retry=False):
         data = _encode_json(payload)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if stop_retry:
+                self.send_header("x-should-retry", "false")
             self.send_header("Cache-Control", "no-store")
             self.send_header(IDENTITY_HEADER, self.adapter.identity)
             self.end_headers()
@@ -1000,6 +1018,32 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         except AuthError as error:
             self._auth_error(error)
             return
+        # Conservative compatibility guard for the known native auto-title template.
+        # Caller-supplied text is a heuristic, not evidence of an authorization grant.
+        title_prefix = "You name conversations so the user can find them later in a list of past sessions."
+        if credential.grant == "worker" and not body.get("tools"):
+            for message in body.get("messages", ()):
+                if message.get("role") not in ("system", "developer"):
+                    continue
+                content = message.get("content")
+                if isinstance(content, str):
+                    texts = (content,)
+                elif isinstance(content, list):
+                    texts = tuple(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                else:
+                    continue
+                if any(text.startswith(title_prefix) for text in texts):
+                    self._error(
+                        403,
+                        "worker_title_not_granted",
+                        "Worker credentials are not granted for automatic titles",
+                        "permission_error",
+                    )
+                    return
         self._chat(credential, body)
 
     def do_PUT(self):
@@ -1101,16 +1145,32 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self._reply(200, payload)
             return
 
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(IDENTITY_HEADER, self.adapter.identity)
-            self.end_headers()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            upstream.close()
-            finish("cancelled", error="client_disconnected", upstream_cancelled=True)
-            return
+        headers_sent = False
+
+        def send_headers():
+            nonlocal headers_sent
+            if headers_sent:
+                return False
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(IDENTITY_HEADER, self.adapter.identity)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
+            headers_sent = True
+            return True
+
+        # Desktop retries a protocol error delivered under a 200 response.
+        # Validate its first event before committing the stream. Terminal
+        # consumers use the early headers to cancel an idle upstream.
+        if credential.client != "desktop":
+            started = send_headers()
+            if started is None:
+                upstream.close()
+                finish("cancelled", error="client_disconnected", upstream_cancelled=True)
+                return
 
         done_event = threading.Event()
         client_gone = threading.Event()
@@ -1157,6 +1217,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             cancelled = True
 
         def stream_error(code, message):
+            if not headers_sent:
+                self._reply(502, {"error": {
+                    "type": "upstream_error", "code": code, "message": message,
+                }}, stop_retry=True)
+                return
             error_payload = {
                 "error": {
                     "type": "gateway_error",
@@ -1197,6 +1262,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     saw_done = True
                     status = "completed"
                     finish("completed")
+                if not headers_sent:
+                    started = send_headers()
+                    if started is None:
+                        if status != "completed":
+                            status = "cancelled"
+                            error_code = "client_disconnected"
+                            cancelled = True
+                        break
                 try:
                     self.wfile.write(block)
                     self.wfile.flush()
@@ -1628,6 +1701,170 @@ def client_from_config(config, surface, credential, *, timeout=10.0, ssl_context
         endpoint, credential.token, expected_identity=identity, timeout=timeout,
         ssl_context=ssl_context, surface=surface,
     )
+
+
+def resolve_desktop_client(value, *, cli_binary=None):
+    """Resolve an explicitly configured real Desktop client executable.
+
+    There is no PATH lookup and no fallback to the OpenCode CLI. An unset value
+    fails closed with ``desktop_client_absent``; a path that resolves to the CLI
+    binary is rejected as a surrogate.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise DesktopClientError(
+            "Real Desktop client path is not configured",
+            code="desktop_client_absent",
+        )
+    if isinstance(value, Path):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value
+    else:
+        raise DesktopClientError(
+            "Desktop client path is invalid", code="desktop_client_invalid"
+        )
+    if "\x00" in text or any(ord(ch) < 32 for ch in text):
+        raise DesktopClientError(
+            "Desktop client path is invalid", code="desktop_client_invalid"
+        )
+    try:
+        candidate = Path(text).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        raise DesktopClientError(
+            "Desktop client path is invalid", code="desktop_client_invalid"
+        ) from None
+    if not candidate.is_absolute():
+        raise DesktopClientError(
+            "Desktop client path must be absolute", code="desktop_client_invalid"
+        )
+    try:
+        if not candidate.exists():
+            raise DesktopClientError(
+                "Real Desktop client was not found", code="desktop_client_missing"
+            )
+        if not candidate.is_file():
+            raise DesktopClientError(
+                "Desktop client must be an executable file",
+                code="desktop_client_invalid",
+            )
+        if not os.access(candidate, os.X_OK):
+            raise DesktopClientError(
+                "Desktop client is not executable",
+                code="desktop_client_not_executable",
+            )
+        resolved = candidate.resolve(strict=True)
+    except DesktopClientError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise DesktopClientError(
+            "Desktop client path is invalid", code="desktop_client_invalid"
+        ) from None
+    if cli_binary is not None:
+        try:
+            cli_path = Path(cli_binary).expanduser()
+            if cli_path.exists():
+                cli_resolved = cli_path.resolve(strict=True)
+                same = resolved == cli_resolved
+                if not same:
+                    try:
+                        same = os.path.samefile(resolved, cli_resolved)
+                    except OSError:
+                        same = False
+                if same:
+                    raise DesktopClientError(
+                        "Desktop verification must not use the OpenCode CLI binary",
+                        code="cli_surrogate_rejected",
+                    )
+        except DesktopClientError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return str(resolved)
+
+
+def validate_desktop_verification(
+    evidence, *, expected_identity, allowed_model, denied_model, final_text,
+    tool_name,
+):
+    """Fail closed unless real Desktop client verification evidence is complete."""
+
+    def fail(message):
+        raise DesktopClientError(message, code="desktop_verification_failed")
+
+    if not isinstance(evidence, dict):
+        fail("desktop verification evidence must be a JSON object")
+    if evidence.get("schema_version") != DESKTOP_EVIDENCE_SCHEMA:
+        fail("desktop verification evidence schema version is invalid")
+    if evidence.get("surface") != "desktop":
+        fail("desktop verification evidence must identify the desktop surface")
+    client = evidence.get("client")
+    if not isinstance(client, dict) or client.get("kind") != "desktop":
+        fail("desktop verification evidence must come from the Desktop client")
+    for field_name in ("name", "version"):
+        value = client.get(field_name)
+        if not isinstance(value, str) or not value.strip():
+            fail(f"desktop verification evidence is missing client {field_name}")
+    identity = evidence.get("identity")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("expected") != expected_identity
+        or identity.get("verified") is not True
+    ):
+        fail("desktop verification did not verify the gateway identity")
+    streaming = evidence.get("streaming")
+    if (
+        not isinstance(streaming, dict)
+        or streaming.get("model") != allowed_model
+        or streaming.get("incremental") is not True
+        or streaming.get("final_text") != final_text
+        or not isinstance(streaming.get("tool_calls"), list)
+        or tool_name not in streaming["tool_calls"]
+    ):
+        fail("desktop verification did not verify streaming and tools")
+    usage = streaming.get("usage")
+    if not isinstance(usage, dict):
+        fail("desktop verification is missing usage")
+    for field_name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(field_name)
+        if not valid_token_count(value) or value <= 0:
+            fail("desktop verification has invalid usage")
+    denied = evidence.get("denied")
+    if (
+        not isinstance(denied, dict)
+        or denied.get("model") != denied_model
+        or denied.get("rejected") is not True
+        or not isinstance(denied.get("reason"), str)
+        or not denied["reason"].strip()
+    ):
+        fail("desktop verification did not verify the model denial")
+    cancellation = evidence.get("cancellation")
+    if (
+        not isinstance(cancellation, dict)
+        or cancellation.get("in_flight") is not True
+        or cancellation.get("cancelled") is not True
+        or cancellation.get("terminal") is not True
+    ):
+        fail("desktop verification did not verify cancellation")
+    malformed = evidence.get("malformed_stream")
+    if (
+        not isinstance(malformed, dict)
+        or malformed.get("model") != allowed_model
+        or malformed.get("terminal") is not True
+        or malformed.get("error_code") != "malformed_stream"
+    ):
+        fail("desktop verification did not verify a terminal malformed stream")
+    boundaries = evidence.get("boundaries")
+    if (
+        not isinstance(boundaries, dict)
+        or boundaries.get("unreachable") is not True
+        or not isinstance(boundaries.get("statuses"), dict)
+    ):
+        fail("desktop verification did not verify admin and data boundaries")
+    statuses = boundaries["statuses"]
+    for route in DESKTOP_DENIED_ROUTES:
+        if statuses.get(route) != 404:
+            fail(f"desktop verification did not verify 404 for {route}")
+    return evidence
 
 
 def prepare_adapter(

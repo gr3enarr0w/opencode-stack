@@ -117,6 +117,46 @@ endpoint that does not match the issued credential or configuration.
 `prepare_adapter` derives the adapter grants from the same validated preview
 report used by `prepare_clients`.
 
+## Real Desktop client verification path
+
+[`gateway/opencode/test_gateway_stream_integration.py`](../gateway/opencode/test_gateway_stream_integration.py)
+exercises a real OpenCode TUI for the terminal surface. The Desktop surface is
+verified only through an explicit real Desktop client launcher supplied with
+`--desktop-client PATH` or `OPENCODE_DESKTOP_TEST_CLIENT`. No PATH lookup or
+OpenCode CLI fallback is performed: a value that resolves to the same binary as
+`--binary` is rejected as `cli_surrogate_rejected`, and invalid or missing
+configured paths fail closed.
+
+When the Desktop client is not configured, the integration run prints
+`DESKTOP UNVERIFIED (fail-closed)` and does not claim Desktop acceptance;
+`--require-desktop` converts absence into a configuration error. The CLI is
+never treated as a Desktop client or given a Desktop credential.
+
+The launcher must drive the installed Desktop application with the disposable
+client profile and implement:
+
+```sh
+<desktop-client> --gateway-stream-verify <scenario.json>
+```
+
+The scenario names the loopback endpoint, expected server identity, identity
+header, synthetic allowed/denied/cancel/malformed prompts, model aliases,
+evidence file and admin/data routes. The launcher must print one JSON object
+containing schema version `1`, surface `desktop`, Desktop client
+kind/name/version, verified expected identity, incremental streaming text with a
+permitted `read` tool call and positive final usage, an out-of-grant `auto`
+model denial, an in-flight cancellation that observed terminal completion, a
+terminal `malformed_stream` error with code `malformed_stream`, and `404`
+statuses for `/v1/admin`, `/v1/data`, `/v1/usage`, `/v1/accounts` and `/admin`.
+`validate_desktop_verification` rejects missing or false claims. The integration
+run also independently checks the gateway ledger and scripted upstream: the
+allowed turn spans two completed dispatches with one accounted tool call, the
+denied model produces no upstream dispatch or accounting row, cancellation
+produces one terminal `cancelled` row with `upstream_cancelled`, the malformed
+stream produces one terminal `malformed_stream` row without retry, every
+upstream request is a `/v1/chat/completions` call, and credentials never reach
+upstream requests, accounting rows, launcher output or the scenario file.
+
 The synthetic suite in [`test_gateway_stream.py`](../gateway/test_gateway_stream.py)
 uses temporary homes and local loopback servers. It covers:
 
@@ -132,15 +172,21 @@ uses temporary homes and local loopback servers. It covers:
 - in-flight client cancellation, cancellation while the upstream is idle or
   closing, upstream close and exactly one terminal accounting row, including
   private JSONL append and duplicate rejection;
-- permitted tool calls and denials from both terminal and desktop clients with
-  unchanged local permission files;
+- permitted tool calls and denials from both terminal and desktop fixture
+  surfaces with unchanged local permission files;
+- fail-closed Desktop client resolution: absence, missing/non-executable paths
+  and any path resolving to the OpenCode CLI are rejected, and Desktop
+  verification evidence with missing or false identity, streaming, tool,
+  usage, denial, cancellation, malformed-stream or admin/data-boundary claims
+  is rejected;
 - opt-in TLS listener and client certificate verification using disposable
   certificates generated under temporary directories by local `openssl`:
   trusted certificate positive model/chat/stream coverage, TLS cancellation
   with one accounting row, wrong-host and untrusted-CA rejection before
   dispatch, rejected unverified client contexts and unchanged loopback HTTP
   fixtures;
-- `gateway_stream.py` and `test_gateway_stream.py` select the CLI regression
+- `gateway_stream.py`, `test_gateway_stream.py` and
+  `opencode/test_gateway_stream_integration.py` select the CLI regression
   boundary in `tooling_changes.py`.
 
 Run the focused fixtures offline:
@@ -184,8 +230,37 @@ gateway:
   adapter. Real terminal and desktop OpenCode sessions must still be checked
   for permission enforcement, MCP boundaries and tool behavior through the
   relevant CLI/integration suite.
+- The supervised macOS executable
+  `gateway/opencode/desktop_stream_launcher.py` provides the opt-in real
+  Desktop path with no unattended GUI control. Quit an idle Desktop first, then
+  run:
+  `python3 -B gateway/opencode/test_gateway_stream_integration.py --binary "$HOME/.local/bin/opencode" --require-desktop --desktop-client "$PWD/gateway/opencode/desktop_stream_launcher.py"`.
+  It launches the actual `/Applications/OpenCode.app` isolated under a
+  generated temporary desktop-client folder and writes `instructions.json`
+  there. The operator uses the real GUI with new sessions per prompt and
+  clicks Stop during a partial stream; never substitute the CLI. Within 720
+  seconds the operator must atomically provide private `observations.json`
+  (`0600`) there with `streaming` (`model`, `incremental`, `final_text`,
+  `tool_calls`, `usage` containing `prompt_tokens`, `completion_tokens`,
+  `total_tokens`), `denied` (`model`, `rejected`, `reason`), `cancellation`
+  (`in_flight`, `cancelled`, `terminal`) and `malformed_stream` (`model`,
+  `terminal`, `error_code`). Observations must not be guessed or hardcoded.
+  Identity and boundary probes run via the launcher, and the ledger is checked
+  separately.
 - No real remote host, SSH trust, TLS certificate, keychain entry, provider
-  endpoint, paid inference or actual desktop client was contacted. Report
-  actual binaries, simulated dependencies and unverified live checks separately
-  when signing off an installation; see the
+  endpoint, paid inference or actual desktop client was contacted by the
+  automatic fixtures. Report actual binaries, simulated dependencies and
+  unverified live checks separately when signing off an installation; see the
   [verification matrix](reference/verification.md).
+
+### Desktop worker requests
+
+The adapter accepts a validated reasoning effort. For Desktop, an invalid
+first event returns a 502 response with `x-should-retry: false` before any
+stream headers are committed. Errors after streaming starts remain error
+events. Terminal clients retain early headers for idle cancellation.
+
+OpenCode 2.6.7 and 2.7.0 can send the first user message for automatic titling
+even when the selected model is denied. The worker grant blocks the observed
+tool-free title template before dispatch. This check only recognizes the
+tested template. Repeat the upstream denial check on client upgrades.
