@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "remote_tasks.py",
+    "test_compaction.py",
     "test_remote_tasks.py",
 
     "session_handoff.py", "test_session_handoff.py",

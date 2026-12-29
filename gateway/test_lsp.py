@@ -375,6 +375,7 @@ class ToolingSelectionTests(unittest.TestCase):
         self.assertTrue(affects_cli("gateway/lsp.py"))
         self.assertTrue(affects_cli("gateway/test_lsp.py"))
         self.assertTrue(affects_cli("gateway/opencode/test_lsp_integration.py"))
+        self.assertTrue(affects_cli("gateway/opencode/test_lsp_live.py"))
         self.assertFalse(affects_cli("docs/lsp.md"))
 
 
