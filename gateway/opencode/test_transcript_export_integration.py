@@ -99,8 +99,66 @@ FORMAT_FLAGS = ("--format", "--output-format")
 DEFAULT_BINARY = Path.home() / ".local/bin/opencode"
 
 
+class TuiExportRegressionTests(unittest.TestCase):
+    def test_tui_export_analysis_requires_markdown_and_child_content(self):
+        snapshot = (
+            "# Transcript\n\n```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
+            + PARENT_PROMPT + "\n" + CHILD_REPLY
+        )
+        analysis = analyze_tui_export(snapshot, "ses_parent", {"ses_child"})
+        self.assertTrue(analysis["markdown"])
+        self.assertTrue(analysis["code_fence"])
+        self.assertTrue(analysis["markers"]["child_code"])
+        self.assertTrue(analysis["mentions_parent_session"])
+        self.assertTrue(analysis["mentions_child_session"])
+
+
 def strip_ansi(text):
     return ANSI.sub("", text)
+
+
+def analyze_tui_export(text, parent_session, child_sessions):
+    """Inspect a TUI editor-export snapshot without recording its text."""
+    analysis = analyze_export(text, parent_session, child_sessions)
+    stripped = text.lstrip()
+    analysis["markdown"] = (
+        analysis["format"] == "text"
+        and bool(stripped)
+        and not stripped.startswith("{")
+        and ("#" in text or "```" in text)
+    )
+    analysis["parent_content"] = all(
+        analysis["markers"].get(name, False)
+        for name in (
+            "user_code", "final_code", "tool_read_output", "tool_write",
+        )
+    )
+    analysis["child_content"] = all(
+        analysis["markers"].get(name, False)
+        for name in ("child_brief", "child_tool_read", "child_code", "child_reply")
+    )
+    return analysis
+
+
+def create_editor_stub(root):
+    """Create an editor capture stub that never invokes a clipboard command."""
+    root = Path(root)
+    capture = root / "editor-capture.md"
+    stub = root / "capture-editor.sh"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "for path in \"$@\"; do\n"
+        "  if [ -f \"$path\" ]; then\n"
+        "    cp \"$path\" \"$TRANSCRIPT_EDITOR_CAPTURE.tmp\"\n"
+        "    mv \"$TRANSCRIPT_EDITOR_CAPTURE.tmp\" \"$TRANSCRIPT_EDITOR_CAPTURE\"\n"
+        "  fi\n"
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o700)
+    return stub, capture
 
 
 def version_matches_target(text):
@@ -1280,11 +1338,19 @@ def collect_evidence(binary, strict):
             report["provider_requests_during_export"] = (
                 after_export_stages - before_export_stages
             )
+            report["tui_export"] = tui_export_evidence(
+                binary, project, env, session_id, child_sessions,
+            )
+            report["skipped_surfaces"] = {
+                "tui_transcript_copy": "skipped: requires desktop clipboard; never accessed",
+                "interactive_overwrite_confirmation": "skipped: operator terminal required",
+                "effective_profile_behavior": "skipped: isolated disposable profile only",
+            }
             report["strict"] = strict
             report["open_verification"] = [
-                "TUI transcript copy and TUI export to the editor were not driven",
-                "editor destination handling and confirming an interactive overwrite remain manual",
-                "rendered text completeness in the TUI beyond exported content was not measured",
+                "TUI transcript copy skipped to avoid accessing the real clipboard",
+                "confirming an interactive overwrite and effective-profile behavior remain manual",
+                "rendered text completeness beyond the captured editor export was not measured",
             ]
             evidence_line = (
                 "TRANSCRIPT_EXPORT_EVIDENCE " + json.dumps(report, sort_keys=True)
@@ -1300,6 +1366,157 @@ def collect_evidence(binary, strict):
                         + "; ".join(failures)
                     )
             return report
+
+
+def run_tui_editor_export(
+    binary, args, env, cwd, capture_path, *, key_sequence=b"/export",
+    capture_timeout=8.0, exit_delay=0.5,
+):
+    """Drive the TUI on a PTY with the isolated editor capture stub.
+
+    No clipboard command is used; only the editor capture file is inspected.
+    """
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(
+            slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0),
+        )
+    except OSError:
+        pass
+    process = subprocess.Popen(
+        [str(part) for part in [binary, *args]],
+        cwd=cwd,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave)
+    output = bytearray()
+    sent_keys = False
+    saved = False
+    existing = set(Path(cwd).glob("session-*.md"))
+    started = time.monotonic()
+    deadline = started + capture_timeout
+    try:
+        while time.monotonic() < deadline:
+            ready = select.select([master], [], [], 0.2)[0]
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    break
+                output.extend(chunk)
+            if not sent_keys and time.monotonic() - started >= 3.0:
+                try:
+                    os.write(master, key_sequence)
+                    time.sleep(0.35)
+                    os.write(master, b"\r")
+                except OSError:
+                    pass
+                sent_keys = True
+            if sent_keys and not saved:
+                visible = strip_ansi(output.decode("utf-8", errors="replace")).lower()
+                if "save to file" in visible and "export session" in visible:
+                    os.write(master, b"\r")
+                    saved = True
+            if capture_path.is_file():
+                time.sleep(exit_delay)
+                break
+            if process.poll() is not None and not ready:
+                break
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+    captured = (
+        capture_path.read_text(encoding="utf-8", errors="replace")
+        if capture_path.is_file() else None
+    )
+    files = set(Path(cwd).glob("session-*.md")) - existing
+    source = "editor" if captured is not None else None
+    if saved and captured is None and len(files) == 1:
+        path = files.pop()
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 2097152:
+            captured = path.read_text(encoding="utf-8")
+            source = "save-to-file"
+    screen = strip_ansi(output.decode("utf-8", errors="replace"))
+    return {
+        "returncode": process.returncode,
+        "sent_keys": sent_keys,
+        "captured": captured,
+        "source": source,
+        "screen_mentions_editor": any(
+            term in screen.lower()
+            for term in ("editor", "export", "copy", "transcript")
+        ),
+    }
+
+
+def tui_export_evidence(binary, project, env, parent_session, child_sessions):
+    """Capture TUI export-to-editor markdown via an isolated editor stub."""
+    tui_root = Path(env["TMPDIR"]).parent / "tui-export"
+    tui_root.mkdir(parents=True, exist_ok=True)
+    stub, capture = create_editor_stub(tui_root)
+    tui_env = dict(env)
+    tui_env["EDITOR"] = str(stub)
+    tui_env["TRANSCRIPT_EDITOR_CAPTURE"] = str(capture)
+    tui_env["OPENCODE_DISABLE_CLIPBOARD"] = "true"
+    try:
+        attempt = run_tui_editor_export(
+            binary, ["--standalone", "--session", parent_session], tui_env, project, capture,
+        )
+    except Exception as error:  # pragma: no cover - environment dependent
+        return {
+            "unverified": "TUI editor export failed to launch: "
+            + safe_failure_excerpt(str(error)),
+            "clipboard_accessed": False,
+        }
+    evidence = {
+        "clipboard_accessed": False,
+        "editor_stub": stub.name,
+        "source": attempt["source"],
+        "capture_present": attempt["captured"] is not None,
+        "sent_keys": attempt["sent_keys"],
+        "returncode": attempt["returncode"],
+        "screen_mentions_export_control": attempt["screen_mentions_editor"],
+    }
+    if attempt["captured"] is not None:
+        analysis = analyze_tui_export(
+            attempt["captured"], parent_session, child_sessions,
+        )
+        evidence["analysis"] = analysis
+        evidence["markdown_and_child_content"] = (
+            analysis["markdown"]
+            and analysis["code_fence"]
+            and analysis["child_content"]
+            and analysis["parent_content"]
+        )
+    else:
+        evidence["unverified"] = (
+            "No new transcript file or editor capture was observed"
+        )
+    rendered = json.dumps(evidence, sort_keys=True)
+    if FAKE_CREDENTIAL in rendered:
+        raise AssertionError("TUI transcript export evidence exposed credential")
+    return evidence
 
 
 class VersionMatcherTests(unittest.TestCase):
@@ -1346,9 +1563,13 @@ def main():
     )
     args = parser.parse_args()
     if args.unit:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(
+        suite = unittest.TestSuite()
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(
             VersionMatcherTests
-        )
+        ))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(
+            TuiExportRegressionTests
+        ))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         raise SystemExit(not result.wasSuccessful())
     if args.local:

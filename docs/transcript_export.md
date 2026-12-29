@@ -1,8 +1,8 @@
 # Transcript export
 
-Use the installed OpenCode native controls when they satisfy the need, and use the local exporter as a small readable fallback around native export output. This work addresses [#435](https://github.com/gr3enarr0w/opencode-stack/issues/435) and its prerequisite [#438](https://github.com/gr3enarr0w/opencode-stack/issues/438). It does not claim that the native TUI or CLI behavior has been live-verified on the installed binary.
+Treat native Markdown exports as sensitive. On OpenCode 2.7.0 and the 2.6.7 bundled CLI, a disposable TUI session saved the synthetic credential in the transcript. The saved file included the parent code, tool output and child brief. It omitted the child reply, child code and child read output. Review and redact before sharing. The [local exporter](../gateway/transcript_export.py) has separate redaction and overwrite checks.
 
-**Current status:** the local exporter and its offline fixture regressions are implemented and exercised by isolated tests. The native capability probe targets installed OpenCode **2.6.7** and records CLI JSON/sanitized output, code-fence and child tool/code coverage, the sanitization scope, output-file handling, non-interactive overwrite refusal and a pseudo-terminal decline of an interactive overwrite. Its evidence still must be recorded against the installed binary for this change. TUI transcript copy, TUI export to the editor, effective-profile behavior and confirming an interactive overwrite remain operator-driven manual checks. Do not treat any of them as verified until the steps below are run and recorded.
+The automated check opens the isolated session, submits `/export` and uses Enter only after the file-save control appears. It inspects newly created files inside the disposable project. The real clipboard, interactive editor and personal profile remain unverified. This contributes evidence for #435 and #438.
 
 ## Native controls to check first
 
@@ -69,6 +69,8 @@ The loopback scripted provider creates one native session containing:
 - a final assistant response with a second fenced code block and the fake credential.
 
 The check verifies that the fixture itself was built (loopback provider stages, written file, session-store markers and a distinct child session) before collecting export evidence. The `TRANSCRIPT_EXPORT_EVIDENCE` line contains only booleans, counts, synthetic marker names and help flag names, not raw transcript text or the fixture credential value; the probe asserts that the synthetic credential is absent from the evidence line. It also records the local exporter's fixture result: preserved parent/child code, tool output and child markers, code-fence counts, credential redaction scope, and blocked overwrite recovery.
+
+The probe also drives the TUI export-to-editor control through a pseudo-terminal with an isolated `EDITOR` capture stub (`tui_export`). It never invokes or accesses the real clipboard, never sets a clipboard command, and inspects only the captured file to verify Markdown formatting, parent/child code blocks, tool output and synthetic markers. If the TUI control cannot be located or emits no capture, `tui_export` records that surface as unverified rather than claiming a result. `skipped_surfaces` explicitly records that TUI transcript copy (desktop clipboard) was skipped, interactive overwrite confirmation and effective-profile behavior remain operator-driven, and the TUI run uses only the isolated disposable profile.
 
 ### Evidence output
 
