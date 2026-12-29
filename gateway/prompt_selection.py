@@ -11,6 +11,10 @@ guidance block to the selected lead agent's system instructions without another
 inference call. Every other setting (providers, permissions, custom agent text,
 existing plugins and instructions) is preserved at the JSON value level and the
 exact suffix is removed by reversible disablement.
+
+``SelectionHandoff`` can optionally persist its local fixture ledger under an
+explicit absolute ``state_dir`` so preparation, dispatch and acceptance replay
+prevention survives a process restart. Without ``state_dir`` it stays in-memory.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 REQUEST_KEYS = ("id", "user_text", "project_overrides")
 RESULT_LIST_FIELDS = (
@@ -536,11 +541,28 @@ def build_handoff(request, prepared, *, permissions):
 
 
 class SelectionHandoff:
-    """One-owner fixture ledger: one preparation, dispatch and acceptance per revision."""
+    """One-owner fixture ledger: one preparation, dispatch and acceptance per revision.
 
-    def __init__(self, *, permissions):
+    Supplying an absolute ``state_dir`` durably records each revision under an
+    opaque file name so a new ledger after a restart resumes the recorded state
+    without repeating preparation or dispatch. An uncertain dispatch remains
+    uncertain and is never repeated.
+    """
+
+    def __init__(self, *, permissions, state_dir=None):
         self._permissions = deepcopy(permissions)
         self._entries = {}
+        self._state_dir = None
+        if state_dir is not None:
+            if isinstance(state_dir, Path):
+                path = state_dir
+            elif isinstance(state_dir, str) and state_dir.strip():
+                path = Path(state_dir)
+            else:
+                raise ValueError("state_dir must be an absolute path")
+            if not path.is_absolute():
+                raise ValueError("state_dir must be an absolute path")
+            self._state_dir = path
 
     @staticmethod
     def _digest(request):
@@ -548,11 +570,144 @@ class SelectionHandoff:
             request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def _entry_path(self, request_id):
+        key = hashlib.sha256(
+            ("selection-handoff\0" + request_id).encode("utf-8")).hexdigest()
+        return self._state_dir / (key + ".json")
+
+    @staticmethod
+    def _serialized(entry):
+        return {
+            "version": "1",
+            "id": entry["request"]["id"],
+            "digest": entry["digest"],
+            "request": entry["request"],
+            "prepared": entry["prepared"],
+            "outcome": entry["outcome"].to_dict(),
+            "handoff": entry["handoff"],
+            "dispatched": entry["dispatched"],
+            "child": entry["child"],
+            "accepted": entry["accepted"],
+        }
+
+    def _persist(self, entry):
+        if self._state_dir is None:
+            return
+        path = self._entry_path(entry["request"]["id"])
+        try:
+            payload = json.dumps(
+                self._serialized(entry), sort_keys=True, ensure_ascii=False,
+                separators=(",", ":"))
+        except (TypeError, ValueError) as error:
+            raise ValueError("handoff state is not serializable") from error
+        temporary = path.with_name(
+            path.name + "." + os.urandom(8).hex() + ".tmp")
+        try:
+            self._state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+        except OSError as error:
+            raise ValueError("cannot write durable handoff state") from error
+
+    def _read_stored(self, request):
+        path = self._entry_path(request["id"])
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise ValueError(
+                "durable handoff state cannot be inspected") from error
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size > 4 * 1024 * 1024):
+            raise ValueError("durable handoff state is invalid")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                "durable handoff state is unreadable or interrupted") from error
+        if (not isinstance(value, Mapping)
+                or value.get("version") != "1"
+                or value.get("id") != request["id"]):
+            raise ValueError("durable handoff state is invalid")
+        return value
+
+    def _load(self, request, digest):
+        if self._state_dir is None:
+            return None
+        value = self._read_stored(request)
+        if value is None:
+            return None
+        stored_digest = value.get("digest")
+        try:
+            stored_request = validate_task_request(value.get("request"))
+        except ValueError as error:
+            raise ValueError("durable handoff state is invalid") from error
+        if stored_request["id"] != request["id"]:
+            raise ValueError("durable handoff state is invalid")
+        if stored_digest != self._digest(stored_request):
+            raise ValueError("durable handoff state is invalid")
+        if stored_digest != digest or stored_request != request:
+            raise ValueError("task revision id reused with changed content")
+        outcome_value = value.get("outcome")
+        if not isinstance(outcome_value, Mapping):
+            raise ValueError("durable handoff state is invalid")
+        code = outcome_value.get("code")
+        failure = outcome_value.get("failure_kind")
+        if (code not in OUTCOME_CODES
+                or (failure is not None and failure not in FAILURE_KINDS)):
+            raise ValueError("durable handoff state is invalid")
+        prepared = value.get("prepared")
+        if not isinstance(prepared, Mapping):
+            raise ValueError("durable handoff state is invalid")
+        handoff = value.get("handoff")
+        if code in ("attempted", "applied"):
+            try:
+                expected = build_handoff(
+                    request, prepared, permissions=self._permissions)
+            except ValueError as error:
+                raise ValueError("durable handoff state is invalid") from error
+            if handoff != expected:
+                raise ValueError("durable handoff state is invalid")
+        elif handoff is not None:
+            raise ValueError("durable handoff state is invalid")
+        dispatched = value.get("dispatched")
+        accepted = value.get("accepted")
+        if type(dispatched) is not bool or type(accepted) is not bool:
+            raise ValueError("durable handoff state is invalid")
+        return {
+            "digest": digest,
+            "request": request,
+            "prepared": deepcopy(dict(prepared)),
+            "outcome": OutcomeRecord(code, failure),
+            "handoff": deepcopy(dict(handoff)) if handoff is not None else None,
+            "dispatched": dispatched,
+            "child": deepcopy(value.get("child")),
+            "accepted": accepted,
+        }
+
     def _entry(self, request):
+        digest = self._digest(request)
         entry = self._entries.get(request["id"])
+        if entry is None and self._state_dir is not None:
+            loaded = self._load(request, digest)
+            if loaded is not None:
+                self._entries[request["id"]] = loaded
+                entry = loaded
         if entry is None:
             raise ValueError("preparation has not run for this revision")
-        if entry["digest"] != self._digest(request):
+        if entry["digest"] != digest:
             raise ValueError("task revision id reused with changed content")
         return entry
 
@@ -561,6 +716,11 @@ class SelectionHandoff:
         request = validate_task_request(request)
         digest = self._digest(request)
         existing = self._entries.get(request["id"])
+        if existing is None and self._state_dir is not None:
+            loaded = self._load(request, digest)
+            if loaded is not None:
+                self._entries[request["id"]] = loaded
+                existing = loaded
         if existing is not None:
             if existing["digest"] != digest:
                 raise ValueError("task revision id reused with changed content")
@@ -587,6 +747,7 @@ class SelectionHandoff:
             "child": None,
             "accepted": False,
         }
+        self._persist(entry)
         self._entries[request["id"]] = entry
         return {
             "duplicate": False,
@@ -605,14 +766,16 @@ class SelectionHandoff:
                 raise ValueError(
                     "dispatch outcome is uncertain; refusing to repeat dispatch")
             return {"duplicate": True, "child": deepcopy(entry["child"])}
-        # Record the attempt before invoking the child so an exception or missing
-        # result is never mistaken for an untouched revision and retried.
+        # Record the attempt durably before invoking the child so an exception,
+        # missing result or restart is never mistaken for an untouched revision.
         entry["dispatched"] = True
         entry["child"] = None
+        self._persist(entry)
         child = run_child(deepcopy(entry["handoff"]))
         if child is None:
             raise ValueError("child result required for dispatch")
         entry["child"] = child
+        self._persist(entry)
         return {"duplicate": False, "child": deepcopy(child)}
 
     def accept(self, request):
@@ -621,6 +784,7 @@ class SelectionHandoff:
         if not entry["dispatched"] or entry["child"] is None:
             raise ValueError("child result required before parent acceptance")
         entry["accepted"] = True
+        self._persist(entry)
         return {
             "accepted": True,
             "child": deepcopy(entry["child"]),
