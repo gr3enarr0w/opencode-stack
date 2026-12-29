@@ -8,22 +8,31 @@ behavior.
 
 Evidence is printed as one ``TRANSCRIPT_EXPORT_EVIDENCE`` JSON line containing
 booleans, counts and synthetic fixture markers only, never raw transcript text
-or the fixture credential.  Without ``--strict`` the check requires successful
-fixture construction and export evidence collection; observed capability gaps
-remain in the report.  ``--strict`` adds the acceptance expectations for later
-use once the blocked behavior decision is made.
+or the fixture credential.  The fixture covers parent/child code blocks, tool
+output, child prompt/reply and a fake credential.  Without ``--strict`` the
+check requires successful fixture construction and export evidence collection;
+observed capability gaps remain in the report.  ``--strict`` adds the
+acceptance expectations for later use once the blocked behavior decision is
+made.
 """
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -45,7 +54,17 @@ FINAL_CODE_MARKER = "fixture_final_code_marker_" + TOKEN
 # Obviously synthetic and only used inside the isolated loopback fixture.
 FAKE_CREDENTIAL = "sk-proj-FAKE" + TOKEN + "000000000000000000000000000000"
 CHILD_REPLY_MARKER = "CHILD-REPLY-" + TOKEN
-CHILD_REPLY = CHILD_REPLY_MARKER + " credential=" + FAKE_CREDENTIAL
+CHILD_TOOL_READ_MARKER = "CHILD-READ-" + TOKEN
+CHILD_CODE_MARKER = "fixture_child_code_marker_" + TOKEN
+CHILD_REPLY = (
+    CHILD_REPLY_MARKER + "\n\n```python\nprint('" + CHILD_CODE_MARKER + "')\n"
+    "# credential=" + FAKE_CREDENTIAL + "\n```\n"
+)
+CONFIRMATION_TERMS = (
+    "overwrite", "already exists", "exists", "confirm", "replace", "refus",
+)
+# Opening and closing fences for the five code blocks in the native fixture.
+EXPECTED_RAW_CODE_FENCE_COUNT = 10
 FINAL_REPLY = (
     "Parent summary for " + PARENT_PROMPT + "\n\n"
     "```python\nprint('" + FINAL_CODE_MARKER + "')\n```\n"
@@ -63,6 +82,8 @@ MARKERS = {
     "tool_read_output": TOOL_READ_MARKER,
     "tool_write": TOOL_WRITE_MARKER,
     "child_brief": CHILD_BRIEF,
+    "child_tool_read": CHILD_TOOL_READ_MARKER,
+    "child_code": CHILD_CODE_MARKER,
     "child_reply": CHILD_REPLY_MARKER,
     "fake_credential": FAKE_CREDENTIAL,
 }
@@ -164,17 +185,30 @@ class TranscriptProvider(Provider):
             ),
             "",
         )
-        if CHILD_BRIEF in latest_user:
+        names = [
+            call.get("function", {}).get("name")
+            for message in messages
+            for call in (message.get("tool_calls") or [])
+            if isinstance(call, dict)
+        ]
+        serialized = json.dumps(messages)
+        child_context = (
+            "call_export_child_read" in serialized
+            or CHILD_BRIEF in latest_user
+        )
+        if child_context:
+            if "read" in tools and "call_export_child_read" not in serialized:
+                self.stage("child-read")
+                return self.reply(data, tool_calls=[self.tool_call(
+                    "read",
+                    {path_key(tools.get("read")): "fixture-child-input.txt"},
+                    "call_export_child_read",
+                )])
+            if "read" not in tools:
+                self.stage("child-no-read-tool")
             self.stage("child")
             return self.reply(data, content=CHILD_REPLY)
         if any(PARENT_PROMPT in text for text in users):
-            names = [
-                call.get("function", {}).get("name")
-                for message in messages
-                for call in (message.get("tool_calls") or [])
-                if isinstance(call, dict)
-            ]
-            serialized = json.dumps(messages)
             if "read" not in names:
                 self.stage("parent-read")
                 return self.reply(data, tool_calls=[self.tool_call(
@@ -203,7 +237,9 @@ class TranscriptProvider(Provider):
                     },
                     "call_export_subagent",
                 )])
-            if CHILD_REPLY in serialized:
+            # serialized is JSON, so multi-line child replies have escaped
+            # newlines; match the single-line synthetic marker instead.
+            if CHILD_REPLY_MARKER in serialized:
                 self.stage("parent-final")
                 return self.reply(data, content=FINAL_REPLY)
             self.stage("parent-pending")
@@ -224,6 +260,90 @@ def run_command(command, env, cwd, timeout=60):
         errors="replace",
         timeout=timeout,
     )
+
+
+def run_interactive_command(command, env, cwd, *, response=b"n\r",
+                            timeout=20, prompt_delay=1.0):
+    """Run a command on a PTY, answer with a decline, and report the result."""
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(
+            slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0),
+        )
+    except OSError:
+        pass
+    process = subprocess.Popen(
+        [str(part) for part in command],
+        cwd=cwd,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave)
+    output = bytearray()
+    responded = False
+    timed_out = False
+    started = time.monotonic()
+    deadline = started + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready = select.select([master], [], [], 0.2)[0]
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    break
+                output.extend(chunk)
+            lowered = bytes(output).lower()
+            if not responded and (
+                process.poll() is not None
+                or any(term.encode() in lowered for term in CONFIRMATION_TERMS)
+                or time.monotonic() - started >= prompt_delay
+            ):
+                try:
+                    os.write(master, response)
+                except OSError:
+                    pass
+                responded = True
+            if process.poll() is not None and not ready:
+                break
+        if process.poll() is None:
+            timed_out = True
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        while select.select([master], [], [], 0)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+    return {
+        "returncode": process.returncode,
+        "output": strip_ansi(output.decode("utf-8", errors="replace")),
+        "responded": responded,
+        "timed_out": timed_out,
+    }
 
 
 def prepare_fixture(gateway, root):
@@ -262,6 +382,11 @@ def prepare_fixture(gateway, root):
         TOOL_READ_MARKER + "\n"
         + "credential=" + FAKE_CREDENTIAL + "\n"
         + "```sh\necho fixture-tool-code\n```\n"
+    )
+    (project / "fixture-child-input.txt").write_text(
+        CHILD_TOOL_READ_MARKER + "\n"
+        + "credential=" + FAKE_CREDENTIAL + "\n"
+        + "```sh\necho fixture-child-tool-code\n```\n"
     )
     env = {
         "HOME": str(root / "home"),
@@ -316,7 +441,86 @@ def database_text(root):
     return "\n".join(chunks)
 
 
-def create_session(binary, project, env):
+def safe_failure_excerpt(text, limit=600):
+    """Bound diagnostic text and redact fixture credentials before reporting."""
+    cleaned = strip_ansi(text)
+    secrets_to_redact = sorted(
+        (
+            value for value in (FAKE_CREDENTIAL, KEY)
+            if isinstance(value, str) and value
+        ),
+        key=len,
+        reverse=True,
+    )
+    for secret in secrets_to_redact:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[:max(1, limit - 3)].rstrip() + "..."
+    return cleaned
+
+
+def fixture_session_diagnostics(
+    result, events, text_parts, stages_path=None,
+):
+    """Summarize a failed fixture run with counts, markers and safe text only."""
+    event_types = {}
+    for event in events:
+        kind = event.get("type")
+        if isinstance(kind, str):
+            event_types[kind] = event_types.get(kind, 0) + 1
+    text = "\n".join(
+        part.get("text", "")
+        for part in text_parts
+        if isinstance(part.get("text"), str)
+    )
+    session_ids = {
+        part.get("sessionID")
+        for part in text_parts
+        if isinstance(part.get("sessionID"), str)
+    }
+    stages = []
+    if stages_path is not None and Path(stages_path).is_file():
+        stages = Path(stages_path).read_text().splitlines()
+    stderr_lower = result.stderr.lower()
+    diagnostics = {
+        "returncode": result.returncode,
+        "stdout_bytes": len(result.stdout.encode("utf-8", errors="replace")),
+        "stderr_bytes": len(result.stderr.encode("utf-8", errors="replace")),
+        "stdout_lines": len(result.stdout.splitlines()),
+        "json_event_count": len(events),
+        "event_types": event_types,
+        "text_part_count": len(text_parts),
+        "text_session_count": len(session_ids),
+        "marker_presence": {
+            "parent_prompt": PARENT_PROMPT in text,
+            "final_reply": FINAL_REPLY in text,
+            "final_code": FINAL_CODE_MARKER in text,
+            "child_brief": CHILD_BRIEF in text,
+            "child_reply": CHILD_REPLY_MARKER in text,
+            "child_code": CHILD_CODE_MARKER in text,
+            "tool_read": TOOL_READ_MARKER in text,
+            "tool_write": TOOL_WRITE_MARKER in text,
+        },
+        "stderr_flags": {
+            "nonempty": bool(result.stderr.strip()),
+            "mentions_error": "error" in stderr_lower,
+            "mentions_permission": "permission" in stderr_lower,
+            "mentions_credential": (
+                FAKE_CREDENTIAL in result.stderr or KEY in result.stderr
+            ),
+        },
+        "stderr_excerpt": safe_failure_excerpt(result.stderr),
+        "provider_stages": stages[-40:],
+    }
+    rendered = json.dumps(diagnostics, sort_keys=True)
+    if FAKE_CREDENTIAL in rendered or KEY in rendered:
+        raise AssertionError("Fixture session diagnostics exposed a credential")
+    return diagnostics
+
+
+def create_session(binary, project, env, stages_path=None):
     result = run_command(
         [
             binary, "run", "--standalone", "--format", "json",
@@ -326,12 +530,6 @@ def create_session(binary, project, env):
         project,
         timeout=90,
     )
-    if result.returncode != 0:
-        raise AssertionError(
-            "Fixture session failed: exit={} stderr={}".format(
-                result.returncode, result.stderr[-1200:]
-            )
-        )
     events = []
     for line in result.stdout.splitlines():
         line = line.strip()
@@ -345,12 +543,25 @@ def create_session(binary, project, env):
         for event in events
         if event.get("type") == "text" and isinstance(event.get("part"), dict)
     ]
+    if result.returncode != 0:
+        diagnostics = fixture_session_diagnostics(
+            result, events, text_parts, stages_path,
+        )
+        raise AssertionError(
+            "Fixture session failed: " + json.dumps(diagnostics, sort_keys=True)
+        )
     final_parts = [
         part for part in text_parts
         if FINAL_REPLY in part.get("text", "") and part.get("sessionID")
     ]
     if not final_parts:
-        raise AssertionError("Fixture session did not produce its final marker")
+        diagnostics = fixture_session_diagnostics(
+            result, events, text_parts, stages_path,
+        )
+        raise AssertionError(
+            "Fixture session did not produce its final marker: "
+            + json.dumps(diagnostics, sort_keys=True)
+        )
     session_id = final_parts[-1]["sessionID"]
     if not SESSION_ID.fullmatch(session_id):
         raise AssertionError("Fixture session returned an unexpected identifier")
@@ -515,6 +726,7 @@ def analyze_export(text, parent_session, child_sessions):
         "bytes": len(text.encode("utf-8", errors="replace")),
         "format": classify_format(text),
         "code_fence": "```" in text,
+        "code_fence_count": text.count("```"),
         "markers": markers,
         "marker_counts": counts,
         "distinct_session_ids": len(ids),
@@ -552,6 +764,11 @@ def sanitization_scope(raw_text, sanitized_text):
         }
     return {
         "changed_output": raw_text != sanitized_text,
+        "raw_code_fence_count": raw_text.count("```"),
+        "sanitized_code_fence_count": sanitized_text.count("```"),
+        "code_fence_preserved": (
+            raw_text.count("```") == sanitized_text.count("```")
+        ),
         "markers": scope,
     }
 
@@ -567,24 +784,31 @@ def strict_failures(report):
     markers = analysis.get("markers", {})
     for name in (
         "user_code", "final_code", "tool_read_output", "tool_write",
-        "child_reply", "fake_credential",
+        "child_brief", "child_tool_read", "child_code", "child_reply",
+        "fake_credential",
     ):
         if not markers.get(name):
             failures.append("raw export missing " + name)
     if not analysis.get("code_fence"):
         failures.append("raw export lost code fences")
+    if analysis.get("code_fence_count", 0) < EXPECTED_RAW_CODE_FENCE_COUNT:
+        failures.append("raw export lost code block occurrences")
     sanitized = report.get("sanitization", {})
     if sanitized.get("returncode") != 0:
         failures.append("sanitized export command failed")
     else:
-        scope = sanitized.get("scope", {}).get("markers", {})
+        sanitized_scope = sanitized.get("scope", {})
+        scope = sanitized_scope.get("markers", {})
         if scope.get("fake_credential", {}).get("sanitized_count", 1) != 0:
             failures.append("sanitize did not remove the fixture credential")
         for name in (
-            "user_code", "final_code", "tool_read_output", "child_reply",
+            "user_code", "final_code", "tool_read_output", "tool_write",
+            "child_brief", "child_tool_read", "child_code", "child_reply",
         ):
             if scope.get(name, {}).get("sanitized_count", 0) == 0:
                 failures.append("sanitize removed " + name)
+        if not sanitized_scope.get("code_fence_preserved"):
+            failures.append("sanitize changed code fence coverage")
     overwrite = report.get("overwrite_attempt")
     if not overwrite:
         failures.append("overwrite behavior was not exercised")
@@ -597,6 +821,18 @@ def strict_failures(report):
             failures.append(
                 "overwrite refusal or confirmation was not observed in the message"
             )
+        interactive = overwrite.get("interactive_attempt")
+        if not interactive:
+            failures.append("interactive overwrite behavior was not exercised")
+        else:
+            if not interactive.get("unchanged"):
+                failures.append(
+                    "interactive decline did not preserve the existing fixture export"
+                )
+            if interactive.get("overwritten"):
+                failures.append(
+                    "existing fixture export was overwritten after interactive decline"
+                )
     return failures
 
 
@@ -670,6 +906,18 @@ def local_export_evidence():
             }, {
                 "role": "assistant",
                 "parts": [{
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "fixture-child-input.txt"},
+                        "output": (
+                            CHILD_TOOL_READ_MARKER + "\n"
+                            "credential=" + FAKE_CREDENTIAL + "\n"
+                            "```sh\necho fixture-child-tool-code\n```\n"
+                        ),
+                    },
+                }, {
                     "type": "text",
                     "text": CHILD_REPLY,
                 }],
@@ -684,6 +932,8 @@ def local_export_evidence():
     sanitized_counts = {
         name: sanitized.count(marker) for name, marker in MARKERS.items()
     }
+    raw_code_fence_count = raw_text.count("```")
+    sanitized_code_fence_count = sanitized.count("```")
     with tempfile.TemporaryDirectory(prefix="opencode-transcript-local-") as tmp:
         root = Path(tmp)
         source = root / "fixture.json"
@@ -715,13 +965,18 @@ def local_export_evidence():
             "sanitized_marker_counts": sanitized_counts,
             "raw_code_fence": "```" in raw_text,
             "sanitized_code_fence": "```" in sanitized,
-            "raw_credential_removed": raw_counts["fake_credential"] == 4
+            "raw_code_fence_count": raw_code_fence_count,
+            "sanitized_code_fence_count": sanitized_code_fence_count,
+            "code_block_credential_redacted": (
+                "# credential=" + transcript_export.REDACTED in sanitized
+            ),
+            "raw_credential_removed": raw_counts["fake_credential"] == 5
             and sanitized_counts["fake_credential"] == 0,
             "details_preserved": all(
                 sanitized_counts[name] > 0
                 for name in (
                     "user_code", "final_code", "tool_read_output", "tool_write",
-                    "child_brief", "child_reply",
+                    "child_brief", "child_tool_read", "child_code", "child_reply",
                 )
             ),
             "mode": oct(fresh.stat().st_mode & 0o777),
@@ -731,11 +986,16 @@ def local_export_evidence():
             "overwrite_mode_unchanged": mode_unchanged,
             "forced_overwrite_completed": overwritten,
         }
+    evidence_line = json.dumps(evidence, sort_keys=True)
+    if FAKE_CREDENTIAL in evidence_line:
+        raise AssertionError("Local transcript export evidence exposed fixture credential")
     if not (
         evidence["raw_credential_removed"]
         and evidence["details_preserved"]
         and evidence["raw_code_fence"]
         and evidence["sanitized_code_fence"]
+        and evidence["raw_code_fence_count"] == evidence["sanitized_code_fence_count"]
+        and evidence["code_block_credential_redacted"]
         and evidence["mode"] == "0o600"
         and evidence["written_matches_rendered"]
         and evidence["overwrite_blocked"]
@@ -743,9 +1003,7 @@ def local_export_evidence():
         and evidence["overwrite_mode_unchanged"]
         and evidence["forced_overwrite_completed"]
     ):
-        raise AssertionError("Local transcript export fixture failed: " + json.dumps(
-            evidence, sort_keys=True,
-        ))
+        raise AssertionError("Local transcript export fixture failed: " + evidence_line)
     return evidence
 
 
@@ -765,9 +1023,9 @@ def collect_evidence(binary, strict):
                     + (version_text or "no version output")
                 )
             help_info = collect_help(binary, project, env)
-            session_id = create_session(binary, project, env)
-
             stages_path = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "transcript-stages.jsonl"
+            session_id = create_session(binary, project, env, stages_path)
+
             stages = stages_path.read_text().splitlines() if stages_path.exists() else []
             required_stages = {
                 "parent-read", "parent-write", "parent-subagent", "child", "parent-final",
@@ -779,6 +1037,13 @@ def collect_evidence(binary, strict):
                         missing_stages, "rejected" in stages
                     )
                 )
+            if (
+                "child-read" not in stages
+                and "child-no-read-tool" not in stages
+            ):
+                raise AssertionError(
+                    "Fixture child neither attempted a read tool nor recorded its absence"
+                )
 
             fixture_db_text = database_text(root)
             db_markers = {
@@ -787,7 +1052,7 @@ def collect_evidence(binary, strict):
             }
             required_db_markers = (
                 "user_code", "final_code", "tool_read_output",
-                "child_brief", "child_reply", "fake_credential",
+                "child_brief", "child_code", "child_reply", "fake_credential",
             )
             missing_db = [
                 name for name in required_db_markers if not db_markers.get(name)
@@ -873,10 +1138,13 @@ def collect_evidence(binary, strict):
                     "raw session export did not complete",
                     "sanitize scope, child coverage and overwrite behavior unverified",
                 ]
-                print(
-                    "TRANSCRIPT_EXPORT_EVIDENCE " + json.dumps(report, sort_keys=True),
-                    flush=True,
+                evidence_line = (
+                    "TRANSCRIPT_EXPORT_EVIDENCE "
+                    + json.dumps(report, sort_keys=True)
                 )
+                if FAKE_CREDENTIAL in evidence_line:
+                    raise AssertionError("Evidence output exposed fixture credential")
+                print(evidence_line, flush=True)
                 raise AssertionError(
                     "Native session export failed; evidence recorded (exit={})".format(
                         raw_result.returncode
@@ -935,24 +1203,49 @@ def collect_evidence(binary, strict):
                         format_value=format_value,
                     )
                     after = existing.read_bytes()
+                    mode_after = oct(existing.stat().st_mode & 0o777)
                     message = (
                         overwrite_result.stdout + "\n" + overwrite_result.stderr
                     ).lower()
                     overwritten = after != sentinel
+
+                    # Reset the fixture sentinel, then exercise a decline on a
+                    # real pseudo-terminal with the same successful command.
+                    existing.write_bytes(sentinel)
+                    existing.chmod(0o600)
+                    interactive_command = [
+                        str(existing) if str(part) == str(fresh) else str(part)
+                        for part in output_result.args
+                    ]
+                    interactive = run_interactive_command(
+                        interactive_command, env, project,
+                    )
+                    interactive_after = existing.read_bytes()
+                    interactive_message = interactive["output"].lower()
+                    interactive_overwritten = interactive_after != sentinel
                     output_evidence["overwrite_attempt"] = {
                         "returncode": overwrite_result.returncode,
                         "attempts": overwrite_attempts,
                         "overwritten": overwritten,
                         "unchanged": not overwritten,
-                        "mode_after": oct(
-                            existing.stat().st_mode & 0o777
-                        ),
+                        "mode_after": mode_after,
                         "mentions_existing_or_confirmation": any(
-                            term in message for term in (
-                                "overwrite", "already exists", "exists", "confirm",
-                                "replace", "refus",
-                            )
+                            term in message for term in CONFIRMATION_TERMS
                         ),
+                        "interactive_attempt": {
+                            "returncode": interactive["returncode"],
+                            "responded": interactive["responded"],
+                            "timed_out": interactive["timed_out"],
+                            "overwritten": interactive_overwritten,
+                            "unchanged": not interactive_overwritten,
+                            "mode_after": oct(
+                                existing.stat().st_mode & 0o777
+                            ),
+                            "mentions_existing_or_confirmation": any(
+                                term in interactive_message
+                                for term in CONFIRMATION_TERMS
+                            ),
+                        },
                     }
                     report["overwrite_attempt"] = output_evidence["overwrite_attempt"]
                 report["output_file_export"] = output_evidence
@@ -990,13 +1283,15 @@ def collect_evidence(binary, strict):
             report["strict"] = strict
             report["open_verification"] = [
                 "TUI transcript copy and TUI export to the editor were not driven",
-                "interactive overwrite confirmation requires an operator terminal",
-                "rendered Markdown completeness beyond exported content was not measured",
+                "editor destination handling and confirming an interactive overwrite remain manual",
+                "rendered text completeness in the TUI beyond exported content was not measured",
             ]
-            print(
-                "TRANSCRIPT_EXPORT_EVIDENCE " + json.dumps(report, sort_keys=True),
-                flush=True,
+            evidence_line = (
+                "TRANSCRIPT_EXPORT_EVIDENCE " + json.dumps(report, sort_keys=True)
             )
+            if FAKE_CREDENTIAL in evidence_line:
+                raise AssertionError("Evidence output exposed fixture credential")
+            print(evidence_line, flush=True)
             if strict:
                 failures = strict_failures(report)
                 if failures:

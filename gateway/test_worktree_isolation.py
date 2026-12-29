@@ -229,11 +229,18 @@ class WorktreeIsolationTests(unittest.TestCase):
         }))
         wider_env = {key: value for key, value in env.items()
                      if key != "OPENCODE_DISABLE_PROJECT_CONFIG"}
-        changed = verify_controls(self.repo, [wt_a], env=wider_env)
+        changed = verify_controls(self.repo, [wt_a, wt_b], env=wider_env)
         self.assertFalse(changed["all_persisted"])
         entry = changed["worktrees"][str(wt_a.resolve())]
+        self.assertFalse(entry["controls_persist"])
         self.assertFalse(entry["host_write_controls_persist"])
         self.assertFalse(entry["network_controls_persist"])
+        # Each worktree is reported independently; a sibling override must not
+        # make a clean child look changed or hide the mismatched child.
+        sibling = changed["worktrees"][str(wt_b.resolve())]
+        self.assertTrue(sibling["controls_persist"])
+        self.assertTrue(sibling["host_write_controls_persist"])
+        self.assertTrue(sibling["network_controls_persist"])
 
     def test_cli_review_reports_unexpected_changes(self):
         wt = self.root / "cli-wt"
