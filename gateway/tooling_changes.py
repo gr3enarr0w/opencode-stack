@@ -5,6 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "outage_recovery.py",
+    "test_compaction.py",
     "test_outage_recovery.py",
 
     "session_handoff.py", "test_session_handoff.py",
