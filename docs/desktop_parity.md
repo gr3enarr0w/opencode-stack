@@ -10,7 +10,7 @@ python3 -B gateway/desktop_parity.py --fixture
 python3 -B gateway/desktop_parity.py --evidence parity-evidence.json
 ```
 
-`--inventory` prints the versioned capability matrix. `--fixture` validates a built-in synthetic fixture and exits `0` only if every capability has complete structural fixture evidence. `--evidence FILE` checks one supplied JSON record; `-` reads one record from standard input. The command writes only the sorted JSON report to standard output. It never writes files, invokes a shell or subprocess, opens a network connection, starts a client, reads user state, uses credentials or updates a tracker issue.
+`--inventory` prints the versioned capability matrix. `--check-inventory` reads the repository's shipped plugin and skill inventory (refusing symlinked upstream skill assets or catalog files before reading catalog contents) and exits `0` only when every shipped item has a mapped capability. `--fixture` validates a built-in synthetic fixture and exits `0` only if every capability has complete structural fixture evidence. `--evidence FILE` checks one supplied JSON record; `-` reads one record from standard input. The command writes only the sorted JSON report to standard output. It never writes files, invokes a shell or subprocess, opens a network connection, starts a client, reads user state, uses credentials or updates a tracker issue.
 
 A passing report exits `0`; gaps exit `1`; unreadable or malformed input exits `2` without printing the input. The checker never echoes supplied evidence text or secrets.
 

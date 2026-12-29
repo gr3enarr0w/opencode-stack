@@ -329,6 +329,69 @@ class ParityCliTest(unittest.TestCase):
             any(gap["code"] == "uncovered_shipped_plugin" for gap in report["gaps"])
         )
 
+    def test_inventory_compares_upstream_skill_assets_to_catalog(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        listed = sorted(desktop_parity.SHIPPED_SKILL_IDS)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opencode = root / "gateway" / "opencode"
+            (opencode / "plugins").mkdir(parents=True)
+            upstream = opencode / "upstream-skills"
+            (upstream / "unknown-new").mkdir(parents=True)
+            (upstream / "unknown-new" / "SKILL.md").write_text(
+                "content-must-not-appear", encoding="utf-8"
+            )
+            (opencode / "opencode.json").write_text(
+                '{"plugins": []}', encoding="utf-8"
+            )
+            (upstream / "catalog.json").write_text(
+                json.dumps([{"id": listed}]), encoding="utf-8"
+            )
+            report = desktop_parity.inventory_completeness(root)
+        self.assertEqual(report["status"], "failed")
+        messages = [gap["detail"] for gap in report["gaps"]]
+        self.assertTrue(
+            any("unknown-new (not in catalog)" in message for message in messages)
+        )
+        self.assertTrue(
+            any(
+                listed + " (missing from upstream-skills)" in message
+                for message in messages
+            )
+        )
+        self.assertFalse(any("content-must-not-appear" in m for m in messages))
+
+    def test_symlinked_catalog_refuses_reads(self):
+        marker = "SYMLINKED_CATALOG_MUST_NOT_BE_READ"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opencode = root / "gateway" / "opencode"
+            (opencode / "plugins").mkdir(parents=True)
+            upstream = opencode / "upstream-skills"
+            upstream.mkdir()
+            (opencode / "opencode.json").write_text(
+                '{"plugins": []}', encoding="utf-8"
+            )
+            target = root / "target-catalog.json"
+            target.write_text(
+                json.dumps([{"id": marker}]), encoding="utf-8"
+            )
+            (upstream / "catalog.json").symlink_to(target)
+            shipped = desktop_parity.repository_shipped_capabilities(root)
+            report = desktop_parity.inventory_completeness(root)
+        self.assertIn("catalog.json", shipped["unsafe_skill_assets"])
+        self.assertEqual(shipped["skills"], [])
+        self.assertEqual(report["status"], "failed")
+        messages = [gap["detail"] for gap in report["gaps"]]
+        self.assertTrue(
+            any("catalog.json (unsafe symlink)" in message for message in messages)
+        )
+        self.assertNotIn(marker, json.dumps(shipped))
+        self.assertNotIn(marker, json.dumps(report))
+
     def test_unknown_external_plugin_fails_inventory(self):
         from unittest import mock
 

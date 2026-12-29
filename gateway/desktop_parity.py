@@ -920,12 +920,37 @@ def repository_shipped_capabilities(root):
         if not isinstance(package, str):
             continue
         plugins.append(package)
-    catalog_path = opencode / "upstream-skills" / "catalog.json"
-    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    upstream = opencode / "upstream-skills"
+    catalog_path = upstream / "catalog.json"
+    unsafe_skill_assets = []
+    if upstream.is_symlink():
+        unsafe_skill_assets.append("upstream-skills")
+    if catalog_path.is_symlink():
+        unsafe_skill_assets.append("catalog.json")
+    if upstream.is_symlink() or catalog_path.is_symlink():
+        catalog = []
+    else:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     skills = [
         entry["id"] for entry in catalog
         if isinstance(entry, dict) and isinstance(entry.get("id"), str)
     ]
+    disk_skills = set()
+    if upstream.is_symlink():
+        pass
+    elif upstream.is_dir():
+        for path in sorted(upstream.iterdir()):
+            if path.is_symlink():
+                unsafe_skill_assets.append(path.name)
+                continue
+            if not path.is_dir():
+                continue
+            skill_file = path / "SKILL.md"
+            if skill_file.is_symlink():
+                unsafe_skill_assets.append(path.name + "/SKILL.md")
+            elif skill_file.is_file():
+                disk_skills.add(path.name)
+    catalog_skills = set(skills)
     plugin_dirs = sorted(
         path.name for path in (opencode / "plugins").iterdir()
         if path.is_dir() and not path.name.startswith(".")
@@ -934,6 +959,9 @@ def repository_shipped_capabilities(root):
         "plugin_packages": sorted(plugins),
         "plugin_dirs": plugin_dirs,
         "skills": sorted(skills),
+        "missing_skill_assets": sorted(catalog_skills - disk_skills),
+        "extra_skill_assets": sorted(disk_skills - catalog_skills),
+        "unsafe_skill_assets": sorted(unsafe_skill_assets),
     }
 
 
@@ -978,6 +1006,12 @@ def inventory_completeness(root, rows=None):
     for skill in sorted(expected_skills - set(shipped["skills"])):
         # A declared shipped skill absent from the repository is stale mapping.
         uncovered_skills.append(skill + " (missing from catalog)")
+    for skill in shipped.get("missing_skill_assets", []):
+        uncovered_skills.append(skill + " (missing from upstream-skills)")
+    for skill in shipped.get("extra_skill_assets", []):
+        uncovered_skills.append(skill + " (not in catalog)")
+    for asset in shipped.get("unsafe_skill_assets", []):
+        uncovered_skills.append(asset + " (unsafe symlink)")
     problems = []
     for package in sorted(uncovered_plugins):
         problems.append(
