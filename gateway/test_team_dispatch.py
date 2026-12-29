@@ -245,6 +245,37 @@ class TeamDispatchTests(unittest.TestCase):
         )
         self.assertEqual(calls, [])
 
+    def test_late_completion_after_external_cancel_is_not_accepted(self):
+        event = threading.Event()
+        finished = threading.Event()
+
+        def transport(request):
+            event.set()
+            finished.set()
+            return {"output": "late completion", "tokens": 1}
+
+        request = DispatchRequest(
+            "parallel_investigation",
+            "late completion",
+            (
+                Assignment("alpha", "explore", "inspect alpha", reads=("a.txt",)),
+                Assignment("beta", "explore", "inspect beta", reads=("b.txt",)),
+            ),
+        )
+        result = dispatch(
+            request, transport=transport, opt_in=True,
+            max_seconds=2, max_tokens=100, cancel_event=event,
+            cancel_grace_seconds=0.2,
+        )
+        self.assertTrue(finished.is_set())
+        child = result.children[0]
+        self.assertEqual(child.status, "cancelled")
+        self.assertEqual(child.tokens, 0)
+        self.assertEqual(result.reconciled["output"], "")
+        self.assertEqual(
+            sorted(result.reconciled["cancelled_owners"]), ["alpha", "beta"]
+        )
+
     def test_conflicting_ownership_is_rejected_before_worktrees_or_transport(self):
         request = DispatchRequest(
             "parallel_writers",

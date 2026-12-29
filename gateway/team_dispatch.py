@@ -490,6 +490,24 @@ def _execute(plans, transport, *, max_tokens, run_seconds, external_cancel,
             return
         pending.remove(index)
         finished_times[index] = child_finished - child_started
+        externally_cancelled = (
+            stop_reason == "cancelled"
+            or (external_cancel is not None and external_cancel.is_set())
+        )
+        if externally_cancelled and stop_reason is None:
+            begin_stop("cancelled")
+        deadline = min(run_deadline, child_deadlines[index])
+        if child_finished > deadline and stop_reason in (None, "timed_out"):
+            timed_out_indices.add(index)
+            begin_stop("timed_out")
+        if externally_cancelled or child_finished > deadline:
+            if index in timed_out_indices:
+                status_overrides[index] = "timed_out"
+                errors[index] = "time limit exceeded"
+            else:
+                status_overrides[index] = "cancelled"
+                errors[index] = "cancelled"
+            return
         if stop_time is not None and child_finished > stop_time:
             if index in timed_out_indices:
                 status_overrides[index] = "timed_out"
