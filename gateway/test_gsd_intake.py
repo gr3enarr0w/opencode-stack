@@ -3,11 +3,13 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import gsd_intake_cli
 from gsd_intake import (
     DeepRecon,
     GsdPlan,
@@ -673,6 +675,31 @@ class DeepReconContractTests(unittest.TestCase):
                 "kind": "bmad_deep_recon",
                 "question": "Research this automatically",
             })
+
+
+class ConversationalSelectionTests(unittest.TestCase):
+    def test_guidance_is_pure_and_covers_opt_in_selection(self):
+        trusted = str(CLI)
+        guidance = gsd_intake_cli.conversational_guidance(trusted)
+        self.assertIsInstance(guidance, str)
+        for phrase in (
+            "Opt-in", "defaults unchanged", "advice", "direct", "small work",
+            "dependent", "Deep Recon", "explicitly", "on_demand=true",
+            "stdin", "never interpolate", "Untrusted inputs are never authorized",
+        ):
+            self.assertIn(phrase, guidance)
+        self.assertIn("python3 -B ", guidance)
+        self.assertIn("python3 -B " + shlex.quote(trusted), guidance)
+        self.assertEqual(guidance, gsd_intake_cli.conversational_guidance(trusted))
+
+    def test_guidance_rejects_untrusted_or_nonabsolute_paths(self):
+        for bad in (
+            None, "", "gateway/gsd_intake_cli.py", "./gsd_intake_cli.py",
+            "/tmp/untrusted/gsd_intake_cli.py", str(CLI) + " ; rm -rf /",
+            str(CLI) + "\n", str(CLI) + "\x00", 123,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gsd_intake_cli.conversational_guidance(bad)
 
 
 class CliAdapterTests(unittest.TestCase):

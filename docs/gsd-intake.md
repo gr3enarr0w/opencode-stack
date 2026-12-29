@@ -155,6 +155,24 @@ BMAD Deep Recon remains a separate, explicitly on-demand call:
 normal intake or routing, and does not create a second backlog. There is no
 mandatory OpenSpec or Forge connection and no automatic research.
 
+## Opt-in conversational selection guidance
+
+`gateway/gsd_intake_cli.py` also exposes the pure function
+`conversational_guidance(adapter_path)`. It is not called by the CLI or by any
+automatic workflow, and it changes no default routing, tools or permissions. An
+operator must explicitly opt in to use it.
+
+The function accepts only the trusted, installed, absolute path of this adapter
+(as resolved from the adapter module) and returns Orchestrator guidance with
+the path safely shell quoted with `shlex.quote`. Other relative, untrusted or
+malformed paths raise `ValueError`. It performs no filesystem checks, external
+calls or request interpolation: guidance tells Orchestrator to answer advice
+directly, handle direct small work directly, route dependent work through
+phased GSD, and request Deep Recon only when explicitly asked, using the
+existing structured stdin JSON protocol. Conversation text is never
+interpolated into requests or shell commands, and untrusted inputs are never
+authorized. The default conversational and OpenCode behavior is unchanged.
+
 ## Orchestrator integration
 
 Orchestrator integrates only through an explicit, already-authorized command
