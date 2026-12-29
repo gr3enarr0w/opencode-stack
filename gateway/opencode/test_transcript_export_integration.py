@@ -1,6 +1,6 @@
 """Collect native OpenCode transcript-export capability evidence.
 
-This check targets the installed OpenCode 2.6.7 binary and the confirmed
+This check targets the installed OpenCode binary and the confirmed
 ``opencode session export`` command.  It builds one isolated session through a
 loopback fixture provider, then records what the native export and
 ``--sanitize`` actually contain.  It does not change OpenCode or gateway
@@ -30,6 +30,10 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 import transcript_export  # noqa: E402
+if __package__:
+    from .verified_versions import SUPPORTED_VERSIONS, canonical_version
+else:
+    from verified_versions import SUPPORTED_VERSIONS, canonical_version
 
 TOKEN = secrets.token_hex(4)
 PARENT_PROMPT = "TRANSCRIPT-EXPORT-PARENT-" + TOKEN
@@ -64,10 +68,6 @@ MARKERS = {
 }
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
 SESSION_ID = re.compile(r"\bses_[A-Za-z0-9_-]+\b")
-TARGET_VERSION = "2.6.7"
-VERSION = re.compile(
-    r"(?<![\w.-])v?" + re.escape(TARGET_VERSION) + r"(?![\w.-])"
-)
 FLAG = re.compile(r"(?<![\w-])(--[A-Za-z][A-Za-z0-9-]*|-[A-Za-z])(?![\w-])")
 OUTPUT_FLAGS = (
     "--output", "--out", "--output-file", "--file", "--destination",
@@ -83,7 +83,7 @@ def strip_ansi(text):
 
 
 def version_matches_target(text):
-    return bool(VERSION.search(text))
+    return canonical_version(text) in SUPPORTED_VERSIONS
 
 
 def path_key(spec):
@@ -761,7 +761,7 @@ def collect_evidence(binary, strict):
             if version_result.returncode != 0 or not version_matches_target(version_text):
                 raise AssertionError(
                     "This capability check targets installed OpenCode "
-                    + TARGET_VERSION + "; observed: "
+                    + ", ".join(SUPPORTED_VERSIONS) + "; observed: "
                     + (version_text or "no version output")
                 )
             help_info = collect_help(binary, project, env)
@@ -842,7 +842,7 @@ def collect_evidence(binary, strict):
 
             local_evidence = local_export_evidence()
             report = {
-                "target_version": TARGET_VERSION,
+                "target_version": canonical_version(version_text),
                 "observed_version": version_text,
                 "native_command": "opencode session export",
                 "local_export": local_evidence,
@@ -1009,7 +1009,10 @@ def collect_evidence(binary, strict):
 
 class VersionMatcherTests(unittest.TestCase):
     def test_accepts_installed_opencode_v_prefix_and_exact_version(self):
-        for text in ("opencode v2.6.7", "opencode 2.6.7", "v2.6.7\n"):
+        for text in (
+            "opencode v2.6.7", "opencode 2.6.7", "v2.6.7\n",
+            "opencode v2.7.0", "opencode 2.7.0", "v2.7.0\n",
+        ):
             with self.subTest(text=text):
                 self.assertTrue(version_matches_target(strip_ansi(text)))
 
@@ -1017,7 +1020,8 @@ class VersionMatcherTests(unittest.TestCase):
         for text in (
             "opencode v2.6.70", "opencode v2.6.7-beta", "opencode v2.6.7.1",
             "opencode 12.6.7", "opencode xv2.6.7", "opencode v2.6.8",
-            "opencode 2.6", "no version output",
+            "opencode 2.6", "opencode v2.7.00", "opencode v2.7.0-beta",
+            "opencode 12.7.0", "opencode v2.7.1", "no version output",
         ):
             with self.subTest(text=text):
                 self.assertFalse(version_matches_target(text))
@@ -1028,7 +1032,7 @@ def main():
     parser.add_argument(
         "--binary",
         default=os.environ.get("OPENCODE_TEST_BINARY", str(DEFAULT_BINARY)),
-        help="Absolute path to the installed OpenCode 2.6.7 binary",
+        help="Absolute path to an installed supported OpenCode binary",
     )
     parser.add_argument(
         "--strict",
@@ -1069,12 +1073,12 @@ def main():
         return
     binary = Path(args.binary).expanduser()
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        parser.error("Supply an executable OpenCode 2.6.7 binary with --binary")
+        parser.error("Supply an executable supported OpenCode binary with --binary")
     binary = binary.resolve()
     report = collect_evidence(binary, args.strict)
     raw = report["raw_export"].get("analysis", {})
     print(
-        "Collected native OpenCode 2.6.7 session export evidence: "
+        f"Collected native OpenCode {report['target_version']} session export evidence: "
         f"format={raw.get('format')} code_fence={raw.get('code_fence')} "
         f"sanitize_rc={report.get('sanitization', {}).get('returncode')} "
         f"overwrite={report.get('overwrite_attempt')}",
