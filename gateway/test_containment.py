@@ -498,6 +498,42 @@ class ContainmentPreflightTests(unittest.TestCase):
                     code = main(["--project", str(project), "--require-unattended"])
             self.assertEqual(code, 3)
 
+    def test_unattended_preflight_fails_closed_on_unsupported_agent_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+                "agents": {"general": ["unsupported"]},
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            report = inspect(project, env)
+            self.assertFalse(report["configured_permissions_complete"])
+            self.assertTrue(
+                any("unsupported agent configuration entry" in item for item in report["unknown"])
+            )
+            gate = report["unattended_preflight"]
+            self.assertFalse(gate["configured_controls_passed"])
+            self.assertFalse(gate["start_allowed"])
+            self.assertEqual(
+                [item["code"] for item in gate["blockers"]],
+                ["configuration_incomplete"],
+            )
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["--project", str(project), "--require-unattended"])
+            self.assertEqual(code, 3)
+
     def test_unattended_preflight_blocks_wildcard_and_unbounded_outside_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

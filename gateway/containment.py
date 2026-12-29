@@ -1199,6 +1199,7 @@ def inspect(project, environ=None):
     for source, agents in agent_tables:
         for name, entry in agents.items():
             if not isinstance(name, str) or not isinstance(entry, dict):
+                rules_complete = False
                 _add(unknown, seen_unknown, f"{source}: unsupported agent configuration entry")
                 continue
             if "permissions" in entry:
