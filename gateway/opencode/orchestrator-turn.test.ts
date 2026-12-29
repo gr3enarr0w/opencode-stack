@@ -972,3 +972,16 @@ test("ordinary orchestrator patch-only still fails closed on permission mismatch
     await harness.dispose()
   }
 })
+
+test("Forge adviser consumes complete streaming advice and rejects denial, truncation and tool calls", async () => {
+  const { readForgeAdvice } = await import("./plugins/local-routing/adviser.ts")
+  const frame = (delta: object, finish_reason: string | null = null) =>
+    "data: " + JSON.stringify({ choices: [{ delta, finish_reason }] }) + "\n\n"
+  const answer = frame({ content: "first " }) + frame({content:"part"}, "stop")
+  const done = "data: [DONE]\n\n"
+  const response = (s: string) => new Response(s, {headers:{"content-type":"text/event-stream"}})
+  assert.equal((await readForgeAdvice(response(answer + done))).choices[0].message.content, "first part")
+  for (const invalid of [answer, frame({content:"a"})+done, frame({ tool_calls:[{}] })+answer+done, answer+done+answer])
+    await assert.rejects(readForgeAdvice(response(invalid)))
+  await assert.rejects(readForgeAdvice(new Response("denied", { status:403 })))
+})
