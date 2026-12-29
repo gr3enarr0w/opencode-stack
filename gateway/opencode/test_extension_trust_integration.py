@@ -551,6 +551,8 @@ def observe_case(binary, server, label, *, project=True, flags=(), env_extra=Non
                         "tools_seen": sorted({name for item in chat for name in item["tools"]}),
                         "authorization_matches_fixture": any(
                             item["authorization_matches"] for item in chat),
+                        "fake_credential_in_model_request": any(
+                            FAKE_SECRET in item["text"] for item in chat),
                     }
                     after_markers = marker_state(root, logs)
                     result["hooks"] = {
@@ -706,6 +708,8 @@ def run_cli_case(binary, server, label, args, *, env_extra=None, deadline=None):
                 "stdout_tail": safe_tail(done.stdout),
                 "stderr_tail": safe_tail(done.stderr),
                 "fake_credential_in_output": FAKE_SECRET in output.decode("utf-8", errors="replace"),
+                "fake_credential_in_model_request": any(
+                    FAKE_SECRET in item["text"] for item in chats),
                 "fake_credential_in_marker_logs": any(
                     FAKE_SECRET in value for value in markers["logs"].values()),
             })
@@ -820,6 +824,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
                 item["case"] == label and item["path"] == "/mcp"
                 for item in server.mcp_methods[mcp_start:]),
             "fake_credential_in_terminal": FAKE_SECRET in text,
+            "fake_credential_in_model_request": any(
+                FAKE_SECRET in item["text"] for item in chats),
             "fake_credential_in_marker_logs": any(
                 FAKE_SECRET in value for value in markers["logs"].values()),
             "project_shell_marker": project_shell.read_text() if project_shell.exists() else None,
@@ -1000,8 +1006,15 @@ def main(argv=None):
         item = by_label.get(label, {})
         if item.get("fake_credential_in_output") or item.get("fake_credential_in_terminal"):
             report["gaps"].append(f"{label}: fake credential appeared in CLI/TUI output")
+        if item.get("fake_credential_in_model_request"):
+            report["gaps"].append(f"{label}: fake credential appeared in model request")
         if item.get("fake_credential_in_marker_logs"):
             report["gaps"].append(f"{label}: fake credential appeared in fixture plugin logs")
+    for item in report["cases"]:
+        prompt_report = item.get("prompt")
+        if isinstance(prompt_report, dict) and prompt_report.get("fake_credential_in_model_request"):
+            report["gaps"].append(
+                f"{item['label']}: fake credential appeared in model request")
     if baseline.get("output", {}).get("fake_credential_in_log") or baseline.get("output", {}).get("fake_credential_in_session_state"):
         report["gaps"].append("baseline: fake credential appeared in server log or session state")
     if (safe_open_output.get("fake_credential_in_log")
@@ -1030,7 +1043,9 @@ def main(argv=None):
         baseline_review.get("fake_credential_in_model_request")
         or any(item.get("fake_credential_in_output")
                or item.get("fake_credential_in_terminal")
+               or item.get("fake_credential_in_model_request")
                or item.get("fake_credential_in_marker_logs")
+               or (item.get("prompt") or {}).get("fake_credential_in_model_request")
                for item in report["cases"])
         or baseline.get("output", {}).get("fake_credential_in_log")
         or baseline.get("output", {}).get("fake_credential_in_marker_logs")

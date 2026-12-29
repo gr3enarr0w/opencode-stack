@@ -12,13 +12,13 @@ python3 -B gateway/extension_trust.py --project /path/to/repository
 
 The JSON report covers:
 
-- Effective global and project configuration sources, including malformed, oversized, duplicate-key or symlinked inputs that were not followed.
+- Effective global and project configuration sources, including legacy root `.opencode.json`/`.opencode.jsonc`, and malformed, oversized, duplicate-key or symlinked inputs that were not followed.
 - Server and project plugin declarations, `.opencode/plugins` and `.opencode/plugin` discovery, package pinning and statically detected format/hook events.
 - MCP server origins, loopback/local-command classification, configured enablement and configured permission rules.
 - Project and global skills and command templates, including shell-block locations, same-name override candidates and scope conflicts such as `/review`.
-- Configured plugin, MCP, skill and shell rules, with agent-scoped rules shown separately from global rules.
-- Project-level TUI/client settings (`theme`, `tui_settings`, `tui.json`, keybinds) flagged as needing client observation rather than assumed effective.
-- V1 plugin export candidates and legacy `plugin` configuration fields flagged for migration review.
+- Configured plugin, MCP, skill and shell rules, with agent-scoped rules shown separately from global rules and applied to configured plugins even when the rule comes from a later source.
+- Project-level TUI/client settings (`theme`, `tui_settings`, `tui.json`, keybinds) with safe subkeys flagged as needing client observation rather than assumed effective.
+- V1 plugin export candidates (including config-declared `plugins` entries and unknown exports) and legacy `plugin` configuration fields flagged for migration review.
 - The explicit safe-open entry point, its isolation controls, refusal cases and remaining limitations.
 
 Configured `deny`/`ask` entries are policy configuration only. The audit does not claim that a wildcard, agent-scoped rule, command-template shell block or runtime user denial is enforced.
@@ -74,9 +74,18 @@ The probe records:
 - The approved fixture hook's origin, bounded event fields and completed outcome in a log written inside the disposable directory.
 - Local loopback MCP lifecycle requests (`initialize`, `tools/list`) for trusted and project servers, and whether a tool is exposed to the model.
 - Same-name `/review` command expansion and which definition (global or project override) reached the model, plus whether a project shell block executed before any observed confirmation.
-- Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed).
+- Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed; model-request checks cover serve, run and TUI cases).
 - Whether the real TUI shows the fixture reply and whether project-level `tui.json` has any visible effect.
 - Any path the binary cannot show, listed under `unobserved`, and observed isolation/confirmation gaps under `gaps`.
+
+## Manual-only checks for the remaining client criteria
+
+The probe flags the following as `unobserved` when the client does not expose a direct result. They are non-destructive to verify with a disposable copy and profile:
+
+1. **Project trust boundary and effective discovery.** Copy the fixture repository to a temporary directory, launch the installed binary with a fresh `HOME`/`XDG_*` profile, confirm the harmless project plugin marker appears only after any native trust/consent decision, and confirm whether project MCP initialization or project hook callbacks occur before that decision. Run the audit against the same copy to compare its declared `sources`, `plugins`, `mcp_servers` and `hook_events`.
+2. **V1 plugin ports and legacy settings on startup.** Put a harmless V1-export fixture marker (`export default async function ...`) and a legacy project `plugin` declaration in the disposable copy. Compare marker presence and the audit's `v1_audit.v1_plugin_candidates`/`legacy_config_fields`; repeat with the marker removed from the project to confirm only the global profile loads.
+3. **Ignored project-level TUI settings.** Put a unique `theme`/`leader` in the disposable project's `tui.json`, `keybinds.json`, `opencode.json` and legacy `.opencode.json`. Start the TUI with only the disposable `XDG_CONFIG_HOME` global configuration and observe whether the unique values, a fallback, or an error is shown. The audit lists each setting under `v1_audit.project_client_settings` with `effective: unknown_requires_client_probe`; only a client that reads TUI configuration globally should show the project values as ignored.
+4. **Command-template confirmation and credential redaction.** In the disposable copy use a fake non-secret canary in the environment, a same-name `/review` override whose template contains a shell block that writes a marker and echoes only the canary, and a separate global command. Invoke both in the TUI; confirm the visible source/shadowing, whether a confirmation prompt appears before the marker is written, and that no canary appears in the transcript, model request, logs or session state. Never use a real credential.
 
 The probe does not claim enforcement from configuration. A missing observation is reported as unobserved, not converted into a pass. It exits non-zero when the isolated fixture session cannot be observed, when the fake credential is exposed, or when safe-open fails to keep project markers/MCP out while retaining the trusted hook/MCP control; other isolation or confirmation observations are listed under `gaps` for operator review.
 
@@ -114,5 +123,5 @@ The probe is also wired into [`gateway/opencode/cli_regressions.py`](../gateway/
 - Safe-open works on a disposable copy, so edits are not written back; it also does not sandbox the binary, tools or explicitly trusted profile contents, and refuses symlinks, unsupported special files and trees beyond its limits.
 - Local MCP lifecycle is observed with loopback fixtures only. No independent local MCP lifecycle/trust adapter has been added; add one only after recording a concrete case the native server cannot satisfy.
 - No independent JSON hook adapter has been added; add one only after recording a concrete case the native plugin hook cannot satisfy.
-- Confirmation before command-template shell blocks, scoped agent-rule coverage, V1 plugin ports and project-level TUI/client setting precedence require live client observation. The offline audit and probe flag these as needing observation when the installed client does not expose an observable result.
+- Confirmation before command-template shell blocks, scoped agent-rule coverage, V1 plugin ports and project-level TUI/client setting precedence require live client observation. The offline audit and probe flag these as needing observation when the installed client does not expose an observable result; legacy root config discovery and configured-plugin V1 candidates are still reported offline.
 - Fixture results do not cover hosted provider behavior, paid calls, live services, personal memory or real credentials.

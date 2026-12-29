@@ -226,8 +226,13 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(inline["shell_blocks"], 1)
             self.assertEqual(inline["frontmatter"]["agent"], None)
 
-            self.assertIn("theme", [s["key"] for s in report["v1_audit"]["project_client_settings"]])
-            self.assertIn("tui.json", [s["key"] for s in report["v1_audit"]["project_client_settings"]])
+            client_settings = report["v1_audit"]["project_client_settings"]
+            self.assertIn("theme", [s["key"] for s in client_settings])
+            tui_file = next(s for s in client_settings if s["key"] == "tui.json")
+            self.assertEqual(tui_file["subkeys"], ["leader", "theme"])
+            v1_candidates = [item["name"] for item in report["v1_audit"]["v1_plugin_candidates"]]
+            self.assertIn("project-config-plugin.ts", v1_candidates)
+            self.assertIn("legacy", v1_candidates)
             self.assertEqual(report["v1_audit"]["status"], "needs_probe")
             self.assertTrue(report["command_template_shell"]["has_shell_blocks"])
             self.assertEqual(
@@ -289,6 +294,59 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(source["status"], "unsupported")
             self.assertIn("symbolic link", source["reason"])
             self.assertFalse(any("evil" in entry["source"] for entry in report["plugins"]))
+
+    def test_legacy_root_config_and_later_plugin_permission_rules_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            ws.write("config/opencode/opencode.json", {
+                "plugins": [{"package": "./configured/global-configured.ts"}],
+            })
+            ws.write("config/opencode/configured/global-configured.ts", V2_PLUGIN)
+            ws.write("project/.opencode.json", {
+                "plugin": ["./legacy-project-plugin.ts"],
+                "mcp": {"servers": {
+                    "legacy_mcp": {
+                        "type": "remote",
+                        "url": "https://user:legacy-password@example.invalid/mcp",
+                    },
+                }},
+                "theme": "legacy-theme",
+                "tui_settings": {"leader": "space"},
+                "permissions": [
+                    {"action": "plugin", "resource": "global-configured.ts", "effect": "deny"},
+                ],
+            })
+            ws.write("project/legacy-project-plugin.ts", V1_PLUGIN)
+            report = extension_trust.inspect(ws.project, ws.env())
+
+            source = next(item for item in report["sources"]
+                          if item["source"] == "project:legacy-root-json")
+            self.assertEqual(source["status"], "loaded")
+            plugins = {entry["name"]: entry for entry in report["plugins"]}
+            self.assertEqual(plugins["global-configured.ts"]["permission"]["configured_decision"],
+                             "deny")
+            self.assertEqual(plugins["legacy-project-plugin.ts"]["scope"], "project")
+            self.assertEqual(plugins["legacy-project-plugin.ts"]["entry_format"], "v1")
+            candidates = [item["name"] for item in report["v1_audit"]["v1_plugin_candidates"]]
+            self.assertIn("legacy-project-plugin.ts", candidates)
+            legacy_fields = report["v1_audit"]["legacy_config_fields"]
+            self.assertIn(
+                {"field": "plugin", "source": "project:legacy-root-json", "scope": "project"},
+                legacy_fields,
+            )
+
+            mcp = {entry["name"]: entry for entry in report["mcp_servers"]}
+            self.assertEqual(mcp["legacy_mcp"]["scope"], "project")
+            self.assertEqual(mcp["legacy_mcp"]["origin"]["origin"],
+                             "https://example.invalid")
+            client_settings = {item["key"]: item
+                               for item in report["v1_audit"]["project_client_settings"]}
+            self.assertEqual(client_settings["theme"]["source"],
+                             "project:legacy-root-json")
+            self.assertEqual(client_settings["tui_settings"]["subkeys"], ["leader"])
+            serialized = json.dumps(report)
+            self.assertNotIn("legacy-password", serialized)
+            self.assertNotIn("user:legacy-password", serialized)
 
     def test_inspect_rejects_oversized_configuration_and_redacts_errors(self):
         with tempfile.TemporaryDirectory() as tmp:

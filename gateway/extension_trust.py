@@ -69,9 +69,12 @@ _EFFECT_MEANING = {
     "deny": "configured deny (not a runtime user denial)",
     "ask": "configured ask; a user decision is required and may be denied at runtime",
 }
+_V1_FORMATS = frozenset({"v1", "mixed", "unreadable", "unknown"})
 _PROJECT_FILES = (
     (".opencode/opencode.json", "project:.opencode-json"),
     (".opencode/opencode.jsonc", "project:.opencode-jsonc"),
+    (".opencode.json", "project:legacy-root-json"),
+    (".opencode.jsonc", "project:legacy-root-jsonc"),
     ("opencode.json", "project:root-json"),
     ("opencode.jsonc", "project:root-jsonc"),
 )
@@ -1094,14 +1097,15 @@ def inspect(project, environ=None):
                 plugin_entries.extend(config_plugins)
                 if legacy:
                     legacy_fields.append({"field": key, "source": source, "scope": scope})
-                    for entry in config_plugins:
-                        if entry.get("entry_format") != "v2":
-                            v1_plugin_candidates.append({
-                                "name": entry["name"],
-                                "source": entry["source"],
-                                "scope": scope,
-                                "reason": "legacy plugin field or export format requires V1-to-V2 verification",
-                            })
+                for entry in config_plugins:
+                    fmt = entry.get("entry_format")
+                    if (legacy and fmt != "v2") or fmt in _V1_FORMATS:
+                        v1_plugin_candidates.append({
+                            "name": entry["name"],
+                            "source": entry["source"],
+                            "scope": scope,
+                            "reason": "legacy plugin field or export format requires V1-to-V2 verification",
+                        })
 
         mcp = data.get("mcp")
         if mcp is not None:
@@ -1206,7 +1210,7 @@ def inspect(project, environ=None):
                 "plugin", {entry["name"]}, rules, unknown, seen_unknown,
                 f"plugin {entry['name']}",
             )
-            if entry["entry_format"] in ("v1", "mixed", "unreadable"):
+            if entry["entry_format"] in _V1_FORMATS:
                 v1_plugin_candidates.append({
                     "name": entry["name"],
                     "source": entry["source"],
@@ -1234,7 +1238,7 @@ def inspect(project, environ=None):
                         "plugin", {entry["name"]}, rules, unknown, seen_unknown,
                         f"plugin {entry['name']}",
                     )
-                    if entry["entry_format"] in ("v1", "mixed", "unreadable"):
+                    if entry["entry_format"] in _V1_FORMATS:
                         v1_plugin_candidates.append({
                             "name": entry["name"],
                             "source": entry["source"],
@@ -1251,9 +1255,16 @@ def inspect(project, environ=None):
             path = project / relative
             raw, problem = _read_regular(path)
             if raw is not None:
+                subkeys = []
+                try:
+                    tui_data = _parse_raw(raw)
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    tui_data = None
+                if isinstance(tui_data, dict):
+                    subkeys = sorted(_safe_name(sub, "<redacted key>") for sub in tui_data)[:40]
                 project_client_settings.append({
                     "key": Path(relative).name,
-                    "subkeys": [],
+                    "subkeys": subkeys,
                     "source": _display_path(path, project, global_dir),
                     "scope": "project",
                     "status": "project-level client/TUI file; a client that reads these settings globally may ignore or leave it unmigrated",
@@ -1279,6 +1290,13 @@ def inspect(project, environ=None):
         entry["permission"] = _permission_summary(
             "skill", {entry["name"]}, rules, unknown, seen_unknown,
             f"skill {entry['name']}",
+        )
+    # Recompute plugin permissions after every loaded source has contributed
+    # rules, so a later project policy applies to earlier configured plugins.
+    for entry in plugin_entries:
+        entry["permission"] = _permission_summary(
+            "plugin", {entry["name"], "<redacted package>"}, rules, unknown, seen_unknown,
+            f"plugin {entry['name']}",
         )
 
     # Same-name command definitions are surfaced; native precedence is not claimed.
