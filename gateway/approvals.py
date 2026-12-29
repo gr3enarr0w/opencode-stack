@@ -14,6 +14,7 @@ session ends; an ``always`` request cannot create a persistent rule unless the
 caller explicitly enables that policy.
 """
 
+import copy
 from dataclasses import dataclass, field
 import fnmatch
 import hashlib
@@ -685,6 +686,21 @@ class ApprovalBroker:
         return decision
 
     decide = evaluate
+
+    def execute(self, request, operation):
+        """Evaluate fresh and run operation only for an allowed snapshot.
+
+        The operation receives a defensive copy of the exact normalized request
+        that was evaluated. Manual, denied and failed-review requests never call
+        it.
+        """
+        bound = copy.deepcopy(_normalize_request(request))
+        decision = self.evaluate(bound)
+        if decision.outcome != ALLOW:
+            return decision, None
+        evaluated = _normalize_request(copy.deepcopy(bound))
+        result = operation(copy.deepcopy(evaluated))
+        return decision, result
 
     def preview(self, decision_id):
         if decision_id not in self._decisions:

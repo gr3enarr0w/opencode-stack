@@ -407,6 +407,91 @@ class ApprovalPolicyTests(unittest.TestCase):
             (self.workspace / "denied.txt").read_text(), "old\n")
         self.assertEqual(host_runs, [])
 
+    def test_execute_evaluates_fresh_and_binds_defensive_copy_of_allowed_args(self):
+        owner = (self.root / "disposable-owner").resolve()
+        owner.mkdir()
+        target = owner / "file.txt"
+        target.write_text("old\n", encoding="utf-8")
+        containment = Containment(str(owner))
+        executed = []
+        broker = ApprovalBroker(containment, [
+            {"action": "edit", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+        ])
+
+        def operation(bound):
+            item = bound["arguments"]
+            executed.append((bound["resource"], item["path"], item["newString"]))
+            file_path = Path(bound["resource"])
+            file_path.write_text(item["newString"] + "\n", encoding="utf-8")
+            item["newString"] = "mutated-after-execution"
+            bound["resource"] = "mutated.txt"
+            return file_path.read_text(encoding="utf-8")
+
+        def edit_item(path, value, *, old="old", request_id="exec"):
+            return {
+                "request_id": request_id,
+                "session_id": "owner-session",
+                "action": "edit",
+                "resource": path,
+                "arguments": {"path": path, "oldString": old, "newString": value},
+            }
+
+        target_path = str(target)
+        denied_path = str(owner / "denied.txt")
+        (owner / "denied.txt").write_text("old\n", encoding="utf-8")
+        manual_request = edit_item(
+            target_path, "manual", request_id="manual")
+        manual_decision, manual_result = broker.execute(manual_request, operation)
+        self.assertEqual(manual_decision.outcome, MANUAL)
+        self.assertIsNone(manual_result)
+        self.assertEqual(manual_request["arguments"]["newString"], "manual")
+        self.assertEqual(target.read_text(), "old\n")
+        self.assertEqual(executed, [])
+
+        denied_request = edit_item(
+            denied_path, "denied", request_id="denied")
+        denied_decision, denied_result = broker.execute(denied_request, operation)
+        self.assertEqual(
+            (denied_decision.outcome, denied_decision.reason),
+            (DENY, "explicit-denial"))
+        self.assertIsNone(denied_result)
+        self.assertEqual(executed, [])
+
+        altered_request = edit_item(
+            target_path, "altered", request_id="altered")
+        # A grant for the original request must not cover altered arguments.
+        broker.resolve(manual_decision.decision_id, "allow_session")
+        altered_decision, altered_result = broker.execute(altered_request, operation)
+        self.assertEqual(altered_decision.outcome, MANUAL)
+        self.assertIsNone(altered_result)
+        self.assertEqual(target.read_text(), "old\n")
+        self.assertEqual(executed, [])
+
+        allowed_request = edit_item(
+            target_path, "manual", request_id="allowed")
+        allowed_decision, allowed_result = broker.execute(allowed_request, operation)
+        self.assertEqual(allowed_decision.outcome, ALLOW)
+        self.assertEqual(allowed_result, "manual\n")
+        self.assertEqual(target.read_text(), "manual\n")
+        self.assertEqual(executed, [(target_path, target_path, "manual")])
+        self.assertEqual(allowed_request["arguments"]["newString"], "manual")
+
+        failed = ApprovalBroker(
+            containment,
+            [{"action": "edit", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: (_ for _ in ()).throw(
+                RuntimeError("reviewer unavailable")))
+        failed_calls = []
+        failed_decision, failed_result = failed.execute(
+            edit_item(target_path, "failed", request_id="failed-review"),
+            lambda bound: failed_calls.append(bound))
+        self.assertEqual(failed_decision.outcome, MANUAL)
+        self.assertEqual(failed_decision.reason, "reviewer-failure")
+        self.assertIsNone(failed_result)
+        self.assertEqual(failed_calls, [])
+        self.assertEqual(target.read_text(), "manual\n")
+
     def test_delegated_child_cannot_reuse_parent_session_grant(self):
         broker = ApprovalBroker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
