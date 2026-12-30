@@ -15,6 +15,7 @@ atomic when replacing, and refuse symbolic links.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
@@ -720,6 +721,138 @@ def export_markdown(source, destination=None, *, sanitize=False, force=False, co
     )
 
 
+def _session_identifier(data):
+    return _first(_session_meta(data), ("id", "sessionID", "sessionId"))
+
+
+def _validate_child_binding(parent_data, child_data, *, parent_id=None, child_id=None):
+    actual_parent = _session_identifier(parent_data)
+    if not actual_parent:
+        raise TranscriptExportError(
+            "parent transcript is missing a session identifier"
+        )
+    if parent_id is not None and str(actual_parent) != str(parent_id):
+        raise TranscriptExportError(
+            "parent transcript ID does not match the requested parent"
+        )
+    actual_child = _session_identifier(child_data)
+    if not actual_child:
+        raise TranscriptExportError(
+            "child transcript is missing a session identifier"
+        )
+    if child_id is not None and str(actual_child) != str(child_id):
+        raise TranscriptExportError(
+            "child transcript ID does not match the requested child"
+        )
+    declared_parent = _first(
+        _session_meta(child_data),
+        ("parentID", "parentId", "parent_id", "parent"),
+    )
+    if not declared_parent:
+        raise TranscriptExportError(
+            "child transcript is not bound to a parent session"
+        )
+    if str(declared_parent) != str(actual_parent):
+        raise TranscriptExportError(
+            "child transcript parent ID does not match the parent session"
+        )
+    if str(actual_child) == str(actual_parent):
+        raise TranscriptExportError(
+            "child transcript must be a distinct session from its parent"
+        )
+    return str(actual_parent), str(actual_child)
+
+
+def bind_child_transcript(
+    parent_data, child_data, *, parent_id=None, child_id=None,
+):
+    """Return a parent transcript with an explicit child bound by session IDs.
+
+    The child transcript must carry its own session ID and a parent ID that
+    matches the parent transcript.  Any partial child entry with the same ID is
+    replaced so explicit child tool output and code blocks are not lost to
+    renderer deduplication.
+    """
+    _, actual_child = _validate_child_binding(
+        parent_data, child_data, parent_id=parent_id, child_id=child_id,
+    )
+    roots, existing = _session_list(parent_data)
+    if len(roots) != 1:
+        raise TranscriptExportError(
+            "parent transcript must contain exactly one root session"
+        )
+    root = copy.deepcopy(roots[0])
+    if not isinstance(root, dict):
+        raise TranscriptExportError("parent transcript must be a session object")
+    for key in (
+        "sessions", "children", "child_sessions", "childSessions", "subagents",
+    ):
+        root.pop(key, None)
+    kept_children = [
+        copy.deepcopy(child)
+        for child in existing
+        if str(_session_identifier(child) or "") != actual_child
+    ]
+    root["children"] = kept_children + [copy.deepcopy(child_data)]
+    return root
+
+
+def export_local_transcript(
+    parent_source,
+    child_source=None,
+    destination=None,
+    *,
+    children=None,
+    parent_id=None,
+    child_id=None,
+    format="markdown",
+    sanitize=True,
+    force=False,
+    confirm=False,
+    mode=DEFAULT_MODE,
+):
+    """Render or write a protected local export with optional explicit children.
+
+    Unlike the raw native export path, a child transcript ignored or reduced by
+    native export can be supplied explicitly.  Each explicit child is bound to
+    the parent session and its own session ID before rendering.  Sanitization
+    is enabled by default for this local path, code blocks are preserved by the
+    Markdown renderer, and writes use the private, overwrite-blocking writer.
+    """
+    data = load_transcript(parent_source)
+    explicit_sources = []
+    if child_source is not None:
+        explicit_sources.append(child_source)
+    if children is not None:
+        if isinstance(children, (str, os.PathLike, dict)) or hasattr(children, "read"):
+            explicit_sources.append(children)
+        else:
+            explicit_sources.extend(children)
+    if explicit_sources:
+        roots, _ = _session_list(data)
+        root_parent_id = _session_identifier(roots[0]) if len(roots) == 1 else None
+        if parent_id is None:
+            parent_id = root_parent_id
+        for index, source in enumerate(explicit_sources):
+            child_data = load_transcript(source)
+            data = bind_child_transcript(
+                data,
+                child_data,
+                parent_id=parent_id,
+                child_id=child_id if len(explicit_sources) == 1 else None,
+            )
+    fmt = _normalize_format(format)
+    text = render(data, format=fmt, sanitize=sanitize)
+    if destination is None or str(destination) == "-":
+        return text
+    return write_export(
+        destination, text, force=force, confirm=confirm, mode=mode,
+    )
+
+
+export_local = export_local_transcript
+
+
 def export_json(source, destination=None, *, sanitize=False, force=False, confirm=False):
     return export_transcript(
         source, destination, format="json", sanitize=sanitize,
@@ -818,10 +951,40 @@ def main(argv=None):
         "--editor", action="store_true",
         help="Open the sanitized local export in $EDITOR (no clipboard access)",
     )
+    parser.add_argument(
+        "--local-child", action="append", default=None,
+        help="Explicit child transcript bound to --parent-id/--child-id for a protected local export",
+    )
+    parser.add_argument(
+        "--parent-id",
+        help="Expected parent session ID when binding explicit local child transcripts",
+    )
+    parser.add_argument(
+        "--child-id",
+        help="Expected child session ID when binding one explicit local child transcript",
+    )
     args = parser.parse_args(arguments)
     destination = args.output_option or args.destination
     try:
-        if args.editor:
+        if args.local_child is None and (
+            args.parent_id is not None or args.child_id is not None
+        ):
+            raise TranscriptExportError(
+                "--parent-id/--child-id require --local-child"
+            )
+        if args.local_child is not None:
+            text = export_local_transcript(
+                args.source,
+                destination=destination,
+                children=args.local_child,
+                parent_id=args.parent_id,
+                child_id=args.child_id if len(args.local_child) == 1 else None,
+                format=args.format,
+                sanitize=not args.unsafe_raw,
+                force=args.force,
+                confirm=args.confirm,
+            )
+        elif args.editor:
             text = export_to_editor(
                 args.source,
                 destination,
