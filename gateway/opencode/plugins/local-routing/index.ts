@@ -949,6 +949,22 @@ export default Plugin.define({
               const taskID = (assignment?.metadata as Record<string, unknown> | undefined)?.[TASK_FIELD]
               if (typeof taskID !== "string") throw new Error("Worker scope missing task")
               workers.begin(event.sessionID, taskID, producerConsumer)
+              // Mirror the execute.before contract on the scoped tool only. Never
+              // mutate a tool definition shared with ordinary turns or children.
+              const delegate = event.tools.subagent
+              if (delegate && typeof delegate === "object" && "description" in delegate
+                  && typeof delegate.description === "string" && !delegate.description.startsWith("Scoped delegation active.")) {
+                const original = delegate.description
+                event.tools.subagent = {
+                  ...delegate,
+                  description: "Scoped delegation active. Use agent general. The description is a command, not a task title. "
+                    + "For an edit set description exactly to EDIT <path> with one workspace-relative file, e.g. EDIT src/add.ts. "
+                    + "Put the work and acceptance criteria in prompt. Use REVIEW <worker sessionID> only for an existing worker. "
+                    + "EDIT and REVIEW start fresh without sessionID. Only RESUME sets sessionID to the original worker. "
+                    + "Investigate read-only questions yourself with read, glob or grep. Never invent an edit to delegate them.\n"
+                    + original,
+                }
+              }
               const seen = new Set<string>()
               for (const message of event.messages) {
                 if (message?.role !== "user") continue

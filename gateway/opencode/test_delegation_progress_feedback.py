@@ -274,6 +274,28 @@ class DelegationProgressFeedbackTest(unittest.TestCase):
             "SENTINEL_OTHER_SESSION", "SENTINEL_METADATA_TITLE",
         )
 
+    def test_recovery_does_not_hide_rejected_dispatches(self):
+        errors = [
+            tool("subagent", {"description": "Fix add"}, call_id=f"bad_{i}",
+                 status="error", error="Worker scope: invalid description")
+            for i in range(2)
+        ]
+        successes = [
+            tool("subagent", {"description": f"EDIT file{i}.py"}, call_id=f"ok_{i}")
+            for i in range(4)
+        ]
+        for events in (errors + successes, successes + errors):
+            delegation = delegation_progress.analyze(events)["delegation"]
+            self.assertEqual(delegation["attempted"], 6)
+            self.assertEqual(delegation["failed"], 2)
+            self.assertEqual(delegation["completed"], 4)
+            self.assertEqual(delegation["status"], "failed")
+        for status in ("denied", "pending", "unknown"):
+            with self.subTest(status=status):
+                other = tool("subagent", {}, call_id="other", status=status)
+                result = delegation_progress.analyze([other, *successes])
+                self.assertNotEqual(result["delegation"]["status"], "completed")
+
     def test_resume_distinguishes_same_request_from_additional_checks(self):
         tester = "ses_private_tester_5d4f"
         initial_check = "SENTINEL_RUN_EXISTING_CHECK"
