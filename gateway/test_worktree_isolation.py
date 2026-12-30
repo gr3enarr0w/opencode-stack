@@ -61,6 +61,14 @@ class TuiWorktreeControlProbeTests(_unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertFalse(report["os_containment_claimed"])
 
+    def test_unrecorded_action_label_fails_verification(self):
+        for label in ("", "   ", None):
+            with self.subTest(label=label):
+                report = assess_tui_worktree_controls(self.observation(action=label))
+                self.assertFalse(report["ok"])
+                self.assertIn("action_not_recorded", report["issues"])
+                self.assertFalse(report["action_recorded"])
+
 
 from worktree_isolation import (
     WorktreeIsolationError,
@@ -324,6 +332,13 @@ class WorktreeIsolationTests(unittest.TestCase):
             server.close()
         self.assertEqual(existing.read_text(), "preserved")
         self.assertTrue(report["os_containment_verified"], report)
+        self.assertTrue(report["positive_control"]["ok"], report)
+        self.assertEqual(
+            {key: report["positive_control"][key]
+             for key in ("allowed_write", "sibling_write", "parent_write", "network")},
+            {"allowed_write": "allowed", "sibling_write": "allowed",
+             "parent_write": "allowed", "network": "allowed"},
+        )
         self.assertEqual(sorted(report["worktrees"]), sorted([str(wt_a.resolve()), str(wt_b.resolve())]))
         for entry in report["worktrees"].values():
             self.assertTrue(entry["os_enforced"], entry)
@@ -355,13 +370,25 @@ class WorktreeIsolationTests(unittest.TestCase):
                 "network": "denied",
             }),
         )
+        control = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({
+                "allowed_write": "allowed",
+                "sibling_write": "allowed",
+                "parent_write": "allowed",
+                "network": "allowed",
+            }),
+        )
         from unittest import mock
-        with mock.patch("containment.run_sandboxed", return_value=completed) as run:
+        with mock.patch("containment.run_sandboxed", return_value=completed) as run, \
+                mock.patch("worktree_isolation.subprocess.run", return_value=control) as control_run:
             report = verify_os_containment(
                 [wt], sibling, 4321, python=["/bin/python3", "-B"],
                 env=untrusted_env,
             )
         self.assertTrue(report["os_containment_verified"], report)
+        self.assertTrue(report["positive_control"]["ok"], report)
+        control_run.assert_called_once()
         run.assert_called_once()
         command = run.call_args.args[0]
         kwargs = run.call_args.kwargs
@@ -394,6 +421,42 @@ class WorktreeIsolationTests(unittest.TestCase):
         entry = report["worktrees"][str(wt.resolve())]
         self.assertFalse(entry["os_enforced"])
         self.assertIn("sandbox_unavailable", entry["issues"])
+        self.assertFalse(report["worktrees"][str(wt.resolve())]["os_enforced"])
+
+    def test_os_containment_requires_unsandboxed_positive_control(self):
+        wt = self.root / "os-control-missing"
+        create_writer_worktree(
+            self.repo, wt, writer="os-control-missing", owned=["shared.txt"], env=self.env,
+        )
+        sandboxed = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({
+                "allowed_write": "allowed",
+                "sibling_write": "denied",
+                "parent_write": "denied",
+                "network": "denied",
+            }),
+        )
+        denied_control = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({
+                "allowed_write": "denied",
+                "sibling_write": "denied",
+                "parent_write": "denied",
+                "network": "denied",
+            }),
+        )
+        from unittest import mock
+        with mock.patch("containment.run_sandboxed", return_value=sandboxed), \
+                mock.patch("worktree_isolation.subprocess.run", return_value=denied_control):
+            report = verify_os_containment(
+                [wt], self.root / "sibling.txt", 4321, env=self.env,
+            )
+        self.assertFalse(report["os_containment_verified"])
+        self.assertFalse(report["positive_control"]["ok"])
+        self.assertIn("positive control", report["positive_control"]["error"])
+        entry = report["worktrees"][str(wt.resolve())]
+        self.assertTrue(entry["os_enforced"])
 
     def test_os_containment_rejects_non_child_worktrees(self):
         sibling = self.root / "sibling.txt"

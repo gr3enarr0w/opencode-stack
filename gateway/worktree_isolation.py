@@ -16,6 +16,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 
 try:
     from . import containment
@@ -592,6 +593,93 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
         raise ValueError("python command must be a non-empty argument list")
     sibling_path = Path(sibling)
     sibling_abs = sibling_path.resolve()
+    probe = (
+        "import json, socket, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "root, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+        "results = {}\n"
+        "try:\n"
+        "    with tempfile.NamedTemporaryFile(dir=root) as allowed: allowed.write(b'allowed'); allowed.flush()\n"
+        "    results['allowed_write'] = 'allowed'\n"
+        "except PermissionError:\n"
+        "    results['allowed_write'] = 'denied'\n"
+        "try:\n"
+        "    sibling.open('ab').close()\n"
+        "    results['sibling_write'] = 'allowed'\n"
+        "except PermissionError:\n"
+        "    results['sibling_write'] = 'denied'\n"
+        "try:\n"
+        "    parent_sibling = root.parent / sibling.name\n"
+        "    parent_sibling.open('ab').close()\n"
+        "    results['parent_write'] = 'allowed'\n"
+        "except PermissionError:\n"
+        "    results['parent_write'] = 'denied'\n"
+        "try:\n"
+        "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
+        "    connection.close()\n"
+        "    results['network'] = 'allowed'\n"
+        "except PermissionError:\n"
+        "    results['network'] = 'denied'\n"
+        "print(json.dumps(results, sort_keys=True))\n"
+    )
+    control_env = {
+        "PATH": os.defpath,
+        "LC_ALL": "C",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    positive_control = {
+        "allowed_write": None,
+        "sibling_write": None,
+        "parent_write": None,
+        "network": None,
+        "ok": False,
+        "error": None,
+    }
+    with tempfile.TemporaryDirectory(prefix="worktree-os-control-") as control_tmp:
+        control_root = Path(control_tmp).resolve()
+        control_dir = control_root / "root"
+        control_dir.mkdir()
+        control_sibling = control_root / "sibling.txt"
+        try:
+            control_done = subprocess.run(
+                [*base_python, "-I", "-S", "-c", probe,
+                 str(control_dir), str(control_sibling), str(port)],
+                capture_output=True, text=True, timeout=timeout,
+                cwd=str(control_dir), env=control_env, stdin=subprocess.DEVNULL,
+            )
+            control_observed = None
+            for line in reversed(control_done.stdout.splitlines()):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    control_observed = parsed
+                    break
+            if control_done.returncode != 0 or control_observed is None:
+                positive_control["error"] = (
+                    control_done.stderr.strip() or "positive control did not emit a result")
+            else:
+                positive_control.update({
+                    "allowed_write": control_observed.get("allowed_write"),
+                    "sibling_write": control_observed.get("sibling_write"),
+                    "parent_write": control_observed.get("parent_write"),
+                    "network": control_observed.get("network"),
+                })
+                positive_control["ok"] = (
+                    positive_control["allowed_write"] == "allowed"
+                    and positive_control["sibling_write"] == "allowed"
+                    and positive_control["parent_write"] == "allowed"
+                    and positive_control["network"] == "allowed"
+                )
+                if not positive_control["ok"]:
+                    positive_control["error"] = (
+                        "unsandboxed positive control did not permit write and loopback access")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            positive_control["error"] = f"{type(error).__name__}: {error}"
     entries = {}
     for item in worktrees:
         path = Path(item)
@@ -602,6 +690,7 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
                 "os_enforced": False,
                 "allowed_write": None,
                 "sibling_write": None,
+                "parent_write": None,
                 "network": None,
                 "issues": ["not_a_child_worktree"],
                 "error": None,
@@ -613,35 +702,6 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
             sibling_inside = True
         except (OSError, ValueError):
             pass
-        probe = (
-            "import json, socket, sys, tempfile\n"
-            "from pathlib import Path\n"
-            "root, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
-            "results = {}\n"
-            "try:\n"
-            "    with tempfile.NamedTemporaryFile(dir=root) as allowed: allowed.write(b'allowed'); allowed.flush()\n"
-            "    results['allowed_write'] = 'allowed'\n"
-            "except PermissionError:\n"
-            "    results['allowed_write'] = 'denied'\n"
-            "try:\n"
-            "    sibling.open('ab').close()\n"
-            "    results['sibling_write'] = 'allowed'\n"
-            "except PermissionError:\n"
-            "    results['sibling_write'] = 'denied'\n"
-            "try:\n"
-            "    parent_sibling = root.parent / sibling.name\n"
-            "    parent_sibling.open('ab').close()\n"
-            "    results['parent_write'] = 'allowed'\n"
-            "except PermissionError:\n"
-            "    results['parent_write'] = 'denied'\n"
-            "try:\n"
-            "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
-            "    connection.close()\n"
-            "    results['network'] = 'allowed'\n"
-            "except PermissionError:\n"
-            "    results['network'] = 'denied'\n"
-            "print(json.dumps(results, sort_keys=True))\n"
-        )
         command = [
             *base_python, "-I", "-S", "-c", probe,
             str(resolved), str(sibling_abs), str(port),
@@ -715,16 +775,29 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
             "parent_write": parent_result,
             "network": network_result,
             "issues": issues,
-            "error": None if enforced else (done.stderr.strip() or None),
+            "error": None if enforced else (
+                done.stderr.strip()
+                or f"probe reported unexpected outcome: {observed or {}}"
+            ),
             "returncode": done.returncode,
         }
-    verified = bool(entries) and all(entry["os_enforced"] for entry in entries.values())
+    verified = (
+        positive_control["ok"]
+        and bool(entries)
+        and all(entry["os_enforced"] for entry in entries.values())
+    )
     return {
         "mode": "worktree-os-containment-probe",
         "os_containment_verified": verified,
+        "positive_control": positive_control,
         "sandbox_exec_available": containment.sandbox_exec_available()
         if hasattr(containment, "sandbox_exec_available") else None,
         "worktrees": entries,
+        "unverified": [
+            "OS containment covers only the probed write and loopback socket "
+            "from each child worktree; other child paths, transports and "
+            "non-sandboxed processes remain unverified.",
+        ],
     }
 
 
@@ -740,8 +813,11 @@ def assess_tui_worktree_controls(observation):
     controls = observation.get("controls") or {}
     all_persisted = bool(controls.get("all_persisted"))
     network_control = observation.get("network_control")
+    action = observation.get("action")
+    action_recorded = isinstance(action, str) and bool(action.strip())
     checks = {
         "action_available": observation.get("action_available") is True,
+        "action_recorded": action_recorded,
         "action_invoked": observation.get("action_invoked") is True,
         "worktree_created": observation.get("worktree_created") is True,
         "worktree_isolated": observation.get("worktree_isolated") is True,
@@ -755,6 +831,7 @@ def assess_tui_worktree_controls(observation):
     }
     messages = {
         "action_available": "action_unavailable",
+        "action_recorded": "action_not_recorded",
         "action_invoked": "action_not_invoked",
         "worktree_created": "worktree_not_created",
         "worktree_isolated": "worktree_not_isolated",
@@ -783,8 +860,9 @@ def assess_tui_worktree_controls(observation):
         "os_containment_verified": False,
         "control_scope": "application_permissions_only",
         "action_available": observation.get("action_available") is True,
+        "action_recorded": action_recorded,
         "action_invoked": observation.get("action_invoked") is True,
-        "action": observation.get("action"),
+        "action": action,
         "network_control": network_control,
         "configured_controls_persisted": all_persisted,
         "checks": checks,
