@@ -643,6 +643,17 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertNotIn("NO", rejected.stdout)
             self.assertIn("not a list", rejected.stderr)
 
+    def test_redact_child_bytes_covers_json_escaped_unicode_variants(self):
+        secret = 'q"b\\é'
+        canaries = {"OPENCODE_GATEWAY_KEY": secret}
+        data = b"|".join(s.encode() for s in (
+            secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]
+        ))
+        self.assertEqual(
+            diagnostic._redact_child_bytes(data, canaries).decode(),
+            f"{diagnostic.REDACTED}|{diagnostic.REDACTED}|{diagnostic.REDACTED}",
+        )
+
     def test_safe_run_redacts_required_credential_from_child_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1079,7 +1079,12 @@ def _child_output_canaries(plan):
 
 
 def _redact_child_bytes(data, canaries):
-    for value in sorted(_normalize_canaries(canaries).values(), key=len, reverse=True):
+    variants = set()
+    for value in _normalize_canaries(canaries).values():
+        variants.add(value)
+        variants.add(json.dumps(value)[1:-1])
+        variants.add(json.dumps(value, ensure_ascii=False)[1:-1])
+    for value in sorted(variants, key=len, reverse=True):
         data = data.replace(value.encode("utf-8"), REDACTED.encode("utf-8"))
     return data
 
