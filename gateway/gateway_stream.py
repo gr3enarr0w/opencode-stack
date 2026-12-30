@@ -1498,12 +1498,75 @@ class GatewayStream:
                 pass
 
 
+class _RecoveryDispatch:
+    """A single journal dispatch, with no path back into the journal."""
+
+    def __init__(self, client):
+        self.endpoint = client.endpoint
+        self.expected_identity = client.expected_identity
+        self.surface = client.surface
+        self.models = client.models
+        self._client = client
+        self.payload = None
+        self.error = None
+
+    def chat(self, body):
+        try:
+            self.payload = self._client._chat(body)
+            return self.payload
+        except Exception as exc:
+            self.error = exc
+            raise
+
+    def stream_chat(self, body):
+        try:
+            with self._client._stream_chat(body) as stream:
+                yield from stream
+        except Exception as exc:
+            self.error = exc
+            raise
+
+
+class _JournaledStream:
+    """Completed journaled events; use on_event for live delivery."""
+
+    def __init__(self, request_id, events):
+        self.request_id = request_id
+        self._events = iter(events)
+        self.closed = False
+        self.saw_done = True
+        self.error_event = None
+
+    def __iter__(self):
+        try:
+            yield from self._events
+        finally:
+            self.close()
+
+    def collect(self):
+        result = assemble_events(list(self))
+        result["error"] = self.error_event
+        return result
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+    def close(self):
+        self.closed = True
+        self._events = iter(())
+
+    cancel = close
+
+
 class GatewayClient:
     """OpenAI-compatible client adapter with identity and streaming checks."""
 
     def __init__(
         self, endpoint, token, *, expected_identity, timeout=10.0, ssl_context=None,
-        surface=None,
+        surface=None, recovery=None,
     ):
         self.info = parse_endpoint(endpoint)
         self.endpoint = self.info["canonical"]
@@ -1515,6 +1578,9 @@ class GatewayClient:
         if surface is not None and surface not in CLIENT_SURFACES:
             raise ConfigError("client surface must be terminal or desktop")
         self.surface = surface
+        self._recovery = None if recovery is False else recovery
+        if self._recovery is not None:
+            self._check_recovery(self._recovery)
         self._ssl_context = (
             _client_ssl_context(ssl_context) if ssl_context is not None else None
         )
@@ -1631,9 +1697,19 @@ class GatewayClient:
             response.close()
             connection.close()
 
-    def chat(self, body):
+    def chat(self, body, *, request_id=None):
+        """Send chat; reuse a stable request ID to reconcile journaled work."""
         if not isinstance(body, dict) or body.get("stream") is True:
             raise ConfigError("chat expects a non-streaming request object")
+        if self._recovery is None:
+            return self._chat(body)
+        dispatch, _report = self._run_journaled(
+            uuid.uuid4().hex if request_id is None else request_id, body,
+            self._recovery, require_completed=True,
+        )
+        return dispatch.payload
+
+    def _chat(self, body):
         connection, response, _sock = self._open("POST", "/chat/completions", body)
         try:
             raw = response.read(MAX_RESPONSE + 1)
@@ -1655,9 +1731,63 @@ class GatewayClient:
             response.close()
             connection.close()
 
-    def stream_chat(self, body):
+    def _check_recovery(self, recovery):
+        if self.surface not in CLIENT_SURFACES:
+            raise ConfigError(
+                "journaled requests require a terminal or desktop client"
+            )
+        if not all(callable(getattr(recovery, name, None)) for name in ("prepare", "resume")):
+            raise ConfigError(
+                "journaled requests require an injected OutageRecovery"
+            )
+
+    def _run_journaled(self, request_id, body, recovery, *, on_event=None,
+                       require_completed=False):
+        self._check_recovery(recovery)
+        recovery.prepare(request_id, client=self, body=body)
+        dispatch = _RecoveryDispatch(self)
+        report = recovery.resume(request_id, dispatch, on_event=on_event)
+        if require_completed and report.state != "completed":
+            if dispatch.error is not None:
+                raise dispatch.error
+            raise GatewayClientError(
+                "Journaled request did not complete; reconcile before retrying",
+                code="journaled_request_incomplete",
+            )
+        return dispatch, report
+
+    def journaled_chat(self, request_id, body, recovery=None, *, on_event=None):
+        """Return the reconciliation report instead of the chat response."""
+        _dispatch, report = self._run_journaled(
+            request_id, body, recovery, on_event=on_event,
+        )
+        return report
+
+    def stream_chat(self, body, *, request_id=None, on_event=None):
+        """With recovery configured, deliver live events via on_event and return a buffer."""
         if not isinstance(body, dict) or body.get("stream") is not True:
             raise ConfigError("stream_chat expects a streaming request object")
+        if self._recovery is None:
+            if on_event is not None:
+                raise ConfigError("on_event requires configured recovery; iterate the stream instead")
+            return self._stream_chat(body)
+        if on_event is not None and not callable(on_event):
+            raise ConfigError("on_event must be callable")
+        if request_id is None:
+            request_id = uuid.uuid4().hex
+        events = []
+
+        def receive(event):
+            events.append(event)
+            if on_event is not None:
+                on_event(copy.deepcopy(event))
+
+        self._run_journaled(
+            request_id, body, self._recovery, on_event=receive, require_completed=True,
+        )
+        return _JournaledStream(request_id, events)
+
+    def _stream_chat(self, body):
         connection, response, sock = self._open(
             "POST", "/chat/completions", body, stream=True
         )
@@ -1676,7 +1806,9 @@ class GatewayClient:
         )
 
 
-def client_from_config(config, surface, credential, *, timeout=10.0, ssl_context=None):
+def client_from_config(
+    config, surface, credential, *, timeout=10.0, ssl_context=None, recovery=None,
+):
     if not isinstance(config, dict) or config.get("mode") != "client-config":
         raise ConfigError("expected a prepared client configuration")
     if surface not in CLIENT_SURFACES:
@@ -1699,7 +1831,7 @@ def client_from_config(config, surface, credential, *, timeout=10.0, ssl_context
         raise ConfigError("client surface configuration is inconsistent")
     return GatewayClient(
         endpoint, credential.token, expected_identity=identity, timeout=timeout,
-        ssl_context=ssl_context, surface=surface,
+        ssl_context=ssl_context, surface=surface, recovery=recovery,
     )
 
 
