@@ -905,6 +905,67 @@ def _usage_filter_scope(rows, session=None, task=None):
     return "auto", None
 
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_PALETTE_EVIDENCE = re.compile(
+    r"\bsearch\s+(?:for\s+)?commands?\b|\bcommand\s+palette\b|\btype\s+to\s+search\b",
+    re.I,
+)
+_PALETTE_CONTROL = re.compile(
+    r"\b(?:budget|cost|spend|limit|usage|pricing)\b.*\b(?:limit|budget|cost|spend|report|usage|control|setting)\b"
+    r"|\b(?:limit|budget|cost|spend)\b"
+    r"|\b(?:token|context)\s+usage\b",
+    re.I,
+)
+
+
+def _visible_screen(text):
+    """Return terminal text that was actually drawn, excluding control sequences."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    if not isinstance(text, str):
+        return ""
+    cleaned = _ANSI_ESCAPE.sub("", text)
+    cleaned = cleaned.replace("\r", "\n").replace("\b", "\n")
+    return "\n".join(
+        line for line in cleaned.splitlines()
+        if line.strip() and all(char.isprintable() or char.isspace() for char in line)
+    )
+
+
+def palette_budget_actions(capture):
+    """Detect visible budget/cost palette actions in post-palette PTY output.
+
+    Only drawn text after a visible command-palette/search prompt is considered;
+    OSC/CSI controls, hidden titles, raw session content before the palette and
+    known non-budget actions are excluded. A blank or slow PTY, a missing
+    palette or an empty/unrelated palette search stays ``not_observed`` rather
+    than inferring that native controls are unsupported.
+    """
+    lines = []
+    for line in _visible_screen(capture).splitlines():
+        item = _safe_text(line, limit=240)
+        if item:
+            lines.append(item)
+    palette_at = None
+    for index, item in enumerate(lines):
+        if _PALETTE_EVIDENCE.search(item):
+            palette_at = index
+    if palette_at is None:
+        return {"status": "not_observed", "visible_actions": []}
+    visible = []
+    for item in lines[palette_at + 1:]:
+        if re.search(r"\bcompact(?:ion)?\b|\bsummar(?:y|ize)\b|\bmodel switch\b|\bswitch model\b",
+                     item, re.I):
+            continue
+        if _PALETTE_CONTROL.search(item):
+            visible.append(item)
+    unique = list(OrderedDict.fromkeys(visible))
+    return {
+        "status": "supported" if unique else "not_observed",
+        "visible_actions": unique,
+    }
+
+
 def budget_status(config=None, *, receipts=(), usage=(), session=None, task=None,
                   used_tokens=None, agent=None, model=None, limit_usd=None,
                   next_dispatch_usd=0, reserve_usd=0, stop_on_unknown=False):

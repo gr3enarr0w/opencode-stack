@@ -14,6 +14,7 @@ from context_usage import (
     dispatch_decision,
     latest_compaction,
     main,
+    palette_budget_actions,
     parse_model_ref,
     recap,
     reference,
@@ -404,6 +405,63 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(task_report["usage"]["tokens"]["prompt_tokens"]["total"], 30)
         self.assertEqual(task_report["aggregate"]["group_by"], "task")
         self.assertEqual(task_report["task_budget"]["dispatch"]["decision"], "stop")
+
+    def test_palette_budget_actions_detects_only_visible_controls(self):
+        captured = (
+            "\x1b[2J\x1b]0;hidden-budget-title\x07"
+            "Search commands...\r\n"
+            "\x1b[1mBudget limit\x1b[0m\r\n"
+            "  \x1b[36mCost report\x1b[0m  \r\n"
+            "Compact session\r\n"
+        )
+        report = palette_budget_actions(captured)
+        self.assertEqual(report["status"], "supported")
+        self.assertEqual(report["visible_actions"], ["Budget limit", "Cost report"])
+        self.assertNotIn("hidden-budget-title", json.dumps(report))
+        self.assertNotIn("Compact session", json.dumps(report))
+
+        absent = palette_budget_actions(
+            "\x1b[32mCompact session\x1b[0m\r\nModel switch\r\n")
+        self.assertEqual(absent["status"], "not_observed")
+        self.assertEqual(absent["visible_actions"], [])
+
+        hidden_only = palette_budget_actions("\x1b]0;cost budget\x07\nCompact session\n")
+        self.assertEqual(hidden_only["status"], "not_observed")
+
+    def test_palette_budget_actions_not_observed_without_post_palette_evidence(self):
+        # Blank or truncated/slow PTY output, unrelated text, an opened palette
+        # whose search is empty, and raw session/title text are not evidence
+        # that budget controls are unsupported.
+        for capture in (
+            "", None, b"", b"\x1b[2J\x1b[H",
+            "Working on the budget limit and cost report.\r\n",
+            "Search commands...\r\n",
+            "Search commands...\r\nNo matching commands\r\n",
+            "Search commands...\r\nCompact session\r\nModel switch\r\n",
+            "Search commands...\r\n",
+        ):
+            report = palette_budget_actions(capture)
+            self.assertEqual(report, {"status": "not_observed", "visible_actions": []})
+
+        # Controls drawn before Ctrl+P (session content) are not palette actions.
+        raw_session = (
+            "Assistant: check the budget limit and cost report\r\n"
+            "\x1b]0;cost budget title\x07"
+            "Search commands...\r\n"
+            "No matching commands\r\n"
+        )
+        report = palette_budget_actions(raw_session)
+        self.assertEqual(report, {"status": "not_observed", "visible_actions": []})
+
+        # Only output after the palette search prompt counts.
+        post_palette = (
+            "Assistant: budget limit cost report\r\n"
+            "Search commands...\r\n"
+            "Token usage report\r\n"
+        )
+        report = palette_budget_actions(post_palette)
+        self.assertEqual(report["status"], "supported")
+        self.assertEqual(report["visible_actions"], ["Token usage report"])
 
     def test_partial_spend_conservative_stop_and_invalid_rows(self):
         partial = usage_summary([
