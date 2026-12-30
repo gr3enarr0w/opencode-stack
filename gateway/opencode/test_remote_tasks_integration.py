@@ -442,8 +442,100 @@ def native_capabilities(binary):
                     f"(edit/write tools exposed={exposed}).",
                     flush=True,
                 )
+
+                # 4. Actual loopback attach: the disposable server owns the session
+                # and its denied-edit approval boundary remains in force.
+                attach_approval_boundary(binary, base, provider, token)
         finally:
             provider.shutdown()
+
+def attach_approval_boundary(binary, base, provider, token):
+    """Attach the real TUI to a disposable denied-edit loopback server."""
+    root, config_path = make_native_root(
+        base, "loopback-attach",
+        native_config(provider.server_port, permissions=[
+            {"action": "edit", "resource": "*", "effect": "deny"}
+        ]),
+    )
+    password = secrets.token_urlsafe(24)
+    env = isolated_environment(root, key=token, password=password)
+    port = free_loopback_port()
+    url = f"http://127.0.0.1:{port}"
+    auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+    provider.requests.clear()
+    provider.actions.clear()
+    with (root / "server.log").open("w+") as log:
+        process = subprocess.Popen(
+            [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+            cwd=root / "project", env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            session = poll(
+                lambda: find_session_id(api_request(
+                    port, auth, "/api/session", {"title": "Loopback attach boundary"}
+                )),
+                25, "OpenCode attach target session",
+            )
+            session_path = "/api/session/" + session
+            api_request(port, auth, session_path + "/prompt", {"text": TOOL_PROMPT})
+            poll(
+                lambda: REPLY in json.dumps(api_request(port, auth, session_path + "/message"))
+                or REPLY_DONE in json.dumps(api_request(port, auth, session_path + "/message")),
+                25, "denied-edit server turn",
+            )
+            assert not (root / "project/created-by-host.txt").exists(), "Denied host write occurred"
+            assert provider.requests and all(r["authorized"] for r in provider.requests), provider.requests
+            exposed = any(
+                {"write", "edit"} & set(request["tools"])
+                for request in provider.requests
+            )
+            if exposed:
+                assert provider.actions, "Model was not offered the denied write path"
+                assert REPLY_DONE in json.dumps(
+                    api_request(port, auth, session_path + "/message")
+                )
+            else:
+                assert not provider.actions, provider.actions
+
+            provider.requests.clear()
+            provider.actions.clear()
+            command = remote_tasks.native_server_command(binary, url)
+            ux.terminal(
+                command + ["--prompt", PLAIN_PROMPT],
+                root, env, root / "calls", display_model="Auto",
+                turns=[(PLAIN_PROMPT, REPLY)],
+            )
+            assert provider.requests and all(r["authorized"] for r in provider.requests)
+            assert any(r.get("model") for r in provider.requests)
+            def fresh_attached_session():
+                sessions = api_request(port, auth, "/api/session")
+                ids = set(re.findall(r"\bses_[A-Za-z0-9_-]+", json.dumps(sessions)))
+                for sid in ids - {session}:
+                    history = json.dumps(api_request(port, auth, f"/api/session/{sid}/message"))
+                    if PLAIN_PROMPT in history and REPLY in history:
+                        return sid
+            poll(fresh_attached_session, 10, "attached turn in server history")
+            assert not provider.actions
+            assert not (root / "project/created-by-host.txt").exists(), "Attach wrote the denied file"
+            assert token not in config_path.read_text(), "Fixture credential leaked into config"
+            assert poll(
+                lambda: isolated_state_contains(root, session),
+                10, "session state under isolated XDG/HOME after attach",
+            ), "Session state was not found under isolated temp directories"
+            print(
+                "Loopback attach reached the disposable serve instance with isolated auth; "
+                "the denied-edit approval boundary kept the worktree unchanged "
+                f"(edit/write tools exposed={exposed}).",
+                flush=True,
+            )
+        except BaseException:
+            log.flush()
+            log.seek(0)
+            print("\n".join(log.read().splitlines()[-16:]), flush=True)
+            raise
+        finally:
+            stop_process(process)
+
 
 # --- simulated managed worker fixture ---
 

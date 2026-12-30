@@ -143,12 +143,27 @@ the script exercises:
   `edit`/`write` tools or accepted the fixture's write attempt and denied it at
   runtime; either observed path must leave the worktree unchanged.
 
+- **Loopback attach and approval boundary:** starts the same disposable
+  isolated `serve` instance in `loopback-attach` with fixture permission `edit`
+  denied, drives a denied-edit turn on the server (asserting the host worktree
+  file stays absent and recording whether the tool was hidden or denied), then
+  invokes the real TUI with `[binary, "--server", url]` (the native server
+  flag, not the `attach` subcommand) against that disposable server, using the
+  isolated Basic-auth environment. The harness checks the reply and summary,
+  then a fresh attached turn that reaches the actual server and the
+  model's denied-edit attempt while the host leaves the worktree file absent.
+  It asserts the fixture model was reached with the environment credential, the
+  host denied or hid the write path, the config file never held the key, and
+  session state exists only under the temporary isolated directories. No remote
+  URL, hosted service, or ambient profile is contacted.
+
 The check therefore records the fixture ownership boundary for each tested
 mode: the local OpenCode host process owns session persistence, the worktree,
 tool execution, and configured approval/permission enforcement; the fixture
 credential is supplied from the isolated environment and sent only to the
-loopback provider. It does not claim anything about `attach` execution or a
-shared TUI daemon beyond what the run prints.
+loopback provider. It exercises actual loopback `attach` against the
+disposable denied-edit server; a shared TUI daemon without a disposable server
+remains unverified as recorded below.
 
 ### 3. Simulated managed-worker pilot fixture
 
@@ -201,7 +216,7 @@ minimum pilot lifecycle expected before a managed option is proposed:
 | --- | --- | --- | --- | --- | --- |
 | Local shared `serve` (loopback fixture) | Local OpenCode host process; isolated temporary XDG/HOME | Fixture environment reference; only loopback provider key | Temporary project directory on the local host | Local OpenCode process and configured permission rules | Exercised by `native_capabilities`; session persistence, host tool write, and permission allow asserted |
 | TUI / `run` with `--standalone` | Local OpenCode process; isolated temporary XDG/HOME | Fixture environment reference; only loopback provider key | Temporary project directory on the local host | Local OpenCode process and configured permission rules | TUI reply/state and standalone denied-edit tool removal exercised; cross-daemon sharing not separately asserted |
-| Native `attach` / remote URL / dispatch | Not exercised here | Not exercised here | Not exercised here | Not exercised here | No remote attachment fixture is implemented; help output only; actual attach auth, remote ownership, and any dispatch are manual-only open verification below |
+| Native `attach` to loopback disposable `serve` | Disposable server process; isolated temporary XDG/HOME | Generated Basic Auth password in isolated env; fixture key only to loopback provider | Temporary project directory on the local host | Disposable server's `edit` deny rule; worktree write stayed absent | Exercised by `attach_approval_boundary`; real remote URL and any dispatch remain manual-only open verification below |
 | Existing managed delivery / dispatch on this Mac | Local OpenCode sessions and dispatch journal/state | Local gateway/scoped key handling; no remote worker credential | Local checkout/worktree | Local permissions, scoped roles, and review/verification controls | Covered by existing local suites (see below), not a remote task queue |
 | Proposed Forge placement / Mac execution boundary | Forge routing/classification/accounting claim is design context only; no Forge host contact | Design context only | Mac execution workspace claim is design context only | Design context only | Not implemented or observed; blocked by #436, #438, #437, #451 |
 | Simulated local worker pilot fixture (`gateway/remote_tasks.py`) | Fixture loopback service state under temp root; module import starts nothing | Per-task token in memory; hash in private fixture state | Isolated temp checkout copy | Fixture host-side path/token checks; review gate before applying returned edits | Exercised by offline unit regressions and `simulated_worker_lifecycle`; explicitly simulated, opt-in, loopback-only, not managed hosting |
@@ -268,9 +283,9 @@ placement change.
 
 | Acceptance criterion | Audit status | Evidence and remaining limit |
 | --- | --- | --- |
-| Installed OpenCode 2.6.7 TUI and effective profile; shared service, `--standalone`, attach/dispatch support and host ownership | Partially automated; manual-only items remain | `probe_cli` and `native_capabilities` record version/help, isolated TUI `--standalone`, loopback `serve` with a host-side write, and a denied standalone edit. Actual `attach`, shared-service TUI without `--standalone`, and the real effective user profile are manual-only below. |
+| Installed OpenCode 2.6.7 TUI and effective profile; shared service, `--standalone`, attach/dispatch support and host ownership | Partially automated; manual-only items remain | `probe_cli` and `native_capabilities` record version/help, isolated TUI `--standalone`, loopback `serve` with a host-side write, a denied standalone edit, and actual loopback `attach` to a disposable denied-edit server. Remote attach URLs, shared-service TUI without a disposable server, and the real effective user profile remain manual-only below. |
 | Record installed controls and close verified gaps | Satisfied for documented controls | The ownership table and linked local suites record session, worktree, tool, permission, dispatch and review ownership. No product behavior or permission was changed. |
-| Compare Mac/Forge boundary, remote attachment fixture and existing managed dispatch with Codex/Claude lifecycle | Satisfied as a documentation comparison; live paths unverified | The ownership table and hosted-lifecycle comparison cover the design-context Forge boundary, existing local dispatch/hosted-delivery controls and the generic hosted stages. No remote attachment fixture exists in this change; no Forge host/account or vendor service was contacted. |
+| Compare Mac/Forge boundary, remote attachment fixture and existing managed dispatch with Codex/Claude lifecycle | Satisfied as a documentation comparison; live paths unverified | The ownership table and hosted-lifecycle comparison cover the design-context Forge boundary, existing local dispatch/hosted-delivery controls and the generic hosted stages. The local attachment fixture uses a disposable server. It does not contact Forge or a vendor service. |
 | Simulated worker checkout provisioning, status, disconnect recovery, cancellation, diff/artifact retrieval, teardown | Satisfied in simulation only | `gateway/remote_tasks.py pilot`, offline regressions and the integration fixture assert the isolated copy, status, dropped-response `outcome-unknown`, restart recovery, idempotent replay, queued cancellation, confined diff/artifact and safe teardown. |
 | Failed/unreachable status, retry safety, scoped credentials, host-side enforcement, user review | Satisfied in simulation only | Tests assert failed status and attempts, same-key failed replay without duplicate work, conflict on a different key, unreachable `outcome-unknown` with `retry_allowed` false, task-scoped hashed tokens on all task routes, source/path confinement, and review staging that applies only explicitly listed files. This is retry safety, not automatic failure recovery. |
 | Decide whether a managed option closes a demonstrated gap | **Decision: no managed option or hosting/dispatch change proposed** | The simulated worker demonstrates the pilot lifecycle and regression boundary, not a gap beyond the documented native local controls. A managed option would need a demonstrated gap on the installed binary plus clearing #436, #438, #437 and #451 with #426 and #419–#427 coordination. |
@@ -296,9 +311,11 @@ Remaining limitations of the opt-in simulated pilot:
 
 Open verification remains:
 
-- Actual `opencode attach` TUI behavior against a loopback `serve` instance,
-  including authentication, remote URL handling, session visibility, and
-  ownership. The script currently observes attach help only.
+- `opencode attach` against a real remote URL, including remote URL handling,
+  authentication beyond the loopback disposable server, and visibility of
+  session ownership across machines. Loopback attach against a disposable
+  isolated server is now exercised by `attach_approval_boundary`; no remote
+  host is contacted.
 - Any native remote dispatch/worker management, if present in a future binary;
   help discovery records wording but does not exercise it.
 - A shared-service TUI without `--standalone` (not launched here to avoid an
@@ -328,24 +345,21 @@ production credentials. Do not start a persistent service or contact Forge.
    ```
 
    Record the printed `CAPABILITY_CLI` facts and the observed TUI, loopback
-   `serve`, denial, and simulated-worker outcomes. This does not exercise
-   `attach` or the effective user profile.
-2. **Actual loopback `attach` and shared-service TUI fixture.** In a disposable
-   root created with `mktemp -d`, isolate `HOME` and all
-   `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` variables, write only a loopback fixture
-   config based on `gateway/opencode/opencode.json` with plugins, instructions
-   and MCP removed, and generate a temporary service password and fixture
-   provider key. Start `opencode serve --hostname 127.0.0.1 --port <free-port>`
-   in that isolated environment. In a second terminal with the same isolated
-   environment, first record `opencode attach --help`, then invoke the documented
-   attach form against `http://127.0.0.1:<free-port>` using the temporary
-   password. Observe and record which process owns session state, worktree,
-   tools and approval decisions, whether the fixture credential stays confined
-   to the isolated environment, and whether the attach request succeeds,
-   denies, or reports unsupported behavior. Repeat once without `--standalone`
-   only if it can be pointed at the loopback fixture without touching an
-   ambient profile. Stop the server, remove the disposable root, and record any
-   failure or timeout as an unverified path.
+   `serve`, denial, loopback `attach`, and simulated-worker outcomes. This does
+   not exercise remote attach URLs or the effective user profile.
+2. **Actual loopback `attach` and shared-service TUI fixture.** The loopback
+   `attach` portion of this step is now exercised by `attach_approval_boundary`
+   in the script above: it starts an isolated disposable `serve` with `edit`
+   denied, drives a denied-edit server turn, then invokes
+   `opencode --server http://127.0.0.1:<free-port>` in the same isolated
+   environment and asserts the credential reached only the loopback provider,
+   no host-side write occurred, and session state stayed in the disposable root.
+   Any shared-service TUI without a disposable server, or attach against a
+   non-loopback URL, remains manual-only: isolate `HOME` and all
+   `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` variables, use only a disposable fixture
+   config and temporary credentials, stop the server, remove the root, and
+   record any failure or timeout as an unverified path. Never dispatch to a real
+   remote host.
 3. **Effective installed profile and Mac/Forge boundary.** Inspect the effective
    profile path and configuration shape read-only without printing secret
    values, and run a session only with separate explicit authorization for any
