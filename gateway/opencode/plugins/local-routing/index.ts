@@ -938,10 +938,21 @@ export default Plugin.define({
             }
           }
           const promptText = latestUserText()
+          // A direct request may narrow this turn to coordination. It cannot
+          // approve a plan, alter worker ownership, or grant tool permissions.
+          const explicitGsdExecution = (text: string) => {
+            const source = [...event.messages].reverse().find(item => item?.role === "user")
+            const metadata = source?.metadata as Record<string, unknown> | undefined
+            if (metadata?.childID || metadata?.source === "subagent") return false
+            const visible = text.trim().replace(/\s+/g, " ")
+            return /^(?:please )?(?:execute|implement|run|start|proceed with|carry out) (?:the |this |our )?approved phased GSD plan[.!]?$/i.test(visible)
+          }
           const testChanges = !nativeAutoSelected && requestsTestChanges(promptText)
           const producerConsumer = !nativeAutoSelected && Boolean(event.tools.read)
             ? producerConsumerGraph(promptText) : undefined
-          const readOnlyParent = testChanges || Boolean(producerConsumer)
+          const phasedGsd = !nativeAutoSelected && Boolean(event.tools.read)
+            && explicitGsdExecution(promptText)
+          const readOnlyParent = testChanges || Boolean(producerConsumer) || phasedGsd
           if (readOnlyParent) {
             if (!trustedDispatch) {
               const assignment = [...event.messages].reverse().find((item) =>

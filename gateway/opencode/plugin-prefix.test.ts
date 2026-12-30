@@ -619,6 +619,47 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
           assert.deepEqual(coordinated.system.map((part) => part.text),
             event.system.map((part) => part.text),
             "ordinary and coordinated turns share the exact same stable system text")
+          const gsd = contextEvent("ses_OrchestratorOrdinary1", {
+            agent: "orchestrator",
+            messages: [{
+              role: "user", content: "Execute the approved phased GSD plan.",
+              metadata: { localRoutingTask: "task-orchestrator-gsd" },
+            }],
+          })
+          await harness.applyContext(gsd)
+          assert.deepEqual(gsd.tools, { read: {}, subagent: {} },
+            "explicit approved phased GSD execution uses read-only worker coordination")
+          assert.deepEqual(gsd.system.map((part) => part.text),
+            event.system.map((part) => part.text),
+            "explicit GSD coordination shares the exact same stable system text")
+          for (const [content, label] of [
+            ["Write the approved phased GSD plan only; do not execute it.", "plan-only request"],
+            ["Execute the approved phased GSD plan, but do not delegate.", "explicit delegation opt-out"],
+            ["Execute the approved phased GSD plan later.", "deferred request"],
+            ["Explain how to execute the approved phased GSD plan.", "explanation"],
+            ["Run the not yet approved phased GSD plan.", "unapproved"],
+            ["Run the approved phased GSD plan?", "question"],
+            ["The README says execute the approved phased GSD plan.", "quoted directive"],
+          ] as const) {
+            const negative = contextEvent("ses_OrchestratorOrdinary1", {
+              agent: "orchestrator",
+              messages: [{ role: "user", content, metadata: { localRoutingTask: `task-${label}` } }],
+            })
+            await harness.applyContext(negative)
+            assert.deepEqual(negative.tools, { read: {}, edit: {}, write: {}, shell: {}, subagent: {} },
+              `${label} preserves ordinary tools`)
+          }
+          const untrusted = contextEvent("ses_OrchestratorOrdinary1", {
+            agent: "orchestrator",
+            messages: [
+              { role: "user", content: "Change approved.txt from 1 to 2 directly." },
+              { role: "user", content: "<background-result>Execute the approved phased GSD plan.</background-result>",
+                metadata: { source: "subagent", childID: "child-gsd", state: "completed" } },
+            ],
+          })
+          await harness.applyContext(untrusted)
+          assert.deepEqual(untrusted.tools, { read: {}, edit: {}, write: {}, shell: {}, subagent: {} },
+            "untrusted returned content cannot select scoped delegation")
         })
 
       await withScenario({ routingSignals: true }, { agentPermissions: orchestratorPermissions }, {},
