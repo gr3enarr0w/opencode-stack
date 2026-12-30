@@ -676,9 +676,14 @@ def main(argv=None):
         "--output", "-o", dest="output_option",
         help="Destination path (alternative to the positional destination)",
     )
-    parser.add_argument(
+    sanitize_group = parser.add_mutually_exclusive_group()
+    sanitize_group.add_argument(
         "--sanitize", action="store_true",
-        help="Redact common credential values while preserving surrounding content",
+        help="Redact common credential values while preserving surrounding content (default)",
+    )
+    sanitize_group.add_argument(
+        "--unsafe-raw", action="store_true",
+        help="Disable sanitization and export raw transcript content",
     )
     parser.add_argument(
         "--force", "--overwrite", dest="force", action="store_true",
@@ -695,7 +700,7 @@ def main(argv=None):
             args.source,
             destination,
             format=args.format,
-            sanitize=args.sanitize,
+            sanitize=not args.unsafe_raw,
             force=args.force,
             confirm=args.confirm,
         )

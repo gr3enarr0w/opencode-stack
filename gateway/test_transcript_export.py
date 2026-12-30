@@ -368,6 +368,19 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(payload["session"]["id"], "ses_parent")
         self.assertNotIn(FAKE_CREDENTIAL, stdout)
 
+    def test_cli_sanitizes_by_default_and_requires_unsafe_raw_opt_out(self):
+        code, stdout, stderr = self.run_cli(str(self.source))
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(FINAL_CODE, stdout)
+        self.assertNotIn(FAKE_CREDENTIAL, stdout)
+        code, stdout, stderr = self.run_cli(str(self.source), "--unsafe-raw")
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(FAKE_CREDENTIAL, stdout)
+        with self.assertRaises(SystemExit) as error:
+            with redirect_stderr(io.StringIO()):
+                exporter.main([str(self.source), "--sanitize", "--unsafe-raw"])
+        self.assertEqual(error.exception.code, 2)
+
     def test_cli_refuses_existing_destination_and_force_recovers(self):
         destination = self.root / "existing.md"
         sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
