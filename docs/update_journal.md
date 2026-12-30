@@ -146,7 +146,9 @@ and the existing local-only update path.
 It also covers Linux lifecycle preview/apply/no-op/rollback, interrupted Linux
 activation recovery and resume, single-host Linux/SSH staging preview/apply,
 failure and resume, and post-switch SSH verification drift recorded as a
-journaled failure before rollback.
+journaled failure before rollback. The CLI regression exercises plan, status,
+preview, failure, resume, live-drift refusal, rollback and rejection of
+unsupported runtime fields through `update_journal.main()`.
 
 The isolated two-host Linux/SSH run path is
 [gateway/opencode/test_update_journal_integration.py](../gateway/opencode/test_update_journal_integration.py).
@@ -191,9 +193,42 @@ checks as described in [verification](reference/verification.md).
   private-service input checks are coordinated, but no broader runtime package
   upgrade (for example Python, LiteLLM, PostgreSQL or OpenCode binary
   installation) occurs in the same journal.
-- **No new CLI wrapper.** The opt-in interface is the Python API above; the
-  integration file is an isolated test harness, and a production CLI command or
-  automatic installer invocation remains separate work.
+- **Local-only CLI wrapper.** `python3 gateway/update_journal.py` exposes
+  `plan`, `status`, `preview`, `apply`, `resume` and `rollback` (see below). It
+  is local-only: it never loads code or executable paths from JSON, and it uses
+  existing local managed runtimes (`launchctl` for `gui/<uid>` macOS domains,
+  `systemctl --user` for `linux_services`). Remote hosts, SSH staging,
+  caller-supplied manager/runner doubles, `credential_check` callbacks and
+  arbitrary runtime fields are not accepted from CLI JSON and remain
+  Python-API-only.
+
+## Command-line interface
+
+The module has an argparse `main()` that prints one JSON object on stdout and a
+JSON error on stderr with exit status 1 on failure:
+
+```sh
+python3 gateway/update_journal.py plan --deployment DIR --plan plan.json
+python3 gateway/update_journal.py status --deployment DIR
+python3 gateway/update_journal.py preview --deployment DIR --runtimes runtimes.json
+python3 gateway/update_journal.py apply --deployment DIR --runtimes runtimes.json
+python3 gateway/update_journal.py resume --deployment DIR --runtimes runtimes.json
+python3 gateway/update_journal.py rollback --deployment DIR --runtimes runtimes.json
+```
+
+`resume` and `rollback` are previews unless `--apply` is passed; `preview` is
+always read-only. `plan.json` and `runtimes.json` are explicit regular JSON
+files: duplicate keys and non-finite numbers are refused, and unknown runtime
+fields are rejected. Supported per-host runtime fields are `home` and `stage`
+(absolute paths without `..`), optional `kind` (`managed_jobs` by default, or
+`linux_services`), and for Linux `placement` plus optional boolean
+`check_local`. No eval, arbitrary imports, callable names, executable paths,
+`manager`, `runner` or `ssh` settings are accepted from JSON. Without a JSON
+`credential_check`, CLI Linux runtimes use the existing default environment-only
+presence check (`env:` references; no `credential_check` callback can be named
+from JSON, and no keychain or secret values are read by this module); existing
+local managed runtimes are used.
+Failure and live drift are reported without mutating host state and exit 1.
 - **Hosted/paid behavior.** No provider credits, hosted calls or user-memory
   writes are exercised by these tests.
 

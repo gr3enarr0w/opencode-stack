@@ -7,7 +7,9 @@ homes, synthetic manifests and in-memory launchctl doubles. No real launchd,
 Keychain, network or user state is touched.
 """
 
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import linux_services
 import managed_jobs
@@ -1149,6 +1152,124 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertIn('already uninstalled', repeated)
         self.assertEqual(host.launchctl.mutations(), mutations)
 
+
+    def run_cli(self, arguments):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = update_journal.main(arguments)
+        result = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
+        return code, result, stderr.getvalue()
+
+    def test_cli_plan_status_preview_apply_resume_rollback_failure_and_drift(self):
+        host = self.host1
+        self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host)
+        plan = self.make_linux_plan('cli-deployment', host, stage)
+        directory = self.make_deployment('cli-deployment')
+        plan_file = self.root / 'cli-plan.json'
+        plan_file.write_text(json.dumps(plan), encoding='utf-8')
+        runtimes_file = self.root / 'cli-runtimes.json'
+        runtimes_file.write_text(json.dumps({
+            host.name: {
+                'kind': 'linux_services',
+                'home': str(host.home),
+                'stage': str(stage),
+                'placement': linux_placement(),
+                'check_local': True,
+            },
+        }), encoding='utf-8')
+
+        code, result, stderr = self.run_cli([
+            'plan', '--deployment', str(directory), '--plan', str(plan_file)])
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertEqual(result['plan'], update_journal.plan_id(plan))
+        code, result, _ = self.run_cli(['status', '--deployment', str(directory)])
+        self.assertEqual(code, 0)
+        self.assertIsNone(result['journal'])
+
+        manager = LinuxFakeManager()
+        with mock.patch.object(
+                update_journal, '_systemd_manager',
+                side_effect=lambda host_name: manager), \
+                mock.patch.object(
+                    linux_services, '_default_credential_check',
+                    side_effect=lambda reference: True):
+            code, result, _ = self.run_cli([
+                'preview', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual((code, result['status']), (0, 'preview'))
+            self.assertEqual(manager.mutations(), [])
+            self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+
+            manager.fail_start.add(LINUX_UNITS[1])
+            code, result, stderr = self.run_cli([
+                'apply', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual(code, 1)
+            error = json.loads(stderr)
+            self.assertEqual(error['failure']['operation'], 'activate')
+            self.assertIn('failed to start', error['message'])
+
+            code, result, _ = self.run_cli(['status', '--deployment', str(directory)])
+            self.assertEqual((code, result['journal']['phase']), (0, 'failed'))
+            journal = (directory / update_journal.JOURNAL_NAME).read_bytes()
+            code, result, _ = self.run_cli([
+                'resume', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual((code, result['status']), (0, 'preview'))
+            self.assertEqual(
+                (directory / update_journal.JOURNAL_NAME).read_bytes(), journal)
+
+            manager.fail_start.clear()
+            code, result, _ = self.run_cli([
+                'resume', '--apply', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual((code, result['status']), (0, 'resumed'))
+            code, result, _ = self.run_cli(['status', '--deployment', str(directory)])
+            self.assertEqual(result['journal']['phase'], 'completed')
+
+            live = host.home / '.config/systemd/user' / LINUX_UNITS[0]
+            original = live.read_bytes()
+            live.write_bytes(original + b'# drift\n')
+            live.chmod(0o600)
+            code, result, stderr = self.run_cli([
+                'apply', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual(code, 1)
+            self.assertIn('drift', stderr)
+            live.write_bytes(original)
+            live.chmod(0o600)
+
+            mutations = list(manager.mutations())
+            code, result, _ = self.run_cli([
+                'rollback', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual((code, result['status']), (0, 'preview'))
+            self.assertEqual(manager.mutations(), mutations)
+            code, result, _ = self.run_cli([
+                'rollback', '--apply', '--deployment', str(directory),
+                '--runtimes', str(runtimes_file)])
+            self.assertEqual((code, result['status']), (0, 'rolled-back'))
+
+        bad = {'kind': 'linux_services', 'home': str(host.home), 'stage': str(stage),
+               'placement': linux_placement(), 'manager': '/tmp/evil'}
+        runtimes_file.write_text(json.dumps({host.name: bad}), encoding='utf-8')
+        code, _, stderr = self.run_cli([
+            'preview', '--deployment', str(directory),
+            '--runtimes', str(runtimes_file)])
+        self.assertEqual(code, 1)
+        self.assertIn('unsupported runtime field', stderr)
+        original_bad = json.dumps({host.name: bad})
+        runtimes_file.write_text(
+            original_bad.replace(
+                '"manager": "/tmp/evil"', '"manager": "/tmp/evil", "manager": "x"'),
+            encoding='utf-8')
+        code, _, stderr = self.run_cli([
+            'preview', '--deployment', str(directory),
+            '--runtimes', str(runtimes_file)])
+        self.assertEqual(code, 1)
+        self.assertIn('duplicate keys', stderr)
 
     def test_release_plan_revision_validation_and_immutable_storage(self):
         artifacts_v1 = {ARTIFACT_CONFIG: (b'{"generation":1}\n', 0o600)}

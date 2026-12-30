@@ -10,11 +10,15 @@ no service is activated outside the temporary fixture homes.
 """
 
 import argparse
+import contextlib
+import io
+import json
 from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 GATEWAY = HERE.parent
@@ -320,6 +324,72 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         summary = update_journal.status(directory)
         self.assertEqual(summary['phase'], 'rolled-back')
         self.assertIsNone(summary['failure'])
+
+    def test_cli_preview_apply_status_and_drift_with_local_runtimes(self):
+        directory, runtimes, managers, runners, remote_roots = (
+            self.make_deployment('deployment-cli'))
+        (directory / update_journal.JOURNAL_NAME).unlink(missing_ok=True)
+        config_file = self.root / 'cli-runtimes.json'
+        config_file.write_text(json.dumps({
+            host.name: {
+                'kind': 'linux_services',
+                'home': str(host.home),
+                'stage': str(self.stage),
+                'placement': linux_placement(),
+                'check_local': True,
+            }
+            for host in self.hosts
+        }), encoding='utf-8')
+        # No ssh transport is offered to the local-only CLI runtime loader.
+        runners['host-one'].calls.clear()
+        stdout = io.StringIO()
+
+        def invoke(*arguments):
+            stdout.seek(0)
+            stdout.truncate(0)
+            with mock.patch.object(
+                    linux_services, '_default_credential_check',
+                    side_effect=lambda reference: True), \
+                    mock.patch.object(
+                        update_journal, '_systemd_manager',
+                        side_effect=lambda name: managers[name]), \
+                    contextlib.redirect_stdout(stdout):
+                code = update_journal.main(arguments)
+            return code, json.loads(stdout.getvalue())
+
+        before = {host.name: self.tree(host.home) for host in self.hosts}
+        code, result = invoke(
+            'preview', '--deployment', str(directory), '--runtimes', str(config_file))
+        self.assertEqual((code, result['status']), (0, 'preview'))
+        self.assertEqual(self.tree(self.host_one.home), before['host-one'])
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        self.assertEqual(runners['host-one'].calls, [])
+
+        code, result = invoke(
+            'apply', '--deployment', str(directory), '--runtimes', str(config_file))
+        self.assertEqual((code, result['status']), (0, 'applied'))
+        code, result = invoke('status', '--deployment', str(directory))
+        self.assertEqual((code, result['journal']['phase']), (0, 'completed'))
+
+        live = self.host_one.home / '.config/systemd/user' / LINUX_UNITS[0]
+        original = live.read_bytes()
+        live.write_bytes(original + b'# drift\n')
+        live.chmod(0o600)
+        stderr = io.StringIO()
+        with mock.patch.object(
+                linux_services, '_default_credential_check',
+                side_effect=lambda reference: True), \
+                mock.patch.object(
+                    update_journal, '_systemd_manager',
+                    side_effect=lambda name: managers[name]), \
+                contextlib.redirect_stderr(stderr), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = update_journal.main(
+                ('apply', '--deployment', str(directory), '--runtimes', str(config_file)))
+        self.assertEqual(code, 1)
+        self.assertIn('drift', json.loads(stderr.getvalue())['message'])
+        live.write_bytes(original)
+        live.chmod(0o600)
 
     def test_two_host_interruption_between_activations_resumes(self):
         directory, runtimes, managers, runners, remote_roots = (
