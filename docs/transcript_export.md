@@ -18,7 +18,7 @@ The standalone probe below collects the CLI facts and keeps observed capability 
 
 ## Local exporter
 
-`gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, and child-session sections. Nested fences use a longer fence delimiter so tool output is not cut off.
+`gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, child-session sections, and recursively nested child sessions. Structured nested parts are rendered as Markdown rather than JSON-escaped. Nested fences use a longer fence delimiter so tool output is not cut off.
 
 ```sh
 python3 -B gateway/transcript_export.py session-export.json transcript.md
@@ -70,7 +70,7 @@ The loopback scripted provider creates one native session containing:
 
 The check verifies that the fixture itself was built (loopback provider stages, written file, session-store markers and a distinct child session) before collecting export evidence. The `TRANSCRIPT_EXPORT_EVIDENCE` line contains only booleans, counts, synthetic marker names and help flag names, not raw transcript text or the fixture credential value; the probe asserts that the synthetic credential is absent from the evidence line. It also records the local exporter's fixture result: preserved parent/child code, tool output and child markers, code-fence counts, credential redaction scope, and blocked overwrite recovery.
 
-The probe also drives the TUI export-to-editor control through a pseudo-terminal with an isolated `EDITOR` capture stub (`tui_export`). It never invokes or accesses the real clipboard, never sets a clipboard command, and inspects only the captured file to verify Markdown formatting, parent/child code blocks, tool output and synthetic markers. If the TUI control cannot be located or emits no capture, `tui_export` records that surface as unverified rather than claiming a result. `skipped_surfaces` explicitly records that TUI transcript copy (desktop clipboard) was skipped, interactive overwrite confirmation and effective-profile behavior remain operator-driven, and the TUI run uses only the isolated disposable profile.
+The probe also drives the TUI export-to-editor control through a pseudo-terminal with isolated `EDITOR` and clipboard capture stubs (`tui_export`). It never invokes or accesses the real clipboard, and inspects only disposable capture files to verify Markdown formatting, parent/child code blocks, tool output and synthetic markers. This proves the fixture surface only, not the real editor or desktop clipboard. If the TUI control cannot be located or emits no capture, `tui_export` records that surface as unverified rather than claiming a result. `skipped_surfaces` explicitly records that TUI transcript copy (desktop clipboard) was skipped, interactive overwrite confirmation and effective-profile behavior remain operator-driven, and the TUI run uses only the isolated disposable profile.
 
 ### Evidence output
 

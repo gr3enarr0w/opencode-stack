@@ -217,6 +217,26 @@ def _first(mapping, names, default=None):
     return default
 
 
+def _is_structured_content(value):
+    return isinstance(value, dict) and any(
+        key in value for key in ("type", "parts", "part")
+    )
+
+
+def _render_content(value, out, heading_level):
+    """Render structured nested parts without JSON-escaping their fences."""
+    if isinstance(value, list) and value and all(
+        isinstance(item, dict) for item in value
+    ) and any(_is_structured_content(item) for item in value):
+        for item in value:
+            _render_part(item, out, heading_level)
+        return
+    if _is_structured_content(value):
+        _render_part(value, out, heading_level)
+        return
+    out.append(_as_json_block(value))
+
+
 def _render_tool(part, out, heading_level):
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
     name = _first(part, ("tool", "toolName", "tool_name", "name"))
@@ -234,20 +254,27 @@ def _render_tool(part, out, heading_level):
     if tool_input is None:
         tool_input = _first(state, ("input", "arguments", "args"))
     if tool_input is not None and tool_input != {} and tool_input != "":
-        out.append("**Input**\n\n" + _as_json_block(tool_input))
+        out.append("**Input**")
+        _render_content(tool_input, out, heading_level)
     output = _first(part, ("output", "result", "content"))
     if output is None:
         output = _first(state, ("output", "result", "content"))
     error = _first(part, ("error",), _first(state, ("error",)))
     if output is not None and output != "":
-        out.append("**Output**\n\n" + _as_json_block(output))
+        out.append("**Output**")
+        _render_content(output, out, heading_level)
     if error is not None and error != "":
-        out.append("**Error**\n\n" + _as_json_block(error))
+        out.append("**Error**")
+        _render_content(error, out, heading_level)
 
 
 def _render_part(part, out, heading_level):
     if isinstance(part, str):
         out.append(part)
+        return
+    if isinstance(part, (list, tuple)):
+        for item in part:
+            _render_part(item, out, heading_level)
         return
     if not isinstance(part, dict):
         if part is not None:
@@ -266,8 +293,8 @@ def _render_part(part, out, heading_level):
         if text is None and kind in ("text", "content") and "part" in part:
             _render_part(part.get("part"), out, heading_level)
             return
-        if isinstance(text, (dict, list)):
-            out.append(_as_json_block(text))
+        if isinstance(text, (dict, list, tuple)):
+            _render_content(text, out, heading_level)
         elif text is not None and str(text) != "":
             if kind == "reasoning":
                 out.append("**Reasoning**\n\n" + str(text))
@@ -488,14 +515,41 @@ def render_markdown(data, *, sanitize=False):
         extra_title = _first(extra_meta, ("title", "name"), extra_id or "Session")
         _render_session(extra, lines, heading_level=2, label="Session: " + str(extra_title))
 
-    for index, child in enumerate(children, 1):
+    seen = set()
+    for session in roots:
+        seen.add(id(session))
+        session_id = _first(_session_meta(session), ("id", "sessionID", "sessionId"))
+        if session_id:
+            seen.add(("id", str(session_id)))
+
+    from collections import deque
+    pending = deque(children)
+    while pending:
+        child = pending.popleft()
+        identity = id(child)
         child_meta = _session_meta(child)
-        child_id = _first(child_meta, ("id", "sessionID", "sessionId"), "child-" + str(index))
+        child_id = _first(child_meta, ("id", "sessionID", "sessionId"))
+        if identity in seen or (
+            child_id and ("id", str(child_id)) in seen
+        ):
+            continue
+        seen.add(identity)
+        if child_id:
+            seen.add(("id", str(child_id)))
         child_title = _first(child_meta, ("title", "name"))
         label = "Child Session"
         if child_title:
             label += " - " + str(child_title)
         _render_session(child, lines, heading_level=2, label=label)
+        for key in (
+            "children", "child_sessions", "childSessions", "subagents",
+            "sessions",
+        ):
+            nested = child.get(key) if isinstance(child, dict) else None
+            if isinstance(nested, dict):
+                nested = list(nested.values())
+            if isinstance(nested, list):
+                pending.extend(nested)
 
     text = "\n\n".join(part for part in lines if part is not None)
     if not text.endswith("\n"):

@@ -191,6 +191,64 @@ class SanitizationTests(unittest.TestCase):
         self.assertIn("print('" + CHILD_CODE + "')", sanitized)
         self.assertIn("# credential=" + exporter.REDACTED, sanitized)
 
+    def test_nested_child_sessions_keep_fenced_code_and_redact_credentials(self):
+        transcript = {
+            "session": {"id": "ses_root", "title": "Nested child fixture"},
+            "messages": [{
+                "role": "user",
+                "parts": [{"type": "text", "text": "Root task " + CHILD_BRIEF}],
+            }],
+            "children": [{
+                "session": {
+                    "id": "ses_child", "parentID": "ses_root", "title": "Child",
+                },
+                "messages": [{
+                    "role": "assistant",
+                    "parts": [{
+                        "type": "text",
+                        "text": (
+                            "Child reply " + CHILD_REPLY + "\n\n"
+                            "```python\nprint('" + CHILD_CODE + "')\n"
+                            "# credential=" + FAKE_CREDENTIAL + "\n```\n"
+                        ),
+                    }],
+                }],
+                "children": [{
+                    "session": {
+                        "id": "ses_grandchild",
+                        "parentID": "ses_child",
+                        "title": "Nested helper",
+                    },
+                    "messages": [{
+                        "role": "assistant",
+                        "parts": [{
+                            "type": "tool",
+                            "tool": "read",
+                            "state": {
+                                "status": "completed",
+                                "output": (
+                                    CHILD_TOOL_READ + "\ncredential="
+                                    + FAKE_CREDENTIAL
+                                    + "\n```sh\necho nested-tool-code\n```\n"
+                                ),
+                            },
+                        }],
+                    }],
+                }],
+            }],
+        }
+        rendered = exporter.render_markdown(transcript, sanitize=True)
+        self.assertIn("ses_grandchild", rendered)
+        self.assertIn("Nested helper", rendered)
+        self.assertIn(CHILD_REPLY, rendered)
+        self.assertIn("print('" + CHILD_CODE + "')", rendered)
+        self.assertIn(CHILD_TOOL_READ, rendered)
+        self.assertIn("echo nested-tool-code", rendered)
+        self.assertIn("# credential=" + exporter.REDACTED, rendered)
+        self.assertIn("credential=" + exporter.REDACTED, rendered)
+        self.assertNotIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn("````", rendered)
+
     def test_redact_text_covers_common_credential_shapes(self):
         values = [
             FAKE_CREDENTIAL,
