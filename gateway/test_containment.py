@@ -7,7 +7,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from containment import inspect, main
+from containment import (
+    SandboxUnavailable,
+    _SANDBOX_PROFILE,
+    inspect,
+    main,
+    run_sandboxed,
+    sandbox_exec_available,
+    sandboxed_argv,
+)
 
 
 def write_json(path, value):
@@ -754,6 +762,81 @@ class ContainmentPreflightTests(unittest.TestCase):
                 "command_templates_unverified",
                 {item["code"] for item in gate["blockers"]},
             )
+
+
+class SandboxExecContainmentTests(unittest.TestCase):
+    def test_scoped_child_allows_root_write_and_denies_sibling_and_loopback(self):
+        if not sandbox_exec_available():
+            self.skipTest("macOS sandbox-exec is not available")
+        import socket
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            root = outer / "disposable"
+            root.mkdir()
+            sibling = outer / "sibling.txt"
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                port = server.getsockname()[1]
+                script = (
+                    "import socket, sys\n"
+                    "from pathlib import Path\n"
+                    "root, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+                    "(root / 'allowed.txt').write_text('allowed', encoding='utf-8')\n"
+                    "try:\n"
+                    "    sibling.write_text('denied', encoding='utf-8')\n"
+                    "    file_result = 'allowed'\n"
+                    "except OSError:\n"
+                    "    file_result = 'denied'\n"
+                    "try:\n"
+                    "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
+                    "    connection.close()\n"
+                    "    network_result = 'allowed'\n"
+                    "except OSError:\n"
+                    "    network_result = 'denied'\n"
+                    "print(file_result, network_result)\n"
+                )
+                result = run_sandboxed(
+                    [sys.executable, "-B", "-c", script, str(root), str(sibling), str(port)],
+                    root,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server.close()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "denied denied")
+            self.assertEqual((root / "allowed.txt").read_text(encoding="utf-8"), "allowed")
+            self.assertFalse(sibling.exists())
+
+    def test_argv_uses_parameters_not_interpolation_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "root'); (allow network*) ; '"
+            root.mkdir()
+            argv = sandboxed_argv(["printf", "%s", "ok"], root)
+            self.assertIsInstance(argv, list)
+            self.assertEqual(argv[0], "/usr/bin/sandbox-exec")
+            self.assertIn(f"WRITE_ROOT={root}", argv)
+            self.assertNotIn(str(root), _SANDBOX_PROFILE)
+            self.assertEqual(argv[-4:], ["--", "printf", "%s", "ok"])
+            profile = argv[argv.index("-p") + 1]
+            self.assertIn('(subpath (param "WRITE_ROOT"))', profile)
+            self.assertIn("(deny network*)", profile)
+            self.assertNotIn(str(root), profile)
+
+            with self.assertRaises(ValueError):
+                sandboxed_argv("printf ok", root)
+            with self.assertRaises(ValueError):
+                run_sandboxed(["printf", "ok"], root, shell=True)
+            with self.assertRaisesRegex(ValueError, "existing directory"):
+                sandboxed_argv(["printf", "ok"], root / "missing")
+            with patch("containment.sandbox_exec_available", return_value=False):
+                with self.assertRaises(SandboxUnavailable):
+                    sandboxed_argv(["printf", "ok"], root)
 
 
 class ContainmentNativeEvidenceTests(unittest.TestCase):

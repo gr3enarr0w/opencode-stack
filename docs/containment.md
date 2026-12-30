@@ -122,6 +122,10 @@ The unit preflight checks run with:
 python3 -B -m unittest discover -s gateway -p 'test_containment.py'
 ```
 
+## Opt-in scoped macOS sandbox-exec
+
+`containment.py` exposes opt-in helpers (`sandboxed_argv`, `run_sandboxed`, `sandbox_exec_available`) that wrap only an explicitly scoped child command under `/usr/bin/sandbox-exec`. They never change global policy or OpenCode configuration and never build or accept a shell string: `argv` must be a non-empty sequence of arguments and `shell=True` is rejected. The resolved disposable write root is passed as a sandbox `-D` parameter and referenced in the profile with `(param "WRITE_ROOT")`, so paths are never interpolated into profile text. The profile denies outbound network (`deny network*`) and allows writes only inside that resolved root (plus `/dev/null`); reads are not restricted. Missing `sandbox-exec`, non-macOS hosts, invalid roots or a non-sequence command fail closed with `SandboxUnavailable` or `ValueError`. Tests cover a permitted file write, a denied sibling write and a denied loopback connection; parent/child setup remains the caller's responsibility.
+
 ## Unverified paths and operating guidance
 
 - Native defaults, wildcard matching, rule ordering across multiple config sources and TUI effective tool visibility are not fully evaluated by the read-only preflight. Conventional plugin/command directory discovery is bounded and heuristic; native loading, precedence and whether project discovery shares `OPENCODE_DISABLE_PROJECT_CONFIG` are verified only by the probe or a disposable session.
