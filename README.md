@@ -25,6 +25,8 @@ python3.12 -m venv .venv
 
 See [versions.json](gateway/versions.json) for the pin when updating the stack. Dependency installation uses the package registry. The test commands themselves use local fixtures.
 
+`./test.sh --signoff` runs the common suites once, then checks both fixture and live local services for one OpenCode binary. It keeps shared gateway probes in order and runs independent scenarios with four workers. Set `OPENCODE_TEST_WORKERS=1` for a serial run or choose up to eight workers. The same variable opts existing CLI checks into parallel execution. Hosted probes remain separate.
+
 `./test.sh --integration` also runs the installed OpenCode V2 loopback integration tests. It requires the local OpenCode binary, Engram, and Strands listener used by the Engram form fixture. Live provider smoke checks are separate and opt-in.
 
 ## Provider profiles

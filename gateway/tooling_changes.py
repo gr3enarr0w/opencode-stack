@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "test_parallel_signoff.py",
     "outage_recovery.py",
     "desktop_parity.py", "test_desktop_parity.py",
     "run_pause.py", "test_run_pause.py",
