@@ -124,10 +124,26 @@ def _redact_sensitive_value(value):
     return REDACTED if value is not None else value
 
 
+def _sanitize_json_string(text):
+    """Redact credentials inside JSON-encoded strings without dropping keys."""
+    if text.count('"') < 2:
+        return text
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(parsed, (dict, list)):
+        return text
+    cleaned = sanitize_data(parsed)
+    if cleaned == parsed:
+        return text
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
 def sanitize_data(value):
     """Recursively redact credential values in parsed transcript data."""
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_text(_sanitize_json_string(value))
     if isinstance(value, list):
         return [sanitize_data(item) for item in value]
     if isinstance(value, tuple):

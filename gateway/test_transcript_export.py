@@ -339,6 +339,54 @@ class SanitizationTests(unittest.TestCase):
             "password=" + exporter.REDACTED + " keep",
         )
 
+    def test_nested_json_encoded_tool_arguments_redact_synthetic_api_key(self):
+        nested = {"credential": "sensitive field " + FAKE_CREDENTIAL,
+                  "description": "keep " + FAKE_CREDENTIAL + " tail"}
+        encoded = json.dumps(nested)
+        transcript = {
+            "session": {"id": "ses_nested_json", "title": "Nested args fixture"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "command": json.dumps({"apiKey": "arbitrary-test-key-sealed"}),
+                            "nested": {"arguments": encoded},
+                        },
+                    },
+                }],
+            }],
+        }
+        for rendered in (
+            exporter.render_markdown(transcript, sanitize=True),
+            exporter.render_json(transcript, sanitize=True),
+        ):
+            self.assertNotIn(FAKE_CREDENTIAL, rendered)
+            self.assertIn(exporter.REDACTED, rendered)
+            self.assertNotIn("arbitrary-test-key-sealed", rendered)
+            self.assertIn("keep ", rendered)
+            self.assertIn(" tail", rendered)
+        cleaned = exporter.sanitize_data(transcript)
+        self.assertEqual(
+            json.loads(cleaned["messages"][0]["parts"][0]["state"]["input"]["command"]),
+            {"apiKey": exporter.REDACTED},
+        )
+        self.assertEqual(
+            json.loads(
+                cleaned["messages"][0]["parts"][0]["state"]["input"]["nested"]["arguments"]
+            ),
+            {"credential": exporter.REDACTED,
+             "description": "keep " + exporter.REDACTED + " tail"},
+        )
+        # The raw opt-in still preserves the original content verbatim.
+        self.assertIn(
+            FAKE_CREDENTIAL,
+            exporter.render_json(transcript, sanitize=False),
+        )
+
 
 class WriteTests(unittest.TestCase):
     def setUp(self):
