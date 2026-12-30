@@ -862,6 +862,8 @@ def main(argv=None):
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--approved", nargs="+", required=True,
                         help="currently approved relative paths (the assignment's exact scope for --recover)")
+    parser.add_argument("--gsd-plan", type=Path, metavar="PLAN_JSON",
+                        help="translate a phased GSD plan and dispatch it through the existing wave dispatcher")
     parser.add_argument("--gateway-alias")
     journal_mode = parser.add_mutually_exclusive_group()
     journal_mode.add_argument("--recover", type=Path, metavar="JOURNAL",
@@ -880,6 +882,13 @@ def main(argv=None):
     parser.add_argument("--confirm-current-authorization", action="store_true",
                         help="attest that the owner and supplied scope are still authorized")
     args = parser.parse_args(argv)
+    if args.gsd_plan is not None:
+        if (args.objective is not None or args.recover is not None
+                or args.retry_verification or args.retry_consultation
+                or args.criterion or args.assignment is not None):
+            parser.error("--gsd-plan requires no objective, recovery or retry mode")
+        if args.journal is not None and (not args.owner or not args.confirm_current_authorization):
+            parser.error("--journal requires --owner and --confirm-current-authorization")
     if args.retry_verification:
         if (args.recover is None or args.objective is not None or not args.assignment or not args.owner
                 or not args.criterion or any(not criterion.strip() for criterion in args.criterion)
@@ -904,8 +913,10 @@ def main(argv=None):
             parser.error("--recover requires --assignment and --owner, without objective or --gateway-alias")
         return _recover(args.recover, args.assignment, args.owner, args.project, args.approved,
                         authorized=args.confirm_current_authorization)
-    if args.objective is None or args.assignment is not None:
+    if args.gsd_plan is None and (args.objective is None or args.assignment is not None):
         parser.error("dispatch requires an objective, without --assignment")
+    if args.gsd_plan is not None and args.objective is not None:
+        parser.error("--gsd-plan cannot be combined with an objective")
     if args.journal is not None:
         if not args.owner or not args.confirm_current_authorization:
             parser.error("--journal requires --owner and --confirm-current-authorization")
@@ -919,7 +930,7 @@ def main(argv=None):
             raise ValueError("expected a single local gateway alias")
         project = args.project.resolve(strict=True)
         approved = _approved(args.project, args.approved)
-        if not args.objective.strip():
+        if args.gsd_plan is None and not args.objective.strip():
             raise ValueError("objective must be nonempty")
         options = {}
         if args.journal is not None:
@@ -933,9 +944,32 @@ def main(argv=None):
                       file=sys.stderr)
                 return 2
             options = {"journal": journal, "owner": args.owner}
-        _preflight(args.gateway_alias)
-        plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
-        accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate, **options)
+        if args.gsd_plan is not None:
+            try:
+                from .. import gsd_waves
+            except ImportError:
+                gateway_dir = str(Path(__file__).resolve().parent.parent)
+                added = gateway_dir not in sys.path
+                if added:
+                    sys.path.insert(0, gateway_dir)
+                try:
+                    import gsd_waves
+                finally:
+                    if added and gateway_dir in sys.path:
+                        sys.path.remove(gateway_dir)
+            try:
+                phased_plan = json.loads(args.gsd_plan.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                raise ValueError("invalid GSD plan") from None
+            tasks = gsd_waves.translate_plan(phased_plan, approved)
+            _preflight(args.gateway_alias)
+            accepted = gsd_waves.dispatch_waves(
+                project, tasks, approved, args.gateway_alias, _gate, **options,
+            )
+        else:
+            _preflight(args.gateway_alias)
+            plan = _plan(project, args.objective, approved, gateway_alias=args.gateway_alias)
+            accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate, **options)
         print("accepted:", ", ".join(sorted(accepted)))
         return 0
     except (KeyError, RecoveryConflict, sqlite3.Error):
