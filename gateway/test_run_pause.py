@@ -213,6 +213,128 @@ class RunSupervisorTests(unittest.TestCase):
             "alice", "p", other_project, 1, ("read",), 1, 600
         ))
 
+    def test_local_resume_callback_required_and_acked_after_validation(self):
+        resumed = []
+
+        def resume(run_id):
+            resumed.append(run_id)
+            return True
+
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: self.calls.append(run_id) or True,
+            local_resume=resume,
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500), ("read",)
+        )
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev + 1, ("read",), 1, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("write",), 1, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, self.clock()
+        ))
+        self.assertEqual(resumed, [])
+        self.assertTrue(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(resumed, [run_id])
+        self.assertEqual(supervisor.summary("alice", "p")["runs"][0]["state"], ACTIVE)
+
+    def test_budget_only_local_caller_remains_compatible(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertTrue(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+
+    def test_stopped_process_requires_resume_handler_after_restart(self):
+        managed = RunSupervisor(self.clock, lambda _: True, local_resume=lambda _: True)
+        run_id = managed.add("alice", "p", RunBudget(100, self.clock, 500))
+        managed.pause("alice", "p")
+        with tempfile.TemporaryDirectory() as root:
+            managed.save_checkpoint(root, "alice", "p")
+            restored = RunSupervisor(self.clock, lambda _: True)
+            restored.load_checkpoint(root, "alice", "p")
+            restored.reconcile("alice", "p", run_id)
+            revision = restored.revision("alice", "p", run_id)
+            self.assertFalse(restored.resume(
+                "alice", "p", run_id, revision, (), 1, 600))
+            self.assertEqual(restored.summary("alice", "p")["runs"][0]["state"], PAUSED)
+
+    def test_failed_local_resume_ack_is_uncertain_and_needs_reconcile(self):
+        for resume in (lambda run_id: False, lambda run_id: "yes"):
+            with self.subTest(resume=resume):
+                supervisor = RunSupervisor(
+                    self.clock, lambda run_id: True, local_resume=resume
+                )
+                run_id = supervisor.add(
+                    "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+                    ("read",),
+                )
+                supervisor.pause("alice", "p")
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 1, 600
+                ))
+                self.assertEqual(
+                    supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+                )
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 2, 700
+                ))
+                self.assertTrue(supervisor.reconcile("alice", "p", run_id))
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 2, 700
+                ))
+
+    def test_failed_local_resume_exception_is_uncertain(self):
+        def resume(run_id):
+            raise RuntimeError("failed")
+
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: True, local_resume=resume
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500), ("read",)
+        )
+        supervisor.pause("alice", "p")
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+
+    def test_remote_resume_never_replays_local_resume_callback(self):
+        resumed = []
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: True,
+            local_resume=lambda run_id: resumed.append(run_id) or True,
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+            ("read",), remote=True,
+        )
+        supervisor.pause("alice", "p")
+        supervisor.reconcile("alice", "p", run_id)
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertTrue(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(resumed, [])
+
     def test_unacked_local_stop_stays_pause_requested(self):
         self.ack = False
         run_id = self.add()
