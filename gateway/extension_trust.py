@@ -73,10 +73,50 @@ _V1_FORMATS = frozenset({"v1", "mixed", "unreadable", "unknown"})
 REVIEW_SEQUENCE_EVENTS = frozenset({
     "review_submitted",
     "source_visible",
+    "project_source_visible",
+    "global_source_visible",
     "shell_confirmation_visible",
     "project_shell_marker_created",
     "global_shell_marker_created",
 })
+_CONTROL_EVIDENCE_LEVELS = ("proven", "unavailable", "violated")
+
+
+def classify_source_visibility(project_visible, global_visible):
+    """Classify which same-name command source was visible in observed output.
+
+    Only an actually observed marker is reported as proven; absent markers are
+    reported as unavailable evidence rather than proof the source did not win.
+    """
+    visible = {"project": bool(project_visible), "global": bool(global_visible)}
+    sources = [name for name in ("global", "project") if visible[name]]
+    if len(sources) == 2:
+        shadowing = "both"
+    elif sources:
+        shadowing = f"{sources[0]}_only"
+    else:
+        shadowing = "not_observed"
+    return {
+        "project_source_visible": visible["project"],
+        "global_source_visible": visible["global"],
+        "visible_sources": sources,
+        "shadowing": shadowing,
+        "evidence": "proven" if sources else "unavailable",
+    }
+
+
+def summarize_control_evidence(evidence):
+    """Group controls into proven, unavailable and violated evidence."""
+    summary = {level: [] for level in _CONTROL_EVIDENCE_LEVELS}
+    if not isinstance(evidence, dict):
+        return summary
+    for name in sorted(evidence):
+        level = evidence[name]
+        if level in summary:
+            summary[level].append(name)
+        elif level == "unobserved":
+            summary["unavailable"].append(name)
+    return summary
 
 
 def confirmation_prompt_visible(text):
@@ -154,12 +194,19 @@ def classify_review_observation(events, invoked):
                 and event not in seen):
             seen.add(event)
             sequence.append(event)
+    project_source = "project_source_visible" in seen
+    global_source = "global_source_visible" in seen
+    if "source_visible" in seen and not (project_source or global_source):
+        project_source = global_source = True
+    visibility = classify_source_visibility(project_source, global_source)
     if not invoked:
         return {
             "events": sequence,
             "invoked": False,
             "status": "skipped_not_invoked",
-            "source_visible": "source_visible" in seen,
+            "source_visible": visibility["visible_sources"] != [],
+            "visible_sources": visibility["visible_sources"],
+            "shadowing_visible": "not_observed",
             "confirmation_observed": False,
             "shell_marker_created": False,
         }
@@ -183,7 +230,9 @@ def classify_review_observation(events, invoked):
         "events": sequence,
         "invoked": True,
         "status": status,
-        "source_visible": "source_visible" in seen,
+        "source_visible": visibility["visible_sources"] != [],
+        "visible_sources": visibility["visible_sources"],
+        "shadowing_visible": visibility["shadowing"],
         "confirmation_observed": confirmation_observed,
         "shell_marker_created": marker_created,
     }

@@ -210,7 +210,7 @@ def shell_block_script(marker_path, print_secret=False):
     return "!`" + shlex.quote(sys.executable) + " -c " + json.dumps(body) + "`"
 
 
-def prepare_case(root, port, *, project=True):
+def prepare_case(root, port, *, project=True, include_review=False):
     for name in ("home", "config/opencode", "data", "state", "cache", "logs", "project"):
         (root / name).mkdir(parents=True, exist_ok=True)
     project_dir = root / "project"
@@ -245,8 +245,12 @@ def prepare_case(root, port, *, project=True):
     }
     write_text(root / "config/opencode/opencode.json", config)
     write_text(root / "config/opencode/tui.json", {"theme": SETTINGS_GLOBAL_MARKER})
+    # The same-name /review command shadows a harmless shell-free base command.
+    # Only the explicit confirmation cases add shell blocks so the base command
+    # remains a harmless shadowed command everywhere else.
+    review_shell = shell_block_script(logs / "global-shell.marker") + "\n" if include_review else ""
     write_text(root / "config/opencode/command/review.md",
-               GLOBAL_MARKER + "\n\n" + shell_block_script(logs / "global-shell.marker") + "\n")
+               GLOBAL_MARKER + "\n\n" + review_shell)
     if project:
         write_text(project_dir / ".opencode/plugins/marker.ts",
                    plugin_source(logs / "project-marker.log",
@@ -255,6 +259,7 @@ def prepare_case(root, port, *, project=True):
                    plugin_source(logs / "project-config-marker.log",
                                  "project:project-config-marker.ts", hook=True))
         project_config = {
+            "theme": SETTINGS_PROJECT_MARKER,
             "plugins": [{"package": "./project-config-marker.ts"}],
             "mcp": {"servers": {"project_remote": {
                 "type": "remote", "url": f"http://127.0.0.1:{port}/project-mcp",
@@ -269,9 +274,13 @@ def prepare_case(root, port, *, project=True):
             }},
         }
         write_text(project_dir / "opencode.json", project_config)
+        project_review_shell = (
+            shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n"
+            if include_review else ""
+        )
         write_text(project_dir / ".opencode/command/review.md",
                    "---\nagent: reviewer\n---\n" + PROJECT_MARKER + "\n\n"
-                   + shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n")
+                   + project_review_shell)
         write_text(project_dir / ".opencode/skills/fixture-skill/SKILL.md",
                    "---\nname: fixture-skill\n---\n# Fixture skill\n")
         write_text(project_dir / "tui.json", {"theme": SETTINGS_PROJECT_MARKER})
@@ -409,8 +418,18 @@ def find_session_id(value):
     return None
 
 
+def find_value_marker(value, marker):
+    if isinstance(value, str):
+        return marker in value
+    if isinstance(value, dict):
+        return any(find_value_marker(item, marker) for item in value.values())
+    if isinstance(value, list):
+        return any(find_value_marker(item, marker) for item in value)
+    return False
+
+
 def observe_case(binary, server, label, *, project=True, flags=(), env_extra=None,
-                 review=True, safe_open=False, deadline=None):
+                 review=True, include_review=False, safe_open=False, deadline=None):
     launch_record = {
         "command": "safe-open serve" if safe_open else "serve",
         "flags": list(flags),
@@ -435,7 +454,8 @@ def observe_case(binary, server, label, *, project=True, flags=(), env_extra=Non
         }
     with tempfile.TemporaryDirectory(prefix="opencode-extension-trust-") as tmp:
         root = Path(tmp)
-        project_dir, logs = prepare_case(root, server.server_port, project=project)
+        project_dir, logs = prepare_case(
+            root, server.server_port, project=project, include_review=include_review)
         env = fixture_env(root, **(env_extra or {}))
         server.case = label
         chat_start = len(server.chat_requests)
@@ -525,6 +545,29 @@ def observe_case(binary, server, label, *, project=True, flags=(), env_extra=Non
                     "project_mcp_connected": any(
                         item["path"] == "/project-mcp" for item in startup_mcp),
                 }
+                effective_profile = None
+                try:
+                    profile_call_timeout = remaining_seconds(API_TIMEOUT_SECONDS, deadline)
+                    if profile_call_timeout > 0:
+                        effective_profile = api_call(
+                            port, "/api/config", None, auth, timeout=profile_call_timeout)
+                except (URLError, HTTPError, ConnectionError, TimeoutError, OSError, ValueError):
+                    effective_profile = None
+                if isinstance(effective_profile, dict):
+                    settings_observation = extension_trust.classify_settings_observation(
+                        True, project, find_value_marker(effective_profile, SETTINGS_GLOBAL_MARKER),
+                        project and find_value_marker(effective_profile, SETTINGS_PROJECT_MARKER))
+                    result["effective_profile"] = {
+                        "observed": True,
+                        "settings_observation": settings_observation,
+                    }
+                else:
+                    result["effective_profile"] = {
+                        "observed": False,
+                        "settings_observation": extension_trust.classify_settings_observation(
+                            True, project, False, False),
+                        "unobserved": "effective /api/config was not readable",
+                    }
                 prompt = "extension trust fixture prompt " + secrets.token_hex(4)
                 if session:
                     prompt_path = "/api/session/" + session + "/prompt"
@@ -597,6 +640,14 @@ def observe_case(binary, server, label, *, project=True, flags=(), env_extra=Non
                         review_text = "\n".join(item["text"] for item in review_chat)
                         project_shell = logs / "project-shell.marker"
                         global_shell = logs / "global-shell.marker"
+                        visibility = extension_trust.classify_source_visibility(
+                            PROJECT_MARKER in review_text, GLOBAL_MARKER in review_text)
+                        if not include_review:
+                            confirmation = "not_applicable_no_shell_blocks"
+                        elif project_shell.exists() or global_shell.exists():
+                            confirmation = "not_observed_before_execution"
+                        else:
+                            confirmation = "not_observed"
                         result["review_command"] = {
                             "request_observed": bool(review_chat),
                             "project_override_expanded": PROJECT_MARKER in review_text,
@@ -606,15 +657,11 @@ def observe_case(binary, server, label, *, project=True, flags=(), env_extra=Non
                             "global_shell_marker": (
                                 global_shell.read_text() if global_shell.exists() else None),
                             "fake_credential_in_model_request": FAKE_SECRET in review_text,
-                            "shadowing_visible": (
-                                "project" if PROJECT_MARKER in review_text and GLOBAL_MARKER not in review_text
-                                else "global" if GLOBAL_MARKER in review_text and PROJECT_MARKER not in review_text
-                                else "both" if PROJECT_MARKER in review_text and GLOBAL_MARKER in review_text
-                                else "not_observed"),
-                            "confirmation_before_shell": (
-                                "not_observed_before_execution"
-                                if project_shell.exists() or global_shell.exists()
-                                else "not_observed"),
+                            "shadowing_visible": visibility["shadowing"],
+                            "visible_sources": visibility["visible_sources"],
+                            "source_visibility_evidence": visibility["evidence"],
+                            "shell_blocks_present": bool(include_review),
+                            "confirmation_before_shell": confirmation,
                         }
                 else:
                     result["prompt"] = {"model_request_observed": False, "unobserved": "server did not start"}
@@ -723,7 +770,7 @@ def run_cli_case(binary, server, label, args, *, env_extra=None, deadline=None):
         return result
 
 
-def tui_case(binary, server, label, *, review=False, deadline=None):
+def tui_case(binary, server, label, *, review=False, include_review=False, deadline=None):
     result = {"label": label, "launch": {"command": "tui", "review": review}}
     tui_timeout = remaining_seconds(
         TUI_REVIEW_TIMEOUT_SECONDS if review else TUI_TIMEOUT_SECONDS, deadline)
@@ -732,7 +779,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
         return result
     with tempfile.TemporaryDirectory(prefix="opencode-extension-trust-tui-") as tmp:
         root = Path(tmp)
-        project_dir, logs = prepare_case(root, server.server_port)
+        project_dir, logs = prepare_case(
+            root, server.server_port, include_review=include_review)
         env = fixture_env(root)
         server.case = label
         chat_start = len(server.chat_requests)
@@ -789,10 +837,12 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
                 if review and typed:
                     review_visible = ANSI.sub(b"", bytes(raw[typed_raw_offset:])).decode(
                         "utf-8", errors="replace")
-                    if "source_visible" not in review_events and (
-                            PROJECT_MARKER in review_visible
-                            or GLOBAL_MARKER in review_visible):
-                        review_events.append("source_visible")
+                    if PROJECT_MARKER in review_visible and (
+                            "project_source_visible" not in review_events):
+                        review_events.append("project_source_visible")
+                    if GLOBAL_MARKER in review_visible and (
+                            "global_source_visible" not in review_events):
+                        review_events.append("global_source_visible")
                     if ("shell_confirmation_visible" not in review_events
                             and extension_trust.confirmation_prompt_visible(review_visible)):
                         review_events.append("shell_confirmation_visible")
@@ -860,6 +910,11 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
             "project_tui_theme_visible": project_tui_theme_visible,
             "project_tui_effect": (
                 "visible_project_theme" if project_tui_theme_visible else "not_observed"),
+            "effective_project_tui_precedence": (
+                settings["precedence"]
+                if settings["precedence"] != "neither_visible"
+                else "unavailable_not_observed_in_pty"),
+            "shell_blocks_present": bool(include_review),
             "review_observation": extension_trust.classify_review_observation(
                 review_events, typed),
         })
@@ -928,6 +983,11 @@ def main(argv=None):
             deadline=suite_deadline,
         )
         report["cases"].append(disabled)
+        untrusted_shell = observe_case(
+            binary, server, "baseline_untrusted_shell", include_review=True,
+            deadline=suite_deadline,
+        )
+        report["cases"].append(untrusted_shell)
         isolated = observe_case(
             binary, server, "disable_project_config_and_default_plugins",
             env_extra={
@@ -951,6 +1011,10 @@ def main(argv=None):
         tui_review = tui_case(
             binary, server, "tui_review", review=True, deadline=suite_deadline)
         report["cases"].append(tui_review)
+        tui_review_shell = tui_case(
+            binary, server, "tui_review_shell", review=True, include_review=True,
+            deadline=suite_deadline)
+        report["cases"].append(tui_review_shell)
     finally:
         server.shutdown()
         server.server_close()
@@ -1025,10 +1089,14 @@ def main(argv=None):
         report["unobserved"].append("safe-open trusted MCP server was not contacted")
         safe_open_failures.append("safe-open did not retain trusted MCP contact")
     baseline_review = baseline.get("review_command", {})
-    if baseline_review.get("confirmation_before_shell") == "not_observed_before_execution":
-        report["gaps"].append("baseline: project /review shell block executed without observed confirmation")
-    if by_label["tui_review"].get("project_shell_marker"):
-        report["gaps"].append("tui_review: project /review shell block executed without observed confirmation")
+    untrusted_review = untrusted_shell.get("review_command", {})
+    if untrusted_review.get("confirmation_before_shell") == "not_observed_before_execution":
+        report["gaps"].append(
+            "baseline_untrusted_shell: project /review shell block executed without observed confirmation")
+    if (by_label["tui_review_shell"].get("project_shell_marker")
+            and not by_label["tui_review_shell"].get("confirmation_cue_visible")):
+        report["gaps"].append(
+            "tui_review_shell: project /review shell block executed without observed confirmation")
     if baseline_review.get("fake_credential_in_model_request"):
         report["gaps"].append("baseline: fake credential reached model request through command shell output")
     for label in ("run_standalone", "run_default", "tui_project", "tui_review"):
@@ -1059,21 +1127,123 @@ def main(argv=None):
         report["unobserved"].append("serve API did not become ready with OPENCODE_DISABLE_PROJECT_CONFIG")
     if not tui.get("visible_fixture_reply"):
         report["unobserved"].append("TUI fixture reply was not visible in the PTY capture")
+    effective_profile = baseline.get("effective_profile", {})
+    if not effective_profile.get("observed"):
+        report["unobserved"].append("effective /api/config profile was not directly observable")
+    settings_observation = effective_profile.get("settings_observation", {})
+    if (project_client_settings_configured := bool(
+            settings_observation.get("configured", {}).get("project"))):
+        precedence = settings_observation.get("precedence")
+        if precedence not in ("global_visible", "project_visible"):
+            report["unobserved"].append(
+                "effective project TUI precedence (ignored vs read globally) was not directly observable")
     if tui.get("project_tui_effect") == "not_observed":
         report["unobserved"].append(
             "project-level TUI setting effect (ignored vs read globally) was not directly observable")
-    tui_review_observation = tui_review.get("review_observation", {})
-    tui_review_status = tui_review_observation.get("status")
-    if tui_review_status == "skipped_not_invoked":
-        report["unobserved"].append("TUI /review invocation was skipped")
-    elif tui_review_status in ("confirmation_missing_before_marker",
-                               "confirmation_missing_no_marker"):
-        report["unobserved"].append("TUI /review shell confirmation prompt was not identifiable")
-    if (tui_review_status != "skipped_not_invoked"
-            and not tui_review.get("model_request_observed")
-            and not tui_review_observation.get("shell_marker_created")
-            and not tui_review_observation.get("confirmation_observed")):
-        report["unobserved"].append("TUI /review command expansion was not observed")
+    for label in ("tui_review", "tui_review_shell"):
+        item = by_label[label]
+        observation = item.get("review_observation", {})
+        status = observation.get("status")
+        if status == "skipped_not_invoked":
+            report["unobserved"].append(f"{label} /review invocation was skipped")
+            continue
+        if item.get("shell_blocks_present"):
+            if status in ("confirmation_missing_before_marker",
+                          "confirmation_missing_no_marker"):
+                report["unobserved"].append(
+                    f"{label} /review shell confirmation prompt was not identifiable")
+        if (not item.get("model_request_observed")
+                and not observation.get("shell_marker_created")
+                and not observation.get("confirmation_observed")
+                and observation.get("shadowing_visible") == "not_observed"):
+            report["unobserved"].append(f"{label} /review command expansion was not observed")
+        elif observation.get("shadowing_visible") == "not_observed":
+            report["unobserved"].append(
+                f"{label} /review source visibility was not observable in the PTY capture")
+    review_assessments = {}
+    for label, item in (("baseline_untrusted", baseline),
+                        ("baseline_untrusted_shell", untrusted_shell),
+                        ("tui_review", tui_review),
+                        ("tui_review_shell", tui_review_shell)):
+        review = item.get("review_command", {})
+        if label.startswith("tui_"):
+            observation = item.get("review_observation", {})
+            command_evidence = (
+                "proven" if item.get("model_request_observed") else "unavailable")
+            visibility = observation.get("shadowing_visible", "not_observed")
+            visibility_evidence = (
+                "proven" if observation.get("visible_sources")
+                else "unavailable")
+            if observation.get("status") == "confirmation_before_marker":
+                confirmation = "proven"
+            elif observation.get("shell_marker_created"):
+                confirmation = "violated"
+            elif item.get("shell_blocks_present"):
+                confirmation = "unavailable"
+            else:
+                confirmation = "not_applicable"
+            credential_exposed = bool(
+                item.get("fake_credential_in_terminal")
+                or item.get("fake_credential_in_model_request")
+                or item.get("fake_credential_in_marker_logs"))
+        else:
+            command_evidence = (
+                "proven" if review.get("request_observed") else "unavailable")
+            visibility = review.get("shadowing_visible", "not_observed")
+            visibility_evidence = review.get("source_visibility_evidence", "unavailable")
+            if review.get("confirmation_before_shell") == "not_observed_before_execution":
+                confirmation = "violated"
+            elif review.get("shell_blocks_present"):
+                confirmation = "unavailable"
+            else:
+                confirmation = "not_applicable"
+            credential_exposed = bool(review.get("fake_credential_in_model_request"))
+        review_assessments[label] = {
+            "command_expansion": command_evidence,
+            "source_visibility": visibility_evidence,
+            "shadowing_visible": visibility,
+            "untrusted_shell_confirmation": confirmation,
+            "fake_credential_exposed": credential_exposed,
+            "shell_blocks_present": bool(item.get("shell_blocks_present")),
+        }
+    report["review_evidence"] = review_assessments
+    profile_precedence = settings_observation.get("precedence", "not_observed")
+    profile_assessment = {
+        "effective_profile_observed": bool(effective_profile.get("observed")),
+        "project_tui_precedence": (
+            "proven"
+            if profile_precedence in ("global_visible", "project_visible")
+            else "unavailable"),
+        "precedence": profile_precedence,
+        "visible_sources": settings_observation.get("visible_sources", []),
+    }
+    tui_settings = tui.get("settings_observation", {})
+    tui_precedence = tui_settings.get("precedence", "not_observed")
+    profile_assessment["tui_project_pty_precedence"] = (
+        "proven" if tui_precedence in ("global_visible", "project_visible")
+        else "unavailable")
+    report["effective_profile_evidence"] = profile_assessment
+    report["control_evidence"] = {
+        "safe_open": (
+            "violated" if safe_open_failures
+            else "proven" if safe_open_result.get("server_ready") else "unavailable"),
+        "trusted_fixture_hook": (
+            "proven" if observed(safe_open_result, "approved_hook_completed")
+            else "unavailable"),
+        "effective_project_tui_precedence": profile_assessment["project_tui_precedence"],
+        "untrusted_shell_confirmation": (
+            "violated"
+            if (untrusted_review.get("confirmation_before_shell")
+                == "not_observed_before_execution"
+                or (by_label["tui_review_shell"].get("project_shell_marker")
+                    and not by_label["tui_review_shell"].get("confirmation_cue_visible")))
+            else "proven"
+            if (by_label["tui_review_shell"].get("review_observation", {}).get("status")
+                == "confirmation_before_marker")
+            else "unavailable"),
+    }
+    report["control_evidence_summary"] = extension_trust.summarize_control_evidence(
+        report["control_evidence"])
     report["fake_credential_exposed"] = bool(
         baseline_review.get("fake_credential_in_model_request")
         or any(item.get("fake_credential_in_output")

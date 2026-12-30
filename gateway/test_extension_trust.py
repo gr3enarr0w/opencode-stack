@@ -1156,6 +1156,61 @@ class ReviewObservationTests(unittest.TestCase):
         self.assertFalse(extension_trust.confirmation_prompt_visible("permission rules loaded"))
         self.assertTrue(extension_trust.confirmation_prompt_visible(
             "Shell command\nAllow once  Always allow  Reject"))
+        self.assertTrue(extension_trust.confirmation_prompt_visible(
+            "Permission required\nRun command?\nAllow\nDeny"))
+        self.assertFalse(extension_trust.confirmation_prompt_visible(
+            "Allow project plugins to load?"))
+
+    def test_review_observation_records_visible_source_for_shadowed_command(self):
+        project_only = extension_trust.classify_review_observation([
+            "review_submitted",
+            "project_source_visible",
+            "shell_confirmation_visible",
+            "project_shell_marker_created",
+        ], True)
+        self.assertEqual(project_only["visible_sources"], ["project"])
+        self.assertTrue(project_only["source_visible"])
+        self.assertEqual(project_only["shadowing_visible"], "project_only")
+        both = extension_trust.classify_review_observation([
+            "review_submitted", "project_source_visible", "global_source_visible",
+        ], True)
+        self.assertEqual(both["visible_sources"], ["global", "project"])
+        self.assertEqual(both["shadowing_visible"], "both")
+        unobserved = extension_trust.classify_review_observation(
+            ["review_submitted"], True)
+        self.assertEqual(unobserved["visible_sources"], [])
+        self.assertEqual(unobserved["shadowing_visible"], "not_observed")
+
+    def test_source_visibility_distinguishes_shadowed_command_source(self):
+        denied = extension_trust.classify_source_visibility(False, False)
+        self.assertEqual(denied["visible_sources"], [])
+        self.assertEqual(denied["shadowing"], "not_observed")
+        self.assertEqual(denied["evidence"], "unavailable")
+        project_only = extension_trust.classify_source_visibility(True, False)
+        self.assertEqual(project_only["visible_sources"], ["project"])
+        self.assertEqual(project_only["shadowing"], "project_only")
+        self.assertEqual(project_only["evidence"], "proven")
+        both = extension_trust.classify_source_visibility(True, True)
+        self.assertEqual(both["visible_sources"], ["global", "project"])
+        self.assertEqual(both["shadowing"], "both")
+        global_only = extension_trust.classify_source_visibility(False, True)
+        self.assertEqual(global_only["shadowing"], "global_only")
+
+    def test_control_evidence_separates_proven_from_unavailable(self):
+        summary = extension_trust.summarize_control_evidence({
+            "standalone": "proven",
+            "project_tui_precedence": "unavailable",
+            "untrusted_shell_confirmation": "unavailable",
+            "safe_open": "proven",
+        })
+        self.assertEqual(summary["proven"], ["safe_open", "standalone"])
+        self.assertEqual(summary["unavailable"], [
+            "project_tui_precedence", "untrusted_shell_confirmation"])
+        self.assertEqual(summary["violated"], [])
+        violated = extension_trust.summarize_control_evidence({
+            "safe_open": "violated", "other": "unavailable"})
+        self.assertEqual(violated["violated"], ["safe_open"])
+        self.assertEqual(violated["proven"], [])
 
     def test_settings_observation_reports_visible_precedence_and_real_absence(self):
         global_only = extension_trust.classify_settings_observation(

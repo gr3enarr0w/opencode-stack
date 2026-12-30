@@ -78,6 +78,7 @@ The probe records:
 - Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed; model-request checks cover serve, run and TUI cases).
 - Whether the real TUI shows the fixture reply and whether project-level `tui.json` has any visible effect.
 - Any path the binary cannot show, listed under `unobserved`, and observed isolation/confirmation gaps under `gaps`.
+- Harmless shadowed commands: the baseline `/review` cases carry only source markers, with no shell blocks, so source visibility and shadowing can be observed without running untrusted shell blocks. Separate `baseline_untrusted_shell` and `tui_review_shell` cases add the shell block solely to test confirmation before execution. Per-case source visibility records `visible_sources` (`project`, `global` or both) and `shadowing_visible`. The probe also reads the effective `/api/config` profile to compare global and project TUI setting markers, and reports `control_evidence` / `control_evidence_summary` so controls are grouped as `proven`, `unavailable` or `violated` instead of treating missing output as proof of effective precedence or confirmation.
 
 ## Manual-only checks for the remaining client criteria
 
