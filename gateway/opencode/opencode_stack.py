@@ -355,15 +355,27 @@ _SCOPED_CREDENTIAL_ENV = re.compile(
 )
 
 
+_RETAINED_CREDENTIAL_ENV = (
+    "OPENCODE_GATEWAY_KEY",
+    "OPENCODE_ORCHESTRATOR_KEY",
+)
+
+
 def gateway_environment(environment):
-    """Strip unrelated credential-like names on local-gateway launches only."""
+    """Strip unrelated credential names while retaining non-secret values.
+
+    Filtering applies even when no gateway key is configured.  A present but
+    blank gateway key is rejected, and blank optional credentials are dropped.
+    """
     key = "OPENCODE_GATEWAY_KEY"
-    orchestrator_key = "OPENCODE_ORCHESTRATOR_KEY"
-    if key not in environment:
-        return environment
-    if not environment[key].strip():
-        raise ValueError("empty local gateway key")
-    retained = {key, orchestrator_key}
+    if key in environment:
+        value = environment[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("empty local gateway key")
+    retained = {
+        name for name in _RETAINED_CREDENTIAL_ENV
+        if isinstance(environment.get(name), str) and environment[name].strip()
+    }
     return {name: value for name, value in environment.items()
             if name in retained or not _SCOPED_CREDENTIAL_ENV.search(name)}
 

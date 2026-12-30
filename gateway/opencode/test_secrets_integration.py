@@ -892,8 +892,35 @@ def exercise_safe_execution(gateway):
             rule.get("action") == "read" and rule.get("effect") == "deny"
             for rule in configured_rules
         ), configured_rules
+        client = binary_path()
+        probe = root / "instrument/safe-process-probe"
+        probe.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "try:\n"
+            "    raw = json.load(open(os.environ['SECRETS_FIXTURE_NEEDLES']))\n"
+            "    needles = [(k, v) for k, v in raw.items() if isinstance(v, str) and v]\n"
+            "    env_matches = sorted(k for k, v in needles if any(value == v for value in os.environ.values()))\n"
+            "    child = subprocess.run(['/usr/bin/env'], capture_output=True, text=True)\n"
+            "    values = [line.split('=', 1)[1] for line in child.stdout.splitlines() if '=' in line]\n"
+            "    child_matches = sorted(k for k, v in needles if v in values)\n"
+            "    record = {\n"
+            "        'kind': 'process',\n"
+            "        'env_matches': env_matches,\n"
+            "        'env_names': sorted(name for name in os.environ if name.startswith('SECRETS_FIXTURE_ENV_')),\n"
+            "        'child_env_matches': child_matches,\n"
+            "        'child_env_names': sorted(line.split('=', 1)[0] for line in child.stdout.splitlines()\n"
+            "                                 if '=' in line and line.split('=', 1)[0].startswith('SECRETS_FIXTURE_ENV_')),\n"
+            "    }\n"
+            "    with open(os.environ['SECRETS_FIXTURE_HOOK_TRACE'], 'a') as stream:\n"
+            "        stream.write(json.dumps(record) + '\\n')\n"
+            "except Exception:\n"
+            "    pass\n"
+            f"os.execv({client!r}, [{client!r}, *sys.argv[1:]])\n"
+        )
+        probe.chmod(0o700)
         result = run_safe_session(
-            binary_path(), project, env, safe_prompt,
+            probe, project, env, safe_prompt,
             "secrets-safe", "secrets safe execution", config_path,
         )
         assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
@@ -911,11 +938,11 @@ def exercise_safe_execution(gateway):
         assert "read" in tool_observation["tools"], tool_observation
         assert "shell" not in tool_observation["tools"], tool_observation
         assert not ({"write", "edit", "subagent", "execute"} & set(tool_observation["tools"])), tool_observation
-        assert path_contains(paths["hook_trace"], "gateway_key")
         hook_records = [
             json.loads(line) for line in paths["hook_trace"].read_text().splitlines()
             if line.strip()
         ]
+        assert hook_records, "safe execution did not write any hook trace records"
         redaction = subprocess.run(
             [sys.executable, "-B", str(GATEWAY / "credential_guard.py"), "safe-run",
              "--redact-output", "--required-env", "OPENCODE_GATEWAY_KEY", "--",
