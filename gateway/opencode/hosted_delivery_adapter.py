@@ -205,6 +205,58 @@ def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
     )
 
 
+def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
+                            branch=None, head=None, changes=None, risks=None,
+                            links=None, broker=None, session_id=None,
+                            request_id=None, forge=None, remote=None,
+                            base_branch="main"):
+    """Resume a durable reviewed handoff using explicit recovery inputs.
+
+    Status is read first so stale work and missing publication inputs fail
+    closed without mutation. Preparation and publication still require an
+    accepted delivery and independent review through the existing guards.
+    """
+    status = recovery_handoff_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+    if status["next_action"] in ("delivery-unavailable", "blocked"):
+        return RecoveryAction(
+            "blocked", status["publication_blocked_reason"],
+            gaps=tuple(status.get("gaps", ())),
+        )
+    if not status["handoff_prepared"]:
+        return prepare_reviewed_handoff(
+            store, delivery_id, owner=owner, authorized=authorized,
+            title=title, branch=branch, head=head, changes=changes,
+            risks=risks, links=links,
+        )
+    if (
+        status["next_action"] == "revalidate-branch"
+        or any(gap.name == "branch" for gap in status["gaps"])
+    ):
+        return RecoveryAction(
+            "blocked", "branch-stale", gaps=tuple(status["gaps"]),
+        )
+    if not status["accepted"]:
+        return RecoveryAction(
+            "blocked", "delivery-not-accepted", gaps=tuple(status["gaps"]),
+        )
+    if (
+        broker is None or session_id is None or request_id is None
+        or forge is None or remote is None
+    ):
+        return RecoveryAction(
+            "blocked", "publication-inputs-required",
+            gaps=tuple(status["gaps"]),
+        )
+    return publish_reviewed_handoff(
+        store, delivery_id, owner=owner, authorized=authorized, broker=broker,
+        session_id=session_id, request_id=request_id, forge=forge,
+        remote=remote, base_branch=base_branch, branch=branch, head=head,
+    )
+
+
 def _no_publication():
     raise RuntimeError("publication replay must not invoke publisher")
 

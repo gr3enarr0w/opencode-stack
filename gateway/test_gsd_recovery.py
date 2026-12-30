@@ -998,6 +998,97 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.assertEqual(offline.reason, "forge-disabled-in-work-profile")
         self.assertEqual(self.calls, [])
 
+    def test_adapter_resumes_interrupted_reviewed_handoff_without_duplicate_publication(self):
+        delivery_id = self.accepted_handoff(prepare=False)
+        self.store = self.fixture.open("personal")
+        prepared = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            changes=["Fix the app value"], risks=[],
+            links=["https://github.com/acme/project/issues/456"],
+        )
+        self.assertEqual(prepared.status, "prepared")
+        self.assertTrue(prepared.handoff["digest"])
+        self.assertEqual(self.calls, [])
+
+        self.store = self.fixture.open("personal")
+        interrupted_calls = []
+
+        def interrupt(payload):
+            interrupted_calls.append(payload)
+            raise RuntimeError("simulated interruption after local approval")
+
+        with self.assertRaises(RuntimeError):
+            hosted_delivery_adapter.resume_reviewed_handoff(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                branch=BRANCH, head=HEAD, title="Reviewed handoff",
+                broker=self.broker(), session_id="interrupt-session",
+                request_id="interrupt-publish", forge=interrupt,
+                remote=REMOTE,
+            )
+        self.assertEqual(len(interrupted_calls), 1)
+        self.assertEqual(self.calls, [])
+
+        self.store = self.fixture.open("personal")
+        replay_calls = []
+
+        def replay_forge(payload):
+            replay_calls.append(payload)
+            raise AssertionError("interrupted publication must not rerun")
+
+        blocked = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="recovery-session",
+            request_id="blocked-replay", forge=replay_forge, remote=REMOTE,
+        )
+        self.assertEqual(blocked.status, "blocked")
+        self.assertEqual(blocked.reason, "publication-in-flight-reconcile")
+        self.assertEqual(replay_calls, [])
+        self.assertEqual(self.calls, [])
+
+        self.store.reconcile_effect(
+            delivery_id, "handoff:publish",
+            {"number": 34, "url": "https://github.com/acme/project/pull/34"},
+            owner=self.owner, authorized=True,
+        )
+        self.store = self.fixture.open("personal")
+        stale = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head="ffffffffffff", title="Reviewed handoff",
+            broker=self.broker(), session_id="stale-head-session",
+            request_id="stale-head-publish", forge=replay_forge, remote=REMOTE,
+        )
+        self.assertEqual(stale.status, "blocked")
+        self.assertEqual(stale.reason, "branch-stale")
+        self.assertIn(gsd_recovery.Gap("branch", "stale"), stale.gaps)
+        self.assertEqual(replay_calls, [])
+        self.assertEqual(self.calls, [])
+
+        recovered = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="recover-session",
+            request_id="recover-publish", forge=replay_forge, remote=REMOTE,
+        )
+        self.assertEqual(recovered.status, "already_published")
+        self.assertEqual(recovered.reason, "recorded-publication")
+        self.assertEqual(recovered.pr, {
+            "number": 34,
+            "url": "https://github.com/acme/project/pull/34",
+        })
+        self.assertEqual(replay_calls, [])
+        self.store = self.fixture.open("personal")
+        duplicate = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="duplicate-session",
+            request_id="duplicate-publish", forge=replay_forge, remote=REMOTE,
+        )
+        self.assertEqual(duplicate.status, "already_published")
+        self.assertEqual(replay_calls, [])
+        self.assertEqual(self.calls, [])
+
 
 class HandoffAndPublicationTests(unittest.TestCase):
     def setUp(self):
