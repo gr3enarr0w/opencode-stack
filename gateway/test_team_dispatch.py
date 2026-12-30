@@ -796,6 +796,185 @@ class TeamDispatchTests(unittest.TestCase):
         self.assertTrue(observed["child_navigation_driven"])
         self.assertTrue(observed["team_visibility_driven"])
 
+    def test_tui_navigation_requires_bound_owner_and_worktree_in_visible_views(self):
+        bindings = {
+            "ses_parent": {
+                "owner": "orchestrator",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+            "ses_child": {
+                "owner": "alpha",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+        }
+        parent_view = (
+            "Parent session owner: orchestrator\n"
+            "Worktree: /fixture/worktrees/right-owner\n"
+            "Completed result alpha evidence\n"
+        )
+        child_view = (
+            "Child session owner: alpha\n"
+            "Worktree: /fixture/worktrees/right-owner\n"
+            "Alpha result visible\n"
+        )
+        observed = summarize_tui_navigation(
+            parent_view,
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            visible_states=[
+                {"session_id": "ses_parent", "text": parent_view},
+                {"session_id": "ses_child", "text": child_view},
+            ],
+        )
+        self.assertTrue(observed["parent_visible"])
+        self.assertTrue(observed["child_visible"])
+        self.assertTrue(observed["team_visibility_observed"])
+        self.assertTrue(observed["child_navigation_driven"])
+        self.assertTrue(observed["team_visibility_driven"])
+        self.assertEqual(
+            {item["session_id"] for item in observed["ownership_matches"]},
+            {"ses_parent", "ses_child"},
+        )
+
+    def test_tui_navigation_rejects_wrong_owner_or_worktree_in_child_view(self):
+        bindings = {
+            "ses_parent": {
+                "owner": "orchestrator",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+            "ses_child": {
+                "owner": "alpha",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+        }
+        parent_view = (
+            "Parent session owner: orchestrator\n"
+            "Worktree: /fixture/worktrees/right-owner\n"
+        )
+        wrong_owner = (
+            "Child session owner: beta\n"
+            "Worktree: /fixture/worktrees/right-owner\n"
+        )
+        observed = summarize_tui_navigation(
+            parent_view,
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            visible_states=[
+                {"session_id": "ses_parent", "text": parent_view},
+                {"session_id": "ses_child", "text": wrong_owner},
+            ],
+        )
+        self.assertTrue(observed["parent_visible"])
+        self.assertFalse(observed["child_visible"])
+        self.assertFalse(observed["child_navigation_driven"])
+        self.assertFalse(observed["team_visibility_driven"])
+        self.assertEqual(
+            [item["session_id"] for item in observed["ownership_matches"]],
+            ["ses_parent"],
+        )
+
+        wrong_worktree = (
+            "Child session owner: alpha\n"
+            "Worktree: /fixture/worktrees/wrong-owner\n"
+        )
+        observed_wrong_worktree = summarize_tui_navigation(
+            parent_view,
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            visible_states=[
+                {"session_id": "ses_parent", "text": parent_view},
+                {"session_id": "ses_child", "text": wrong_worktree},
+            ],
+        )
+        self.assertFalse(observed_wrong_worktree["child_visible"])
+        self.assertFalse(observed_wrong_worktree["team_visibility_driven"])
+
+    def test_tui_navigation_accepts_only_matching_receipts(self):
+        bindings = {
+            "ses_parent": {
+                "owner": "orchestrator",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+            "ses_child": {
+                "owner": "alpha",
+                "worktree": "/fixture/worktrees/right-owner",
+            },
+        }
+        matched = summarize_tui_navigation(
+            "Parent session child session\n",
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            matched_receipts=[
+                {
+                    "session_id": "ses_parent",
+                    "visible_state": {
+                        "text": "Parent session owner: orchestrator\n"
+                                "Worktree: /fixture/worktrees/right-owner",
+                    },
+                },
+                {
+                    "session_id": "ses_child",
+                    "visible_state": {
+                        "text": "Child session owner: alpha\n"
+                                "Worktree: /fixture/worktrees/right-owner",
+                    },
+                },
+            ],
+        )
+        self.assertTrue(matched["child_navigation_driven"])
+        self.assertTrue(matched["team_visibility_driven"])
+        self.assertEqual(
+            [item["session_id"] for item in matched["ownership_matches"]],
+            ["ses_parent", "ses_child"],
+        )
+
+        mismatched = summarize_tui_navigation(
+            "Parent session child session\n",
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            matched_receipts=[
+                {
+                    "session_id": "ses_parent",
+                    "visible_state": {
+                        "text": "Parent session owner: orchestrator\n"
+                                "Worktree: /fixture/worktrees/right-owner",
+                    },
+                },
+                {
+                    "session_id": "ses_child",
+                    "visible_state": {
+                        "text": "Child session owner: beta\n"
+                                "Worktree: /fixture/worktrees/right-owner",
+                    },
+                },
+            ],
+        )
+        self.assertFalse(mismatched["child_visible"])
+        self.assertFalse(mismatched["child_navigation_driven"])
+        self.assertFalse(mismatched["team_visibility_driven"])
+        self.assertEqual([match["session_id"] for match in mismatched["ownership_matches"]], ["ses_parent"])
+
+        missing_child = summarize_tui_navigation(
+            "Parent session child session\n",
+            parent_session_ids=["ses_parent"],
+            child_session_ids=["ses_child"],
+            session_bindings=bindings,
+            matched_receipts=[{
+                "session_id": "ses_parent",
+                "visible_state": {
+                    "text": "Parent session owner: orchestrator\n"
+                            "Worktree: /fixture/worktrees/right-owner",
+                },
+            }],
+        )
+        self.assertFalse(missing_child["child_visible"])
+        self.assertFalse(missing_child["team_visibility_driven"])
+
     def test_tui_navigation_rejects_empty_observation(self):
         observed = summarize_tui_navigation(
             "",
