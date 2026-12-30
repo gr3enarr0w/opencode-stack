@@ -233,22 +233,19 @@ def _first(mapping, names, default=None):
     return default
 
 
-def _is_structured_content(value):
-    return isinstance(value, dict) and any(
-        key in value for key in ("type", "parts", "part")
-    )
-
-
 def _render_content(value, out, heading_level):
-    """Render structured nested parts without JSON-escaping their fences."""
-    if isinstance(value, list) and value and all(
-        isinstance(item, dict) for item in value
-    ) and any(_is_structured_content(item) for item in value):
+    """Keep arbitrary tool payloads intact, including fields named type or parts."""
+    if isinstance(value, dict):
+        if set(value) == {"parts"} and isinstance(value["parts"], list) and value["parts"]:
+            return _render_content(value["parts"], out, heading_level)
+        if set(value) == {"part"} and isinstance(value["part"], dict):
+            return _render_content(value["part"], out, heading_level)
+        if set(value) == {"type", "text"} and value["type"] == "text" and isinstance(value["text"], str):
+            out.append(value["text"])
+            return
+    if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
         for item in value:
-            _render_part(item, out, heading_level)
-        return
-    if _is_structured_content(value):
-        _render_part(value, out, heading_level)
+            _render_content(item, out, heading_level)
         return
     out.append(_as_json_block(value))
 
@@ -334,6 +331,7 @@ def _render_part(part, out, heading_level):
             else:
                 out.append(str(value))
             return
+    out.append(_as_json_block(part))
 
 
 def _render_message(message, out, heading_level, fallback_role="Assistant"):

@@ -150,6 +150,94 @@ class RenderTests(unittest.TestCase):
         # The outer fence is longer than the inner triple backticks.
         self.assertIn("````", rendered)
 
+    def test_arbitrary_tool_data_preserved_and_structured_text_narrowly_rendered(self):
+        transcript = {
+            "session": {"id": "ses_parts", "title": "Nested content fixture"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool",
+                        "tool": "report",
+                        "state": {
+                            "status": "completed",
+                            "input": {
+                                "type": "report",
+                                "code": "REPORT-" + TOKEN,
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "nested",
+                        "state": {
+                            "status": "completed",
+                            "input": {"parts": [{
+                                "type": "text",
+                                "text": "PARTS-" + TOKEN,
+                            }]},
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "mixed",
+                        "state": {
+                            "status": "completed",
+                            "input": [
+                                {"type": "text", "text": "TEXT-" + TOKEN},
+                                {"count": "COUNT-" + TOKEN},
+                                {"type": "text", "metadata": "META-" + TOKEN},
+                            ],
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "fenced",
+                        "state": {
+                            "status": "completed",
+                            "output": (
+                                "```sh\necho FENCE-" + TOKEN + "\n"
+                                "credential=" + FAKE_CREDENTIAL + "\n```"
+                            ),
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "unknown",
+                        "state": {
+                            "status": "completed",
+                            "output": {
+                                "type": "report",
+                                "code": "UNKNOWN-" + TOKEN,
+                                "credential": FAKE_CREDENTIAL,
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "opaque",
+                        "state": {
+                            "status": "completed",
+                            "output": [{"type": "report", "code": "LIST-" + TOKEN}],
+                        },
+                    },
+                ],
+            }],
+        }
+        rendered = exporter.render_markdown(transcript, sanitize=True)
+        for marker in (
+            "REPORT-" + TOKEN, "PARTS-" + TOKEN, "TEXT-" + TOKEN,
+            "COUNT-" + TOKEN, "META-" + TOKEN, "FENCE-" + TOKEN, "UNKNOWN-" + TOKEN,
+            "LIST-" + TOKEN,
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, rendered)
+        self.assertIn('"type": "report"', rendered)
+        self.assertIn('"count": "COUNT-' + TOKEN + '"', rendered)
+        self.assertIn("```sh\necho FENCE-" + TOKEN, rendered)
+        self.assertNotIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn(exporter.REDACTED, rendered)
+
     def test_json_output_is_valid_and_jsonl_input_is_accepted(self):
         rows = [
             {"role": "user", "content": "hello " + TOOL_READ},
