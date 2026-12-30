@@ -291,6 +291,44 @@ def resumable_handoff_status(store: RecoveryStore, delivery_id: str, *,
     )
 
 
+def recovery_status(store: RecoveryStore, delivery_id: str, *,
+                    owner: str, authorized: bool,
+                    branch: str | None = None,
+                    head: str | None = None) -> dict:
+    """Return read-only handoff safety state for a reopened client.
+
+    This never dispatches work, mutates state or publishes. A stale branch,
+    unaccepted delivery, missing handoff or in-flight publication blocks a
+    safe reviewed handoff. ``pending_approval`` remains publishable so a
+    reopened client can resume the already-scoped approval flow.
+    """
+    status = resumable_handoff_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+    publication = status["publication_state"]
+    gap_names = {gap.name for gap in status["gaps"]}
+    if status["next_action"] == "revalidate-branch" or "branch" in gap_names:
+        reason = "branch-stale"
+    elif not status["accepted"]:
+        reason = "delivery-not-accepted"
+    elif not status["handoff_prepared"]:
+        reason = "handoff-not-prepared"
+    elif publication == "published":
+        reason = "already-published"
+    elif publication == "denied":
+        reason = "publication-denied"
+    elif publication == "publishing":
+        reason = "publication-in-flight-reconcile"
+    elif publication not in (None, "pending_approval"):
+        reason = "publication-state-unresolved"
+    else:
+        reason = None
+    status["publication_allowed"] = reason is None
+    status["publication_blocked_reason"] = reason
+    return status
+
+
 def _open_private_file(path: str, *, create: bool) -> tuple[int, int]:
     flags = os.O_RDWR | _LOCAL_FLAGS
     if create:

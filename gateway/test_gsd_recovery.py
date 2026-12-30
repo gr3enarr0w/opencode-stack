@@ -12,10 +12,14 @@ from unittest.mock import patch
 _GATEWAY = Path(__file__).resolve().parent
 if str(_GATEWAY) not in sys.path:
     sys.path.insert(0, str(_GATEWAY))
+_OPENCODE = _GATEWAY / "opencode"
+if str(_OPENCODE) not in sys.path:
+    sys.path.insert(0, str(_OPENCODE))
 
 import approvals
 import gsd_recovery
 import gsd_waves
+import hosted_delivery_adapter
 import tooling_changes
 
 
@@ -798,6 +802,201 @@ class RecoveryStoreTests(unittest.TestCase):
         self.assertEqual(observed["project"], str(self.fixture.project))
         self.assertEqual(observed["duplicate_attempts"], 0)
         self.assertEqual(unrelated.read_text(), "desktop keeps this\n")
+
+
+class HostedAdapterRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.close)
+        self.store = self.fixture.open("personal")
+        self.owner = OWNER
+        self.calls = []
+
+    def accepted_handoff(self, *, with_review=True, prepare=True):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=True,
+        )
+        delivery_id = delivery["delivery_id"]
+        token = self.store.claim_task(
+            delivery_id, "fix", owner=self.owner, authorized=True
+        )
+        self.store.complete_task(
+            delivery_id, "fix", token,
+            {"status": "completed", "checks": {"regression passes": "passed"}},
+            owner=self.owner, authorized=True,
+        )
+        self.assertTrue(self.store.accept_task(
+            delivery_id, "fix", owner=self.owner, authorized=True
+        ).accepted)
+        if with_review:
+            self.store.record_review(
+                delivery_id, reviewer="independent-reviewer", status="approved",
+                owner=self.owner, authorized=True,
+            )
+        if prepare:
+            self.store.prepare_handoff(
+                delivery_id, title="Reviewed handoff", owner=self.owner,
+                authorized=True, risks=[],
+                links=["https://github.com/acme/project/issues/456"],
+            )
+        return delivery_id
+
+    def broker(self):
+        return approvals.ApprovalBroker(
+            approvals.Containment(str(self.fixture.project)),
+            [{"action": "shell", "resource": "gh pr create", "effect": "allow"}],
+        )
+
+    def publisher(self, payload):
+        self.calls.append(payload)
+        return {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+
+    def test_adapter_reports_recovery_and_refuses_stale_or_unreviewed_handoff(self):
+        # No real publishing occurs: the callback is synthetic and local only.
+        before = hosted_delivery_adapter.recovery_handoff_status(
+            self.store, "missing", owner=self.owner, authorized=True,
+        )
+        self.assertEqual(before["status"], "blocked")
+        self.assertEqual(
+            before["publication_blocked_reason"], "delivery_unavailable"
+        )
+
+        delivery_id = self.accepted_handoff()
+        stale = hosted_delivery_adapter.prepare_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            title="Reviewed handoff", changes=["Fix the app value"],
+            risks=[],
+            links=["https://github.com/acme/project/issues/456"],
+            branch="feature/other", head=HEAD,
+        )
+        self.assertEqual(stale.status, "blocked")
+        self.assertEqual(stale.reason, "branch-stale")
+        self.assertIn(gsd_recovery.Gap("branch", "stale"), stale.gaps)
+
+        branch_change = hosted_delivery_adapter.revalidate_delivery(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch="feature/other", head=HEAD,
+        )
+        self.assertTrue(branch_change.branch_changed)
+        self.assertIn("fix", branch_change.invalidated)
+        self.assertEqual(
+            hosted_delivery_adapter.publish_reviewed_handoff(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                broker=self.broker(), session_id="stale-session",
+                request_id="stale-publish",
+                forge=self.publisher, remote=REMOTE,
+                branch="feature/other", head=HEAD,
+            ).reason,
+            "delivery-not-accepted",
+        )
+        self.assertEqual(self.calls, [])
+
+    def test_adapter_reviewed_handoff_reopens_and_never_republishes(self):
+        delivery_id = self.accepted_handoff(prepare=False)
+        status = hosted_delivery_adapter.recovery_handoff_status(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertEqual(status["next_action"], "prepare-handoff")
+        self.assertFalse(status["handoff_prepared"])
+        prepared = hosted_delivery_adapter.prepare_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            title="Reviewed handoff", changes=["Fix the app value"],
+            risks=[], links=["https://github.com/acme/project/issues/456"],
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertEqual(prepared.status, "prepared")
+        self.assertTrue(prepared.handoff["digest"])
+        self.assertEqual(prepared.handoff["branch"], BRANCH)
+        self.assertEqual(prepared.handoff["head"], HEAD)
+
+        self.store = self.fixture.open("personal")
+        reopened = hosted_delivery_adapter.recovery_handoff_status(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertEqual(reopened["next_action"], "publish-handoff")
+        self.assertTrue(reopened["handoff_prepared"])
+        published = hosted_delivery_adapter.publish_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            broker=self.broker(), session_id="reopen-session",
+            request_id="publish-reviewed",
+            forge=self.publisher, remote=REMOTE,
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertEqual(published.status, "published")
+        self.assertEqual(published.reason, "approved-and-published")
+        self.assertEqual(len(self.calls), 1)
+        self.store = self.fixture.open("personal")
+        replay = hosted_delivery_adapter.publish_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            broker=self.broker(), session_id="replay-session",
+            request_id="publish-reviewed-replay",
+            forge=self.publisher, remote=REMOTE,
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertEqual(replay.status, "already_published")
+        self.assertEqual(replay.reason, "recorded-publication")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(
+            hosted_delivery_adapter.recovery_handoff_status(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                branch=BRANCH, head=HEAD,
+            )["next_action"],
+            "already-published",
+        )
+        with self.assertRaises(gsd_recovery.RecoveryConflict):
+            hosted_delivery_adapter.publish_reviewed_handoff(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                broker=self.broker(), session_id="other-session",
+                request_id="other-remote", forge=self.publisher,
+                remote="acme/other", branch=BRANCH, head=HEAD,
+            )
+        self.assertEqual(len(self.calls), 1)
+
+    def test_adapter_blocks_unreviewed_handoff_and_work_profile_publish(self):
+        delivery_id = self.accepted_handoff(with_review=False, prepare=False)
+        refused = hosted_delivery_adapter.prepare_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            title="Unreviewed handoff", changes=["Fix the app value"],
+            risks=[], links=[],
+        )
+        self.assertEqual(refused.status, "blocked")
+        self.assertEqual(refused.reason, "delivery-not-accepted")
+        self.assertIn(gsd_recovery.Gap("review", "missing"), refused.gaps)
+
+    def test_adapter_blocks_unreviewed_and_inflight_publication_safely(self):
+        delivery_id = self.accepted_handoff(with_review=False, prepare=False)
+
+        work = self.fixture.open("work")
+        work_id = work.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )["delivery_id"]
+        token = work.claim_task(
+            work_id, "fix", owner=self.owner, authorized=True
+        )
+        work.complete_task(
+            work_id, "fix", token,
+            {"status": "completed", "checks": {"regression passes": "passed"}},
+            owner=self.owner, authorized=True,
+        )
+        self.assertTrue(work.accept_task(
+            work_id, "fix", owner=self.owner, authorized=True
+        ).accepted)
+        work.prepare_handoff(
+            work_id, title="Offline reviewed handoff", owner=self.owner,
+            authorized=True,
+        )
+        offline = hosted_delivery_adapter.publish_reviewed_handoff(
+            work, work_id, owner=self.owner, authorized=True,
+            broker=self.broker(), session_id="work-session",
+            request_id="work-publish", forge=self.publisher, remote=REMOTE,
+        )
+        self.assertEqual(offline.status, "blocked")
+        self.assertEqual(offline.reason, "forge-disabled-in-work-profile")
+        self.assertEqual(self.calls, [])
 
 
 class HandoffAndPublicationTests(unittest.TestCase):
