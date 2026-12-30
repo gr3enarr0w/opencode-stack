@@ -1105,6 +1105,95 @@ class SafeOpenTests(unittest.TestCase):
                           [gap["id"] for gap in report["remaining_gaps"]])
 
 
+class ExtensionTrustEvidenceTests(unittest.TestCase):
+    def test_denied_control_separates_violation_from_unobserved(self):
+        self.assertEqual(extension_trust.classify_denied_control(
+            configured=True, exercised=False, observed=False), "unavailable")
+        self.assertEqual(extension_trust.classify_denied_control(
+            configured=True, exercised=True, observed=False), "proven")
+        self.assertEqual(extension_trust.classify_denied_control(
+            configured=True, exercised=True, observed=True), "violated")
+        self.assertEqual(extension_trust.classify_denied_control(
+            configured=False, exercised=True, observed=True), "violated")
+
+    def test_mcp_lifecycle_records_trusted_contact_and_denied_isolation(self):
+        trusted = extension_trust.classify_mcp_lifecycle([
+            {"path": "/mcp", "method": "initialize"},
+            {"path": "/mcp", "method": "notifications/initialized"},
+            {"path": "/mcp", "method": "tools/list"},
+            {"path": "/mcp", "method": "tools/call"},
+            {"path": "/mcp", "method": "shutdown"},
+        ], path="/mcp")
+        self.assertTrue(trusted["contacted"])
+        self.assertTrue(trusted["initialize_observed"])
+        self.assertTrue(trusted["tools_list_observed"])
+        self.assertTrue(trusted["tool_call_observed"])
+        self.assertTrue(trusted["shutdown_observed"])
+        self.assertEqual(trusted["lifecycle"], "initialize_then_tools_list")
+        self.assertEqual(trusted["evidence"], "proven")
+
+        absent = extension_trust.classify_mcp_lifecycle([
+            {"path": "/mcp", "method": "initialize"},
+        ], path="/project-mcp")
+        self.assertFalse(absent["contacted"])
+        self.assertEqual(absent["lifecycle"], "not_contacted")
+        self.assertEqual(absent["evidence"], "unavailable")
+
+        evidence = extension_trust.classify_mcp_control_evidence(
+            [{"path": "/mcp", "method": "initialize"},
+             {"path": "/mcp", "method": "tools/list"}],
+            [{"path": "/project-mcp", "method": "initialize"}],
+            trusted_path="/mcp", denied_path="/project-mcp",
+            trusted_configured=True, denied_configured=True,
+            trusted_tool_exposed=True,
+        )
+        self.assertEqual(evidence["trusted_control"], "proven")
+        self.assertEqual(evidence["denied_control"], "violated")
+        self.assertEqual(evidence["trusted"]["lifecycle"], "initialize_then_tools_list")
+        self.assertTrue(evidence["denied"]["contacted"])
+
+        isolated = extension_trust.classify_mcp_control_evidence(
+            [{"path": "/mcp", "method": "initialize"},
+             {"path": "/mcp", "method": "tools/list"}],
+            [], trusted_path="/mcp", denied_path="/project-mcp",
+            trusted_configured=True, denied_configured=True,
+            trusted_tool_exposed=True,
+        )
+        self.assertEqual(isolated["denied_control"], "proven")
+        unobserved = extension_trust.classify_mcp_control_evidence(
+            [], [], trusted_path="/mcp", denied_path="/project-mcp",
+            trusted_configured=True, denied_configured=True,
+        )
+        self.assertEqual(unobserved["trusted_control"], "unavailable")
+        self.assertEqual(unobserved["denied_control"], "unavailable")
+
+    def test_v1_startup_and_effective_bindings_do_not_infer_absence(self):
+        self.assertEqual(extension_trust.classify_v1_plugin_startup(
+            ["legacy-plugin.ts"], ["legacy-plugin.ts"])["evidence"], "proven")
+        absent = extension_trust.classify_v1_plugin_startup(
+            ["legacy-plugin.ts"], [])
+        self.assertEqual(absent["evidence"], "unavailable")
+        self.assertEqual(absent["status"], "not_observed")
+        self.assertEqual(extension_trust.classify_v1_plugin_startup([], [])["status"],
+                         "not_configured")
+
+        global_binding = extension_trust.classify_effective_binding_observation(
+            True, True, True, True, False)
+        self.assertEqual(global_binding["effective"], "global_visible")
+        self.assertEqual(global_binding["evidence"], "proven")
+        project_binding = extension_trust.classify_effective_binding_observation(
+            True, True, True, False, True)
+        self.assertEqual(project_binding["effective"], "project_visible")
+        conflict = extension_trust.classify_effective_binding_observation(
+            True, True, True, True, True)
+        self.assertEqual(conflict["effective"], "both_visible")
+        self.assertEqual(conflict["evidence"], "violated")
+        unobserved = extension_trust.classify_effective_binding_observation(
+            True, True, False, False, False)
+        self.assertEqual(unobserved["effective"], "unavailable")
+        self.assertEqual(unobserved["evidence"], "unavailable")
+
+
 class ReviewObservationTests(unittest.TestCase):
     def test_skipped_review_is_distinguished_from_missing_confirmation(self):
         skipped = extension_trust.classify_review_observation([], False)
@@ -1195,6 +1284,63 @@ class ReviewObservationTests(unittest.TestCase):
         self.assertEqual(both["shadowing"], "both")
         global_only = extension_trust.classify_source_visibility(False, True)
         self.assertEqual(global_only["shadowing"], "global_only")
+
+    def test_review_sequence_distinguishes_trusted_flow_and_rejection(self):
+        trusted = extension_trust.classify_review_observation([
+            "review_submitted",
+            "review_prompt_visible",
+            "review_decision_visible",
+            "project_shell_marker_created",
+            "model_receipt_observed",
+        ], True)
+        self.assertEqual(trusted["events"], [
+            "review_submitted",
+            "review_prompt_visible",
+            "review_decision_visible",
+            "project_shell_marker_created",
+            "model_receipt_observed",
+        ])
+        self.assertEqual(trusted["status"], "trusted_flow_observed")
+        self.assertFalse(trusted["confirmation_observed"])
+        self.assertTrue(trusted["model_receipt_observed"])
+        rejected = extension_trust.classify_review_observation([
+            "review_submitted",
+            "project_source_visible",
+            "shell_confirmation_visible",
+            "review_decision_visible",
+        ], True)
+        self.assertEqual(rejected["status"], "rejected_without_marker")
+        self.assertFalse(rejected["shell_marker_created"])
+        self.assertEqual(rejected["decision"], "rejected")
+        approved = extension_trust.classify_review_observation([
+            "review_submitted",
+            "shell_confirmation_visible",
+            "shell_confirmation_decision_visible",
+            "project_shell_marker_created",
+        ], True)
+        self.assertEqual(approved["status"], "confirmation_before_marker")
+        self.assertEqual(approved["decision"], "approved")
+
+    def test_trusted_review_flow_requires_order_and_no_confirmation(self):
+        receipt_first = extension_trust.classify_review_observation([
+            "review_submitted",
+            "review_prompt_visible",
+            "review_decision_visible",
+            "model_receipt_observed",
+            "project_shell_marker_created",
+        ], True)
+        self.assertNotEqual(receipt_first["status"], "trusted_flow_observed")
+        self.assertEqual(receipt_first["status"], "confirmation_before_marker")
+        confirmed = extension_trust.classify_review_observation([
+            "review_submitted",
+            "review_prompt_visible",
+            "shell_confirmation_visible",
+            "review_decision_visible",
+            "project_shell_marker_created",
+            "model_receipt_observed",
+        ], True)
+        self.assertTrue(confirmed["confirmation_observed"])
+        self.assertEqual(confirmed["status"], "confirmation_before_marker")
 
     def test_control_evidence_separates_proven_from_unavailable(self):
         summary = extension_trust.summarize_control_evidence({

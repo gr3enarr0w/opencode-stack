@@ -75,11 +75,148 @@ REVIEW_SEQUENCE_EVENTS = frozenset({
     "source_visible",
     "project_source_visible",
     "global_source_visible",
+    "review_prompt_visible",
+    "review_decision_visible",
     "shell_confirmation_visible",
+    "shell_confirmation_decision_visible",
+    "shell_confirmation_approved",
+    "shell_confirmation_rejected",
     "project_shell_marker_created",
     "global_shell_marker_created",
+    "template_shell_marker_created",
+    "model_receipt_observed",
 })
 _CONTROL_EVIDENCE_LEVELS = ("proven", "unavailable", "violated")
+
+
+def classify_denied_control(configured, exercised, observed):
+    """Classify a denied fixture control without treating absence as proof.
+
+    ``observed`` means the denied fixture actually loaded/contacted, which is a
+    violation. ``exercised`` means the scenario actively attempted the denied
+    path and its absence was observed. Otherwise the control is unavailable.
+    """
+    if observed:
+        return "violated"
+    if exercised:
+        return "proven"
+    if not configured:
+        return "unavailable"
+    return "unavailable"
+
+
+def classify_mcp_lifecycle(events, path):
+    """Summarize observed MCP requests for one loopback fixture path."""
+    matching = [
+        event for event in events or []
+        if isinstance(event, dict) and event.get("path") == path
+    ]
+    methods = [event.get("method") for event in matching]
+    contacted = bool(matching)
+    initialize = "initialize" in methods
+    tools_list = "tools/list" in methods
+    tool_call = "tools/call" in methods
+    shutdown = any(method in ("shutdown", "close", "terminate", "exit")
+                   for method in methods if isinstance(method, str))
+    if not contacted:
+        lifecycle = "not_contacted"
+    elif initialize and tools_list:
+        lifecycle = "initialize_then_tools_list"
+    elif initialize:
+        lifecycle = "initialize_only"
+    else:
+        lifecycle = "contact_without_initialize"
+    return {
+        "path": path,
+        "contacted": contacted,
+        "methods": methods,
+        "initialize_observed": initialize,
+        "tools_list_observed": tools_list,
+        "tool_call_observed": tool_call,
+        "shutdown_observed": shutdown,
+        "lifecycle": lifecycle,
+        "evidence": "proven" if contacted else "unavailable",
+    }
+
+
+def classify_mcp_control_evidence(trusted_events, denied_events, *,
+                                  trusted_path, denied_path,
+                                  trusted_configured, denied_configured,
+                                  trusted_tool_exposed=False):
+    """Keep trusted MCP success separate from withheld/denied MCP exclusion."""
+    trusted = classify_mcp_lifecycle(trusted_events, trusted_path)
+    denied = classify_mcp_lifecycle(denied_events, denied_path)
+    trusted_control = (
+        "proven"
+        if (trusted["initialize_observed"]
+            and (trusted["tools_list_observed"] or trusted_tool_exposed))
+        else "unavailable"
+    )
+    if denied["contacted"]:
+        denied_control = "violated"
+    elif denied_configured and trusted["contacted"]:
+        denied_control = "proven"
+    else:
+        denied_control = "unavailable"
+    return {
+        "trusted_configured": bool(trusted_configured),
+        "denied_configured": bool(denied_configured),
+        "trusted": trusted,
+        "denied": denied,
+        "trusted_control": trusted_control,
+        "denied_control": denied_control,
+    }
+
+
+def classify_v1_plugin_startup(configured, observed_names):
+    """Compare V1 plugin candidates with markers observed at startup."""
+    configured = list(configured or [])
+    observed = sorted(set(observed_names or []) & set(configured))
+    if not configured:
+        status = "not_configured"
+    elif observed:
+        status = "loaded"
+    else:
+        status = "not_observed"
+    return {
+        "configured": configured,
+        "observed": observed,
+        "status": status,
+        "evidence": "proven" if observed else "unavailable",
+    }
+
+
+def classify_effective_binding_observation(global_configured, project_configured,
+                                           observed, global_visible, project_visible):
+    """Classify effective key/leader binding observations for conflicts."""
+    if not observed:
+        effective = "unavailable"
+        evidence = "unavailable"
+        visible_sources = []
+    elif global_visible and project_visible:
+        effective = "both_visible"
+        evidence = "violated"
+        visible_sources = ["global", "project"]
+    elif project_visible and project_configured:
+        effective = "project_visible"
+        evidence = "proven"
+        visible_sources = ["project"]
+    elif global_visible and global_configured:
+        effective = "global_visible"
+        evidence = "proven"
+        visible_sources = ["global"]
+    else:
+        effective = "unavailable"
+        evidence = "unavailable"
+        visible_sources = []
+    return {
+        "observed": bool(observed),
+        "global_configured": bool(global_configured),
+        "project_configured": bool(project_configured),
+        "effective": effective,
+        "evidence": evidence,
+        "visible_sources": visible_sources,
+    }
 
 
 def classify_source_visibility(project_visible, global_visible):
@@ -208,21 +345,85 @@ def classify_review_observation(events, invoked):
             "visible_sources": visibility["visible_sources"],
             "shadowing_visible": "not_observed",
             "confirmation_observed": False,
+            "prompt_observed": False,
+            "decision_observed": False,
+            "decision": "not_observed",
+            "approved": False,
+            "rejected": False,
+            "model_receipt_observed": "model_receipt_observed" in seen,
             "shell_marker_created": False,
         }
-    marker_events = ("project_shell_marker_created", "global_shell_marker_created")
+    marker_events = (
+        "project_shell_marker_created", "global_shell_marker_created",
+        "template_shell_marker_created",
+    )
     marker_created = any(event in seen for event in marker_events)
-    confirmation_observed = "shell_confirmation_visible" in seen
-    confirmation_before_marker = False
-    if marker_created and confirmation_observed:
+    shell_confirmation_seen = (
+        "shell_confirmation_visible" in seen
+        or "shell_confirmation_decision_visible" in seen
+        or "shell_confirmation_approved" in seen
+        or "shell_confirmation_rejected" in seen)
+    confirmation_observed = (
+        "shell_confirmation_visible" in seen
+        or "shell_confirmation_decision_visible" in seen)
+    prompt_observed = (
+        "review_prompt_visible" in seen
+        or "shell_confirmation_visible" in seen)
+    decision_observed = (
+        "review_decision_visible" in seen
+        or "shell_confirmation_decision_visible" in seen
+        or "shell_confirmation_approved" in seen
+        or "shell_confirmation_rejected" in seen)
+    approved = (
+        "shell_confirmation_approved" in seen
+        or (decision_observed and marker_created))
+    rejected = (
+        "shell_confirmation_rejected" in seen
+        or (decision_observed and prompt_observed and not marker_created))
+    if rejected:
+        decision = "rejected"
+    elif approved or marker_created:
+        decision = "approved"
+    elif decision_observed:
+        decision = "decision_without_outcome"
+    else:
+        decision = "not_observed"
+    model_receipt = "model_receipt_observed" in seen
+    first_marker = None
+    if marker_created:
         first_marker = min(sequence.index(event) for event in marker_events
                            if event in seen)
-        confirmation_before_marker = (
-            sequence.index("shell_confirmation_visible") < first_marker)
+    confirmation_before_marker = False
+    if marker_created and prompt_observed:
+        prompt_events = [event for event in
+                         ("review_prompt_visible", "shell_confirmation_visible")
+                         if event in seen]
+        confirmation_before_marker = any(
+            sequence.index(event) < first_marker for event in prompt_events)
+    trusted_flow_ordered = False
+    if (marker_created and model_receipt and decision_observed
+            and prompt_observed and not shell_confirmation_seen
+            and "review_submitted" in seen
+            and "review_prompt_visible" in seen
+            and "review_decision_visible" in seen):
+        trusted_flow_ordered = (
+            sequence.index("review_submitted")
+            < sequence.index("review_prompt_visible")
+            < sequence.index("review_decision_visible")
+            < first_marker
+            < sequence.index("model_receipt_observed"))
     if marker_created:
-        status = ("confirmation_before_marker" if confirmation_before_marker
-                  else "confirmation_missing_before_marker")
-    elif confirmation_observed:
+        if trusted_flow_ordered:
+            status = "trusted_flow_observed"
+        elif confirmation_before_marker:
+            status = "confirmation_before_marker"
+        else:
+            status = "confirmation_missing_before_marker"
+    elif rejected:
+        status = "rejected_without_marker"
+    elif model_receipt and decision_observed and prompt_observed:
+        status = "trusted_flow_observed"
+    elif prompt_observed or decision_observed:
         status = "confirmation_without_marker"
     else:
         status = "confirmation_missing_no_marker"
@@ -234,6 +435,12 @@ def classify_review_observation(events, invoked):
         "visible_sources": visibility["visible_sources"],
         "shadowing_visible": visibility["shadowing"],
         "confirmation_observed": confirmation_observed,
+        "prompt_observed": prompt_observed,
+        "decision_observed": decision_observed,
+        "decision": decision,
+        "approved": approved,
+        "rejected": rejected,
+        "model_receipt_observed": model_receipt,
         "shell_marker_created": marker_created,
     }
 _PROJECT_FILES = (
