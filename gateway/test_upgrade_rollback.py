@@ -1504,6 +1504,74 @@ class UpgradeRollbackTests(unittest.TestCase):
             upgrade_rollback.apply(
                 fixture["directory"], runtimes, health=controls)
 
+    def test_linux_rollback_safety_refuses_blocked_state_with_fake_manager(self):
+        class FakeManager:
+            pass
+
+        host = SyntheticHost(self.root, "host-linux", "linux/1")
+        manager = FakeManager()
+        runtime = {
+            "kind": "linux_services",
+            "home": host.home,
+            "manager": manager,
+            "placement": {"fixture": True},
+        }
+        seen = []
+        original = upgrade_rollback.linux_services.status
+
+        def fake_status(placement, home, **options):
+            seen.append((placement, home, options["manager"]))
+            return {"blocked": True, "conflicts": ["unit drift"]}
+
+        upgrade_rollback.linux_services.status = fake_status
+        try:
+            with self.assertRaisesRegex(
+                    upgrade_rollback.UpgradeRollbackError,
+                    "stale or unverified Linux state on host-linux during rollback"):
+                upgrade_rollback._direct_restore_linux_host(
+                    "host-linux", runtime, "linux/1", {})
+        finally:
+            upgrade_rollback.linux_services.status = original
+        self.assertEqual(seen, [({"fixture": True}, host.home, manager)])
+        self.assertEqual(list(host.home.iterdir()), [])
+
+    def test_mixed_host_failed_health_rolls_back_with_fake_linux_manager(self):
+        from test_update_journal import LinuxFakeManager, UpdateJournalAcceptanceTests
+        journal = UpdateJournalAcceptanceTests()
+        journal.setUp()
+        self.addCleanup(journal.doCleanups)
+        mac, linux = self.make_hosts("mixed-health", domain_base=3060)
+        fixture = {"directory": self.make_deployment("mixed-release"),
+                   "stage_v1": self.make_stage("mixed-old", "v1"),
+                   "artifacts_v1": {}}
+        self.apply_and_activate(mac, fixture["stage_v1"], {})
+        stage = self.make_stage("mixed-new", "v2")
+        journal.seed_linux_user_state(linux)
+        baseline = journal.tree_snapshot(linux.home)
+        remote = journal.make_linux_stage(linux)
+        manager = LinuxFakeManager()
+        specs = self.host_specs([mac], stage)
+        specs.update(journal.make_linux_plan("linux-one", linux, remote)["hosts"])
+        first, second, rules = self.releases()
+        plan = upgrade_rollback.build_plan("mixed-release", specs, [first, second],
+                                           compatibility=rules)
+        upgrade_rollback.write_plan(fixture["directory"], plan)
+        controls, _ = self.make_health([mac, linux], fail_host=linux.name,
+                                       fail_revision="release-2")
+        runtimes = self.make_runtimes([mac], stage, health=controls)
+        runtimes[linux.name] = journal.linux_runtime(linux, remote, manager)
+        result = upgrade_rollback.apply(fixture["directory"], runtimes, health=controls)
+        self.assertEqual(result["status"], "rolled-back", result)
+        self.assertEqual(result["failure"]["operation"], "activate")
+        self.assertTrue(result["complete"])
+        self.assertTrue(manager.mutations())
+        journal.assert_linux_home_restored(linux, baseline)
+        self.assert_stage_applied(mac, fixture["stage_v1"], {})
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            entry["host"] == "host-two" and entry["operation"] == "activate"
+            and not entry["ok"] for entry in evidence))
+
     def test_tooling_changes_registers_upgrade_rollback_paths(self):
         self.assertTrue(tooling_changes.affects_cli("gateway/upgrade_rollback.py"))
         self.assertTrue(tooling_changes.affects_cli("gateway/test_upgrade_rollback.py"))
