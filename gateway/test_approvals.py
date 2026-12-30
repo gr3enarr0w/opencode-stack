@@ -492,6 +492,15 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(failed_calls, [])
         self.assertEqual(target.read_text(), "manual\n")
 
+    def test_host_replay_rejects_ambiguous_approval_before_any_operation(self):
+        broker = ApprovalBroker(
+            self.containment, [{"action": "edit", "resource": "*", "effect": "ask"}])
+        calls = []
+        items = [self.edit(new="first"), self.edit(new="changed")]
+        with self.assertRaisesRegex(ValueError, "duplicate request"):
+            broker.replay_host(iter(items), calls.append, choices={"req-1": "once"})
+        self.assertEqual(calls, [])
+
     def test_host_replay_applies_only_authorized_low_risk_contained_actions(self):
         (self.workspace / "second.txt").write_text("second\n", encoding="utf-8")
         (self.workspace / "denied.txt").write_text("guarded\n", encoding="utf-8")

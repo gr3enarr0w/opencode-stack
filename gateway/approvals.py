@@ -864,8 +864,12 @@ class ApprovalBroker:
         results = []
         executions = []
         prompt_count = 0
-        for raw_request in requests:
-            request = copy.deepcopy(_normalize_request(raw_request))
+        # Choices and manual retries are keyed by ID. Validate the complete
+        # batch before the first side effect so one approval cannot match twice.
+        batch = [copy.deepcopy(_normalize_request(item)) for item in requests]
+        if len({item["request_id"] for item in batch}) != len(batch):
+            raise ValueError("duplicate request ID in host replay")
+        for request in batch:
             request_id = request["request_id"]
             decision = self.evaluate(request)
             if decision.outcome == MANUAL:
