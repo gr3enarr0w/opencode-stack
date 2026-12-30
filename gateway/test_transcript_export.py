@@ -476,6 +476,124 @@ class SanitizationTests(unittest.TestCase):
         )
 
 
+class LocalTranscriptPathTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def child_transcript(self, *, child_id="ses_local_child", parent_id="ses_parent"):
+        child_output = "CHILD-TOOL-OUTPUT-" + TOKEN
+        child_code = "print('" + CHILD_CODE + "')"
+        return {
+            "session": {
+                "id": child_id,
+                "parentID": parent_id,
+                "title": "Explicit local child",
+            },
+            "messages": [{
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool",
+                        "tool": "read",
+                        "state": {
+                            "status": "completed",
+                            "output": (
+                                child_output + "\n"
+                                "```sh\necho " + child_output + "\n```\n"
+                                "credential=" + FAKE_CREDENTIAL
+                            ),
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": (
+                            CHILD_REPLY + "\n```python\n" + child_code
+                            + "\n# credential=" + FAKE_CREDENTIAL + "\n```"
+                        ),
+                    },
+                ],
+            }],
+        }
+
+    def test_local_transcript_includes_explicit_child_tool_output_and_code(self):
+        child = self.child_transcript()
+        rendered = exporter.export_local_transcript(
+            fixture_transcript(), child,
+            parent_id="ses_parent", child_id="ses_local_child",
+        )
+        self.assertIn("CHILD-TOOL-OUTPUT-" + TOKEN, rendered)
+        self.assertIn("echo CHILD-TOOL-OUTPUT-" + TOKEN, rendered)
+        self.assertIn("print('" + CHILD_CODE + "')", rendered)
+        self.assertIn("ses_local_child", rendered)
+        self.assertIn("parent: ses_parent", rendered)
+        self.assertNotIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn(exporter.REDACTED, rendered)
+        self.assertIn("```", rendered)
+
+    def test_local_transcript_binds_child_ids_and_rejects_mismatch(self):
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_local_transcript(
+                fixture_transcript(), self.child_transcript(parent_id="ses_other"),
+                parent_id="ses_parent", child_id="ses_local_child",
+            )
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_local_transcript(
+                fixture_transcript(), self.child_transcript(),
+                parent_id="ses_other",
+            )
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_local_transcript(
+                fixture_transcript(), self.child_transcript(),
+                parent_id="ses_parent", child_id="ses_other",
+            )
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_local_transcript(
+                fixture_transcript(), {"session": {"id": "ses_no_parent"}},
+            )
+
+    def test_local_transcript_default_redacts_and_refuses_overwrite(self):
+        destination = self.root / "protected.md"
+        exporter.export_local_transcript(
+            fixture_transcript(), self.child_transcript(), destination,
+        )
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        written = destination.read_text(encoding="utf-8")
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertIn("CHILD-TOOL-OUTPUT-" + TOKEN, written)
+        sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        with self.assertRaises(exporter.OverwriteBlocked):
+            exporter.export_local_transcript(
+                fixture_transcript(), self.child_transcript(), destination,
+            )
+        self.assertEqual(destination.read_bytes(), sentinel)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        exporter.export_local_transcript(
+            fixture_transcript(), self.child_transcript(), destination,
+            force=True,
+        )
+        self.assertIn("CHILD-TOOL-OUTPUT-" + TOKEN, destination.read_text())
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+
+    def test_local_transcript_supports_multiple_children_and_raw_opt_out(self):
+        second = self.child_transcript(child_id="ses_local_second")
+        second["messages"][0]["parts"][0]["state"]["output"] = (
+            "SECOND-CHILD-OUTPUT-" + TOKEN
+        )
+        rendered = exporter.export_local_transcript(
+            fixture_transcript(), children=[self.child_transcript(), second],
+            parent_id="ses_parent", sanitize=False,
+        )
+        self.assertIn("CHILD-TOOL-OUTPUT-" + TOKEN, rendered)
+        self.assertIn("SECOND-CHILD-OUTPUT-" + TOKEN, rendered)
+        self.assertIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn("ses_local_child", rendered)
+        self.assertIn("ses_local_second", rendered)
+
+
 class WriteTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -604,6 +722,72 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
         self.assertFalse(launch_marker.exists())
 
+    def test_editor_export_uses_disposable_profile_editor_environment(self):
+        capture = self.root / "captured.md"
+        path_capture = self.root / "captured-path.txt"
+        stub = self.root / "profile-editor.sh"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "printf '%s\\n' \"$1\" > \"$PATH_CAPTURE.tmp\"\n"
+            "mv \"$PATH_CAPTURE.tmp\" \"$PATH_CAPTURE\"\n"
+            "cp \"$1\" \"$CAPTURE.tmp\"\n"
+            "mv \"$CAPTURE.tmp\" \"$CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "EDITOR": str(stub),
+            "VISUAL": str(self.root / "ignored-visual.sh"),
+            "CAPTURE": str(capture),
+            "PATH_CAPTURE": str(path_capture),
+        }
+        path = exporter.export_to_editor(
+            fixture_transcript(),
+            directory=str(self.root),
+            env=env,
+        )
+        self.assertEqual(path_capture.read_text(encoding="utf-8").strip(), path)
+        self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+        written = capture.read_text(encoding="utf-8")
+        for marker in (
+            USER_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF, CHILD_REPLY,
+            CHILD_TOOL_READ, CHILD_CODE,
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, written)
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertIn("credential=" + exporter.REDACTED, written)
+        self.assertIn("# credential=" + exporter.REDACTED, written)
+
+    def test_editor_export_prefers_visual_when_editor_missing_and_fails_closed(self):
+        capture = self.root / "visual-capture.md"
+        stub = self.root / "visual.sh"
+        stub.write_text(
+            "#!/bin/sh\nset -eu\ncp \"$1\" \"$CAPTURE.tmp\"\nmv \"$CAPTURE.tmp\" \"$CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        path = exporter.export_to_editor(
+            fixture_transcript(),
+            directory=str(self.root),
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "VISUAL": str(stub),
+                "CAPTURE": str(capture),
+            },
+        )
+        self.assertTrue(capture.is_file())
+        self.assertIn(CHILD_CODE, capture.read_text(encoding="utf-8"))
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_to_editor(
+                fixture_transcript(),
+                directory=str(self.root),
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+        self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self):
@@ -678,6 +862,80 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
         self.assertIn(CHILD_CODE, destination.read_text())
+
+    def test_cli_local_child_transcript_preserves_output_redacts_and_refuses_overwrite(self):
+        child = self.root / "child.json"
+        child.write_text(json.dumps({
+            "session": {
+                "id": "ses_cli_child",
+                "parentID": "ses_parent",
+                "title": "CLI local child",
+            },
+            "messages": [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "output": (
+                            "CHILD-CLI-TOOL-" + TOKEN + "\n"
+                            "```sh\necho CHILD-CLI-TOOL\n```\n"
+                            "credential=" + FAKE_CREDENTIAL
+                        ),
+                    },
+                }],
+            }],
+        }), encoding="utf-8")
+        destination = self.root / "local-protected.md"
+        code, _, _ = self.run_cli(
+            str(self.source), str(destination),
+            "--local-child", str(child), "--local-child", str(child),
+            "--parent-id", "ses_parent", "--child-id", "ses_wrong",
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(destination.exists())
+        code, stdout, stderr = self.run_cli(
+            str(self.source), str(destination),
+            "--local-child", str(child),
+            "--parent-id", "ses_parent",
+            "--child-id", "ses_cli_child",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout.strip(), str(destination))
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        written = destination.read_text(encoding="utf-8")
+        self.assertIn("CHILD-CLI-TOOL-" + TOKEN, written)
+        self.assertIn("echo CHILD-CLI-TOOL", written)
+        self.assertIn("ses_cli_child", written)
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertIn(exporter.REDACTED, written)
+
+        sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        code, stdout, stderr = self.run_cli(
+            str(self.source), str(destination),
+            "--local-child", str(child),
+            "--parent-id", "ses_parent",
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("already exists", stderr)
+        self.assertEqual(destination.read_bytes(), sentinel)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(stdout, "")
+
+        code, _, stderr = self.run_cli(
+            str(self.source), str(self.root / "bad.md"),
+            "--local-child", str(child), "--child-id", "ses_wrong",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("transcript-export:", stderr)
+        code, _, stderr = self.run_cli(
+            str(self.source), "--child-id", "ses_cli_child",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--local-child", stderr)
 
     def test_cli_reports_missing_input_without_traceback(self):
         code, _, stderr = self.run_cli(str(self.root / "missing.json"))

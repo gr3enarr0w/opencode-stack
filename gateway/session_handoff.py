@@ -49,28 +49,31 @@ APPROVAL_INSTRUCTIONS = {
         "in the session before retrying; no automatic retry or grant is performed."
     ),
     "lost": (
-        "The previously pending approval is missing after reconnect and requires fresh "
-        "review. Do not retry the gated action and do not replay the interrupted turn. "
-        "Request a fresh manual approval in native OpenCode and review it before retrying; "
-        "no automatic retry or grant is performed."
+        "The gated action is blocked because the previously pending approval is missing "
+        "after reconnect and requires fresh review. Do not retry the gated action and do "
+        "not replay the interrupted turn. Request a fresh manual approval in native "
+        "OpenCode and review it before retrying; no automatic retry or grant is performed."
     ),
     "changed": (
-        "The pending approval changed after reconnect and no longer matches the recorded "
-        "exact approval; it requires fresh review. Do not retry the gated action and do "
-        "not replay the interrupted turn. Review native OpenCode and obtain a fresh manual "
-        "approval before retrying; no automatic retry or grant is performed."
+        "The gated action is blocked because the pending approval changed after reconnect "
+        "and no longer matches the recorded exact approval; it requires fresh review. Do "
+        "not retry the gated action and do not replay the interrupted turn. Review native "
+        "OpenCode and obtain a fresh manual approval before retrying; no automatic retry "
+        "or grant is performed."
     ),
     "unverified": (
-        "The recorded pending approval could not be matched to an exact actionable native "
-        "form and requires fresh review. Do not retry the gated action and do not replay "
-        "the interrupted turn. Inspect native OpenCode and obtain a fresh manual approval "
-        "before retrying; no automatic retry or grant is performed."
+        "The gated action is blocked because the recorded pending approval could not be "
+        "matched to an exact actionable native form and requires fresh review. Do not "
+        "retry the gated action and do not replay the interrupted turn. Inspect native "
+        "OpenCode and obtain a fresh manual approval before retrying; no automatic retry "
+        "or grant is performed."
     ),
     "not_recorded": (
-        "No pending approval digest was recorded for this session. Missing pending "
-        "authorization requires fresh review in native OpenCode. Do not retry the gated "
-        "action and do not replay the interrupted turn. Request a fresh manual approval "
-        "and review it before retrying; no automatic retry or grant is performed."
+        "No pending approval digest was recorded for this session, so the gated action is "
+        "blocked. Missing pending authorization requires fresh review in native OpenCode. "
+        "Do not retry the gated action and do not replay the interrupted turn. Request a "
+        "fresh manual approval and review it before retrying; no automatic retry or grant "
+        "is performed."
     ),
 }
 BEFORE_RETRY_FIELDS = ("worktree", "changed_files", "test_results", "open_approvals")
@@ -484,7 +487,7 @@ def _command(job_state_dir, *args):
 def _job_instruction(job, available=True):
     if not available:
         return (
-            "Local job status is unavailable. Inspect the state directory before retrying; "
+            "Local job state is unavailable. Inspect the state directory before retrying; "
             "do not retry until the job is found or process absence is verified."
         )
     state = job.get("state")
@@ -569,12 +572,45 @@ def _expected_jobs(expected):
     return result
 
 
+def _corrupt_job_states(job_state_dir, owner):
+    """Report unreadable or malformed job metadata without exposing other owners."""
+    jobs_dir = Path(job_state_dir) / "jobs"
+    if jobs_dir.is_symlink() or not jobs_dir.is_dir():
+        return []
+    corrupt = []
+    for entry in sorted(jobs_dir.iterdir(), key=lambda item: item.name):
+        if not JOB_ID_PATTERN.fullmatch(entry.name):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            meta = background_jobs._read_json(background_jobs._meta_path(entry))
+        except FileNotFoundError:
+            corrupt.append((entry.name, "job metadata is missing"))
+            continue
+        except (background_jobs.BackgroundJobError, OSError, ValueError) as exc:
+            reason = _safe_text(str(exc), 160) or type(exc).__name__
+            corrupt.append((entry.name, reason))
+            continue
+        meta_owner = meta.get("owner")
+        if (isinstance(meta_owner, str) and meta_owner
+                and meta_owner != owner):
+            continue
+        if not isinstance(meta_owner, str) or not meta_owner:
+            corrupt.append((entry.name, "job metadata has no valid owner"))
+            continue
+        if meta.get("version") != 1 or meta.get("job") != entry.name:
+            corrupt.append((entry.name, "job metadata does not match its directory"))
+    return corrupt
+
+
 def _collect_jobs(owner, job_state_dir, expected_jobs):
     path = Path(job_state_dir)
     expected = _expected_jobs(expected_jobs)
     rows = []
     available = True
     error = None
+    corrupt = []
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         available = False
         error = "job state path is not an independent directory"
@@ -586,12 +622,30 @@ def _collect_jobs(owner, job_state_dir, expected_jobs):
             available = False
             error = _safe_text(str(exc), 160) or type(exc).__name__
             rows = []
+        try:
+            corrupt = _corrupt_job_states(path, owner)
+        except OSError as exc:
+            available = False
+            error = error or _safe_text(str(exc), 160) or type(exc).__name__
+            corrupt = []
     present = {row["job"] for row in rows}
     unavailable = []
+    unavailable_ids = set()
+    for job_id, reason in corrupt:
+        if job_id in present or job_id in unavailable_ids:
+            continue
+        unavailable.append(_unavailable_job_row(job_id, path, owner, reason))
+        unavailable_ids.add(job_id)
+    if corrupt:
+        available = False
+        if error is None:
+            reason = corrupt[0][1]
+            error = _safe_text(f"corrupt job state: {reason}", 160)
     for job_id in expected:
-        if job_id not in present:
+        if job_id not in present and job_id not in unavailable_ids:
             reason = error if not available else "job not found for this owner"
             unavailable.append(_unavailable_job_row(job_id, path, owner, reason))
+            unavailable_ids.add(job_id)
     return {
         "source": "gateway/background_jobs.py",
         "state_dir": str(path),
@@ -874,7 +928,9 @@ def _approval_recovery(lost, native, session):
         if candidates is not None:
             candidate_set = set(candidates)
             matched = sum(1 for digest in recorded_digests if digest in candidate_set)
-            if recorded_present and matched == len(recorded_digests):
+            if (recorded_present and indicator is True
+                    and matched == len(recorded_digests)
+                    and len(candidates) == len(recorded_digests)):
                 status = "exact_pending"
                 native_present = True
             elif candidates:
@@ -897,7 +953,7 @@ def _approval_recovery(lost, native, session):
             native_present = False
         else:
             status = "unverified" if recorded_present else "not_recorded"
-            native_present = False
+            native_present = None
     fork_source = native.get("forked_from")
     if fork_source is not None:
         fork_source = _validate_session(fork_source)
@@ -909,6 +965,8 @@ def _approval_recovery(lost, native, session):
         status = "changed"
     manual = status != "exact_pending" and (recorded_present or native_present is not False)
     instruction = APPROVAL_INSTRUCTIONS[status]
+    preserved = status == "exact_pending" and has_native
+    lost = bool(recorded_present and has_native and status == "lost")
     return {
         "status": status,
         "recorded_present": recorded_present,
@@ -919,8 +977,12 @@ def _approval_recovery(lost, native, session):
         "native_observation": raw if has_native else None,
         "native_observed": has_native,
         "native_pending": native_present,
+        "native_approval_preserved": preserved,
+        "native_approval_lost": lost,
         "matched_digest_count": matched,
         "exact_pending_actionable": status == "exact_pending",
+        "blocked": manual,
+        "retry_blocked": manual,
         "manual_fresh_approval_required": manual,
         "fresh_review_required": manual,
         "automatic_retry_allowed": False,
@@ -982,15 +1044,20 @@ def _reconcile_lost_approval(approval, unavailable_jobs=()):
             f"Inspect {len(lost_jobs)} unavailable local job(s) via their recovery "
             "commands before retrying."
         )
+    blocked = bool(approval.get("blocked") or approval.get("retry_blocked"))
     return {
         "status": approval.get("status"),
         "recorded_present": approval.get("recorded_present"),
         "recorded_digest_count": approval.get("recorded_digest_count"),
         "native_observed": approval.get("native_observed"),
         "native_present": approval.get("native_pending"),
+        "native_approval_preserved": bool(approval.get("native_approval_preserved")),
+        "native_approval_lost": bool(approval.get("native_approval_lost")),
         "matched_digest_count": approval.get("matched_digest_count"),
         "visible": True,
         "recovered": bool(lost_approval and requires_fresh),
+        "blocked": blocked,
+        "retry_blocked": blocked,
         "requires_fresh_approval": requires_fresh,
         "requires_fresh_review": bool(approval.get("fresh_review_required")),
         "replay_allowed": False,
@@ -1092,6 +1159,7 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
         "active_jobs": active,
         "approval_recovery": approval,
         "lost_approval_recovery": lost_approval_recovery,
+        "retry_blocked": approval["retry_blocked"],
         "recovery_paths": recovery,
         "recovery_instructions": [
             entry["instruction"] for entry in recovery if entry.get("instruction")

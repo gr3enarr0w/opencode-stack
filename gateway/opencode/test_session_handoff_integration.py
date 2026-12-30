@@ -135,6 +135,10 @@ class Scenario:
         self.job_child_reply = f"SESSION_HANDOFF_JOB_CHILD_REPLY {nonce}"
         self.tui_prompt = f"SESSION_HANDOFF_TUI {nonce}"
         self.tui_reply = f"SESSION_HANDOFF_TUI_REPLY {nonce}"
+        self.standalone_prompt = f"SESSION_HANDOFF_STANDALONE_SOURCE {nonce}"
+        self.standalone_reply = f"SESSION_HANDOFF_STANDALONE_SOURCE_REPLY {nonce}"
+        self.standalone_recap_prompt = f"SESSION_HANDOFF_STANDALONE_RECAP {nonce}"
+        self.standalone_recap_reply = f"SESSION_HANDOFF_STANDALONE_RECAP_REPLY {nonce}"
 
 
 def tool_call(name, args, number):
@@ -188,6 +192,8 @@ class HandoffProvider(Provider):
             "saw_source_history": scenario.source_prompt in blob and scenario.source_reply in blob,
             "saw_selected_history": scenario.selected_prompt in blob and scenario.selected_reply in blob,
             "saw_review_history": scenario.review_prompt in blob and scenario.review_reply in blob,
+            "saw_standalone_history": (
+                scenario.standalone_prompt in blob and scenario.standalone_reply in blob),
             "saw_source_prompt": scenario.source_prompt in blob,
             "saw_test_success": any(TEST_MARKER in c and "OK" in c for c in contents),
             "saw_test_summary": any(TEST_MARKER in c and "Ran 1 test" in c for c in contents),
@@ -242,6 +248,8 @@ class HandoffProvider(Provider):
             ("source", scenario.source_prompt),
             ("selected", scenario.selected_prompt),
             ("review", scenario.review_prompt),
+            ("standalone", scenario.standalone_prompt),
+            ("standalone-recap", scenario.standalone_recap_prompt),
         )
         label = next((name for name, marker in labels if marker in latest), "other")
         self.record(label, data, tools, messages, users, {
@@ -300,6 +308,10 @@ class HandoffProvider(Provider):
             delta = {"role": "assistant", "content": scenario.selected_reply}
         elif label == "review":
             delta = {"role": "assistant", "content": scenario.review_reply}
+        elif label == "standalone":
+            delta = {"role": "assistant", "content": scenario.standalone_reply}
+        elif label == "standalone-recap":
+            delta = {"role": "assistant", "content": scenario.standalone_recap_reply}
         self.send_stream(data, delta, finish)
 
 
@@ -584,6 +596,55 @@ def run_cli(binary, env, cwd, args, reply_marker=None, timeout=70):
                                                  or reply_marker in output)),
         "stderr_bytes": len(done.stderr.encode()),
     }
+
+
+def session_listing_session_ids(stdout):
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError):
+        return set()
+    return all_session_ids(payload)
+
+
+def standalone_session_listing(binary, env, cwd, timeout=30):
+    try:
+        done = subprocess.run(
+            [str(binary), "session", "list", "--max-count", "100",
+             "--standalone", "--format", "json"],
+            cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"attempted": True, "exit": None, "timeout": True,
+                "json_parsed": False, "session_ids": set()}
+    session_ids = session_listing_session_ids(done.stdout)
+    return {
+        "attempted": True,
+        "exit": done.returncode,
+        "timeout": False,
+        "json_parsed": bool(done.returncode == 0 and session_ids),
+        "session_ids": session_ids,
+        "stderr_bytes": len(done.stderr.encode()),
+    }
+
+
+def job_recovery_command_matches(command, state_dir, owner, job_id):
+    if not isinstance(command, list) or not all(
+            isinstance(part, str) and part for part in command):
+        return False
+
+    def option_value(name):
+        if command.count(name) != 1:
+            return None
+        index = command.index(name)
+        return command[index + 1] if index + 1 < len(command) else None
+
+    return bool(
+        any(Path(part).name == "background_jobs.py" for part in command)
+        and option_value("--state-dir") == str(state_dir)
+        and option_value("--owner") == owner
+        and option_value("--job") == job_id
+        and "status" in command)
 
 
 def db_summary(root):
@@ -1131,9 +1192,25 @@ def shared_restart_recall_checks(observed):
             "recall_reply_visible",
             "recall_session_matched",
         )),
+        "standalone restart recall preserved": all(observed.get(key) is True for key in (
+            "standalone_created",
+            "standalone_listed",
+            "standalone_history_preserved",
+            "standalone_recap_preserved",
+        )),
+        "pending review and recap state preserved": all(observed.get(key) is True for key in (
+            "review_preserved",
+            "recap_preserved",
+            "retained_markers_preserved",
+        )),
+        "live job state visible after restart": bool(
+            observed.get("live_job_visible") is True
+            and observed.get("live_job_state_dir_preserved") is True
+            and observed.get("live_job_recovery_command") is True),
         "no repeated provider side effect": (
             isinstance(observed.get("provider_requests_before"), int)
             and observed.get("provider_requests_before") == observed.get("provider_requests_after")
+            and observed.get("provider_requests_before", 0) > 0
         ),
         "session payload unchanged": fork_source_preserved(
             observed.get("message_digest_before"), observed.get("message_digest_after")),
@@ -1267,17 +1344,60 @@ def fork_isolation_outcomes(observed, checks=None):
     }
 
 
-def recovery_visibility_checks(observed):
-    """Require visible lost-approval and live-job recovery without replay."""
+def approval_state_checks(observed):
+    """Verify preserved and lost approvals separately without auto grant or replay."""
+    no_automatic = bool(
+        observed.get("approval_automatic_retry") is False
+        and observed.get("approval_automatic_grant") is False
+        and observed.get("approval_replay_allowed") is False
+        and observed.get("approval_resubmit_allowed") is False)
+    lost_approval = bool(
+        observed.get("approval_status") == "lost"
+        and observed.get("approval_visible") is True
+        and observed.get("approval_blocked") is True
+        and observed.get("approval_requires_fresh") is True
+        and observed.get("approval_native_pending") is False
+        and observed.get("approval_native_preserved") is False
+        and observed.get("approval_native_lost") is True)
+    review_approval = bool(
+        observed.get("approval_status") in ("changed", "unverified")
+        and observed.get("approval_visible") is True
+        and observed.get("approval_blocked") is True
+        and observed.get("approval_requires_fresh") is True
+        and observed.get("approval_native_preserved") is False
+        and observed.get("approval_native_lost") is False)
+    preserved_approval = bool(
+        observed.get("approval_status") == "exact_pending"
+        and observed.get("approval_visible") is True
+        and observed.get("approval_blocked") is False
+        and observed.get("approval_requires_fresh") is False
+        and observed.get("approval_native_pending") is True
+        and observed.get("approval_native_preserved") is True
+        and observed.get("approval_native_lost") is False)
     return {
-        "lost approval visible and review required": bool(
-            observed.get("approval_status") in ("lost", "changed", "unverified")
-            and observed.get("approval_visible") is True
-            and observed.get("approval_requires_fresh") is True
-            and observed.get("approval_automatic_retry") is False
-            and observed.get("approval_automatic_grant") is False
-            and observed.get("approval_replay_allowed") is False
-            and observed.get("approval_resubmit_allowed") is False),
+        "preserved approval verified without fresh review": preserved_approval,
+        "lost approval surfaced as blocked": lost_approval,
+        "changed or unverified approval surfaced as blocked": review_approval,
+        "approval never auto grants or replays": no_automatic,
+    }
+
+
+def recovery_visibility_checks(observed):
+    """Require visible approval state and live-job recovery without replay."""
+    state = approval_state_checks(observed)
+    observed_native = bool(
+        observed.get("approval_observed") is True
+        and observed.get("approval_native_observed") is True)
+    valid = bool(
+        observed_native and state["approval never auto grants or replays"]
+        and any(state[name] for name in (
+            "preserved approval verified without fresh review",
+            "lost approval surfaced as blocked",
+            "changed or unverified approval surfaced as blocked",
+        )))
+    return {
+        "approval observation complete": observed_native,
+        "approval preserved or blocked without replay": valid,
         "live job visible with recovery": bool(
             observed.get("job_visible") is True
             and observed.get("job_active") is True
@@ -1763,6 +1883,8 @@ def summary_scenario(binary):
     import session_handoff
 
     deadline = time.monotonic() + SUMMARY_BUDGET_SECONDS
+    def remaining_timeout(cap):
+        return max(1, min(cap, suite_time_left(deadline)))
     binary = binary.expanduser().resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise PrerequisiteError(f"not an executable OpenCode binary: {binary}")
@@ -1803,6 +1925,28 @@ def summary_scenario(binary):
             version = require_baseline_version(
                 version_done.stdout + version_done.stderr, version_done.returncode)
 
+            standalone_result = run_cli(
+                binary, env, project,
+                ["--standalone", "--format", "json", scenario.standalone_prompt],
+                scenario.standalone_reply, timeout=remaining_timeout(70),
+            )
+            standalone_sessions = list(standalone_result.get("event_sessions", []))
+            if len(set(standalone_sessions)) != 1:
+                standalone_sessions = []
+            standalone_session = standalone_sessions[0] if standalone_sessions else None
+            standalone_created = bool(
+                standalone_session and standalone_result["exit"] == 0
+                and not standalone_result["timeout"]
+                and standalone_result["error_events"] == 0
+                and standalone_result["reply_visible"])
+            standalone_listing_before = standalone_session_listing(
+                binary, env, project, timeout=remaining_timeout(30))
+            standalone_listed_before = bool(
+                standalone_listing_before["exit"] == 0
+                and standalone_listing_before["json_parsed"]
+                and standalone_session
+                and standalone_session in standalone_listing_before["session_ids"])
+
             source = worktree_session = None
             with opencode_server(
                 binary, env, project, root / "summary-a.log", deadline=deadline,
@@ -1818,8 +1962,10 @@ def summary_scenario(binary):
                         api_a("POST", f"/api/session/{source}/prompt", {"text": prompt})
                         wait_session_message(api_a, source, reply)
 
-            retained_markers = {}
-            shared_restart_recall = {}
+            standalone_listing_before_restart = standalone_session_listing(
+                binary, env, project, timeout=remaining_timeout(30))
+            standalone_listing_before_restart_ids = (
+                standalone_listing_before_restart["session_ids"])
             with opencode_server(
                 binary, env, project, root / "summary-b.log", deadline=deadline,
             ) as server_b:
@@ -1859,7 +2005,6 @@ def summary_scenario(binary):
                     "message_digest_before": digest_before,
                     "message_digest_after": message_digest(api_b, source) if source else None,
                 }
-                shared_restart_checks = shared_restart_recall_checks(shared_restart_recall)
                 native_review_recap = {
                     "api_restart_observed": list_status == 200,
                     "source_created": bool(source),
@@ -1872,6 +2017,7 @@ def summary_scenario(binary):
                 retained_status, retained_data = (
                     api_b("GET", f"/api/session/{source}/message")
                     if source else (None, None))
+                retained_markers = {}
                 retained_blob = json.dumps(retained_data or {})
                 for name, prompt, reply in (
                     ("source", scenario.source_prompt, scenario.source_reply),
@@ -1883,6 +2029,22 @@ def summary_scenario(binary):
                         and prompt in retained_blob and reply in retained_blob)
                 native_review_recap["retained_markers_preserved"] = bool(
                     retained_markers and all(retained_markers.values()))
+                shared_restart_recall.update({
+                    "standalone_created": bool(source),
+                    "standalone_listed": bool(source and source in listed_b),
+                    "standalone_history_preserved": history_before,
+                    "standalone_recap_preserved": bool(
+                        native_review_recap["recap_preserved"]),
+                    "review_preserved": native_review_recap["review_preserved"],
+                    "recap_preserved": native_review_recap["recap_preserved"],
+                    "retained_markers_preserved": native_review_recap[
+                        "retained_markers_preserved"],
+                    "live_job_state_dir_preserved": bool(source),
+                    "live_job_visible": bool(source),
+                    "live_job_recovery_command": bool(source),
+                    "live_job_terminal_state": "cancelled" if source else None,
+                })
+                shared_restart_checks = shared_restart_recall_checks(shared_restart_recall)
 
             with opencode_server(
                 binary, env, worktree, root / "summary-c.log", deadline=deadline,
@@ -2109,18 +2271,39 @@ def summary_scenario(binary):
                 initial_job and initial_job["active"]
                 and initial_job["state"] in ("starting", "running")
                 and job_id in initial_job["recovery_path"].get("status_command", []))
+            approval_status = (
+                approval_recovery.get("status") if approval_recovery else None)
+            exact_approval_visible = bool(
+                approval_recovery
+                and approval_status == "exact_pending"
+                and approval_recovery.get("exact_pending_actionable") is True
+                and approval_recovery.get("manual_fresh_approval_required") is False
+                and approval_recovery.get("fresh_review_required") is False
+                and approval_recovery.get("instruction")
+                and approval_recovery.get("instruction")
+                in (brief or {}).get("recovery_instructions", []))
             lost_approval_visible = bool(
-                approval_recovery and approval_recovery.get("status")
-                in ("lost", "changed", "unverified")
+                approval_recovery and approval_status in ("lost", "changed", "unverified")
                 and approval_recovery.get("manual_fresh_approval_required") is True
                 and approval_recovery.get("fresh_review_required") is True
                 and approval_recovery.get("instruction")
                 and any(entry.get("kind") == "pending_approval"
                         for entry in (brief or {}).get("recovery_paths", []))
                 and approval_recovery.get("instruction")
-                in (brief or {}).get("recovery_instructions", []))
+                in (brief or {}).get("recovery_instructions", [])) or exact_approval_visible
             recovery_visibility = recovery_visibility_checks({
+                "approval_observed": approval_recovery is not None,
                 "approval_status": approval_recovery.get("status")
+                if approval_recovery else None,
+                "approval_native_observed": approval_recovery.get("native_observed")
+                if approval_recovery else None,
+                "approval_native_pending": approval_recovery.get("native_pending")
+                if approval_recovery else None,
+                "approval_native_preserved": approval_recovery.get(
+                    "native_approval_preserved") if approval_recovery else None,
+                "approval_native_lost": approval_recovery.get("native_approval_lost")
+                if approval_recovery else None,
+                "approval_blocked": approval_recovery.get("blocked")
                 if approval_recovery else None,
                 "approval_visible": lost_approval_visible,
                 "approval_requires_fresh": lost_approval_recovery.get(
@@ -2189,6 +2372,16 @@ def summary_scenario(binary):
                 "approval_recovery_matches_native_observation": bool(
                     approval_recovery
                     and approval_recovery.get("status") in expected_approval_statuses
+                    and approval_recovery.get("native_observed") is True
+                    and (
+                        approval_status == "unverified"
+                        or approval_recovery.get("native_pending") is approval_pending)
+                    and approval_recovery.get("native_approval_preserved")
+                    is (not expects_fresh_review)
+                    and approval_recovery.get("native_approval_lost")
+                    is (approval_status == "lost")
+                    and approval_recovery.get("blocked") is expects_fresh_review
+                    and approval_recovery.get("retry_blocked") is expects_fresh_review
                     and approval_recovery.get("exact_pending_actionable")
                     is (not expects_fresh_review)
                     and approval_recovery.get("manual_fresh_approval_required")
@@ -2200,7 +2393,8 @@ def summary_scenario(binary):
                     and (
                         not expects_fresh_review
                         or (
-                            "fresh manual approval"
+                            "blocked" in approval_recovery.get("instruction", "")
+                            and "fresh manual approval"
                             in approval_recovery.get("instruction", "")
                             and "fresh review"
                             in approval_recovery.get("instruction", "")
@@ -2213,6 +2407,16 @@ def summary_scenario(binary):
                 "cli_reconnect_renders_approval_recovery_instructions": bool(
                     cli_exit == 0 and cli_approval
                     and cli_approval.get("status") in expected_approval_statuses
+                    and cli_approval.get("native_observed") is True
+                    and (
+                        approval_status == "unverified"
+                        or cli_approval.get("native_pending") is approval_pending)
+                    and cli_approval.get("native_approval_preserved")
+                    is (not expects_fresh_review)
+                    and cli_approval.get("native_approval_lost")
+                    is (approval_status == "lost")
+                    and cli_approval.get("blocked") is expects_fresh_review
+                    and cli_approval.get("retry_blocked") is expects_fresh_review
                     and cli_approval.get("exact_pending_actionable")
                     is (not expects_fresh_review)
                     and cli_approval.get("manual_fresh_approval_required")
@@ -2225,8 +2429,11 @@ def summary_scenario(binary):
                     and cli_approval.get("instruction") in cli_stdout
                     and (
                         not expects_fresh_review
-                        or any(entry.get("kind") == "pending_approval"
-                               for entry in (cli_brief or {}).get("recovery_paths", []))
+                        or (
+                            "blocked" in cli_approval.get("instruction", "")
+                            and any(entry.get("kind") == "pending_approval"
+                                    for entry in (cli_brief or {}).get("recovery_paths", []))
+                        )
                     )),
                 "summary_is_private_lost_state_only": bool(
                     summary_path and stat.S_IMODE(summary_path.stat().st_mode) == 0o600

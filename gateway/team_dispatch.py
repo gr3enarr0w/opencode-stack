@@ -16,6 +16,7 @@ native adapter later). Parallel writer worktrees are created through
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import queue
 import re
@@ -825,32 +826,150 @@ def dispatch(request, *, transport, opt_in=False, max_seconds=30.0,
 
 
 _ANSI_PATTERN = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_TUI_TERMS = ("child session", "parent", "session", "child", "team", "peer", "board", "owner")
-_TUI_NEGATIONS = ("no ", "not ", "none", "absent", "missing", "without")
+_TUI_TERMS = (
+    "child session", "parent session", "parent", "session", "child",
+    "team", "peer", "board", "owner", "worktree",
+)
+_TUI_NEGATIONS = ("no", "not", "none", "absent", "missing", "without")
+_TUI_NAVIGATION_TERMS = (
+    "navigate", "next child", "previous child", "session list",
+    "switch session",
+)
 
 
-def summarize_tui_navigation(rendered, *, parent_session_ids=(), child_session_ids=()):
-    """Record what the captured TUI screen actually exposed, without assuming controls.
-
-    The caller supplies the rendered terminal text and any session IDs known
-    from other observed evidence. A term only counts as positive evidence when
-    it appears on a line that is not a denial such as ``No team controls``.
-    The probe does not synthesize keypresses, so navigation flags remain
-    measured facts supplied by observation, not defaults of success.
-    """
+def _tui_lines(rendered):
     if not isinstance(rendered, str):
         raise InvalidDispatch("rendered TUI observation must be text")
+    text = _ANSI_PATTERN.sub("", rendered).replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        positive = not any(
+            re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", lowered)
+            for word in _TUI_NEGATIONS
+        )
+        lines.append((line, lowered, positive))
+    return text, lines
+
+
+def _session_binding(table, session_id):
+    if not isinstance(table, Mapping):
+        return None
+    binding = table.get(session_id)
+    return binding if isinstance(binding, Mapping) else None
+
+
+def _binding_owner(binding):
+    if not isinstance(binding, Mapping):
+        return None
+    owner = binding.get("owner")
+    if isinstance(owner, str) and owner.strip():
+        return owner.strip()
+    return None
+
+
+def _binding_worktree(binding):
+    if not isinstance(binding, Mapping):
+        return None
+    for key in ("worktree", "workdir", "path"):
+        value = binding.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, Mapping):
+            nested = value.get("path")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return None
+
+
+def _state_text(state):
+    if not isinstance(state, Mapping):
+        return None
+    for key in ("text", "rendered", "screen", "visible_state"):
+        value = state.get(key)
+        if isinstance(value, str):
+            return value
+    parts = []
+    for key in ("session_id", "sessionID", "owner", "worktree", "workdir", "label", "title"):
+        value = state.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    return "\n".join(parts) or None
+
+
+def _binding_matches_text(visible_text, session_id, binding):
+    if not isinstance(visible_text, str) or not visible_text:
+        return False
+    owner = _binding_owner(binding)
+    worktree = _binding_worktree(binding)
+    lowered = visible_text.lower()
+    if owner and not re.search(r"\b" + re.escape(owner.lower()) + r"\b", lowered):
+        return False
+    if worktree:
+        if worktree not in visible_text and Path(worktree).name.lower() not in lowered:
+            return False
+    if not owner and not worktree and session_id not in visible_text:
+        return False
+    return True
+
+
+def _matches_for_session(session_id, binding, rendered, lines, visible_states,
+                         visible_state, receipts):
+    def match_view(item, *, receipt_bound=False):
+        if not isinstance(item, Mapping):
+            return False
+        sid = item.get("session_id") or item.get("sessionID")
+        if sid not in (None, "", session_id):
+            return False
+        if not receipt_bound and sid in (None, "") and _binding_owner(item) in (None, ""):
+            if session_id not in (_state_text(item) or ""):
+                return False
+        return _binding_matches_text(_state_text(item), session_id, binding)
+
+    if receipts:
+        return any(
+            (receipt.get("session_id") or receipt.get("sessionID")) == session_id
+            and match_view(receipt.get("visible_state"), receipt_bound=True)
+            for receipt in receipts if isinstance(receipt, Mapping)
+        )
+    if visible_state is not None:
+        items = [visible_state] if isinstance(visible_state, Mapping) else (
+            list(visible_state) if isinstance(visible_state, (list, tuple)) else []
+        )
+        return any(match_view(item) for item in items)
+    if visible_states:
+        return any(match_view(item) for item in visible_states)
+    if binding:
+        positive = "\n".join(line for line, _low, ok in lines if ok)
+        return _binding_matches_text(positive, session_id, binding)
+    return False
+
+
+def summarize_tui_navigation(rendered, *, parent_session_ids=(), child_session_ids=(),
+                             session_bindings=None, visible_states=None,
+                             visible_state=None, matched_receipts=None):
+    """Record only navigation evidence visible in rendered screens or receipts.
+
+    Without bindings this keeps the observation-only summary. With
+    ``session_bindings`` (session ID to expected owner/worktree), a known
+    parent or child only counts when its view text shows that session ID and
+    the bound owner and worktree. ``visible_states`` and ``matched_receipts``
+    can supply separately captured views; a mismatched view is never credited.
+    """
     parent_ids = [item for item in parent_session_ids if isinstance(item, str) and item]
     child_ids = [item for item in child_session_ids if isinstance(item, str) and item]
-    text = _ANSI_PATTERN.sub("", rendered).replace("\r\n", "\n").replace("\r", "\n")
+    text, lines = _tui_lines(rendered)
     lowered = text.lower()
     matched_terms = [term for term in _TUI_TERMS if term in lowered]
-    positive_lines = [
-        line for line in lowered.splitlines()
-        if line.strip() and not any(word in line for word in _TUI_NEGATIONS)
-    ]
+    positive_lines = [low for _line, low, ok in lines if ok]
     positive_text = "\n".join(positive_lines)
-    positive_terms = [term for term in _TUI_TERMS if re.search(r"\b" + re.escape(term) + r"\b", positive_text)]
+    positive_terms = [
+        term for term in _TUI_TERMS
+        if re.search(r"\b" + re.escape(term) + r"\b", positive_text)
+    ]
     parent_id_seen = any(session_id in text for session_id in parent_ids)
     child_id_seen = any(session_id in text for session_id in child_ids)
     parent_visible = bool(
@@ -863,10 +982,82 @@ def summarize_tui_navigation(rendered, *, parent_session_ids=(), child_session_i
         or ("child" in positive_terms and "session" in positive_terms)
     )
     team_visibility_observed = bool(
-        {"team", "peer", "board", "owner"} & set(positive_terms)
+        {"team", "peer", "board", "owner", "worktree"} & set(positive_terms)
     )
-    navigation_terms = ("navigate", "next child", "previous child", "session list", "switch session")
-    navigation_observed = any(term in positive_text for term in navigation_terms)
+    navigation_observed = any(term in positive_text for term in _TUI_NAVIGATION_TERMS)
+
+    states = list(visible_states) if isinstance(visible_states, (list, tuple)) else []
+    receipts = list(matched_receipts) if isinstance(matched_receipts, (list, tuple)) else []
+
+    bindings = session_bindings if isinstance(session_bindings, Mapping) else {}
+    parent_matches = {}
+    child_matches = {}
+    for session_id in parent_ids:
+        binding = _session_binding(bindings, session_id)
+        if binding is not None:
+            parent_matches[session_id] = _matches_for_session(
+                session_id, binding, text, lines, states,
+                visible_state, receipts,
+            )
+    for session_id in child_ids:
+        binding = _session_binding(bindings, session_id)
+        if binding is not None:
+            child_matches[session_id] = _matches_for_session(
+                session_id, binding, text, lines, states,
+                visible_state, receipts,
+            )
+
+    if parent_matches:
+        parent_visible = all(parent_matches.values())
+    if child_matches:
+        child_visible = all(child_matches.values())
+
+    ownership_matches = []
+    for session_id in parent_ids + child_ids:
+        binding = _session_binding(bindings, session_id)
+        if binding is None:
+            continue
+        owner = _binding_owner(binding)
+        worktree = _binding_worktree(binding)
+        if not owner and not worktree:
+            continue
+        matched = (
+            parent_matches.get(session_id)
+            if session_id in parent_ids else child_matches.get(session_id)
+        )
+        if matched:
+            ownership_matches.append({
+                "session_id": session_id,
+                "owner": owner,
+                "worktree": worktree,
+            })
+
+    if bindings:
+        team_visibility_observed = bool(
+            (parent_matches or child_matches)
+            and child_matches
+            and all(child_matches.values())
+            and (not parent_matches or all(parent_matches.values()))
+        )
+
+    parent_bound = bool(parent_matches) and all(parent_matches.values())
+    child_bound = bool(child_matches) and all(child_matches.values())
+    child_driven = bool(
+        child_visible
+        and (navigation_observed or child_bound)
+        and (not child_matches or child_bound)
+    )
+    if parent_matches:
+        parent_driven_ok = parent_bound
+    else:
+        parent_driven_ok = parent_visible
+    team_driven = bool(
+        team_visibility_observed
+        and parent_visible
+        and parent_driven_ok
+        and child_visible
+        and child_driven
+    )
     excerpt = " | ".join(line.strip() for line in text.splitlines() if line.strip())
     return {
         "rendered_chars": len(rendered),
@@ -875,16 +1066,13 @@ def summarize_tui_navigation(rendered, *, parent_session_ids=(), child_session_i
         "positive_terms": positive_terms,
         "parent_session_ids": parent_ids,
         "child_session_ids": child_ids,
+        "ownership_matches": ownership_matches,
         "parent_visible": parent_visible,
         "child_visible": child_visible,
         "team_visibility_observed": team_visibility_observed,
         "navigation_controls_observed": navigation_observed,
-        "child_navigation_driven": bool(
-            child_visible and navigation_observed
-        ),
-        "team_visibility_driven": bool(
-            team_visibility_observed and parent_visible and child_visible
-        ),
+        "child_navigation_driven": child_driven,
+        "team_visibility_driven": team_driven,
     }
 
 

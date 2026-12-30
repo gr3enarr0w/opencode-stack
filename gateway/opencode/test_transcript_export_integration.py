@@ -27,6 +27,7 @@ import re
 import secrets
 import select
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -104,7 +105,7 @@ DEFAULT_BINARY = Path.home() / ".local/bin/opencode"
 class TuiExportRegressionTests(unittest.TestCase):
     def test_tui_export_analysis_requires_markdown_and_child_content(self):
         snapshot = (
-            "# Transcript\n\n```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
+            "# Transcript ses_parent ses_child\n\n```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
             + PARENT_PROMPT + "\n" + CHILD_REPLY
         )
         analysis = analyze_tui_export(snapshot, "ses_parent", {"ses_child"})
@@ -113,6 +114,98 @@ class TuiExportRegressionTests(unittest.TestCase):
         self.assertTrue(analysis["markers"]["child_code"])
         self.assertTrue(analysis["mentions_parent_session"])
         self.assertTrue(analysis["mentions_child_session"])
+        self.assertTrue(analysis["raw_credential_present"])
+        self.assertFalse(analysis["redacted"])
+
+    def test_protected_path_inspection_reports_content_mode_and_redaction(self):
+        with tempfile.TemporaryDirectory(prefix="opencode-path-test-") as tmp:
+            root = Path(tmp)
+            snapshot = (
+                "# Transcript\n\n```python\nprint('" + USER_CODE_MARKER
+                + "')\n```\n" + FINAL_CODE_MARKER + "\n" + TOOL_READ_MARKER
+                + "\n" + TOOL_WRITE_MARKER + "\n" + CHILD_BRIEF + "\n"
+                + CHILD_TOOL_READ_MARKER + "\n" + CHILD_REPLY
+            )
+            raw = root / "raw.md"
+            raw.write_text(snapshot, encoding="utf-8")
+            raw.chmod(0o600)
+            raw_result = analyze_protected_path(
+                raw, parent_session="ses_parent", child_sessions={"ses_child"},
+            )
+            self.assertTrue(raw_result["private"])
+            self.assertTrue(raw_result["parent_content"])
+            self.assertTrue(raw_result["child_content"])
+            self.assertFalse(raw_result["redacted"])
+
+            sanitized_text = snapshot.replace(
+                FAKE_CREDENTIAL, transcript_export.REDACTED,
+            )
+            sanitized = root / "sanitized.md"
+            sanitized.write_text(sanitized_text, encoding="utf-8")
+            sanitized.chmod(0o644)
+            sanitized_result = analyze_protected_path(
+                sanitized,
+                expected_text=sanitized_text,
+                parent_session="ses_parent",
+                child_sessions={"ses_child"},
+            )
+            self.assertFalse(sanitized_result["private"])
+            self.assertTrue(sanitized_result["matches_expected"])
+            self.assertTrue(sanitized_result["child_content"])
+            self.assertTrue(sanitized_result["redacted"])
+
+            missing = root / "missing.md"
+            self.assertEqual(
+                analyze_protected_path(missing), {"observed": False},
+            )
+
+    def test_editor_stub_captures_protected_path_argument_without_clipboard(self):
+        with tempfile.TemporaryDirectory(prefix="opencode-stub-path-") as tmp:
+            root = Path(tmp)
+            payload = "synthetic " + CHILD_REPLY
+            editor_path = root / "transcript.md"
+            editor_path.write_text(payload, encoding="utf-8")
+            editor_stub, editor_capture = create_editor_stub(root)
+            path_capture = root / "editor-path.txt"
+            editor_env = {
+                "PATH": os.environ["PATH"],
+                "TRANSCRIPT_EDITOR_CAPTURE": str(editor_capture),
+                "TRANSCRIPT_EDITOR_PATH_CAPTURE": str(path_capture),
+            }
+            subprocess.run(
+                [str(editor_stub), str(editor_path)],
+                env=editor_env, check=True, input="", text=True,
+                capture_output=True,
+            )
+            self.assertEqual(editor_capture.read_text(encoding="utf-8"), payload)
+            self.assertEqual(
+                path_capture.read_text(encoding="utf-8").strip(), str(editor_path),
+            )
+            self.assertEqual(
+                analyze_protected_path(
+                    path_capture.read_text(encoding="utf-8").strip(),
+                    capture_text=payload,
+                    parent_session="ses_child",
+                    child_sessions={"ses_child"},
+                )["matches_editor_capture"],
+                True,
+            )
+
+    def test_local_export_evidence_reports_protected_path_and_blocked_overwrite(self):
+        evidence = local_export_evidence()
+        self.assertTrue(evidence["overwrite_blocked"])
+        self.assertTrue(evidence["overwrite_unchanged"])
+        self.assertTrue(evidence["transcript_copy_child_content"])
+        self.assertTrue(evidence["transcript_copy_redacted"])
+        self.assertTrue(evidence["editor_capture_present"])
+        self.assertTrue(evidence["editor_clipboard_untouched"])
+        self.assertTrue(evidence["protected_path_private"])
+        self.assertTrue(evidence["protected_path_matches_received"])
+        self.assertTrue(evidence["protected_path_matches_sanitized"])
+        self.assertTrue(evidence["protected_path_parent_content"])
+        self.assertTrue(evidence["protected_path_child_content"])
+        self.assertTrue(evidence["protected_path_redacted"])
+        self.assertTrue(all(evidence["protected_path_child_markers"].values()))
 
     def test_editor_and_clipboard_stubs_capture_only_disposable_files(self):
         with tempfile.TemporaryDirectory(prefix="opencode-stub-test-") as tmp:
@@ -156,7 +249,7 @@ def strip_ansi(text):
 
 
 def analyze_tui_export(text, parent_session, child_sessions):
-    """Inspect a TUI editor-export snapshot without recording its text."""
+    """Inspect a TUI editor/copy snapshot without recording its text."""
     analysis = analyze_export(text, parent_session, child_sessions)
     stripped = text.lstrip()
     analysis["markdown"] = (
@@ -175,7 +268,57 @@ def analyze_tui_export(text, parent_session, child_sessions):
         analysis["markers"].get(name, False)
         for name in ("child_brief", "child_tool_read", "child_code", "child_reply")
     )
+    analysis["raw_credential_present"] = analysis["marker_counts"].get(
+        "fake_credential", 0,
+    ) > 0
+    analysis["redacted"] = (
+        not analysis["raw_credential_present"]
+        and transcript_export.REDACTED in text
+    )
     return analysis
+
+
+def analyze_protected_path(
+    path, *, expected_text=None, capture_text=None,
+    parent_session=None, child_sessions=(),
+):
+    """Describe a disposable export path without returning its bytes or name."""
+    candidate = Path(path)
+    try:
+        info = os.lstat(candidate)
+    except OSError:
+        return {"observed": False}
+    regular = stat.S_ISREG(info.st_mode)
+    symlink = stat.S_ISLNK(info.st_mode)
+    mode = stat.S_IMODE(info.st_mode)
+    result = {
+        "observed": True,
+        "regular_file": regular,
+        "symlink": symlink,
+        "mode": oct(mode),
+        "private": regular and not symlink and (mode & 0o077) == 0,
+    }
+    if not regular or symlink:
+        return result
+    try:
+        text = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        result["readable"] = False
+        return result
+    result["readable"] = True
+    if expected_text is not None:
+        result["matches_expected"] = text == expected_text
+    if capture_text is not None:
+        result["matches_editor_capture"] = text == capture_text
+    if parent_session is not None:
+        analysis = analyze_tui_export(
+            text, parent_session, set(child_sessions or ()),
+        )
+        result["analysis"] = analysis
+        result["child_content"] = analysis["child_content"]
+        result["parent_content"] = analysis["parent_content"]
+        result["redacted"] = analysis["redacted"]
+    return result
 
 
 def create_editor_stub(root):
@@ -188,6 +331,10 @@ def create_editor_stub(root):
         "set -eu\n"
         "for path in \"$@\"; do\n"
         "  if [ -f \"$path\" ]; then\n"
+        "    if [ -n \"${TRANSCRIPT_EDITOR_PATH_CAPTURE:-}\" ]; then\n"
+        "      printf '%s\\n' \"$path\" > \"$TRANSCRIPT_EDITOR_PATH_CAPTURE.tmp\"\n"
+        "      mv \"$TRANSCRIPT_EDITOR_PATH_CAPTURE.tmp\" \"$TRANSCRIPT_EDITOR_PATH_CAPTURE\"\n"
+        "    fi\n"
         "    cp \"$path\" \"$TRANSCRIPT_EDITOR_CAPTURE.tmp\"\n"
         "    mv \"$TRANSCRIPT_EDITOR_CAPTURE.tmp\" \"$TRANSCRIPT_EDITOR_CAPTURE\"\n"
         "  fi\n"
@@ -959,6 +1106,47 @@ def strict_failures(report):
                 failures.append(
                     "existing fixture export was overwritten after interactive decline"
                 )
+    local = report.get("local_export") or {}
+    if not local.get("overwrite_blocked"):
+        failures.append("local export did not block the existing destination")
+    if not local.get("overwrite_unchanged"):
+        failures.append("local export changed the blocked existing destination")
+    if not local.get("protected_path_matches_received"):
+        failures.append(
+            "local editor export did not deliver the protected path content"
+        )
+    if not local.get("protected_path_matches_sanitized"):
+        failures.append(
+            "local editor protected path did not match the sanitized export"
+        )
+    if not local.get("protected_path_private"):
+        failures.append("local editor protected path was not private")
+    if not local.get("protected_path_parent_content"):
+        failures.append(
+            "local editor protected path omitted parent content"
+        )
+    if not local.get("protected_path_child_content"):
+        failures.append(
+            "local editor protected path omitted child content"
+        )
+    if not local.get("protected_path_redacted"):
+        failures.append("local editor protected path was not redacted")
+    tui = report.get("tui_export") or {}
+    if tui.get("captured"):
+        if not tui.get("protected_path_matches_received"):
+            failures.append(
+                "TUI export did not deliver the captured protected path content"
+            )
+        if not tui.get("protected_path_private"):
+            failures.append("TUI export protected path was not private")
+        if not tui.get("protected_path_parent_content"):
+            failures.append("TUI export protected path omitted parent content")
+        if not tui.get("protected_path_child_content"):
+            failures.append(
+                "TUI export protected path omitted child content"
+            )
+        if not tui.get("protected_path_redacted"):
+            failures.append("TUI export protected path was not redacted")
     return failures
 
 
@@ -1091,6 +1279,14 @@ def local_export_evidence():
             source, fresh, format="markdown", sanitize=True,
         )
         fresh_text = fresh.read_text(encoding="utf-8")
+        copy_text = transcript_export.export_transcript(
+            source, format="markdown", sanitize=True,
+        )
+        copy_analysis = analyze_tui_export(
+            copy_text,
+            "ses_fixture_parent",
+            {"ses_fixture_child", "ses_fixture_nested_child"},
+        )
         existing = root / "existing.md"
         sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
         existing.write_bytes(sentinel)
@@ -1109,16 +1305,18 @@ def local_export_evidence():
         )
         overwritten = existing.read_bytes() != sentinel
         editor_stub, editor_capture = create_editor_stub(root)
+        editor_path_capture = root / "editor-path.txt"
         clipboard_stub, clipboard_capture, shim_dir = create_clipboard_stub(root)
         editor_env = {
             "PATH": str(shim_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "EDITOR": str(editor_stub),
             "TRANSCRIPT_EDITOR_CAPTURE": str(editor_capture),
+            "TRANSCRIPT_EDITOR_PATH_CAPTURE": str(editor_path_capture),
             "TRANSCRIPT_CLIPBOARD_CAPTURE": str(clipboard_capture),
             "TRANSCRIPT_CLIPBOARD_STUB": str(clipboard_stub),
         }
         editor_path = transcript_export.export_to_editor(
             source,
-            editor=str(editor_stub),
             directory=str(root),
             env=editor_env,
         )
@@ -1134,6 +1332,18 @@ def local_export_evidence():
                 "nested_child_tool",
             )
         )
+        editor_path_arg = (
+            editor_path_capture.read_text(encoding="utf-8").strip()
+            if editor_path_capture.is_file() else None
+        )
+        protected_path = analyze_protected_path(
+            editor_path,
+            expected_text=sanitized,
+            capture_text=editor_text,
+            parent_session="ses_fixture_parent",
+            child_sessions={"ses_fixture_child", "ses_fixture_nested_child"},
+        )
+        protected_path_analysis = protected_path.get("analysis", {})
         evidence = {
             "raw_marker_counts": raw_counts,
             "sanitized_marker_counts": sanitized_counts,
@@ -1156,6 +1366,11 @@ def local_export_evidence():
             ),
             "mode": oct(fresh.stat().st_mode & 0o777),
             "written_matches_rendered": fresh_text == sanitized,
+            "transcript_copy_matches_sanitized": copy_text == sanitized,
+            "transcript_copy_markdown": copy_analysis["markdown"],
+            "transcript_copy_parent_content": copy_analysis["parent_content"],
+            "transcript_copy_child_content": copy_analysis["child_content"],
+            "transcript_copy_redacted": copy_analysis["redacted"],
             "overwrite_blocked": blocked,
             "overwrite_unchanged": unchanged,
             "overwrite_mode_unchanged": mode_unchanged,
@@ -1168,6 +1383,25 @@ def local_export_evidence():
             ),
             "editor_capture_present": editor_capture.is_file(),
             "editor_clipboard_untouched": not clipboard_capture.is_file(),
+            "editor_path_matches_returned": editor_path_arg == editor_path,
+            "protected_path": protected_path,
+            "protected_path_private": protected_path.get("private") is True,
+            "protected_path_child_content": protected_path.get("child_content", False),
+            "protected_path_parent_content": protected_path.get("parent_content", False),
+            "protected_path_redacted": protected_path.get("redacted", False),
+            "protected_path_matches_received": (
+                protected_path.get("matches_editor_capture") is True
+            ),
+            "protected_path_matches_sanitized": (
+                protected_path.get("matches_expected") is True
+            ),
+            "protected_path_child_markers": {
+                name: protected_path_analysis.get("markers", {}).get(name, False)
+                for name in (
+                    "child_brief", "child_tool_read", "child_code", "child_reply",
+                    "nested_child_tool",
+                )
+            },
         }
     evidence_line = json.dumps(evidence, sort_keys=True)
     if FAKE_CREDENTIAL in evidence_line:
@@ -1181,6 +1415,11 @@ def local_export_evidence():
         and evidence["code_block_credential_redacted"]
         and evidence["mode"] == "0o600"
         and evidence["written_matches_rendered"]
+        and evidence["transcript_copy_matches_sanitized"]
+        and evidence["transcript_copy_markdown"]
+        and evidence["transcript_copy_parent_content"]
+        and evidence["transcript_copy_child_content"]
+        and evidence["transcript_copy_redacted"]
         and evidence["overwrite_blocked"]
         and evidence["overwrite_unchanged"]
         and evidence["overwrite_mode_unchanged"]
@@ -1190,6 +1429,14 @@ def local_export_evidence():
         and evidence["editor_credential_removed"]
         and evidence["editor_capture_present"]
         and evidence["editor_clipboard_untouched"]
+        and evidence["editor_path_matches_returned"]
+        and evidence["protected_path"]["private"]
+        and evidence["protected_path"]["matches_expected"]
+        and evidence["protected_path"]["matches_editor_capture"]
+        and evidence["protected_path_child_content"]
+        and evidence["protected_path_parent_content"]
+        and evidence["protected_path_redacted"]
+        and all(evidence["protected_path_child_markers"].values())
     ):
         raise AssertionError("Local transcript export fixture failed: " + evidence_line)
     return evidence
@@ -1582,8 +1829,10 @@ def run_tui_editor_export(
     )
     files = set(Path(cwd).glob("session-*.md")) - existing
     source = "editor" if captured is not None else None
+    created_file_path = None
     if saved and captured is None and len(files) == 1:
         path = files.pop()
+        created_file_path = str(path)
         if path.is_file() and not path.is_symlink() and path.stat().st_size < 2097152:
             captured = path.read_text(encoding="utf-8")
             source = "save-to-file"
@@ -1593,6 +1842,7 @@ def run_tui_editor_export(
         "sent_keys": sent_keys,
         "captured": captured,
         "source": source,
+        "created_file_path": created_file_path,
         "screen_mentions_editor": any(
             term in screen.lower()
             for term in ("editor", "export", "copy", "transcript")
@@ -1605,10 +1855,12 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
     tui_root = Path(env["TMPDIR"]).parent / "tui-export"
     tui_root.mkdir(parents=True, exist_ok=True)
     stub, capture = create_editor_stub(tui_root)
+    editor_path_capture = tui_root / "editor-path.txt"
     clipboard_stub, clipboard_capture, shim_dir = create_clipboard_stub(tui_root)
     tui_env = dict(env)
     tui_env["EDITOR"] = str(stub)
     tui_env["TRANSCRIPT_EDITOR_CAPTURE"] = str(capture)
+    tui_env["TRANSCRIPT_EDITOR_PATH_CAPTURE"] = str(editor_path_capture)
     tui_env["TRANSCRIPT_CLIPBOARD_CAPTURE"] = str(clipboard_capture)
     tui_env["TRANSCRIPT_CLIPBOARD_STUB"] = str(clipboard_stub)
     tui_env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
@@ -1634,6 +1886,12 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
         "returncode": attempt["returncode"],
         "screen_mentions_export_control": attempt["screen_mentions_editor"],
     }
+    editor_path_arg = (
+        editor_path_capture.read_text(encoding="utf-8").strip()
+        if editor_path_capture.is_file() else None
+    )
+    if editor_path_arg is None and attempt.get("created_file_path"):
+        editor_path_arg = attempt["created_file_path"]
     for name, text in (
         ("editor", attempt["captured"]),
         (
@@ -1652,12 +1910,31 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
             and analysis["child_content"]
             and analysis["parent_content"]
         )
+        evidence[name + "_redacted"] = analysis["redacted"]
     if attempt["captured"] is not None:
         analysis = evidence["editor_analysis"]
         evidence["analysis"] = analysis
         evidence["markdown_and_child_content"] = (
             evidence["editor_markdown_and_child_content"]
         )
+        protected = analyze_protected_path(
+            editor_path_arg,
+            capture_text=attempt["captured"],
+            parent_session=parent_session,
+            child_sessions=child_sessions,
+        ) if editor_path_arg else {"observed": False}
+        evidence["protected_path"] = protected
+        evidence["protected_path_matches_received"] = (
+            protected.get("matches_editor_capture") is True
+        )
+        evidence["protected_path_private"] = protected.get("private") is True
+        evidence["protected_path_child_content"] = protected.get(
+            "child_content", False,
+        )
+        evidence["protected_path_parent_content"] = protected.get(
+            "parent_content", False,
+        )
+        evidence["protected_path_redacted"] = protected.get("redacted", False)
     elif evidence["clipboard_capture_present"]:
         evidence["source"] = "clipboard-stub"
         evidence["captured"] = True

@@ -7,15 +7,22 @@ permissions, or activation, and it does not claim unobserved team controls.
 """
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
@@ -30,7 +37,13 @@ if __package__:
     from .verified_versions import SUPPORTED_VERSIONS, canonical_version
 else:
     from verified_versions import SUPPORTED_VERSIONS, canonical_version
-from test_cli_ux import KEY, Provider, gateway_session, terminal, user_text
+from test_cli_ux import (
+    KEY, Provider, gateway_session, terminal, user_text,
+)
+try:
+    from mini_screen import COLUMNS, ROWS, MiniScreen
+except ImportError:
+    from .mini_screen import COLUMNS, ROWS, MiniScreen
 from test_delegation_integration import (
     completed_results,
     generated_orchestrator_config,
@@ -81,6 +94,15 @@ TUI_CHILD = "probe-tui-read-child-" + secrets.token_hex(6)
 TUI_SCOPE = "probe-tui-scope-" + secrets.token_hex(6)
 TUI_RESULT = "probe-tui-result-" + secrets.token_hex(6)
 TUI_REPLY = "probe-tui-reply-" + secrets.token_hex(6)
+NAV_PARENT = "team-navigation-parent-" + secrets.token_hex(6)
+NAV_CHILD = "team-navigation-child-" + secrets.token_hex(6)
+NAV_RESULT = "team-navigation-result-" + secrets.token_hex(6)
+NAV_FINAL = "team-navigation-final-" + secrets.token_hex(6)
+NAV_FOLLOW = "team-navigation-followup-" + secrets.token_hex(6)
+NAV_FOLLOW_RESULT = "team-navigation-followup-result-" + secrets.token_hex(6)
+NAV_FOLLOW_FINAL = "team-navigation-followup-final-" + secrets.token_hex(6)
+NAV_OWNER = "nav-owner-" + secrets.token_hex(4)
+NAV_WORKTREE = "team-navigation-worktree-" + secrets.token_hex(6)
 
 SCRIPTED_INPUT_TOKENS = 100
 SCRIPTED_OUTPUT_TOKENS = 10
@@ -133,12 +155,14 @@ class TeamDispatchProvider(Provider):
     """Scripted loopback provider that records roles, tools, owners and timings."""
 
     def record(self, model, *, scenario, role, owner, started, tools, tool_specs,
-               messages, users, calls, system):
+               messages, users, calls, system, session_id=None, directory=None):
         finished = time.monotonic()
         entry = {
             "scenario": scenario,
             "role": role,
             "owner": owner,
+            "session_id": session_id,
+            "directory": directory,
             "started_at": started,
             "finished_at": finished,
             "elapsed_ms": int(round((finished - started) * 1000)),
@@ -202,6 +226,13 @@ class TeamDispatchProvider(Provider):
         if self.headers.get("Authorization") != "Bearer " + KEY:
             return self.send_error(403)
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        request_session = None
+        for header in ("x-opencode-session-id", "x-session-id", "x-opencode-session"):
+            value = self.headers.get(header)
+            if value:
+                request_session = value
+                break
+        request_directory = self.headers.get("x-opencode-directory")
         model = data.get("model")
         if model not in ("fixture-light", "fixture-deep"):
             return self.send_error(400)
@@ -313,6 +344,67 @@ class TeamDispatchProvider(Provider):
                 content = SMALL_RESULT
             else:
                 return self.send_error(400)
+        elif NAV_PARENT in all_users:
+            scenario, role = "navigation", "lead"
+            if not {"read", "edit", "write", "subagent"} <= tools:
+                return self.send_error(403)
+            results = completed_results(users)
+            if not subagent_calls:
+                tool_calls = [tool_call(
+                    "subagent",
+                    {
+                        "agent": "general",
+                        "description": "Owner " + NAV_OWNER,
+                        "prompt": (
+                            NAV_CHILD
+                            + "\nOwner: " + NAV_OWNER
+                            + "\nWorktree: " + NAV_WORKTREE
+                            + "\nCriterion: return the fixture evidence."
+                        ),
+                    },
+                    "call_nav_child",
+                )]
+                finish = "tool_calls"
+            elif len(subagent_calls) == 1:
+                if results:
+                    if NAV_RESULT not in results[-1][1]:
+                        return self.send_error(400)
+                    content = (
+                        NAV_FINAL + "\nParent owner: orchestrator"
+                        + "\nParent worktree: " + NAV_WORKTREE
+                        + "\nChild owner: " + NAV_OWNER
+                    )
+                else:
+                    content = "Pending"
+            elif len(subagent_calls) == 2:
+                if len(results) < 2:
+                    content = "Pending"
+                elif (
+                    subagent_calls[1]["args"].get("sessionID") == results[0][0]
+                    and NAV_FOLLOW_RESULT in results[-1][1]
+                ):
+                    content = (
+                        NAV_FOLLOW_FINAL + "\nParent owner: orchestrator"
+                        + "\nParent worktree: " + NAV_WORKTREE
+                    )
+                else:
+                    return self.send_error(400)
+            else:
+                return self.send_error(400)
+        elif NAV_FOLLOW in all_users or NAV_CHILD in all_users:
+            scenario, role = "navigation", "child"
+            owner = NAV_OWNER
+            if not {"read", "write", "edit"} <= tools:
+                return self.send_error(403)
+            if NAV_FOLLOW in all_users:
+                if NAV_RESULT not in json.dumps(messages):
+                    return self.send_error(400)
+                content = NAV_FOLLOW_RESULT
+            else:
+                content = (
+                    NAV_RESULT + "\nChild owner: " + NAV_OWNER
+                    + "\nChild worktree: " + NAV_WORKTREE
+                )
         elif FOLLOW_PARENT in all_users:
             scenario, role = "id_followup", "lead"
             if not {"read", "edit", "write", "subagent"} <= tools:
@@ -575,6 +667,8 @@ class TeamDispatchProvider(Provider):
             users=users,
             calls=calls,
             system=system,
+            session_id=request_session,
+            directory=request_directory,
         )
         return self.send_sse(
             model, content=content, tool_calls=tool_calls, finish=finish,
@@ -990,6 +1084,266 @@ def exercise_parallel_writers(gateway, summary):
     }
 
 
+class NavigationTerminal:
+    """Small PTY harness that sends real keys and composites stable screen text."""
+
+    CURSOR_QUERY = b"\x1b[6n"
+
+    def __init__(self, command, root, env):
+        self.raw = bytearray()
+        self.screen = MiniScreen()
+        self.cursor_scan = 0
+        self.screen_offset = 0
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+        self.proc = subprocess.Popen(
+            command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True,
+        )
+        os.close(slave)
+        self.inputs = []
+
+    def pump(self, timeout):
+        if not select.select([self.master], [], [], max(0.0, timeout))[0]:
+            return False
+        try:
+            chunk = os.read(self.master, 65536)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                return False
+            raise
+        if not chunk:
+            return False
+        self.raw.extend(chunk)
+        while True:
+            at = self.raw.find(self.CURSOR_QUERY, self.cursor_scan)
+            if at < 0:
+                self.cursor_scan = max(0, len(self.raw) - (len(self.CURSOR_QUERY) - 1))
+                break
+            end = at + len(self.CURSOR_QUERY)
+            if self.screen_offset < end:
+                self.screen.feed(bytes(self.raw[self.screen_offset:end]))
+                self.screen_offset = end
+            row = min(ROWS, self.screen.row + 1)
+            column = min(COLUMNS, self.screen.column + 1)
+            try:
+                os.write(self.master, f"\x1b[{row};{column}R".encode())
+            except OSError:
+                pass
+            self.cursor_scan = end
+        if self.screen_offset < len(self.raw):
+            self.screen.feed(bytes(self.raw[self.screen_offset:]))
+            self.screen_offset = len(self.raw)
+        return True
+
+    def wait_for(self, predicate, timeout, settle=0.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            self.pump(min(0.15, max(0.0, remaining)))
+            if self.screen.ready and predicate(self):
+                if settle <= 0:
+                    return True
+                settle_deadline = time.monotonic() + settle
+                while time.monotonic() < settle_deadline:
+                    self.pump(min(0.1, max(0.0, settle_deadline - time.monotonic())))
+                return bool(predicate(self))
+            if self.proc.poll() is not None:
+                break
+        return bool(self.screen.ready and predicate(self))
+
+    def contains(self, marker):
+        return self.screen.contains(marker)
+
+    def text(self):
+        return "\n".join("".join(line).rstrip() for line in self.screen.lines)
+
+    def send(self, payload, label):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        stamp = int(time.time() * 1000)
+        while payload:
+            written = os.write(self.master, payload)
+            if not written:
+                raise OSError("PTY did not accept input")
+            payload = payload[written:]
+        self.inputs.append({"label": label, "epoch_ms": stamp})
+
+    def submit(self, text, label):
+        self.send(text, label + ".text")
+        if not self.wait_for(lambda self: self.contains(text), 10):
+            raise AssertionError("Prompt text did not appear in the TUI: " + label)
+        time.sleep(0.15)
+        self.send("\r", label + ".enter")
+        time.sleep(0.1)
+
+    def chord(self, leader, key, label, wait=0.7):
+        self.send(leader, label + ".leader")
+        self.wait_for(lambda _: False, 0.25)
+        self.send(key, label + ".key")
+        self.wait_for(lambda _: False, wait)
+
+    def terminate(self):
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.proc.kill()
+                self.proc.wait()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def session_records_for(records, role):
+    return [record for record in records if record.get("role") == role]
+
+
+def exercise_navigation(gateway, summary):
+    config = generated_orchestrator_config(gateway, "team-navigation-routing")
+    reset_records(gateway)
+    checked = []
+    project = root = None
+
+    with tempfile.TemporaryDirectory(prefix="opencode-team-navigation-") as tmp:
+        root = Path(tmp)
+        project, env = prepare_cli_session(gateway, config, root, env_key=False)
+        env.update({
+            "TERM": "xterm-256color",
+            "LANG": "en_US.UTF-8",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        })
+        session = NavigationTerminal(
+            [os.environ["OPENCODE_TEST_BINARY"], "--standalone", "--prompt", NAV_PARENT],
+            project, env,
+        )
+        try:
+            started = session.wait_for(lambda s: s.contains("Auto"), 35)
+            assert started, "TUI did not show configured model name Auto"
+            parent_ready = session.wait_for(
+                lambda s: s.contains(NAV_FINAL) and s.contains(NAV_WORKTREE), 35,
+                settle=0.8,
+            )
+            assert parent_ready, "Parent completion was not visible"
+            parent_before = session.text()
+            session.chord(b"\x18", b"\x1b[C", "session_child_cycle")
+            child_ready = session.wait_for(
+                lambda s: s.contains(NAV_RESULT) and not s.contains(NAV_FINAL),
+                10, settle=0.8,
+            )
+            if not child_ready:
+                for row, line in enumerate(session.screen.lines, 1):
+                    col = "".join(line).find("General finished")
+                    if col >= 0:
+                        for suffix in ("M", "m"):
+                            session.send(f"\x1b[<0;{col+3};{row}{suffix}", "child_row")
+                        child_ready = session.wait_for(
+                            lambda s: s.contains(NAV_RESULT) and not s.contains(NAV_FINAL), 5)
+                        break
+            child_state = {
+                "session_id": "ses_navigation_child_pending",
+                "text": session.text(),
+                "source": "tui_child_view",
+            }
+            assert child_ready, (
+                "TUI child navigation did not expose the child view; "
+                "child=" + session.text()[-1600:]
+            )
+            if session.contains("Subagents") and session.contains("esc"):
+                session.send(b"\x1b", "dismiss_child_view")
+            else:
+                session.chord(b"\x18", b"\x1b[A", "session_parent")
+            parent_returned = session.wait_for(
+                lambda s: s.contains(NAV_FINAL) and s.contains("orchestrator"), 10,
+                settle=0.8,
+            )
+            if not parent_returned:
+                session.send(b"\x1b", "dismiss_child_view")
+                parent_returned = session.wait_for(
+                    lambda s: s.contains(NAV_FINAL) and s.contains("orchestrator"), 5)
+            parent_after = session.text()
+            records = scenario_records(gateway, "navigation")
+            parents = session_records_for(records, "lead")
+            children = session_records_for(records, "child")
+            assert parents and children, records
+            parent_session_id = parents[-1].get("session_id")
+            child_session_id = children[-1].get("session_id")
+            # Provider headers are optional. Bind this isolated pair to the
+            # exact rendered messages and the parent's completed task receipt.
+            import sqlite3
+            from contextlib import closing
+            db, = root.rglob("opencode.db")
+            assert db.resolve().is_relative_to(root.resolve())
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                def observed_id(marker):
+                    ids = {sid for sid, data in conn.execute(
+                        "SELECT session_id, data FROM session_part WHERE type='text'"
+                    ) if marker in data}
+                    assert len(ids) == 1, ("ambiguous navigation marker", len(ids))
+                    return ids.pop()
+                parent_id = observed_id(NAV_FINAL)
+                child_id = observed_id(NAV_RESULT)
+            assert parent_id != child_id
+            assert parent_session_id in (None, parent_id)
+            assert child_session_id in (None, child_id)
+            assert session_ids_from_parent(records) == [child_id]
+            parent_session_id, child_session_id = parent_id, child_id
+            assert NAV_RESULT in child_state["text"] and NAV_FINAL not in child_state["text"]
+            child_state["session_id"] = child_session_id
+            assert parent_returned, parent_after[-1600:]
+            nav = team_dispatch.summarize_tui_navigation(
+                parent_before + "\n" + parent_after,
+                parent_session_ids=[parent_session_id],
+                child_session_ids=[child_session_id],
+                session_bindings={
+                    parent_session_id: {
+                        "owner": "orchestrator",
+                        "worktree": NAV_WORKTREE,
+                    },
+                    child_session_id: {
+                        "owner": NAV_OWNER,
+                        "worktree": NAV_WORKTREE,
+                    },
+                },
+                visible_states=[
+                    {"session_id": parent_session_id, "text": parent_before},
+                    child_state,
+                    {"session_id": parent_session_id, "text": parent_after},
+                ],
+            )
+            assert nav["parent_visible"], nav
+            assert nav["child_visible"], nav
+            assert nav["ownership_matches"], nav
+            assert nav["child_navigation_driven"], nav
+            assert nav["team_visibility_driven"], nav
+            checked.append(True)
+        finally:
+            session.terminate()
+
+    assert checked == [True]
+    summary["navigation"] = {
+        "completed": True,
+        "parent_session_id": parent_session_id,
+        "child_session_id": child_session_id,
+        "owner": NAV_OWNER,
+        "worktree": NAV_WORKTREE,
+        "parent_view_visible": True,
+        "child_view_visible": True,
+        "returned_to_parent": True,
+        "child_navigation_driven": nav["child_navigation_driven"],
+        "team_visibility_driven": nav["team_visibility_driven"],
+        "ownership_matches": nav["ownership_matches"],
+    }
+
+
 def exercise_tui_effective_profile(gateway, summary):
     config = generated_orchestrator_config(gateway, "probe-tui-routing")
     reset_records(gateway)
@@ -1396,6 +1750,7 @@ def main():
         summary["investigation_comparison"] = native_baseline_comparison(summary)
         exercise_id_followup(gateway, summary)
         exercise_parallel_writers(gateway, summary)
+        exercise_navigation(gateway, summary)
         exercise_tui_effective_profile(gateway, summary)
         controls = tool_control_probe(gateway)
     summary["controls"] = controls
@@ -1408,9 +1763,13 @@ def main():
     if not controls["cancellation"]:
         missing.append("cancellation")
     tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
-    if not controls["team_visibility"] and not tui_observation["team_visibility_observed"]:
+    navigation = summary["navigation"]
+    verified_pair = (navigation["completed"] and navigation["returned_to_parent"]
+                     and navigation["parent_session_id"] != navigation["child_session_id"]
+                     and len(navigation["ownership_matches"]) == 2)
+    if not (verified_pair and navigation["team_visibility_driven"]):
         missing.append("team_visibility")
-    if not controls["child_navigation"] and not tui_observation["child_navigation_driven"]:
+    if not (verified_pair and navigation["child_navigation_driven"]):
         missing.append("child_navigation")
     if not controls["worktree_create_tools"]:
         missing.append("worktree_isolation")
@@ -1438,7 +1797,7 @@ def main():
     ]:
         raise AssertionError("TUI did not observe the configured Orchestrator prompt")
     tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
-    if args.require_team_controls and not tui_observation["team_visibility_driven"]:
+    if args.require_team_controls and not (verified_pair and navigation["team_visibility_driven"]):
         raise AssertionError("TUI did not drive real parent and child team visibility")
     if not args.require_team_controls and summary["tui_effective_profile"][
         "orchestrator_prompt_observed"
