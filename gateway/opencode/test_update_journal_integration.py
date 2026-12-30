@@ -156,6 +156,9 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         }
         runtimes = {}
         for host in self.hosts:
+            managers[host.name].ssh_destination = 'deploy@forge.internal'
+            managers[host.name].effective_port = 22
+            managers[host.name].ssh_runner = runners[host.name]
             runtimes[host.name] = {
                 'kind': 'linux_services',
                 'home': host.home,

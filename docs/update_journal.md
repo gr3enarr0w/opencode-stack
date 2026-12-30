@@ -229,6 +229,27 @@ presence check (`env:` references; no `credential_check` callback can be named
 from JSON, and no keychain or secret values are read by this module); existing
 local managed runtimes are used.
 Failure and live drift are reported without mutating host state and exit 1.
+- **Installer entry point.** `gateway/provision_mac.py` exposes the same
+  validated local journal actions without arbitrary remote shell or live
+  activation:
+  ```sh
+  python3 -B gateway/provision_mac.py --update-deployment DIR \
+    --update-runtimes runtimes.json
+  python3 -B gateway/provision_mac.py --update-resume --update-deployment DIR \
+    --update-runtimes runtimes.json
+  python3 -B gateway/provision_mac.py --update-resume --apply \
+    --update-deployment DIR --update-runtimes runtimes.json
+  ```
+  The default update action is a read-only preview. `--update-resume` alone is
+  also a preview; `--apply` is accepted only with `--update-resume`.
+  `--update-deployment` and `--update-runtimes` are required together and
+  cannot be mixed with `--rollback`, `--profile`, `--gsd-core`, or explicit
+  `--home`/`--gateway` paths. Before invoking the journal, the installer reads
+  and validates the stored plan and the explicit runtime JSON; a macOS
+  `managed_jobs` runtime must use a `gui/<uid>` domain matching the local user,
+  and Linux runtimes must use the supported explicit fields. The installer
+  invokes only the fixed `update_journal.py` subcommand with argument lists
+  (never a shell) and reports the journal's structured result or failure.
 - **Hosted/paid behavior.** No provider credits, hosted calls or user-memory
   writes are exercised by these tests.
 

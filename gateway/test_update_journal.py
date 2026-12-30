@@ -1271,6 +1271,33 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('duplicate keys', stderr)
 
+    def test_cli_runtime_rejects_foreign_local_host_identity(self):
+        host = self.host1
+        runtimes_file = self.root / 'identity-runtimes.json'
+        runtimes_file.write_text(json.dumps({
+            'host-one': {'home': str(host.home), 'stage': str(self.root / 'stage')},
+        }), encoding='utf-8')
+        foreign = update_journal.build_plan('identity-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid() + 1}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'host identity'):
+            update_journal.load_cli_runtimes(runtimes_file, foreign)
+        local = update_journal.build_plan('identity-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        runtimes = update_journal.load_cli_runtimes(runtimes_file, local)
+        self.assertEqual(runtimes['host-one']['launchctl'].domain, f'gui/{os.getuid()}')
+
     def test_release_plan_revision_validation_and_immutable_storage(self):
         artifacts_v1 = {ARTIFACT_CONFIG: (b'{"generation":1}\n', 0o600)}
         artifacts_v2 = {ARTIFACT_CONFIG: (b'{"generation":2}\n', 0o700)}
@@ -1931,6 +1958,67 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(summary['phase'], 'rolled-back')
         self.assertEqual(summary['failure'], failure)
 
+    def test_linux_ssh_staging_refuses_unbound_local_manager_without_activation(self):
+        host = self.host1
+        baseline = self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-release-unbound-manager')
+        manager = LinuxFakeManager()
+        remote_root = self.root / 'remote-unbound-manager-root'
+        runner = LocalHelperRunner()
+        directory = self.make_deployment('linux-ssh-unbound-manager')
+        self.write_plan(
+            directory, self.make_linux_plan('linux-ssh-unbound-one', host, stage))
+        runtime = self.linux_runtime(
+            host, stage, manager, self.ssh_settings(runner, remote_root))
+        before = self.tree_snapshot(host.home)
+
+        with self.assertRaisesRegex(
+                update_journal.UpdateJournalError, 'remote manager|host identity'):
+            update_journal.apply(directory, {host.name: runtime})
+
+        self.assertEqual(runner.operations(), ['inspect'])
+        self.assertEqual(manager.mutations(), [])
+        self.assertEqual(self.tree_snapshot(host.home), before)
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        self.assertFalse(remote_root.exists())
+        self.assert_preserved(host, baseline)
+
+    def test_linux_ssh_staging_refuses_mismatched_manager_identity_without_activation(self):
+        host = self.host1
+        baseline = self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-release-mismatched-manager')
+        manager = LinuxFakeManager()
+        remote_root = self.root / 'remote-mismatched-manager-root'
+        runner = LocalHelperRunner()
+        manager.ssh_destination = 'other@forge.internal'
+        manager.effective_port = 22
+        manager.ssh_runner = runner
+        directory = self.make_deployment('linux-ssh-mismatched-manager')
+        self.write_plan(
+            directory, self.make_linux_plan('linux-ssh-mismatched-one', host, stage))
+        runtime = self.linux_runtime(
+            host, stage, manager, self.ssh_settings(runner, remote_root))
+        before = self.tree_snapshot(host.home)
+
+        for destination, port, transport in (
+            ('other@forge.internal', 22, runner),
+            ('deploy@forge.internal', 2222, runner),
+            ('deploy@forge.internal', 22, LocalHelperRunner()),
+        ):
+            manager.ssh_destination = destination
+            manager.effective_port = port
+            manager.ssh_runner = transport
+            with self.subTest(destination=destination, port=port), self.assertRaisesRegex(
+                    update_journal.UpdateJournalError, 'remote manager|host identity'):
+                update_journal.apply(directory, {host.name: runtime})
+
+        self.assertEqual(runner.operations(), ['inspect'] * 3)
+        self.assertEqual(manager.mutations(), [])
+        self.assertEqual(self.tree_snapshot(host.home), before)
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        self.assertFalse(remote_root.exists())
+        self.assert_preserved(host, baseline)
+
     def test_linux_journal_ssh_staging_and_completed_verification(self):
         host = self.host1
         baseline = self.seed_linux_user_state(host)
@@ -1941,6 +2029,9 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         directory = self.make_deployment('linux-ssh')
         self.write_plan(
             directory, self.make_linux_plan('linux-ssh-one', host, stage))
+        manager.ssh_destination = 'deploy@forge.internal'
+        manager.effective_port = 22
+        manager.ssh_runner = runner
         runtime = self.linux_runtime(
             host, stage, manager, self.ssh_settings(runner, remote_root))
         runtimes = {host.name: runtime}
@@ -2008,6 +2099,9 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         directory = self.make_deployment('linux-ssh-failure')
         self.write_plan(
             directory, self.make_linux_plan('linux-ssh-failure-one', host, stage))
+        manager.ssh_destination = 'deploy@forge.internal'
+        manager.effective_port = 22
+        manager.ssh_runner = runner
         runtime = self.linux_runtime(
             host, stage, manager, self.ssh_settings(runner, remote_root))
         runtimes = {host.name: runtime}
@@ -2075,6 +2169,9 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.write_plan(
             directory,
             self.make_linux_plan('linux-ssh-verify-drift-one', host, stage))
+        manager.ssh_destination = 'deploy@forge.internal'
+        manager.effective_port = 22
+        manager.ssh_runner = runner
         runtime = self.linux_runtime(
             host, stage, manager, self.ssh_settings(runner, remote_root))
         runtimes = {host.name: runtime}
