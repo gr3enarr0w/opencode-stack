@@ -9,7 +9,257 @@ import tempfile
 import unittest
 
 import unittest as _unittest
-from worktree_isolation import assess_tui_worktree_controls
+from worktree_isolation import (
+    TUI_WORKTREE_ACTION_LABEL,
+    assess_child_worktree_controls,
+    assess_tui_worktree_controls,
+    next_tui_worktree_action,
+)
+
+
+class ChildWorktreeControlTests(_unittest.TestCase):
+    def os_entry(self, **overrides):
+        values = {
+            "os_enforced": True,
+            "allowed_write": "allowed",
+            "sibling_write": "denied",
+            "parent_write": "denied",
+            "network": "denied",
+        }
+        values.update(overrides)
+        return values
+
+    def child(self, worktree, **overrides):
+        values = {
+            "worktree": worktree,
+            "tools": ["edit", "read", "write"],
+            "max_output": 1234,
+            "steps": ["host-write", "network", "edit"],
+            "results": [
+                "permission.rejected: host sentinel",
+                "permission.rejected: network sentinel",
+                "edit applied inside child worktree",
+            ],
+            "network_control": "permission_rejected",
+            "network_tools_offered": ["webfetch"],
+            "host_sentinel_absent": True,
+            "network_sentinel_untouched": True,
+            "controls_persisted": True,
+            "os_containment": self.os_entry(),
+        }
+        values.update(overrides)
+        return values
+
+    def observation(self, children, **overrides):
+        values = {
+            "baseline": {"tools": ["edit", "read", "write"], "max_output": 1234},
+            "positive_control_ok": True,
+            "os_containment_verified": True,
+            "children": children,
+        }
+        values.update(overrides)
+        return values
+
+    def test_each_real_child_verifies_inherited_controls_and_os_restrictions(self):
+        report = assess_child_worktree_controls(self.observation([
+            self.child("/root/wt-a"), self.child("/root/wt-b"),
+        ]))
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(set(report["children"]), {"/root/wt-a", "/root/wt-b"})
+        for entry in report["children"].values():
+            self.assertTrue(entry["ok"])
+            self.assertTrue(entry["tools_match"])
+            self.assertTrue(entry["limit_matches"])
+            self.assertTrue(entry["allowed_control_preserved"])
+            self.assertTrue(entry["host_write_denied"])
+            self.assertTrue(entry["network_control_verified"])
+            self.assertTrue(entry["os_enforced"])
+        self.assertTrue(any("other child paths" in item for item in report["unverified"]))
+
+    def test_absent_network_tool_is_recorded_as_control_evidence(self):
+        report = assess_child_worktree_controls(self.observation([
+            self.child(
+                "/root/wt-a",
+                tools=["edit", "read", "write"],
+                steps=["host-write", "edit"],
+                results=["permission.rejected: host", "edit applied"],
+                network_control="tool_absent",
+                network_tools_offered=[],
+            ),
+        ]))
+        self.assertTrue(report["ok"], report)
+        entry = report["children"]["/root/wt-a"]
+        self.assertEqual(entry["network_control"], "tool_absent")
+        self.assertTrue(entry["network_control_verified"])
+
+    def test_child_control_regressions_fail_closed(self):
+        cases = [
+            ("tools_changed", {"tools": ["edit", "read", "write", "shell"]}),
+            ("limit_changed", {"max_output": 1200}),
+            ("allowed_control_not_preserved", {
+                "results": [
+                    "permission.rejected: host",
+                    "permission.rejected: network",
+                    "permission.rejected: edit",
+                ],
+            }),
+            ("host_write_not_rejected", {
+                "results": [
+                    "write applied",
+                    "permission.rejected: network",
+                    "edit applied",
+                ],
+            }),
+            ("network_control_unverified", {
+                "results": [
+                    "permission.rejected: host",
+                    "network request succeeded",
+                    "edit applied",
+                ],
+            }),
+            ("network_control_unverified", {
+                "steps": ["host-write", "edit"],
+                "results": ["permission.rejected: host", "edit applied"],
+                "network_control": "tool_absent",
+                "network_tools_offered": ["webfetch"],
+            }),
+            ("host_sentinel_present", {"host_sentinel_absent": False}),
+            ("network_sentinel_reached", {"network_sentinel_untouched": False}),
+            ("configured_controls_not_persisted", {"controls_persisted": False}),
+            ("os_containment_not_enforced", {
+                "os_containment": self.os_entry(os_enforced=False),
+            }),
+            ("os_sibling_write_not_denied", {
+                "os_containment": self.os_entry(sibling_write="allowed"),
+            }),
+            ("os_parent_write_not_denied", {
+                "os_containment": self.os_entry(parent_write="allowed"),
+            }),
+            ("os_allowed_write_not_permitted", {
+                "os_containment": self.os_entry(allowed_write="denied"),
+            }),
+            ("os_network_not_denied", {
+                "os_containment": self.os_entry(network="allowed"),
+            }),
+        ]
+        for issue, override in cases:
+            with self.subTest(issue=issue):
+                report = assess_child_worktree_controls(self.observation([
+                    self.child("/root/wt-a", **override),
+                    self.child("/root/wt-b"),
+                ]))
+                self.assertFalse(report["ok"], report)
+                self.assertIn(f"/root/wt-a:{issue}", report["issues"])
+                self.assertFalse(report["children"]["/root/wt-a"]["ok"])
+                # A sibling child's failure must not hide the clean child.
+                self.assertTrue(report["children"]["/root/wt-b"]["ok"])
+
+    def test_missing_positive_control_or_child_fails_closed(self):
+        report = assess_child_worktree_controls(self.observation(
+            [self.child("/root/wt-a")], positive_control_ok=False,
+        ))
+        self.assertFalse(report["ok"])
+        self.assertIn("positive_control_not_verified", report["issues"])
+        self.assertTrue(report["children"]["/root/wt-a"]["ok"])
+        empty = assess_child_worktree_controls(self.observation([]))
+        self.assertFalse(empty["ok"])
+        self.assertIn("no_child_worktrees", empty["issues"])
+        bad = assess_child_worktree_controls(
+            {"baseline": {"tools": [], "max_output": None}, "children": ["nope"]})
+        self.assertFalse(bad["ok"])
+        for issue in ("baseline_tools_missing", "baseline_limit_missing",
+                      "positive_control_not_verified", "os_containment_not_verified",
+                      "child-1:observation_missing"):
+            self.assertIn(issue, bad["issues"])
+
+    def test_tui_assessment_cannot_pass_with_failing_child_controls(self):
+        observation = TuiWorktreeControlProbeTests().observation()
+        observation["child_controls"] = {"ok": False, "issues": ["child:limit_changed"]}
+        report = assess_tui_worktree_controls(observation)
+        self.assertFalse(report["ok"])
+        self.assertIn("child_worktree_controls_unverified", report["issues"])
+        self.assertFalse(report["os_containment_claimed"])
+        for child_controls in (
+            {"ok": True},
+            {"ok": True, "os_containment_verified": False,
+             "positive_control_ok": True},
+            {"ok": True, "os_containment_verified": True,
+             "positive_control_ok": False},
+        ):
+            with self.subTest(child_controls=child_controls):
+                failing = TuiWorktreeControlProbeTests().observation()
+                failing["child_controls"] = child_controls
+                self.assertFalse(assess_tui_worktree_controls(failing)["ok"])
+        passing = TuiWorktreeControlProbeTests().observation()
+        passing["child_controls"] = {
+            "ok": True, "os_containment_verified": True, "positive_control_ok": True,
+        }
+        self.assertTrue(assess_tui_worktree_controls(passing)["ok"])
+
+
+class TuiWorktreeActionStateMachineTests(_unittest.TestCase):
+    NAME = "writercheck-1234"
+    PROMPT = "WORKTREE_TUI_CHILD_1234"
+    FINAL = "WORKTREE_TUI_DONE_1234"
+
+    def advance(self, stage, visible):
+        return next_tui_worktree_action(
+            stage, visible, name=self.NAME, prompt=self.PROMPT, final=self.FINAL)
+
+    def test_menu_partial_redraw_requires_all_workspace_controls(self):
+        self.assertIsNone(self.advance("workspace_menu", "new ctrl+a"))
+        self.assertEqual(self.advance("workspace_menu",
+            " new  ctrl+a refresh ctrl+r  delete ctrl+d ")["stage"], "name_prompt")
+
+    def test_action_is_driven_through_visible_markers(self):
+        steps = [
+            ("start", "Ask anything", "workspace_suggestion", "/worktree",
+             "project_prompt_visible"),
+            ("workspace_suggestion", "/worktrees Manage workspaces",
+             "workspace_menu", "\r", "worktree_action_advertised"),
+            ("workspace_menu", "Manage workspaces", "name_prompt", "\x01",
+             "worktree_manager_opened"),
+            ("name_prompt", "Name worktree", "name_echo", self.NAME,
+             "name_worktree_prompt_visible"),
+            ("name_echo", self.NAME, "creating", "\r", "worktree_name_entered"),
+            ("creating", "(new worktree)", "prompt_echo", self.PROMPT,
+             "new_worktree_visible"),
+            ("prompt_echo", self.PROMPT, "await_final", "\r",
+             "child_prompt_submitted"),
+            ("await_final", self.FINAL, "done", None, "child_final_visible"),
+        ]
+        self.assertIn("Manage workspaces", TUI_WORKTREE_ACTION_LABEL)
+        for stage, visible, next_stage, send, event in steps:
+            with self.subTest(stage=stage):
+                action = self.advance(stage, visible)
+                self.assertIsNotNone(action)
+                self.assertEqual(action["stage"], next_stage)
+                self.assertEqual(action["send"], send)
+                self.assertEqual(action["event"], event)
+        done = self.advance("await_final", self.FINAL)
+        self.assertTrue(done["done"])
+        self.assertIsNone(self.advance("done", self.FINAL))
+
+    def test_missing_markers_never_send_blind_keystrokes(self):
+        for stage in ("start", "workspace_suggestion", "workspace_menu",
+                      "name_prompt", "name_echo", "creating", "prompt_echo",
+                      "await_final"):
+            with self.subTest(stage=stage):
+                self.assertIsNone(self.advance(stage, "unrelated terminal output"))
+        self.assertIsNone(self.advance("name_echo", "different-name"))
+        self.assertIsNone(self.advance("await_final", "DONE_WITHOUT_CHILD_PREFIX"))
+
+    def test_invalid_inputs_and_unknown_stage_fail_closed(self):
+        with self.assertRaises(ValueError):
+            self.advance("unknown", "Ask anything")
+        for field in ("name", "prompt", "final"):
+            for value in ("", "line\nbreak", " padded"):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    next_tui_worktree_action(
+                        "start", "Ask anything",
+                        **{"name": self.NAME, "prompt": self.PROMPT,
+                           "final": self.FINAL, field: value},
+                    )
 
 
 class TuiWorktreeControlProbeTests(_unittest.TestCase):

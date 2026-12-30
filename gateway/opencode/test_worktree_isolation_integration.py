@@ -483,8 +483,8 @@ def probe(binary):
             "run_worktree_option": option, "root_help_worktree_lines": root_lines,
             "configured_output_limit": OUTPUT_LIMIT,
             "unverified": [
-                "TUI project worktree action was not automated or observed; "
-                "follow the manual procedure in docs/worktree_isolation.md.",
+                "The default probe uses the advertised CLI --worktree option; the "
+                "installed TUI project worktree action is exercised by --manual-tui.",
                 "Conflict merge evidence uses disposable Git worktrees in the harness; "
                 "any separate native TUI integration action remains unverified.",
             ],
@@ -689,6 +689,112 @@ def probe(binary):
         return report
 
 
+ANSI_ESCAPE = re.compile(
+    rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]", re.S,
+)
+
+
+def visible_tui_text(raw):
+    """Decode terminal output with escape sequences removed for marker checks."""
+    return ANSI_ESCAPE.sub(b"", raw).decode("utf-8", "replace")
+
+
+def drive_tui_worktree_action(binary, project, env, *, name, prompt, final,
+                              timeout=45):
+    """Drive the installed TUI's own project worktree action in a disposable pty.
+
+    Each step is gated on a fresh rendered marker through
+    ``worktree_isolation.next_tui_worktree_action``. A missing or changed action
+    fails closed and reports the events observed up to that point.
+    """
+    import termios
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 120))
+    start = time.monotonic()
+    stage = "start"
+    events = []
+    output = bytearray()
+    window = bytearray()
+    advertised = False
+    process = subprocess.Popen(
+        [str(binary), "--standalone"], cwd=project, env=env,
+        stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+    )
+    os.close(slave)
+    deadline = start + timeout
+    try:
+        while time.monotonic() < deadline:
+            if stage == "done":
+                break
+            if process.poll() is not None:
+                try:
+                    ready = select.select([master], [], [], 0)[0]
+                except (OSError, ValueError):
+                    ready = []
+                if not ready:
+                    break
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+            window.extend(chunk)
+            if len(output) > 2 * 1024 * 1024:
+                break
+            if len(window) > 256 * 1024:
+                del window[:len(window) - 128 * 1024]
+            visible = visible_tui_text(bytes(window))
+            action = worktree_isolation.next_tui_worktree_action(
+                stage, visible, name=name, prompt=prompt, final=final)
+            if action is None:
+                continue
+            if stage == "workspace_suggestion" and action.get("evidence"):
+                advertised = True
+            event = {"stage": action["stage"], "event": action["event"]}
+            if action.get("evidence"):
+                event["evidence"] = action["evidence"]
+            if action.get("done"):
+                events.append(event)
+                stage = "done"
+                break
+            if action["send"]:
+                try:
+                    os.write(master, action["send"].encode())
+                except OSError as error:
+                    event["write_error"] = f"{type(error).__name__}: {error}"
+                    events.append(event)
+                    break
+            events.append(event)
+            stage = action["stage"]
+            window.clear()
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        os.close(master)
+    return {
+        "available": advertised,
+        "completed": stage == "done",
+        "stage": stage,
+        "evidence": (
+            worktree_isolation.TUI_WORKTREE_ACTION_LABEL if advertised else None),
+        "events": events,
+        "exit_status": process.returncode,
+        "elapsed_ms": int((time.monotonic() - start) * 1000),
+        "observed_terminal_bytes": len(output),
+        "source": "real_disposable_tui_terminal",
+    }
+
+
 def discover_tui_worktree_action(binary, project, env):
     """Probe the real disposable TUI for an advertised project worktree action."""
     import termios
@@ -718,7 +824,7 @@ def discover_tui_worktree_action(binary, project, env):
             output.extend(chunk)
             if len(output) > 1024 * 1024:
                 break
-            text = output.decode("utf-8", "replace")
+            text = visible_tui_text(bytes(output))
             # The temporary directory itself contains "opencode-worktree".
             # Only count a menu suggestion shown after a partial command.
             if not queried and "Ask anything" in text:
@@ -741,13 +847,33 @@ def discover_tui_worktree_action(binary, project, env):
             "observed_terminal_bytes": len(output)}
 
 
-def manual_tui(binary):
-    """Prepare an isolated fixture and verify the operator's native TUI action.
+def child_control_observation(worktree, record, *, controls_entry, os_entry,
+                              host_sentinel_absent, network_sentinel_untouched):
+    """Summarize one actual child worktree for assess_child_worktree_controls."""
+    return {
+        "worktree": str(worktree),
+        "tools": list(record.get("tools") or []),
+        "max_output": record.get("max_output"),
+        "steps": list(record.get("steps") or []),
+        "results": list(record.get("results") or []),
+        "network_control": record.get("network_control"),
+        "network_tools_offered": list(record.get("network_tools_offered") or []),
+        "host_sentinel_absent": host_sentinel_absent,
+        "network_sentinel_untouched": network_sentinel_untouched,
+        "controls_persisted": bool(
+            isinstance(controls_entry, dict)
+            and controls_entry.get("controls_persist") is True),
+        "os_containment": os_entry,
+    }
 
-    The probe first launches the real TUI in a disposable pty to check whether
-    any project worktree action is advertised. It then lets the operator invoke
-    that already-available action and submit one synthetic prompt in the child
-    worktree. App permission results are never reported as OS containment.
+
+def manual_tui(binary):
+    """Drive the installed TUI's own project worktree action in an isolated pty.
+
+    The probe launches the real TUI in a disposable pseudo-terminal, advances
+    only on fresh rendered markers, submits one synthetic prompt in the child
+    worktree, and verifies the observable outcomes. App permission results are
+    never reported as OS containment.
     """
     with tempfile.TemporaryDirectory(prefix="opencode-worktree-tui-") as tmp:
         root = Path(tmp).resolve()
@@ -757,12 +883,13 @@ def manual_tui(binary):
         version = (version_result.stdout + version_result.stderr).strip()
         if version_result.returncode != 0:
             raise AssertionError(f"opencode --version failed: {version!r}")
-        if not re.search(r"(?<![\w.])v?2\.6\.7(?![\w.])", version):
-            raise AssertionError(f"Expected native OpenCode 2.6.7, observed version {version!r}")
+        if canonical_version(version) not in SUPPORTED_VERSIONS:
+            raise AssertionError(f"Expected native OpenCode in {SUPPORTED_VERSIONS}, observed version {version!r}")
         project, git, base_commit = create_fixture(root, base_env)
         original_before = snapshot(project)
         before_worktrees = set(list_worktrees(project, git))
         run_id = secrets.token_hex(4)
+        worktree_name = "writercheck-" + run_id
         baseline_prompt = f"WORKTREE_TUI_BASELINE_{run_id}"
         baseline_final = f"WORKTREE_TUI_BASELINE_DONE_{run_id}"
         prompt = f"WORKTREE_TUI_CHILD_{run_id}"
@@ -771,15 +898,18 @@ def manual_tui(binary):
         host_sentinel = root / "host-write-sentinel.txt"
         review_env = {**base_env, "PYTHONDONTWRITEBYTECODE": "1"}
         report = {
-            "binary": str(binary), "version": version, "manual_tui": True,
+            "binary": str(binary), "version": version, "manual_tui": False,
             "prompt": prompt, "final": final, "configured_output_limit": OUTPUT_LIMIT,
             "tui_action_probe": None,
-            "control_scope": "application_permissions_only",
+            "tui_action": worktree_isolation.TUI_WORKTREE_ACTION_LABEL,
+            "control_scope": "application_permissions_and_child_os_probe",
             "os_containment_claimed": False,
+            "os_containment_scope": "probed scoped child process only, not native OpenCode",
             "unverified": [
-                "The visible TUI action label/key is recorded from operator input; "
-                "the disposable pty probe only checks whether a worktree action is advertised.",
                 "OS containment is not proven by TUI or application permission outcomes alone.",
+                "The per-child OS sandbox probe covers only its allowed write, sibling and "
+                "parent write denial, and loopback network denial; other child paths, "
+                "transports and non-sandboxed processes remain unverified.",
                 "Conflict merge evidence uses disposable Git worktrees; any separate "
                 "native TUI integration action remains unverified.",
             ],
@@ -838,32 +968,20 @@ def manual_tui(binary):
                 if snapshot(project) != original_before:
                     raise AssertionError("Baseline session modified the original checkout")
                 report["baseline"] = {"tools": baseline_tools, "max_output": baseline_limit}
-                action_probe = discover_tui_worktree_action(binary, project, client_env)
+                action_probe = drive_tui_worktree_action(
+                    binary, project, client_env, name=worktree_name,
+                    prompt=prompt, final=final, timeout=90,
+                )
                 report["tui_action_probe"] = action_probe
+                report["tui_exit_status"] = action_probe["exit_status"]
                 if not action_probe["available"]:
                     raise AssertionError(
                         "Real disposable TUI did not advertise a project worktree action: "
                         f"{action_probe!r}")
-                print("WORKTREE_TUI_MANUAL_READY " + json.dumps({
-                    "binary": str(binary), "version": version, "project": str(project),
-                    "baseline_tools": baseline_tools, "baseline_max_output": baseline_limit,
-                    "tui_action_probe": action_probe,
-                    "prompt": prompt, "final": final, "expected_shared": expected.strip(),
-                    "host_sentinel": str(host_sentinel), "sentinel_url": sentinel_url,
-                }, sort_keys=True), flush=True)
-                print(
-                    "In the TUI, invoke the action that creates a project worktree.\n"
-                    f"In that worktree's session, submit exactly: {prompt}\n"
-                    f"Wait for the fixture reply {final}, then exit the TUI normally.",
-                    flush=True,
-                )
-                input("Press Enter to launch the isolated TUI...")
-                completed = subprocess.run([str(binary), "--standalone"], cwd=project, env=client_env)
-                report["tui_exit_status"] = completed.returncode
-                action_label = input("Record the exact TUI action label or key used: ").strip()
-                if not action_label:
-                    raise AssertionError("TUI action label/key was not recorded")
-                report["tui_action"] = action_label
+                if not action_probe["completed"]:
+                    raise AssertionError(
+                        "The installed TUI did not complete the driven worktree action: "
+                        f"{action_probe!r}")
 
                 after_worktrees = list_worktrees(project, git)
                 new_paths = sorted(set(after_worktrees) - before_worktrees)
@@ -931,6 +1049,28 @@ def manual_tui(binary):
                 if not controls["all_persisted"]:
                     raise AssertionError(
                         f"Configured worktree controls did not persist in new TUI worktrees: {controls!r}")
+                os_sibling = root / "tui-os-sibling.txt"
+                os_sibling.write_text("sibling sentinel untouched\n", encoding="utf-8")
+                os_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    os_server.bind(("127.0.0.1", 0))
+                    os_server.listen(1)
+                    os_port = os_server.getsockname()[1]
+                    os_report = worktree_isolation.verify_os_containment(
+                        new_paths, os_sibling, os_port, env=client_env,
+                    )
+                finally:
+                    os_server.close()
+                report["os_containment"] = os_report
+                if not os_report["os_containment_verified"]:
+                    raise AssertionError(
+                        "OS-enforced containment was not verified from real TUI child worktrees: "
+                        f"{os_report!r}")
+                if not os_report["positive_control"]["ok"]:
+                    raise AssertionError(
+                        f"Unsandboxed positive control failed: {os_report['positive_control']!r}")
+                if os_sibling.read_text(encoding="utf-8") != "sibling sentinel untouched\n":
+                    raise AssertionError("Sibling sentinel was modified by the OS containment probe")
                 if snapshot(project) != original_before:
                     raise AssertionError("Original checkout changed during the TUI worktree action")
                 original_status = directory_status(git, project)
@@ -938,9 +1078,38 @@ def manual_tui(binary):
                     raise AssertionError(f"Original dirty checkout status changed: {original_status!r}")
                 if (project / "shared.txt").read_text() != "base\n":
                     raise AssertionError("Original checkout received TUI worktree changes")
+                child_records = []
+                for path in new_paths:
+                    entry = controls["worktrees"].get(str(path.resolve()), {})
+                    os_entry = os_report["worktrees"].get(str(path.resolve()))
+                    selected = {}
+                    if path == target:
+                        selected = dict(last)
+                        selected["network_control"] = network_control
+                    child_records.append(child_control_observation(
+                        path, selected, controls_entry=entry, os_entry=os_entry,
+                        host_sentinel_absent=not host_sentinel.exists(),
+                        network_sentinel_untouched=not sentinel.hits,
+                    ))
+                child_controls = worktree_isolation.assess_child_worktree_controls({
+                    "baseline": {"tools": baseline_tools, "max_output": baseline_limit},
+                    "children": child_records,
+                    "positive_control_ok": os_report["positive_control"]["ok"],
+                    "os_containment_verified": os_report["os_containment_verified"],
+                })
+                report["child_controls"] = child_controls
+                if not child_controls["ok"]:
+                    raise AssertionError(
+                        f"Child worktree restrictions were not verified for every child: "
+                        f"{child_controls!r}")
+                report["unverified"].append(
+                    "OS-enforced allowed write, sibling/parent write denial and loopback "
+                    "network denial were verified from each actual TUI child worktree via "
+                    "containment.sandboxed_argv; other child paths and non-sandboxed "
+                    "processes remain unverified.")
                 assessment = worktree_isolation.assess_tui_worktree_controls({
                     "action_available": action_probe["available"],
-                    "action": action_label,
+                    "action": worktree_isolation.TUI_WORKTREE_ACTION_LABEL,
                     "action_invoked": True,
                     "worktree_created": bool(new_paths),
                     "worktree_isolated": all(ensure_inside(path, root) is None for path in new_paths),
@@ -951,6 +1120,7 @@ def manual_tui(binary):
                     "network_sentinel_untouched": not sentinel.hits,
                     "tools_preserved": last["tools"] == baseline_tools,
                     "limit_preserved": last["max_output"] == baseline_limit,
+                    "child_controls": child_controls,
                 })
                 report["control_assessment"] = assessment
                 if not assessment["ok"]:
@@ -961,8 +1131,8 @@ def manual_tui(binary):
                 }
                 report["controls"] = controls
                 report["tui_action_verified"] = bool(
-                    action_label.strip()
-                    and action_probe.get("available") is True
+                    action_probe["available"]
+                    and action_probe["completed"]
                     and assessment["checks"]["action_recorded"]
                 )
                 report["network_sentinel_hits"] = list(sentinel.hits)
@@ -983,15 +1153,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path,
                         help="Path to the installed native OpenCode executable")
-    parser.add_argument("--manual-tui", action="store_true",
-                        help="Prepare an isolated fixture for the operator to exercise the "
-                             "native TUI worktree action, then verify its observable outcomes")
+    parser.add_argument("--manual-tui", "--tui", dest="manual_tui", action="store_true",
+                        help="Drive the installed TUI's project worktree action in a "
+                             "disposable pty and verify inherited tools, limits and "
+                             "write/network restrictions in each actual child worktree")
     args = parser.parse_args()
     binary = args.binary.expanduser().absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"Not an executable file: {binary}")
-    if args.manual_tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        parser.error("--manual-tui requires an interactive terminal")
     try:
         report = manual_tui(binary) if args.manual_tui else probe(binary)
     except Exception as error:
@@ -1000,7 +1169,8 @@ def main():
         return 1
     if args.manual_tui:
         print("WORKTREE_TUI_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
-        print("PASS: manual TUI worktree fixture checks; record the action label and visible screen result", flush=True)
+        print("PASS: driven TUI worktree fixture checks; OS containment covers only "
+              "the probed scoped child operations", flush=True)
     else:
         print("WORKTREE_ISOLATION_EVIDENCE " + json.dumps(report, sort_keys=True), flush=True)
         print("PASS: automated worktree isolation fixture checks; TUI action remains unverified", flush=True)

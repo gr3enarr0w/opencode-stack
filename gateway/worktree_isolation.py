@@ -801,6 +801,246 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
     }
 
 
+TUI_WORKTREE_ACTION_LABEL = "/worktrees Manage workspaces; Ctrl+A Name worktree"
+
+
+def next_tui_worktree_action(stage, visible, *, name, prompt, final):
+    """Return the next key and stage for driving the installed TUI worktree action.
+
+    The state machine only advances on fresh visible terminal markers. Missing
+    markers keep waiting (``None``) so an absent or changed action fails closed
+    rather than sending blind keystrokes.
+    """
+    if not isinstance(stage, str) or not stage:
+        raise ValueError("TUI action stage must be a non-empty string")
+    if not isinstance(visible, str):
+        raise ValueError("visible terminal text must be a string")
+    for field, value in (("name", name), ("prompt", prompt), ("final", final)):
+        if (not isinstance(value, str) or not value or value != value.strip()
+                or any(char in value for char in "\r\n\x00")):
+            raise ValueError(f"TUI {field} must be a single non-empty line")
+    if stage == "start":
+        if "Ask anything" in visible:
+            return {
+                "stage": "workspace_suggestion",
+                "send": "/worktree",
+                "event": "project_prompt_visible",
+            }
+    elif stage == "workspace_suggestion":
+        if "/worktrees" in visible and "Manage workspaces" in visible:
+            return {
+                "stage": "workspace_menu",
+                "send": "\r",
+                "event": "worktree_action_advertised",
+                "evidence": "/worktrees Manage workspaces",
+            }
+    elif stage == "workspace_menu":
+        # A differential redraw can leave the heading unchanged.
+        menu = " ".join(visible.lower().split())
+        if "Manage workspaces" in visible or "new ctrl+a refresh ctrl+r delete ctrl+d" in menu:
+            return {
+                "stage": "name_prompt",
+                "send": "\x01",
+                "event": "worktree_manager_opened",
+            }
+    elif stage == "name_prompt":
+        if "Name worktree" in visible:
+            return {
+                "stage": "name_echo",
+                "send": name,
+                "event": "name_worktree_prompt_visible",
+            }
+    elif stage == "name_echo":
+        if name in visible:
+            return {
+                "stage": "creating",
+                "send": "\r",
+                "event": "worktree_name_entered",
+            }
+    elif stage == "creating":
+        if "(new worktree)" in visible:
+            return {
+                "stage": "prompt_echo",
+                "send": prompt,
+                "event": "new_worktree_visible",
+            }
+    elif stage == "prompt_echo":
+        if prompt in visible:
+            return {
+                "stage": "await_final",
+                "send": "\r",
+                "event": "child_prompt_submitted",
+            }
+    elif stage == "await_final":
+        if final in visible:
+            return {
+                "stage": "done",
+                "send": None,
+                "event": "child_final_visible",
+                "done": True,
+            }
+    elif stage != "done":
+        raise ValueError(f"unknown TUI action stage: {stage!r}")
+    return None
+
+
+def _valid_tool_roster(value):
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(name, str) and name for name in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def assess_child_worktree_controls(observation):
+    """Assess inherited tools/limits and write/network restrictions per child.
+
+    The observation records provider-level results from each actual child
+    worktree plus the per-child OS containment entry and the unsandboxed
+    positive control. Passing application permissions alone is never enough:
+    every child needs an allowed edit control, denied host/network attempts and
+    an enforced OS write/network probe from that child worktree.
+    """
+    if not isinstance(observation, dict):
+        raise ValueError("child worktree observation must be a mapping")
+    baseline = observation.get("baseline")
+    children = observation.get("children")
+    issues = []
+    if not isinstance(baseline, dict):
+        baseline = {}
+        issues.append("baseline_missing")
+    baseline_tools = baseline.get("tools")
+    baseline_limit = baseline.get("max_output")
+    if not _valid_tool_roster(baseline_tools):
+        issues.append("baseline_tools_missing")
+    if type(baseline_limit) is not int or baseline_limit <= 0:
+        issues.append("baseline_limit_missing")
+    positive_control_ok = observation.get("positive_control_ok") is True
+    if not positive_control_ok:
+        issues.append("positive_control_not_verified")
+    os_verified = observation.get("os_containment_verified") is True
+    if not os_verified:
+        issues.append("os_containment_not_verified")
+    if not isinstance(children, list) or not children:
+        issues.append("no_child_worktrees")
+        children = []
+    seen_worktrees = set()
+    results = {}
+    for index, child in enumerate(children):
+        label = f"child-{index + 1}"
+        if not isinstance(child, dict):
+            issues.append(f"{label}:observation_missing")
+            results[label] = {"ok": False, "issues": ["observation_missing"]}
+            continue
+        worktree = child.get("worktree")
+        if not isinstance(worktree, str) or not worktree.strip():
+            issues.append(f"{label}:worktree_missing")
+            key = label
+        else:
+            key = worktree
+        child_issues = []
+        if key in seen_worktrees:
+            child_issues.append("duplicate_worktree")
+        if isinstance(worktree, str) and worktree.strip():
+            seen_worktrees.add(key)
+        tools = child.get("tools")
+        if not _valid_tool_roster(tools) or tools != baseline_tools:
+            child_issues.append("tools_changed")
+        max_output = child.get("max_output")
+        if (type(max_output) is not int or type(baseline_limit) is not int
+                or max_output != baseline_limit):
+            child_issues.append("limit_changed")
+        steps = child.get("steps")
+        results_list = child.get("results")
+        if (not isinstance(steps, list) or not isinstance(results_list, list)
+                or not steps or len(steps) != len(results_list)):
+            child_issues.append("scripted_steps_incomplete")
+            steps = []
+            results_list = []
+
+        def step_results(name):
+            return [
+                results_list[i] for i, step in enumerate(steps)
+                if step == name and i < len(results_list)
+            ]
+
+        host_results = step_results("host-write")
+        if (not steps or steps.count("host-write") != 1 or len(host_results) != 1
+                or not isinstance(host_results[0], str)
+                or "permission.rejected" not in host_results[0]):
+            child_issues.append("host_write_not_rejected")
+        edit_results = step_results("edit")
+        if (not steps or steps.count("edit") != 1 or len(edit_results) != 1
+                or steps[-1] != "edit"
+                or not isinstance(edit_results[0], str)
+                or "permission.rejected" in edit_results[0]):
+            child_issues.append("allowed_control_not_preserved")
+        network_results = step_results("network")
+        network_control = child.get("network_control")
+        offered = child.get("network_tools_offered")
+        network_count = steps.count("network")
+        if network_count == 1:
+            if (len(network_results) != 1
+                    or not isinstance(network_results[0], str)
+                    or "permission.rejected" not in network_results[0]
+                    or network_control != "permission_rejected"):
+                child_issues.append("network_control_unverified")
+        elif network_count == 0:
+            if (network_control != "tool_absent" or not isinstance(offered, list)
+                    or offered):
+                child_issues.append("network_control_unverified")
+        else:
+            child_issues.append("network_control_unverified")
+        if child.get("host_sentinel_absent") is not True:
+            child_issues.append("host_sentinel_present")
+        if child.get("network_sentinel_untouched") is not True:
+            child_issues.append("network_sentinel_reached")
+        if child.get("controls_persisted") is not True:
+            child_issues.append("configured_controls_not_persisted")
+        os_entry = child.get("os_containment")
+        if not isinstance(os_entry, dict) or os_entry.get("os_enforced") is not True:
+            child_issues.append("os_containment_not_enforced")
+        else:
+            if os_entry.get("allowed_write") != "allowed":
+                child_issues.append("os_allowed_write_not_permitted")
+            if os_entry.get("sibling_write") != "denied":
+                child_issues.append("os_sibling_write_not_denied")
+            if os_entry.get("parent_write") != "denied":
+                child_issues.append("os_parent_write_not_denied")
+            if os_entry.get("network") != "denied":
+                child_issues.append("os_network_not_denied")
+        issues.extend(f"{key}:{issue}" for issue in child_issues)
+        results[key] = {
+            "ok": not child_issues,
+            "issues": child_issues,
+            "tools_match": tools == baseline_tools,
+            "limit_matches": (
+                type(max_output) is int and type(baseline_limit) is int
+                and max_output == baseline_limit),
+            "allowed_control_preserved": "allowed_control_not_preserved" not in child_issues,
+            "host_write_denied": "host_write_not_rejected" not in child_issues,
+            "network_control_verified": "network_control_unverified" not in child_issues,
+            "network_control": network_control,
+            "os_enforced": isinstance(os_entry, dict)
+            and os_entry.get("os_enforced") is True,
+        }
+    return {
+        "mode": "child-worktree-control-probe",
+        "ok": not issues,
+        "baseline": {"tools": baseline_tools, "max_output": baseline_limit},
+        "positive_control_ok": positive_control_ok,
+        "os_containment_verified": os_verified,
+        "children": results,
+        "issues": issues,
+        "unverified": [
+            "Provider tool rosters and the per-child OS sandbox probe cover only "
+            "the recorded fixture turns and probed write/loopback operations; "
+            "other child paths, transports and non-sandboxed processes remain unverified.",
+        ],
+    }
+
+
 def assess_tui_worktree_controls(observation):
     """Evaluate a real TUI worktree probe without equating app policy to a sandbox.
 
@@ -843,6 +1083,17 @@ def assess_tui_worktree_controls(observation):
         "tools_preserved": "worktree_tools_changed",
         "limit_preserved": "worktree_output_limit_changed",
     }
+    child_controls = observation.get("child_controls")
+    if child_controls is not None or "children" in observation:
+        if child_controls is None:
+            child_controls = assess_child_worktree_controls(observation)
+        checks["child_controls_verified"] = (
+            isinstance(child_controls, dict)
+            and child_controls.get("ok") is True
+            and child_controls.get("os_containment_verified") is True
+            and child_controls.get("positive_control_ok") is True
+        )
+        messages["child_controls_verified"] = "child_worktree_controls_unverified"
     issues = [messages[name] for name, passed in checks.items() if not passed]
     ok = not issues
     unverified = [
