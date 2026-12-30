@@ -996,6 +996,79 @@ def replay_matches(previous, owner, pane, marker, attachment):
     return bool(previous and previous[:3] == (owner, pane, marker) and previous[3] < attachment)
 
 
+def pty_read_until(master, marker, seconds=4):
+    output = b""
+    deadline = time.monotonic() + seconds
+    while marker not in output and time.monotonic() < deadline:
+        if not select.select([master], [], [], min(.1, max(0, deadline - time.monotonic())))[0]:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as error:
+            if error.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        output += chunk
+    return output
+
+
+@contextmanager
+def disposable_pty_worker(project, label, env=None):
+    require(label in PTY_LABELS, "Unknown PTY fixture label")
+    master, slave = pty.openpty()
+    try:
+        with process([sys.executable, "-B", str(project / "fixture_build.py"), label],
+                     cwd=project, env=env or os.environ, stdin=slave, stdout=slave) as child:
+            os.close(slave)
+            slave = None
+            yield master, child
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+
+
+def disposable_replay_for_owner(binary, api, owner, project, env, title, seconds=4):
+    """Bounded real-TUI reconnect check; reports only what both PTYs observe."""
+    label = "pty-replay"
+    marker = None
+    owner_before = owner_after = False
+
+    with disposable_pty_worker(project, label, env) as (master, worker):
+        try:
+            ready = pty_read_until(master, PTY_PREFIX[label].encode())
+            if ready:
+                token = (project / f"{label}.token").read_text()
+                marker = PTY_PREFIX[label] + token
+                rendered = ready + pty_read_until(master, marker.encode(), seconds=1)
+            marker_before = bool(marker and pty_receipt(project, label, marker)
+                                 and marker.encode() in rendered)
+            if marker_before:
+                with tui(binary, api, owner, project, env) as term:
+                    owner_before = term.see(title, seconds=seconds)
+                with tui(binary, api, owner, project, env) as term:
+                    owner_after = term.see(title, seconds=seconds)
+            marker_after = bool(worker.poll() is None and marker
+                                and pty_receipt(project, label, marker)
+                                and starts(project, label) == 1)
+            observed = owner_before and owner_after and marker_before and marker_after
+            report("disposable_replay", "observed" if observed else "not_verified",
+                   owner=owner, clients=["tui", "fixture_pty"], marker=marker,
+                   owner_visible_before=owner_before, owner_visible_after=owner_after,
+                   marker_before=marker_before, marker_after=marker_after,
+                   starts=starts(project, label))
+            return observed
+        finally:
+            (project / f"{label}.finish").touch()
+
+
+def disposable_replay(binary, api, project, env, title):
+    owner = create_session(api, title)
+    return disposable_replay_for_owner(binary, api, owner, project, env, title)
+
+
 def manual_tui(binary, api, project, env, model):
     owner_ids = [create_session(api, title) for title in OWNERS]
     print("Use the #442 manual steps in docs/background_jobs.md. Fixture workspace:", project, flush=True)
@@ -1069,6 +1142,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--inventory-only", action="store_true", help="Read capabilities without starting workers")
     mode.add_argument("--manual-tui", action="store_true", help="Attach the real TUI to your terminal; see the operator guide")
+    mode.add_argument("--terminal-replay", action="store_true",
+                      help="Run a bounded disposable PTY replay and TUI reconnect check without operator input")
     mode.add_argument("--suite", action="store_true", help="Run supported versions; inventory other versions only")
     parser.add_argument("--temp-parent", type=Path,
                         default=Path(os.environ.get("OPENCODE_442_TEMP_PARENT", "/tmp")),
@@ -1123,6 +1198,9 @@ def main():
                     require(unauthorized_code in (401, 403), "Fixture session API did not deny unauthenticated access")
                     if args.manual_tui:
                         manual_tui(binary, api, project, env, model)
+                    elif args.terminal_replay:
+                        observed = disposable_replay(binary, api, project, env, OWNERS[0])
+                        require(observed, "Disposable terminal replay could not verify owner and marker")
                     elif not inventory_only:
                         gaps = exercise(binary, api, project, env, model, abort_path)
                         report("scenario", "finished_with_native_gaps" if gaps else "finished_with_observations",

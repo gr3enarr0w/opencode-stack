@@ -17,8 +17,8 @@ from unittest.mock import patch
 import background_jobs
 
 from opencode.test_background_jobs_integration import (
-    PTY_PREFIX, TIMEOUT_CALL_ID, WORKER, pty_receipt, replay_matches, supervised_scenario,
-    timeout_tool_result, worker_status,
+    PTY_PREFIX, TIMEOUT_CALL_ID, WORKER, disposable_replay_for_owner, pty_receipt, replay_matches,
+    supervised_scenario, timeout_tool_result, worker_status,
 )
 
 SCRIPT = Path(__file__).with_name("background_jobs.py").resolve()
@@ -231,6 +231,32 @@ class BackgroundJobsTests(unittest.TestCase):
                 finally:
                     os.close(slave)
                     os.close(master)
+
+    def test_disposable_replay_checks_owner_and_marker_after_reconnect(self):
+        stub = self.root / "fixture-tui-stub"
+        stub.write_text("#!/usr/bin/env python3\n"
+                        "import time\nfrom pathlib import Path\n"
+                        "print(Path('fake-tui-output').read_text(), flush=True)\n"
+                        "time.sleep(10)\n")
+        stub.chmod(0o755)
+        api = type("FixtureAPI", (), {"url": "http://127.0.0.1:1"})()
+        title = "442 disposable replay owner"
+        for index, output, expected in ((0, title, True), (1, "other owner", False)):
+            with self.subTest(expected=expected):
+                project = self.root / f"replay-project-{index}"
+                project.mkdir()
+                (project / "fixture_build.py").write_text(WORKER)
+                (project / "fake-tui-output").write_text(output + "\n")
+                report = io.StringIO()
+                with redirect_stdout(report):
+                    observed = disposable_replay_for_owner(
+                        stub, api, self.owner, project, dict(os.environ), title, seconds=.5)
+                self.assertEqual(observed, expected)
+                rows = [json.loads(line.removeprefix("JOBS_442 "))
+                        for line in report.getvalue().splitlines()]
+                self.assertEqual(rows[-1]["outcome"], "observed" if expected else "not_verified")
+                self.assertEqual(rows[-1]["clients"], ["tui", "fixture_pty"])
+                self.assertEqual(rows[-1]["starts"], 1)
 
     def test_supervised_scenario_reports_cancellation_outcomes(self):
         (self.root / "fixture_build.py").write_text(WORKER)
