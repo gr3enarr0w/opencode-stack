@@ -21,16 +21,16 @@ The standalone probe below collects the CLI facts and keeps observed capability 
 `gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, and child-session sections. Nested fences use a longer fence delimiter so tool output is not cut off.
 
 ```sh
-python3 -B gateway/transcript_export.py session-export.json transcript.md --sanitize
+python3 -B gateway/transcript_export.py session-export.json transcript.md
 python3 -B gateway/transcript_export.py session-export.json --format json --sanitize --output transcript.json
-python3 -B gateway/transcript_export.py export session-export.json transcript.md
+python3 -B gateway/transcript_export.py export session-export.json transcript.md --unsafe-raw
 ```
 
 With no destination, or with `-`, the rendered result is printed to standard output. New files are created privately with mode `0600`.
 
 ### Sensitive data
 
-`--sanitize` redacts common credential forms in user text, code blocks, tool inputs/outputs and child-session text, including child tool results and code in the isolated fixtures. It replaces only matching values with `[redacted]`; surrounding prose, code fences and tool output remain in place. Credential-shaped JSON keys such as `apiKey` or `authorization` are redacted for JSON output as well. It is a pattern-based aid, not a guarantee that every possible secret or personal detail is removed: review the exported file before sharing it, and prefer not to export secrets at all. The probe also asserts that its evidence line does not contain the synthetic fixture credential.
+The CLI sanitizes by default; `--sanitize` remains accepted, while `--unsafe-raw` is the explicit opt-out and is mutually exclusive with `--sanitize`. Sanitization redacts common credential forms in user text, code blocks, tool inputs/outputs and child-session text, including child tool results and code in the isolated fixtures. It replaces only matching values with `[redacted]`; surrounding prose, code fences and tool output remain in place. Credential-shaped JSON keys such as `apiKey` or `authorization` are redacted for JSON output as well. It is a pattern-based aid, not a guarantee that every possible secret or personal detail is removed: review the exported file before sharing it, and prefer not to export secrets at all. The probe also asserts that its evidence line does not contain the synthetic fixture credential.
 
 ### Existing destinations
 
