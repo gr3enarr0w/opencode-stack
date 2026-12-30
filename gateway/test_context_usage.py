@@ -479,6 +479,34 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(report["status"], "supported")
         self.assertEqual(report["visible_actions"], ["Budget limit", "Cost report"])
 
+    def test_palette_budget_actions_unsupported_only_after_actual_results(self):
+        # Echo alone, a palette with no results yet, or an unevaluated capture
+        # cannot prove absence of native budget controls.
+        for capture in (
+            "Search commands...\r\n> budget\r\n",
+            "Search commands...\r\n❯ budget\r\n",
+            "Search commands...\r\nbudget\r\n",
+            "Search commands...\r\nBudget\r\n",
+            "Assistant: budget limit\r\nSearch commands...\r\n> budget\r\n",
+        ):
+            report = palette_budget_actions(capture, searched=True)
+            self.assertEqual(report, {"status": "not_observed", "visible_actions": []})
+        opened_only = palette_budget_actions(
+            "Search commands...\r\nCompact session\r\nModel switch\r\n", searched=True)
+        self.assertEqual(opened_only["status"], "not_observed")
+
+        # Real non-budget result rows drawn after the search, or an explicit
+        # no-match result, report unsupported with no inferred visible actions.
+        for capture in (
+            "Search commands...\r\n> budget\r\nCompact session\r\nModel switch\r\n",
+            "Search commands...\r\n> budget\r\nNo matching commands\r\n",
+        ):
+            report = palette_budget_actions(capture, searched=True)
+            self.assertEqual(report, {"status": "unsupported", "visible_actions": []})
+        # Without evidence that a search was evaluated, stay not_observed.
+        results = "Search commands...\r\n> budget\r\nCompact session\r\nModel switch\r\n"
+        self.assertEqual(palette_budget_actions(results)["status"], "not_observed")
+
     def test_partial_spend_conservative_stop_and_invalid_rows(self):
         partial = usage_summary([
             {"session": "parent", "billed_usd": 0.2},
