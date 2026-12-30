@@ -14,6 +14,7 @@ from containment import (
     main,
     run_sandboxed,
     sandbox_exec_available,
+    sandbox_support,
     sandboxed_argv,
 )
 
@@ -837,6 +838,91 @@ class SandboxExecContainmentTests(unittest.TestCase):
             with patch("containment.sandbox_exec_available", return_value=False):
                 with self.assertRaises(SandboxUnavailable):
                     sandboxed_argv(["printf", "ok"], root)
+
+    def test_sandbox_support_reports_explicit_unsupported_platform_and_missing_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch("containment.platform.system", return_value="Linux"), \
+                    patch("containment.os.path.isfile", return_value=False):
+                support = sandbox_support()
+                self.assertFalse(support["supported"])
+                self.assertEqual(support["platform"], "Linux")
+                self.assertIn("unsupported platform", support["reason"])
+                with self.assertRaisesRegex(SandboxUnavailable, "unsupported platform"):
+                    sandboxed_argv(["printf", "ok"], root)
+
+            with patch("containment.platform.system", return_value="Darwin"), \
+                    patch("containment.os.path.isfile", return_value=False):
+                support = sandbox_support()
+                self.assertFalse(support["supported"])
+                self.assertEqual(support["platform"], "Darwin")
+                self.assertIn("sandbox-exec is unavailable", support["reason"])
+
+    def test_launcher_denies_network_and_sibling_writes_for_child_plugin_and_mcp_helper(self):
+        if not sandbox_exec_available():
+            self.skipTest("macOS sandbox-exec is not available")
+        import socket
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            build_root = outer / "permitted-build"
+            build_root.mkdir()
+            sibling_dir = outer / "sibling"
+            sibling_dir.mkdir()
+            sibling = sibling_dir / "denied.txt"
+            helper = outer / "sandbox_helper.py"
+            helper.write_text(
+                "import json, socket, sys\n"
+                "from pathlib import Path\n"
+                "role, allowed, sibling, port = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])\n"
+                "allowed.write_text(role, encoding='utf-8')\n"
+                "try:\n"
+                "    sibling.write_text('denied', encoding='utf-8')\n"
+                "    sibling_result = 'allowed'\n"
+                "except PermissionError:\n"
+                "    sibling_result = 'denied'\n"
+                "try:\n"
+                "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
+                "    connection.close()\n"
+                "    network_result = 'allowed'\n"
+                "except PermissionError:\n"
+                "    network_result = 'denied'\n"
+                "print(json.dumps({'role': role, 'allowed': 'written', 'sibling': sibling_result, 'network': network_result}))\n",
+                encoding="utf-8",
+            )
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                port = server.getsockname()[1]
+                for role in ("child", "plugin_subprocess", "mcp_helper"):
+                    with self.subTest(role=role):
+                        allowed = build_root / f"{role}-allowed.txt"
+                        result = run_sandboxed(
+                            [
+                                sys.executable, "-B", str(helper), role,
+                                str(allowed), str(sibling), str(port),
+                            ],
+                            build_root,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(
+                            json.loads(result.stdout),
+                            {
+                                "role": role,
+                                "allowed": "written",
+                                "sibling": "denied",
+                                "network": "denied",
+                            },
+                        )
+                        self.assertEqual(allowed.read_text(encoding="utf-8"), role)
+            finally:
+                server.close()
+            self.assertFalse(sibling.exists())
 
 
 class ContainmentNativeEvidenceTests(unittest.TestCase):
