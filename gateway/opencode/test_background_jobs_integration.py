@@ -680,6 +680,7 @@ def supervised_scenario(owner_ids, project):
                    state=current["state"], heartbeat_progressed_after_read=True,
                    tail_chars=len(recovered["output"]), truncated=recovered["truncated"])
 
+        timed_before_build_cancel = heartbeat(project, "sup-timeout")
         cancelled = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
                                    build["job"], "--grace", "1").stdout)
         require(cancelled["outcome"] == "cancelled" and cancelled["signalled"]
@@ -693,10 +694,41 @@ def supervised_scenario(owner_ids, project):
                 "Supervised build cancellation caused a duplicate start")
         require(worker_status(project, "sup-timeout") == "active",
                 "Supervised build cancellation stopped the same-owner job")
+        wait_for(lambda: heartbeat(project, "sup-timeout") > timed_before_build_cancel,
+                 "Supervised build cancellation stopped same-owner timeout worker progress")
         recover_output(owner_ids[0], build["job"], "sup-build")
         report("supervisor_cancel_scope", "observed", job=build["job"], sibling=sibling["job"],
                cancel_outcome=cancelled["outcome"], escalated=cancelled["escalated"],
-               sibling_progressed=True)
+               restarted=cancelled["restarted"],
+               sibling_progressed=True, same_owner_timeout_progressed=True)
+
+        # Replaying the owner-scoped cancellation is idempotent: no signal, no
+        # restart, and neither sibling nor the same-owner timed job is affected.
+        sibling_before_replay = heartbeat(project, "sup-sibling")
+        timed_before_replay = heartbeat(project, "sup-timeout")
+        replayed = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
+                                  build["job"], "--grace", "1").stdout)
+        require(replayed["outcome"] == "already_terminal" and not replayed["signalled"]
+                and not replayed["escalated"] and not replayed["restarted"],
+                "Replayed supervised cancellation was not a terminal no-op")
+        replayed_status = status(owner_ids[0], build["job"])
+        require(replayed_status["state"] == "cancelled" and not replayed_status["active"]
+                and replayed_status["retry_allowed"]
+                and starts(project, "sup-build") == 1
+                and worker_status(project, "sup-build") == "stopped",
+                "Replayed supervised cancellation changed the target")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > sibling_before_replay,
+                 "Replayed supervised cancellation interrupted sibling")
+        wait_for(lambda: heartbeat(project, "sup-timeout") > timed_before_replay,
+                 "Replayed supervised cancellation interrupted same-owner timeout worker")
+        denied_replay = cli("cancel", "--owner", owner_ids[1], "--job", build["job"], ok=False)
+        require(denied_replay.returncode == 3 and not denied_replay.stdout
+                and status(owner_ids[0], build["job"])["state"] == "cancelled",
+                "Cross-owner replay of a terminal cancellation was not denied")
+        report("supervisor_cancel_replay", "observed", job=build["job"],
+               cancel_outcome=replayed["outcome"], signalled=replayed["signalled"],
+               restarted=False, sibling_progressed=True, same_owner_timeout_progressed=True,
+               cross_owner_denied_exit=denied_replay.returncode)
 
         (project / "sup-complete.finish").touch()
         wait_for(lambda: (project / "sup-complete.finished").exists(),
@@ -737,19 +769,49 @@ def supervised_scenario(owner_ids, project):
                                       timed["job"], "--grace", "1").stdout)
         require(timed_cancel["outcome"] == "cancelled" and timed_cancel["signalled"]
                 and not timed_cancel["restarted"], "Supervised timeout cancellation failed")
+        require(not timed_cancel["job"]["active"] and timed_cancel["job"]["timed_out"]
+                and timed_cancel["job"]["retry_allowed"],
+                "Supervised timeout cancellation did not reconcile the active timeout")
         after_timeout = status(owner_ids[0], timed["job"])
         require(after_timeout["state"] == "cancelled" and after_timeout["timed_out"]
                 and not after_timeout["active"] and after_timeout["retry_allowed"]
                 and worker_status(project, "sup-timeout") == "stopped"
                 and starts(project, "sup-timeout") == 1,
                 "Supervised timeout did not stop cleanly without a blind retry")
+        stopped_heartbeat = heartbeat(project, "sup-timeout")
+        time.sleep(.7)
+        require(heartbeat(project, "sup-timeout") == stopped_heartbeat,
+                "Supervised timeout worker advanced after cancellation stopped it")
         after_cancel = heartbeat(project, "sup-sibling")
         wait_for(lambda: heartbeat(project, "sup-sibling") > after_cancel,
                  "Supervised timeout cancellation interrupted sibling")
         require(starts(project, "sup-sibling") == 1, "Supervised sibling restarted during timeout recovery")
+        sibling_before_timeout_replay = heartbeat(project, "sup-sibling")
+        completed_replay = json.loads(cli("cancel", "--owner", owner_ids[2], "--job",
+                                          complete["job"]).stdout)
+        require(completed_replay["outcome"] == "already_terminal"
+                and not completed_replay["signalled"] and not completed_replay["escalated"]
+                and not completed_replay["restarted"]
+                and starts(project, "sup-complete") == 1,
+                "Replayed completed cancellation was not a terminal no-op")
+        timed_replayed = json.loads(cli("cancel", "--owner", owner_ids[0], "--job",
+                                        timed["job"], "--grace", "1").stdout)
+        require(timed_replayed["outcome"] == "already_terminal"
+                and not timed_replayed["signalled"] and not timed_replayed["escalated"]
+                and not timed_replayed["restarted"],
+                "Replayed supervised timeout cancellation was not a terminal no-op")
+        require(starts(project, "sup-timeout") == 1
+                and worker_status(project, "sup-timeout") == "stopped"
+                and starts(project, "sup-sibling") == 1,
+                "Replayed supervised timeout cancellation restarted a worker")
+        wait_for(lambda: heartbeat(project, "sup-sibling") > sibling_before_timeout_replay,
+                 "Replayed supervised timeout cancellation interrupted sibling")
         report("supervisor_timeout_cancel", "observed", job=timed["job"],
                cancel_outcome=timed_cancel["outcome"], active=after_timeout["active"],
-               retry_allowed=after_timeout["retry_allowed"], restarted=False, sibling_progressed=True)
+               timed_out=after_timeout["timed_out"], retry_allowed=after_timeout["retry_allowed"],
+               restarted=False, sibling_progressed=True, replay_outcome=timed_replayed["outcome"],
+               replay_restarted=False, replay_sibling_progressed=True,
+               completed_replay_outcome=completed_replay["outcome"])
     finally:
         for owner, job in jobs:
             cli("cancel", "--owner", owner, "--job", job, "--grace", "0.5", ok=False)

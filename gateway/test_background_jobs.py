@@ -253,12 +253,33 @@ class BackgroundJobsTests(unittest.TestCase):
             self.assertTrue(recovered[label]["heartbeat_progressed_after_read"])
         for probe, cancel_outcome in (
             ("supervisor_cancel_scope", "cancelled"),
+            ("supervisor_cancel_replay", "already_terminal"),
             ("supervisor_completed_cancel", "already_terminal"),
             ("supervisor_timeout_cancel", "cancelled"),
         ):
             with self.subTest(probe=probe):
                 self.assertEqual(records[probe]["outcome"], "observed")
                 self.assertEqual(records[probe]["cancel_outcome"], cancel_outcome)
+                self.assertFalse(records[probe]["restarted"])
+        replay = records["supervisor_cancel_replay"]
+        self.assertFalse(replay["signalled"])
+        self.assertTrue(replay["sibling_progressed"])
+        self.assertTrue(replay["same_owner_timeout_progressed"])
+        self.assertEqual(replay["cross_owner_denied_exit"], 3)
+        timeout = records["supervisor_timeout_cancel"]
+        self.assertTrue(timeout["timed_out"])
+        self.assertFalse(timeout["active"])
+        self.assertTrue(timeout["retry_allowed"])
+        self.assertTrue(timeout["sibling_progressed"])
+        self.assertEqual(timeout["replay_outcome"], "already_terminal")
+        self.assertFalse(timeout["replay_restarted"])
+        self.assertTrue(timeout["replay_sibling_progressed"])
+        self.assertEqual(timeout["completed_replay_outcome"], "already_terminal")
+        scope = records["supervisor_cancel_scope"]
+        self.assertTrue(scope["same_owner_timeout_progressed"])
+        completed = records["supervisor_completed_cancel"]
+        self.assertTrue(completed["sibling_progressed"])
+        self.assertFalse(completed["restarted"])
 
     def test_owner_scoped_list_output_cancel_and_sibling_preserved(self):
         build = self.start_long(self.owner, "build")
