@@ -94,6 +94,19 @@ ASK_PERMISSIONS = [
 ]
 PROMPT_MARKERS = (APPROVAL_CHILD_FILE, "Allow once", "Reject")
 UNREAD_PROMPT_MARKERS = ("unread-child.txt", "Allow once", "Reject")
+PROFILE_RECORD = {
+    "kind": "isolated_template_derived_profile",
+    "template": "gateway/opencode/opencode.json",
+    "effective_operator_profile": False,
+    "excluded": ["plugins", "instructions", "mcp", "personal_credentials"],
+    "note": "Disposable fixture profile only; not the operator's effective profile.",
+}
+# Acceptance evidence must carry both locally measured timings even when the
+# collection command exits 0 after collecting a scenario.
+REQUIRED_ACCEPTANCE_TIMINGS = (
+    "failed_test_elapsed_ms",
+    "completed_job_elapsed_ms",
+)
 
 
 def content_text(content):
@@ -434,6 +447,98 @@ def duplicate_alert_observed(*, duplicate_replay, alert_words_visible):
     if duplicate_replay is None or alert_words_visible is None:
         return None
     return bool(duplicate_replay and alert_words_visible)
+
+
+def _record(value):
+    return value if isinstance(value, dict) else {}
+
+
+def unread_tab_record(observations):
+    """Record native unread-tab observations and the fallback decision."""
+    observations = _record(observations)
+    observed = observations.get("native_unread_indicator_observed")
+    if observed is True:
+        decision = "native_unread_tab_observed_fallback_not_required"
+    elif observed is False:
+        decision = "native_unread_tab_not_observed_fallback_attention_index"
+    else:
+        decision = "unread_tab_unverified"
+    return {
+        "native_unread_tab_observed": observed,
+        "observation": {
+            "active_view_contains_inactive_title": observations.get(
+                "active_view_contains_inactive_title"),
+            "active_view_contains_unread_word": observations.get(
+                "active_view_contains_unread_word"),
+            "session_list_opened": observations.get("session_list_opened"),
+            "session_list_shows_inactive_title": observations.get(
+                "session_list_shows_inactive_title"),
+            "session_list_shows_both_titles": observations.get(
+                "session_list_shows_both_titles"),
+        },
+        "fallback_decision": decision,
+        "effective_profile": dict(PROFILE_RECORD),
+    }
+
+
+def fallback_decision_record(evidence):
+    """Combine unread, child-navigation and redaction observations for acceptance."""
+    scenarios = _record(_record(evidence).get("scenarios"))
+    unread = _record(scenarios.get("unread"))
+    approval = _record(scenarios.get("approval"))
+    redaction = _record(scenarios.get("redaction"))
+    native_unread = unread.get("native_unread_indicator_observed")
+    child_navigation = approval.get("child_session_navigated")
+    redaction_omits = redaction.get("preview_omits_fake_credential")
+    if native_unread is True:
+        decision = "native_unread_tab_observed_fallback_not_required"
+    elif native_unread is False and child_navigation is False and redaction_omits is True:
+        decision = "native_unread_tab_not_observed_use_compact_fallback"
+    else:
+        decision = "fallback_decision_unverified"
+    return {
+        "effective_profile": dict(PROFILE_RECORD),
+        "native_unread_tab": unread_tab_record(unread),
+        "reused_observations": {
+            "child_session_navigated": child_navigation,
+            "preview_omits_fake_credential": redaction_omits,
+        },
+        "decision": decision,
+    }
+
+
+def acceptance_timing_failures(evidence):
+    """Return missing failed-test/completed-job timings, independent of exit 0."""
+    scenarios = _record(_record(evidence).get("scenarios"))
+    failed = _record(scenarios.get("failed_job"))
+    failures = []
+    for field in REQUIRED_ACCEPTANCE_TIMINGS:
+        value = failed.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            failures.append(field)
+    return failures
+
+
+def strict_acceptance_failures(evidence):
+    """Fail strict runs on uncollected scenarios or missing required timings."""
+    scenarios = _record(_record(evidence).get("scenarios"))
+    failures = []
+    for name, scenario in sorted(scenarios.items()):
+        if not isinstance(scenario, dict) or scenario.get("status") != "collected":
+            failures.append(f"scenario {name} was not collected")
+    for field in acceptance_timing_failures(evidence):
+        failures.append(f"required timing missing: {field}")
+    return failures
+
+
+def acceptance_evidence(evidence):
+    failures = acceptance_timing_failures(evidence)
+    return {
+        "failure_visible": bool(failures),
+        "missing_required_timings": failures,
+        "required_timings": list(REQUIRED_ACCEPTANCE_TIMINGS),
+        "fallback_decision": fallback_decision_record(evidence),
+    }
 
 
 def failed_test_timing(dispatch_ms, raw_output, report):
@@ -1001,6 +1106,7 @@ def scenario_approval(gateway):
                 and located_by_parent.get("target") == expected_target)
             obs["fallback_pending_navigation_target"] = (
                 pending_item["target"] if pending_item else None)
+            obs["effective_profile"] = dict(PROFILE_RECORD)
             obs["status"] = "collected" if obs["tui_started"] else "unverified"
         finally:
             session.terminate()
@@ -1103,6 +1209,23 @@ def scenario_unread(gateway):
                 obs["unverified"].append(
                     "Session list did not show both fixture titles; session switching and "
                     "tab presentation remain unverified")
+            unread_record = unread_tab_record(obs)
+            obs["native_unread_tab_behavior"] = unread_record
+            obs["native_unread_tab_observed"] = unread_record[
+                "native_unread_tab_observed"]
+            obs["fallback_decision"] = unread_record["fallback_decision"]
+            obs["effective_profile"] = dict(PROFILE_RECORD)
+            if obs["native_unread_tab_observed"]:
+                obs["fallback_attention_indicator"] = "attention: clear"
+            else:
+                unread_fallback = attention.build_report([{
+                    "kind": "unread_tab",
+                    "id": f"unread-{RUN}",
+                    "session": UNREAD_A,
+                    "worktree": str(project),
+                    "resource": UNREAD_A_CHILD_DESC,
+                }])
+                obs["fallback_attention_indicator"] = unread_fallback["indicator"]
             obs["status"] = "collected"
         finally:
             session.terminate()
@@ -1201,6 +1324,7 @@ def scenario_failed_job(gateway):
             }] if done else [])
             obs["fallback_completed_job_indicator"] = job_report["indicator"]
             obs["fallback_completed_job_located"] = bool(job_report["items"])
+            obs["effective_profile"] = dict(PROFILE_RECORD)
             if not done:
                 obs["unverified"].append(
                     "Completed background job marker was not visible on screen")
@@ -1276,6 +1400,7 @@ def scenario_redaction(gateway):
             obs["fallback_preview_marker_present"] = PREVIEW_PREFIX in preview_json
             obs["fallback_preview_omits_fake_credential"] = (
                 FAKE_CREDENTIAL not in preview_json)
+            obs["effective_profile"] = dict(PROFILE_RECORD)
             obs["status"] = "collected"
         finally:
             session.terminate()
@@ -1422,6 +1547,7 @@ def scenario_reconnect(gateway):
             obs["fallback_reconnect_duplicate_alerts_avoided"] = None
             obs["fallback_reconnect_refreshed_alerts"] = None
             obs["fallback_reconnect_refreshed_duplicate_avoided"] = None
+        obs["effective_profile"] = dict(PROFILE_RECORD)
         obs["native_alert_surface_verified"] = None
         obs["unverified"].append(
             "No native alert/notification surface was observed directly; duplicate alert "
@@ -1450,6 +1576,10 @@ LIMITATIONS = [
     "Exit 0 means every selected scenario was collected. False, null and unverified "
     "observations remain in the JSON. Exit 1 means a selected scenario could not be "
     "collected; exit 2 means invalid input, version or gateway setup.",
+    "Acceptance evidence requires both failed_test_elapsed_ms and "
+    "completed_job_elapsed_ms from the failed_job scenario even when the collector "
+    "exits 0; missing timings are reported in acceptance_evidence. --strict exits "
+    "1 if a selected scenario was not collected or either timing is missing.",
 ]
 
 
@@ -1526,6 +1656,8 @@ def main(argv=None):
                         help="absolute path to the installed OpenCode executable")
     parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS),
                         dest="scenarios", help="collect only this scenario; repeatable")
+    parser.add_argument("--strict", action="store_true",
+                        help="Fail on uncollected scenarios or missing required timings")
     args = parser.parse_args(argv)
     try:
         binary, version_output = validate_binary(args.binary)
@@ -1540,6 +1672,7 @@ def main(argv=None):
         "version_output": version_output,
         "scope": "native capability evidence plus local compact attention fallback",
         "limitations": LIMITATIONS,
+        "effective_profile": dict(PROFILE_RECORD),
         "scenarios": {},
     }
     rc = 0
@@ -1557,6 +1690,14 @@ def main(argv=None):
     except Exception as exc:
         evidence["gateway_error"] = scrub_error(exc)
         rc = 2
+    evidence["acceptance_evidence"] = acceptance_evidence(evidence)
+    evidence["fallback_decision"] = evidence["acceptance_evidence"][
+        "fallback_decision"]
+    if args.strict:
+        failures = strict_acceptance_failures(evidence)
+        evidence["strict_failures"] = failures
+        if failures and rc == 0:
+            rc = 1
     print(json.dumps(evidence, indent=2, sort_keys=True))
     return rc
 
