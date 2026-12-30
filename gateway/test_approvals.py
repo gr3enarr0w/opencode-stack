@@ -63,6 +63,192 @@ class ApprovalPolicyTests(unittest.TestCase):
             fields["working_directory"] = cwd
         return request("edit", request_id=request_id, session_id=session_id, **fields)
 
+    def test_retry_is_bound_to_current_file_identity_and_content(self):
+        host = LocalExecutionHost(
+            self.containment,
+            [{"action": "edit", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "allow",
+            containment_evidence=self.containment_evidence(),
+            evidence_clock=lambda: self.now)
+        target = self.workspace / "file.txt"
+        request_item = self.edit(
+            "file.txt", request_id="bound-retry", session_id="bound-session")
+        manual, value = host.execute(request_item)
+        self.assertEqual(manual.outcome, MANUAL)
+        self.assertIsNone(value)
+
+        # Changed bytes after the review invalidate the pending retry.
+        target.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            host.grant_retry(manual.decision_id, operator_approved=True)
+        decision, value = host.execute(request_item)
+        self.assertEqual(decision.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual(target.read_text(), "changed\n")
+
+        # A fresh pending decision with unchanged bytes grants a retry; changing
+        # the bytes before execution still refuses to write.
+        target.write_text("old\n", encoding="utf-8")
+        fresh_manual, value = host.execute(self.edit(
+            "file.txt", request_id="bound-fresh", session_id="bound-session"))
+        self.assertEqual(fresh_manual.outcome, MANUAL)
+        self.assertIsNone(value)
+        retry = host.grant_retry(fresh_manual.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope), (ALLOW, "once"))
+        target.write_text("drifted\n", encoding="utf-8")
+        decision, value = host.execute(self.edit(
+            "file.txt", request_id="bound-use", session_id="bound-session"))
+        self.assertEqual(decision.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual(target.read_text(), "drifted\n")
+
+        # Replacing the inode with identical bytes is also stale.
+        inode_target = self.workspace / "inode.txt"
+        inode_target.write_text("old\n", encoding="utf-8")
+        pending, value = host.execute(self.edit(
+            "inode.txt", request_id="inode-pending", session_id="inode-session"))
+        self.assertEqual(pending.outcome, MANUAL)
+        self.assertIsNone(value)
+        host.grant_retry(pending.decision_id, operator_approved=True)
+        replacement = self.workspace / "replacement.txt"
+        replacement.write_text("old\n", encoding="utf-8")
+        os.replace(replacement, inode_target)
+        decision, value = host.execute(self.edit(
+            "inode.txt", request_id="inode-use", session_id="inode-session"))
+        self.assertEqual(decision.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual(inode_target.read_text(), "old\n")
+
+        # A stale session grant also never passes after identical-content
+        # inode replacement.
+        session_pending, value = host.execute(self.edit(
+            "inode.txt", request_id="session-pending", session_id="session-io"))
+        self.assertEqual(session_pending.outcome, MANUAL)
+        self.assertIsNone(value)
+        host.resolve(session_pending.decision_id, "allow_session")
+        replacement_again = self.workspace / "replacement-again.txt"
+        replacement_again.write_text("old\n", encoding="utf-8")
+        os.replace(replacement_again, inode_target)
+        stale_session, value = host.execute(self.edit(
+            "inode.txt", request_id="session-use", session_id="session-io"))
+        self.assertEqual(stale_session.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual(inode_target.read_text(), "old\n")
+
+        # Ambiguous targets (hard link, symlink) never reach a write.
+        hard_target = self.workspace / "hard.txt"
+        hard_target.write_text("old\n", encoding="utf-8")
+        os.link(hard_target, self.workspace / "alias.txt")
+        ambiguous, value = host.execute(self.edit(
+            "alias.txt", request_id="hardlink", session_id="ambiguous-session"))
+        self.assertEqual(ambiguous.outcome, MANUAL)
+        self.assertEqual(ambiguous.reason, "ambiguous-file-target")
+        self.assertIsNone(value)
+        self.assertEqual(hard_target.read_text(), "old\n")
+        sym_target = self.workspace / "sym-target.txt"
+        sym_target.write_text("old\n", encoding="utf-8")
+        os.symlink(sym_target, self.workspace / "symlink.txt")
+        linked, value = host.execute(self.edit(
+            "symlink.txt", request_id="symlink", session_id="ambiguous-session"))
+        self.assertEqual(linked.outcome, MANUAL)
+        self.assertEqual(linked.reason, "ambiguous-file-target")
+        self.assertIsNone(value)
+        self.assertEqual(sym_target.read_text(), "old\n")
+
+    def test_execution_host_revocation_scope_isolation_and_retry(self):
+        host = LocalExecutionHost(
+            self.containment,
+            [
+                {"action": "read", "resource": "*", "effect": "ask"},
+                {"action": "edit", "resource": "*", "effect": "ask"},
+            ],
+            reviewer=lambda payload: "allow",
+            containment_evidence=self.containment_evidence(),
+            evidence_clock=lambda: self.now)
+        # Contained low-risk read is granted automatically on the host.
+        read = request(
+            "read", request_id="low-read", session_id="parent",
+            resource="file.txt", arguments={"path": "file.txt"})
+        decision, value = host.execute(read)
+        self.assertEqual(
+            (decision.outcome, decision.source),
+            (ALLOW, "low-risk-classifier"))
+        self.assertEqual(value, "old\n")
+
+        # Fail-closed review: a permissive reviewer cannot approve edit.
+        parent_edit = self.edit(
+            "file.txt", request_id="parent-edit", session_id="parent")
+        manual, value = host.execute(parent_edit)
+        self.assertEqual(
+            (manual.outcome, manual.reason),
+            (MANUAL, "reviewer-not-authoritative"))
+        self.assertIsNone(value)
+
+        # Session approval is narrow: only the same session and exact request.
+        host.resolve(manual.decision_id, "allow_session")
+        self.assertEqual(
+            host.execute(self.edit(
+                "file.txt", request_id="parent-repeat",
+                session_id="parent"))[0].outcome,
+            ALLOW)
+        child = self.edit(
+            "file.txt", request_id="child-edit", session_id="child")
+        child["delegated_from"] = "parent"
+        child_decision, value = host.execute(child)
+        self.assertEqual(child_decision.outcome, MANUAL)
+        self.assertIsNone(value)
+        other_session = self.edit(
+            "file.txt", request_id="other-edit", session_id="other")
+        self.assertEqual(host.execute(other_session)[0].outcome, MANUAL)
+        changed = self.edit(
+            "file.txt", request_id="parent-changed",
+            session_id="parent", new="changed")
+        self.assertEqual(host.execute(changed)[0].outcome, MANUAL)
+
+        # Revocation removes session grants and pending manual retry.
+        host.revoke("parent")
+        revoked, value = host.execute(self.edit(
+            "file.txt", request_id="parent-revoked", session_id="parent"))
+        self.assertEqual(revoked.outcome, MANUAL)
+        self.assertIsNone(value)
+
+        retry_manual, value = host.execute(self.edit(
+            "file.txt", request_id="retry-manual", session_id="retry-session",
+            old="new", new="retried"))
+        self.assertEqual(retry_manual.outcome, MANUAL)
+        self.assertIsNone(value)
+        retry = host.grant_retry(
+            retry_manual.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope), (ALLOW, "once"))
+        # Manual retry is consumed once and does not create a session grant.
+        retried, value = host.execute(self.edit(
+            "file.txt", request_id="retry-use", session_id="retry-session",
+            old="new", new="retried"))
+        self.assertEqual(retried.outcome, ALLOW)
+        self.assertEqual(value, "retried\n")
+        self.assertEqual((self.workspace / "file.txt").read_text(), "retried\n")
+        again, value = host.execute(self.edit(
+            "file.txt", request_id="retry-again", session_id="retry-session",
+            old="retried", new="again"))
+        self.assertEqual(again.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual((self.workspace / "file.txt").read_text(), "retried\n")
+
+        # Pending retry is revoked before use.
+        pending, _ = host.execute(self.edit(
+            "file.txt", request_id="revoke-pending",
+            session_id="revoke-session", old="retried", new="revoked"))
+        self.assertEqual(pending.outcome, MANUAL)
+        host.revoke("revoke-session")
+        with self.assertRaises(PermissionError):
+            host.grant_retry(pending.decision_id, operator_approved=True)
+        refused, value = host.execute(self.edit(
+            "file.txt", request_id="revoke-use",
+            session_id="revoke-session", old="retried", new="revoked"))
+        self.assertEqual(refused.outcome, MANUAL)
+        self.assertIsNone(value)
+        self.assertEqual((self.workspace / "file.txt").read_text(), "retried\n")
+
     def test_host_stale_and_ambiguous_edit_rejected(self):
         target = self.workspace / "file.txt"
         for initial,changed in (("old\n","old changed\n"), ("old old\n",None),

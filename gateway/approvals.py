@@ -1061,6 +1061,15 @@ class LocalExecutionHost:
         return self.broker.resolve(decision_id, choice)
 
     def grant_retry(self, decision_id, *, operator_approved=False):
+        pending = self.broker._pending.get(decision_id)
+        if operator_approved is True and pending and pending["action"] == "edit":
+            target = self._local_target(pending)
+            expected = pending["arguments"].get("_host_revision")
+            if not target or not expected:
+                raise PermissionError("retry requires a bound file")
+            with self._open_edit(target[1]) as handle:
+                if self._revision(handle, handle.read()) != expected:
+                    raise PermissionError("file changed after review")
         return self.broker.grant_retry(
             decision_id, operator_approved=operator_approved)
 
@@ -1073,6 +1082,8 @@ class LocalExecutionHost:
     def end_session(self, session_id):
         return self.broker.end_session(session_id)
 
+    revoke = end_session
+
     def _local_target(self, request):
         action = request["action"]
         if action not in self._ACTIONS or request["command"] is not None:
@@ -1084,6 +1095,9 @@ class LocalExecutionHost:
         target = os.path.realpath(os.path.join(self.containment.workspace, relative))
         if os.path.commonpath([target, self.containment.workspace]) != self.containment.workspace:
             return None
+        # Keep each edit path component intact for the O_NOFOLLOW walk.
+        if action == "edit":
+            target = os.path.join(self.containment.workspace, relative)
         return action, target
 
     def _open_edit(self, target, write=False):
@@ -1130,7 +1144,10 @@ class LocalExecutionHost:
                     with self._open_edit(target[1]) as handle:
                         args["_host_revision"] = self._revision(handle, handle.read())
                 except OSError:
-                    pass
+                    return self.broker._record(
+                        bound, outcome=MANUAL, reason="ambiguous-file-target",
+                        source="host", pattern=_pattern(bound, self.containment),
+                        fingerprint=_fingerprint(bound, self.containment)), None
         decision = self.evaluate(bound)
         if decision.outcome != ALLOW:
             return decision, None
