@@ -838,8 +838,32 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             "fork_pending_approval_observed": True,
             "fork_approval_recovery": recovery,
         }
-        checks = integration.fork_isolation_checks(observed)
-        self.assertTrue(all(checks.values()), checks)
+        # A pending approval copied into the fork must fail, even though the
+        # stale status still tells the user to obtain fresh review.
+        copied_approval = integration.fork_isolation_checks(observed)
+        self.assertFalse(
+            copied_approval["fork approval requires fresh review"], copied_approval)
+        outcomes = integration.fork_isolation_outcomes(observed, copied_approval)
+        self.assertEqual(outcomes["status"], "failed")
+        self.assertEqual(outcomes["failed"], ["fork approval requires fresh review"])
+        self.assertEqual(outcomes["missing"], [])
+
+        no_observed_pending = integration.fork_isolation_outcomes({
+            **observed, "fork_pending_approval_observed": None})
+        self.assertEqual(no_observed_pending["status"], "missing")
+        self.assertEqual(
+            no_observed_pending["missing"], ["fork approval requires fresh review"])
+
+        # The original had a pending request. Its absence on a new fork must
+        # leave no grant and must still require a new review before retry.
+        lost = {**observed, "fork_pending_approval_observed": False,
+                "fork_approval_recovery": {**recovery, "status": "lost",
+                    "native_pending": False, "recorded_present": True,
+                    "fork_stale_approval": False}}
+        self.assertEqual(integration.fork_isolation_outcomes(lost)["status"], "passed")
+        lost["fork_approval_recovery"]["fresh_review_required"] = False
+        self.assertEqual(integration.fork_isolation_outcomes(lost)["status"], "failed")
+
         no_pending = integration.fork_isolation_checks({
             **observed,
             "fork_pending_approval_observed": False,
@@ -852,6 +876,10 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             },
         })
         self.assertTrue(all(no_pending.values()), no_pending)
+        no_pending_outcomes = integration.fork_isolation_outcomes(observed, no_pending)
+        self.assertEqual(no_pending_outcomes["status"], "failed")
+        self.assertEqual(
+            no_pending_outcomes["failed"], ["fork approval requires fresh review"])
         for overrides in (
             {"source_session": "different-session"},
             {"fork_pending_approval_observed": None},
@@ -865,6 +893,10 @@ class SessionHandoffSummaryTests(unittest.TestCase):
                                         "exact_pending_actionable": True,
                                         "manual_fresh_approval_required": False,
                                         "fresh_review_required": False}},
+            {"fork_approval_recovery": {**recovery, "fork_stale_approval": False,
+                                        "status": "not_recorded",
+                                        "manual_fresh_approval_required": False,
+                                        "fresh_review_required": False}},
             {"fork_approval_recovery": {**recovery, "automatic_retry_allowed": True}},
             {"fork_approval_recovery": {**recovery, "automatic_grant_performed": True}},
             {"fork_approval_recovery": None},
@@ -872,6 +904,7 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 failed = integration.fork_isolation_checks({**observed, **overrides})
                 self.assertFalse(all(failed.values()), failed)
+                self.assertFalse(failed["fork approval requires fresh review"], failed)
 
     def test_changed_paths_select_cli_regressions(self):
         for path in (
