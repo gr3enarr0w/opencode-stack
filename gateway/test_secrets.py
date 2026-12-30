@@ -437,6 +437,28 @@ class SecretsModuleTests(unittest.TestCase):
                 protect_credentials=False,
             )
 
+    def test_launcher_scopes_credentials_only_for_gateway(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "probe"
+            binary.write_text("#!/bin/sh\n"
+                              'test "$OPENCODE_GATEWAY_KEY" = synthetic || exit 2\n'
+                              'test "$TERM" = xterm || exit 3\n'
+                              'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 4\n')
+            binary.chmod(0o700)
+            env = {"OPENCODE_STACK_OPENCODE_BINARY": str(binary),
+                   "OPENCODE_GATEWAY_KEY": "synthetic", "TERM": "xterm",
+                   "UNRELATED_TOKEN": "test-only", "OPENAI_API_KEY": "test-only"}
+            command = [sys.executable, "-B", str(HERE / "opencode/opencode_stack.py"), "run"]
+            result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env["OPENCODE_GATEWAY_KEY"] = ""
+            result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(b"test-only", result.stderr)
+            del env["OPENCODE_GATEWAY_KEY"]
+            binary.write_text('#!/bin/sh\ntest "$UNRELATED_TOKEN" = test-only\n')
+            self.assertEqual(subprocess.run(command, cwd=tmp, env=env).returncode, 0)
+
     def test_protect_config_denies_shell_without_mutating_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "profile"

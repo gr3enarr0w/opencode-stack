@@ -348,6 +348,24 @@ def resolve_binary(env, script_path=Path(__file__)):
     )
 
 
+_SCOPED_CREDENTIAL_ENV = re.compile(
+    r"(?:^|_)(?:KEY|KEYS|TOKEN|TOKENS|SECRET|PASSWORD|PASSWD|PASS|"
+    r"CREDENTIAL|CREDENTIALS|AUTH|COOKIE|SESSION|MASTER|APIKEY)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def gateway_environment(environment):
+    """Strip unrelated credential-like names on local-gateway launches only."""
+    key = "OPENCODE_GATEWAY_KEY"
+    if key not in environment:
+        return environment
+    if not environment[key].strip():
+        raise ValueError("empty local gateway key")
+    return {name: value for name, value in environment.items()
+            if name == key or not _SCOPED_CREDENTIAL_ENV.search(name)}
+
+
 def main(argv=None, env=None, stdin=None, stdout=None):
     args = list(sys.argv[1:] if argv is None else argv)
     environment = dict(os.environ if env is None else env)
@@ -362,6 +380,11 @@ def main(argv=None, env=None, stdin=None, stdout=None):
     except (OSError, ValueError) as exc:
         print(f"opencode-stack: {exc}", file=sys.stderr)
         return 127
+    try:
+        environment = gateway_environment(environment)
+    except ValueError:
+        print("opencode-stack: empty local gateway key", file=sys.stderr)
+        return 1
     decision = None
     if attached:
         report = scope_report_for_offer(args, environment, attached=attached)

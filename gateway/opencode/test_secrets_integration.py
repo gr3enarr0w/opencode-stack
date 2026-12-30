@@ -737,7 +737,7 @@ def path_contains(path, text):
     return text in Path(path).read_text(errors="replace")
 
 
-def exercise_shell_surface(gateway):
+def exercise_shell_surface(gateway, *, launched=False):
     family = secrets.token_hex(6)
     shell_prompt = "secrets-shell-prompt-" + family
     shell_done = "secrets-shell-done-" + family
@@ -767,8 +767,16 @@ def exercise_shell_surface(gateway):
     SecretsProvider.observations = []
     root, config_path, project, env, paths = prepare_root(gateway, scenario)
     try:
+        binary = binary_path()
+        if launched:
+            env["OPENCODE_STACK_OPENCODE_BINARY"] = str(binary)
+            binary = root / "scoped-launcher"
+            binary.write_text('#!/bin/sh\nexec "$PYTHON_FOR_TEST" -B "$WRAPPER_FOR_TEST" "$@"\n')
+            binary.chmod(0o700)
+            env["PYTHON_FOR_TEST"] = sys.executable
+            env["WRAPPER_FOR_TEST"] = str(Path(__file__).resolve().with_name("opencode_stack.py"))
         result = run_session(
-            binary_path(), project, env, shell_prompt,
+            binary, project, env, shell_prompt,
             "secrets-shell", "secrets shell inheritance",
         )
         assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
@@ -776,6 +784,16 @@ def exercise_shell_surface(gateway):
         assert texts and shell_done in texts[-1], texts
         observation, = [item for item in SecretsProvider.observations if item["stage"] == "shell_probe"]
         assert {"read", "shell"} <= set(observation["tools"]), observation
+        if launched:
+            assert "SECRETS_FIXTURE_ENV_API_TOKEN" not in observation["names"]
+            assert observation["token_sha256"] == "absent"
+            records = [json.loads(line) for line in paths["hook_trace"].read_text().splitlines() if line.strip()]
+            process, = [item for item in records if item.get("kind") == "process"]
+            assert "env_credential" not in process["env_matches"]
+            assert "env_credential" not in process["child_env_matches"]
+            assert "gateway_key" in process["env_matches"]
+            print("Scoped launcher removed unrelated credential from shell, plugin and child.")
+            return
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in observation["names"], observation
         expected_token_sha256 = hashlib.sha256(env_credential.encode("utf-8")).hexdigest()
         assert observation["token_sha256"] == expected_token_sha256, observation
@@ -991,6 +1009,7 @@ def main():
     with gateway_session(SecretsProvider) as fixture:
         exercise_read_boundaries(fixture)
         exercise_shell_surface(fixture)
+        exercise_shell_surface(fixture, launched=True)
         exercise_safe_execution(fixture)
 
 
