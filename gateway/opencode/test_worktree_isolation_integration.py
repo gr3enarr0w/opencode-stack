@@ -663,7 +663,10 @@ def probe(binary):
 
 def discover_tui_worktree_action(binary, project, env):
     """Probe the real disposable TUI for an advertised project worktree action."""
+    import termios
     master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 120))
+    queried = False
     process = subprocess.Popen(
         [str(binary), "--standalone"], cwd=project, env=env,
         stdin=slave, stdout=slave, stderr=slave, close_fds=True,
@@ -688,15 +691,15 @@ def discover_tui_worktree_action(binary, project, env):
             if len(output) > 1024 * 1024:
                 break
             text = output.decode("utf-8", "replace")
-            patterns = (
-                r"worktree[^\n]{0,80}(?:action|create|new|open|switch)",
-                r"(?:action|create|new|open|switch)[^\n]{0,80}worktree",
-            )
-            for pattern in patterns:
-                match = re.search(pattern, text, re.IGNORECASE)
-                if match:
-                    return {"available": True, "evidence": match.group(0).strip(),
-                            "source": "real_disposable_tui_terminal"}
+            # The temporary directory itself contains "opencode-worktree".
+            # Only count a menu suggestion shown after a partial command.
+            if not queried and "Ask anything" in text:
+                os.write(master, b"/worktree")
+                queried = True
+                output.clear()
+            elif queried and "/worktrees" in text and "Manage workspaces" in text:
+                return {"available": True, "evidence": "/worktrees Manage workspaces",
+                        "source": "real_disposable_tui_terminal"}
     finally:
         if process.poll() is None:
             process.terminate()
