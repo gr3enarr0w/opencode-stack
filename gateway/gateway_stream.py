@@ -1519,12 +1519,39 @@ class _RecoveryDispatch:
             raise
 
     def stream_chat(self, body):
+        return _RecoveryStream(self, body)
+
+
+class _RecoveryStream:
+    """Forwards one journaled stream and exposes real cancellation."""
+
+    def __init__(self, dispatch, body):
+        self._dispatch = dispatch
+        self._body = body
+        self._stream = None
+        self.error_event = None
+
+    def __iter__(self):
         try:
-            with self._client._stream_chat(body) as stream:
-                yield from stream
+            self._stream = self._dispatch._client._stream_chat(self._body)
+            for event in self._stream:
+                self.error_event = self._stream.error_event
+                yield event
         except Exception as exc:
-            self.error = exc
+            self._dispatch.error = exc
             raise
+        finally:
+            if self._stream is not None:
+                self.error_event = self._stream.error_event
+                self._stream.close()
+
+    def cancel(self):
+        if self._stream is not None:
+            self._stream.cancel()
+
+    def close(self):
+        if self._stream is not None:
+            self._stream.close()
 
 
 class _JournaledStream:
@@ -1748,6 +1775,10 @@ class GatewayClient:
         dispatch = _RecoveryDispatch(self)
         report = recovery.resume(request_id, dispatch, on_event=on_event)
         if require_completed and report.state != "completed":
+            if report.state == "cancelled":
+                raise GatewayClientError(
+                    "Journaled request was cancelled", code="request_cancelled"
+                )
             if dispatch.error is not None:
                 raise dispatch.error
             raise GatewayClientError(
@@ -1755,6 +1786,14 @@ class GatewayClient:
                 code="journaled_request_incomplete",
             )
         return dispatch, report
+
+    def cancel(self, request_id, *, stream=None):
+        """Cancel one journaled request and its active stream, without replaying it."""
+        if self._recovery is None or not callable(
+            getattr(self._recovery, "cancel", None)
+        ):
+            raise ConfigError("request cancellation requires configured recovery")
+        return self._recovery.cancel(request_id, stream=stream)
 
     def journaled_chat(self, request_id, body, recovery=None, *, on_event=None):
         """Return the reconciliation report instead of the chat response."""

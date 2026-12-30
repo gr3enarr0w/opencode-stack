@@ -231,6 +231,11 @@ class OutageRecovery:
                 raise ValueError("outage journal file must have private permissions")
         finally:
             os.close(fd)
+        import threading
+
+        self._active_streams = {}
+        self._cancelled = set()
+        self._streams_lock = threading.Lock()
         self._db = sqlite3.connect(str(self.path), isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -596,14 +601,33 @@ class OutageRecovery:
             body = json.loads(row["body"])
 
         stream = body.get("stream") is True
+        with self._streams_lock:
+            already_cancelled = request_id in self._cancelled
+        if already_cancelled:
+            return self.report(request_id)
         try:
             if stream:
                 stream_obj = client.stream_chat(body)
+                with self._streams_lock:
+                    self._active_streams[request_id] = stream_obj
+                    cancel_now = request_id in self._cancelled
+                if cancel_now:
+                    cancel = getattr(stream_obj, "cancel", None)
+                    if callable(cancel):
+                        cancel()
                 events = []
-                for event in stream_obj:
-                    events.append(event)
-                    if on_event is not None:
-                        on_event(event)
+                try:
+                    for event in stream_obj:
+                        with self._streams_lock:
+                            if request_id in self._cancelled:
+                                break
+                        events.append(event)
+                        if on_event is not None:
+                            on_event(event)
+                finally:
+                    with self._streams_lock:
+                        if self._active_streams.get(request_id) is stream_obj:
+                            del self._active_streams[request_id]
                 error_event = getattr(stream_obj, "error_event", None)
                 if error_event is None:
                     error_event = next(
@@ -611,6 +635,10 @@ class OutageRecovery:
                          if isinstance(event, dict) and isinstance(event.get("error"), dict)),
                         None,
                     )
+                with self._streams_lock:
+                    cancelled_now = request_id in self._cancelled
+                if cancelled_now:
+                    return self.report(request_id)
                 if error_event is not None:
                     raise OutageConflict("stream reported an error event")
                 digest = _value_digest(events)
@@ -621,6 +649,8 @@ class OutageRecovery:
             return self._fail_dispatch(request_id, exc)
         with self._tx() as conn:
             row = self._load(conn, request_id)
+            if row["state"] == "cancelled":
+                return self._report(row, self._actions(conn, request_id))
             if row["state"] != "dispatched":
                 raise OutageConflict("dispatch state changed before response acknowledgement")
             conn.execute(
@@ -636,6 +666,9 @@ class OutageRecovery:
         return self.report(request_id)
 
     def _fail_dispatch(self, request_id: str, exc) -> RecoveryReport:
+        with self._streams_lock:
+            if request_id in self._cancelled:
+                return self.report(request_id)
         if isinstance(exc, OutageConflict):
             # A stream error event after dispatch is still an uncertain response.
             return self.disconnect(request_id, "during_stream", reason="stream_error")
@@ -826,19 +859,32 @@ class OutageRecovery:
                 return self._report(row, self._actions(conn, request_id))
             if row["state"] == "completed" and row["stage"] == "acknowledged":
                 raise OutageConflict("acknowledged work cannot be cancelled")
-        if stream is not None:
-            cancel = getattr(stream, "cancel", None)
+        with self._streams_lock:
+            self._cancelled.add(request_id)
+            active = self._active_streams.get(request_id)
+        targets = [target for target in (stream, active) if target is not None]
+        seen = set()
+        for target in targets:
+            if id(target) in seen:
+                continue
+            seen.add(id(target))
+            cancel = getattr(target, "cancel", None)
             if callable(cancel):
                 cancel()
-        with self._tx() as conn:
-            row = self._load(conn, request_id)
-            if row["state"] == "completed" and row["stage"] == "acknowledged":
-                raise OutageConflict("acknowledged work cannot be cancelled")
-            conn.execute(
-                "UPDATE work SET state='cancelled', stage='cancelled', reason='cancelled', "
-                "updated_at=? WHERE id=?",
-                (_now(), request_id),
-            )
-            return self._report(
-                self._load(conn, request_id), self._actions(conn, request_id)
-            )
+        try:
+            with self._tx() as conn:
+                row = self._load(conn, request_id)
+                if row["state"] == "completed" and row["stage"] == "acknowledged":
+                    raise OutageConflict("acknowledged work cannot be cancelled")
+                conn.execute(
+                    "UPDATE work SET state='cancelled', stage='cancelled', reason='cancelled', "
+                    "updated_at=? WHERE id=?",
+                    (_now(), request_id),
+                )
+                return self._report(
+                    self._load(conn, request_id), self._actions(conn, request_id)
+                )
+        except BaseException:
+            with self._streams_lock:
+                self._cancelled.discard(request_id)
+            raise
