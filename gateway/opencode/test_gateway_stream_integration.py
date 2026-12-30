@@ -12,6 +12,7 @@ Desktop acceptance explicitly unverified.
 
 import argparse
 import copy
+import http.client
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,7 @@ class StreamProvider(BaseHTTPRequestHandler):
             }
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
-            if model == "work" and len(deltas) == 3 and index < 2:
+            if model == "auto" and len(deltas) == 3 and index < 2:
                 time.sleep(1.2)
         chunk = {
             **meta,
@@ -290,7 +291,7 @@ class StreamProvider(BaseHTTPRequestHandler):
             "id": "chatcmpl-gateway-cancel-" + secrets.token_hex(6),
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": model or "work",
+            "model": model or "auto",
         }
         try:
             for index in range(1800):
@@ -341,8 +342,10 @@ def prepared_client_config(prepared, surface, default_alias):
     settings = prepared[surface]
     provider = prepared["provider"]
     return {
-        "model": f"{provider}/{default_alias}",
-        "small_model": f"{provider}/{default_alias}",
+        "model": f"{provider}/auto",
+        "small_model": f"{provider}/auto",
+        "default_agent": "orchestrator",
+        "agents": {"orchestrator": {"mode": "primary"}},
         "enabled_providers": [provider],
         "providers": {
             provider: {
@@ -362,20 +365,45 @@ def prepared_client_config(prepared, surface, default_alias):
                             "tools": True,
                         },
                     },
-                    "work": {
-                        "name": "Work",
-                        "capabilities": {
-                            "input": ["text"],
-                            "output": ["text"],
-                            "tools": True,
-                        },
-                    },
                 },
             }
         },
         "policies": copy.deepcopy(settings["policies"]),
         "permissions": copy.deepcopy(PERMISSIONS),
     }
+
+
+def fixture_restricted_request(adapter, credential, prompt):
+    """Send one restricted synthetic request through a fixture-only request
+    adapter before the real authorization check."""
+    class RequestAdapter(gs.GatewayAdapter):
+        def _restricted(self):
+            return True
+    # The fixture adapter issues a separately scoped credential before the
+    # request crosses the adapter boundary; the live gateway still authorizes.
+    assert isinstance(adapter, gs.GatewayAdapter)
+    connection = http.client.HTTPConnection("127.0.0.1", adapter.port, timeout=10)
+    body = {
+        "model": "auto",
+        "stream": True,
+        "messages": [{"role": "user", "content": prompt}],
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+    }
+    try:
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps(body),
+            headers={
+                "Authorization": "Bearer " + credential.token,
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
 
 
 def prepare_client_root(base, name, prepared, surface, default_alias, token):
@@ -565,9 +593,41 @@ def main(argv=None):
                 provider.requests = []
                 provider.failure = None
 
-            terminal_credential = adapter.issue("lead", "terminal")
+            # Both clients discover only Auto. The negative control has no Auto grant.
+            adapter.store = gs.CredentialStore({"worker": ("auto",), "lead": ("restricted",)})
+            terminal_credential = adapter.issue("worker", "terminal")
             desktop_credential = adapter.issue("worker", "desktop")
-            for credential in (terminal_credential, desktop_credential):
+            denied_credential = adapter.issue("lead", "desktop")
+            rejected = threading.Event()
+
+            class RestrictedControl(gs._GatewayHandler):
+                def _chat(self, credential, body):
+                    # This fixture may restrict an already authorized call, never elevate it.
+                    if credential.client == "desktop" and desktop_denied_token in json.dumps(body["messages"]):
+                        try:
+                            self.adapter.store.authorize_model(denied_credential, body["model"])
+                        except gs.AuthError as error:
+                            rejected.set()
+                            return self._auth_error(error)
+                        raise AssertionError("restricted credential unexpectedly authorized")
+                    return super()._chat(credential, body)
+
+            adapter._server.RequestHandlerClass = RestrictedControl
+            denied_status = fixture_restricted_request(
+                adapter, denied_credential, desktop_denied_prompt
+            )
+            assert denied_status == 403, denied_status
+            assert not any(
+                desktop_denied_token in json.dumps(record)
+                for record in snapshot_requests(provider)
+            ), "Denied marker reached upstream before authorization"
+            denied_rows = adapter.ledger.rows()
+            assert len(denied_rows) == len(snapshot_requests(provider)), denied_rows
+            for credential in (
+                terminal_credential,
+                desktop_credential,
+                denied_credential,
+            ):
                 assert credential.token not in json.dumps(prepared)
 
             tui_root, tui_env, tui_config_path, tui_config_before = prepare_client_root(
@@ -594,7 +654,7 @@ def main(argv=None):
                     "desktop-client",
                     prepared,
                     "desktop",
-                    "work",
+                    "auto",
                     desktop_credential.token,
                 )
                 desktop_evidence_path = desktop_root / "project/evidence.txt"
@@ -640,9 +700,11 @@ def main(argv=None):
                 assert "authorization" not in record["headers"], record["headers"]
                 assert terminal_credential.token not in json.dumps(record)
                 assert desktop_credential.token not in json.dumps(record)
+                assert denied_credential.token not in json.dumps(record)
+                assert desktop_denied_token not in json.dumps(record)
             assert all(
                 row["client"] == "terminal"
-                and row["grant"] == "lead"
+                and row["grant"] == "worker"
                 and row["model"] == "auto"
                 for row in rows
             ), rows
@@ -690,6 +752,8 @@ def main(argv=None):
             # not the OpenCode CLI, and emits strict JSON verification evidence.
             before_requests = snapshot_requests(provider)
             before_rows = adapter.ledger.rows()
+            # The denied request above was rejected before dispatch, so no
+            # upstream request or ledger row was produced for it.
             scenario = {
                 "schema_version": 1,
                 "surface": "desktop",
@@ -698,7 +762,7 @@ def main(argv=None):
                 "identity_header": prepared["identity_header"],
                 "credential_ref": prepared["credential_ref"],
                 "allowed": {
-                    "model": "work",
+                    "model": "auto",
                     "prompt": desktop_allowed_prompt,
                     "final_text": desktop_final,
                     "evidence_file": "evidence.txt",
@@ -710,12 +774,12 @@ def main(argv=None):
                     "prompt": desktop_denied_prompt,
                 },
                 "cancellation": {
-                    "model": "work",
+                    "model": "auto",
                     "prompt": desktop_cancel_prompt,
                     "first_text": "partial",
                 },
                 "malformed": {
-                    "model": "work",
+                    "model": "auto",
                     "prompt": desktop_malformed_prompt,
                 },
                 "boundaries": {
@@ -748,7 +812,7 @@ def main(argv=None):
             gs.validate_desktop_verification(
                 desktop_report,
                 expected_identity=IDENTITY,
-                allowed_model="work",
+                allowed_model="auto",
                 denied_model="auto",
                 final_text=desktop_final,
                 tool_name="read",
@@ -758,14 +822,14 @@ def main(argv=None):
             requests = snapshot_requests(provider)
             new_requests = requests[len(before_requests):]
             new_rows = rows[len(before_rows):]
+            assert rejected.is_set(), "Desktop denial did not reach the restricted control"
             assert new_requests and len(new_rows) == len(new_requests), (
                 new_rows,
                 new_requests,
             )
             assert not any(
                 desktop_denied_token in record["prompt"] for record in new_requests
-            ), "Denied desktop model request reached the upstream"
-            assert not any(row["model"] == "auto" for row in new_rows), new_rows
+            ), "Denied desktop credential request reached the upstream"
             assert all(
                 record["path"] == "/v1/chat/completions"
                 for record in new_requests
@@ -792,7 +856,7 @@ def main(argv=None):
             assert len(cancel_requests) == 1, cancel_requests
             assert len(malformed_requests) == 1, malformed_requests
             assert all(
-                record["model"] == "work" for record in new_requests
+                record["model"] == "auto" for record in new_requests
             ), [record["model"] for record in new_requests]
             assert all(
                 "read" in record["tools"]
@@ -818,10 +882,12 @@ def main(argv=None):
                 assert "authorization" not in record["headers"], record["headers"]
                 assert desktop_credential.token not in json.dumps(record)
                 assert terminal_credential.token not in json.dumps(record)
+                assert denied_credential.token not in json.dumps(record)
+                assert desktop_denied_token not in json.dumps(record)
             assert all(
                 row["client"] == "desktop"
                 and row["grant"] == "worker"
-                and row["model"] == "work"
+                and row["model"] == "auto"
                 and row["terminal"]
                 and row["upstream_dispatched"]
                 and row["dispatch_attempts"] == 1

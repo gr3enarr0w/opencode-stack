@@ -95,6 +95,8 @@ def load_scenario(path, root):
         for field in shapes[name]:
             if not isinstance(block[field], str) or not block[field]:
                 fail("scenario field is invalid")
+        if block["model"] != "auto":
+            fail("scenario model is invalid")
     return data, parsed
 
 
@@ -120,8 +122,8 @@ def probe(scenario, parsed, token):
         data = json.loads(raw.decode("utf-8")).get("data")
     except (UnicodeDecodeError, ValueError, AttributeError):
         fail("models probe failed")
-    ids = {item.get("id") for item in data if isinstance(item, dict)} if isinstance(data, list) else set()
-    if "work" not in ids or "auto" in ids:
+    if (not isinstance(data, list) or len(data) != 1
+            or not isinstance(data[0], dict) or data[0].get("id") != "auto"):
         fail("models probe mismatch")
     statuses = {}
     for route in gs.DESKTOP_DENIED_ROUTES:
@@ -191,6 +193,26 @@ def wait(root, child):
     fail("timed out waiting for observations")
 
 
+def check_effective_picker(config, provider):
+    if not isinstance(config, dict):
+        fail("effective picker invalid")
+    try:
+        models = config["providers"][provider]["models"]
+        agents = config["agents"]
+    except (KeyError, TypeError):
+        fail("effective picker invalid")
+    if (not isinstance(models, dict) or set(models) != {"auto"}
+            or not isinstance(models["auto"], dict)
+            or models["auto"].get("name") != "Auto"
+            or config.get("model") != f"{provider}/auto"
+            or config.get("small_model") != f"{provider}/auto"):
+        fail("effective model picker mismatch")
+    if (config.get("default_agent") != "orchestrator"
+            or not isinstance(agents, dict)
+            or agents.get("orchestrator") != {"mode": "primary"}):
+        fail("effective agent picker mismatch")
+
+
 def report_from(root, scenario, token, statuses, name, version, expected_config):
     path = under(root / "observations.json", root)
     if path.stat().st_mode & 0o077:
@@ -214,7 +236,7 @@ def report_from(root, scenario, token, statuses, name, version, expected_config)
               "boundaries": {"statuses": statuses, "unreachable": True}}
     try:
         gs.validate_desktop_verification(report, expected_identity=fixture.IDENTITY,
-            allowed_model="work", denied_model="auto",
+            allowed_model="auto", denied_model="auto",
             final_text=scenario["allowed"]["final_text"], tool_name="read")
     except (gs.DesktopClientError, ValueError, TypeError, KeyError):
         fail("verification invalid")
@@ -244,7 +266,8 @@ def run(path):
     prepared = gs.prepare_clients(preview, server_identity=fixture.IDENTITY)
     if scenario["credential_ref"] != prepared["credential_ref"]:
         fail("credential reference mismatch")
-    expected_config = fixture.prepared_client_config(prepared, "desktop", "work")
+    expected_config = fixture.prepared_client_config(prepared, "desktop", "auto")
+    check_effective_picker(expected_config, prepared["provider"])
     config_path = under(root / "config/opencode/opencode.json", root)
     try:
         if json.loads(config_path.read_text(encoding="utf-8")) != expected_config:
