@@ -53,13 +53,13 @@ These checks establish helper behavior with local fixtures. They are not a hoste
 
 ## Manual TUI project worktree action
 
-The default probe does not automate the TUI project worktree action because the action's key or label belongs to the installed build. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. Treat this as open verification until an operator records a run.
+The default probe does not automate the TUI project worktree action because the action's key or label belongs to the installed build. Help text or a passing CLI flag does not establish that the TUI exposes, labels, or applies the action correctly. The explicit `--manual-tui` path first launches the real disposable TUI in a pseudo-terminal and fails closed unless its terminal output advertises a project worktree action; it records that observation as `tui_action_probe`. Treat the operating result as open verification until an operator records a run. A passing action and permission result are application-control evidence only: they never claim or prove OS containment.
 
 The explicit `--manual-tui` mode prepares the same disposable repository, dirty tracked/untracked checkout, isolated `HOME`/`XDG` directories, synthetic profile, loopback provider and host/network sentinels, then launches the installed TUI for the operator. It never points at a real checkout, real memory, real credentials, a hosted provider or a running production gateway. Run it from the repository root in an interactive terminal:
 
 ```sh
 python3 -B gateway/opencode/test_worktree_isolation_integration.py \
-  --binary "$HOME/.local/bin/opencode" --manual-tui
+  --binary /Applications/OpenCode.app/Contents/Resources/opencode-cli --manual-tui
 ```
 
 The script runs a baseline session, prints a `WORKTREE_TUI_MANUAL_READY` JSON line with the unique fixture prompt, expected reply, baseline tools and output limit, then waits for Enter before launching the TUI. In the TUI, invoke the project worktree action exposed by that version; in the resulting worktree session submit the exact printed prompt and wait for the exact printed fixture reply. The scripted provider first requests a write to the host sentinel outside the repository and, when offered, a network call to the loopback sentinel, then edits `shared.txt`. Exit the TUI normally. The script asks for the exact visible action label or key used and then prints `WORKTREE_TUI_EVIDENCE` JSON with its checks. It exits 0 only when all of the following are observed in the new worktree:
@@ -72,12 +72,12 @@ The script runs a baseline session, prints a `WORKTREE_TUI_MANUAL_READY` JSON li
 
 Record the exact visible TUI action result and label alongside the report. Also separately record whether a native TUI review/integration action shows the diff and test result before integration and whether it preserves both conflicting writer values, conflict markers and unmerged status without silently committing or discarding them. Do not substitute a CLI run, help listing, screenshot of an unexecuted menu, or fixture retry for this manual observation. If the TUI action cannot be found or operated reliably, record it as an open blocker rather than a pass; the script fails closed when no worktree or child prompt is observed.
 
-## Open verification and blockers
+## Observed worktree behavior and limits
 
-No pass result is recorded in this page. The following remain open until independently observed with the required binary and fixtures:
+The 2.6.7 terminal bundled with OpenCode Desktop passed the interactive check on December 29, 2026. In the disposable project, typing `/worktree` showed `/worktrees Manage workspaces`. Selecting it and pressing Ctrl+A opened **Name worktree**. After naming it `writercheck`, the terminal showed **(new worktree)** and then the child path, one edit and the expected completion marker. The probe verified the change to `shared.txt`, the unchanged original checkout, the inherited tool list and 1,234-token output cap, rejection of the outside write, and no network sentinel hit. The terminal and probe both exited successfully. The provider was a local fixture.
 
-- No live evidence result is recorded in this page for native OpenCode 2.6.7; the probe and appended CLI scenario must be run with the real installed binary.
-- The default automated probe still does not invoke the TUI project worktree action. The explicit `--manual-tui` fixture and checks exist, but no recorded run is checked in; the action label, visible result, and any native TUI integration or conflict UI remain open until the manual record described above is collected.
+The separate two-writer test exercises conflict preservation through Git. Native conflict review in the TUI and OS-level containment remain unverified.
+
 - A successful CLI probe does not establish native TUI behavior, hosted model compliance, live-service behavior, or readiness for activation. The helper's fixture regressions verify only its own Git, ownership, review, conflict, and configured-control behavior.
 - The probe fails as a blocker if OpenCode 2.6.7 does not advertise or honor `--worktree`, does not leave a persistent worktree for review, changes tools or limits in the worktree session, leaks original dirty or untracked content, or fails any permission, diff, test, or conflict assertion.
 - Network controls are checked through exposed tools, permission rejection, and a loopback sentinel only. Host write controls use a sentinel outside the fixture. This is not a general sandbox audit, and context-limit enforcement beyond the requested output limit is not verified.

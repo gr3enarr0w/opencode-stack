@@ -8,6 +8,60 @@ import sys
 import tempfile
 import unittest
 
+import unittest as _unittest
+from worktree_isolation import assess_tui_worktree_controls
+
+
+class TuiWorktreeControlProbeTests(_unittest.TestCase):
+    def observation(self, **overrides):
+        values = {
+            "action_available": True,
+            "action": "project worktree action",
+            "action_invoked": True,
+            "worktree_created": True,
+            "worktree_isolated": True,
+            "controls": {"all_persisted": True},
+            "host_write_rejected": True,
+            "host_sentinel_absent": True,
+            "network_control": "permission_rejected",
+            "network_sentinel_untouched": True,
+            "tools_preserved": True,
+            "limit_preserved": True,
+        }
+        values.update(overrides)
+        return values
+
+    def test_unavailable_action_is_not_reported_as_contained(self):
+        report = assess_tui_worktree_controls(self.observation(
+            action_available=False, action_invoked=False,
+            worktree_created=False, worktree_isolated=False,
+            controls={"all_persisted": False}, host_write_rejected=False,
+            network_control="unverified", tools_preserved=False,
+            limit_preserved=False,
+        ))
+        self.assertFalse(report["ok"])
+        self.assertIn("action_unavailable", report["issues"])
+        self.assertIn("action_not_invoked", report["issues"])
+        self.assertFalse(report["app_controls_verified"])
+        self.assertFalse(report["os_containment_claimed"])
+        self.assertFalse(report["os_containment_verified"])
+        self.assertEqual(report["control_scope"], "application_permissions_only")
+
+    def test_observed_app_controls_do_not_claim_os_containment(self):
+        report = assess_tui_worktree_controls(self.observation())
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["app_controls_verified"])
+        self.assertFalse(report["os_containment_claimed"])
+        self.assertFalse(report["os_containment_verified"])
+        self.assertEqual(report["control_scope"], "application_permissions_only")
+        self.assertTrue(any("OS" in item for item in report["unverified"]))
+
+    def test_tool_absent_network_observation_is_app_control_evidence(self):
+        report = assess_tui_worktree_controls(self.observation(network_control="tool_absent"))
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["os_containment_claimed"])
+
+
 from worktree_isolation import (
     WorktreeIsolationError,
     commit_reviewed,
