@@ -164,6 +164,25 @@ def approval_digest(value, *, owner=None):
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def approval_witness(descriptors, *, owner):
+    """Return fresh review digests for pending native approval rows.
+
+    These are owner-scoped comparison witnesses, never authorization: even an
+    unchanged witness must be re-reviewed after a restart or a fork, and this
+    module does not persist or grant anything.
+    """
+    digests = []
+    for descriptor in descriptors or ():
+        try:
+            digest = approval_digest(descriptor, owner=owner)
+        except ValueError:
+            continue
+        if digest not in digests:
+            digests.append(digest)
+    digests.sort()
+    return {"present": bool(digests), "digests": digests}
+
+
 def _approval_digest_value(value, owner):
     if isinstance(value, str) and APPROVAL_DIGEST_PATTERN.fullmatch(value):
         return value
@@ -877,12 +896,24 @@ def _approval_recovery(lost, native, session):
         else:
             status = "unverified" if recorded_present else "not_recorded"
             native_present = False
+    fork_source = native.get("forked_from")
+    if fork_source is not None:
+        fork_source = _validate_session(fork_source)
+        if fork_source == session:
+            raise ValueError("fork source must be a different session")
+    # A pending form copied into a fork is not authorization for the branch,
+    # even when its digest still matches the recorded source approval.
+    if fork_source is not None and status == "exact_pending":
+        status = "changed"
     manual = status != "exact_pending" and (recorded_present or native_present is not False)
     instruction = APPROVAL_INSTRUCTIONS[status]
     return {
         "status": status,
         "recorded_present": recorded_present,
         "recorded_digest_count": len(recorded_digests),
+        "fork_source": fork_source,
+        "fork_stale_approval": bool(
+            fork_source is not None and status == "changed" and recorded_present),
         "native_observation": raw if has_native else None,
         "native_observed": has_native,
         "native_pending": native_present,
@@ -899,11 +930,24 @@ def _approval_recovery(lost, native, session):
 def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None):
     """Identify native state and lost local state together before any retry."""
     session = _validate_session(session)
-    if summary is None:
-        summary = read_summary(session, state_dir=state_dir, path=path)
-    summary = _validate_summary(summary, session)
     if not isinstance(native, Mapping):
         raise ValueError("native observations must be a JSON object")
+    fork_source = native.get("forked_from")
+    if fork_source is not None:
+        fork_source = _validate_session(fork_source)
+        if fork_source == session:
+            raise ValueError("fork source must be a different session")
+    if summary is None:
+        summary = read_summary(session, state_dir=state_dir, path=path)
+        summary_session = session
+    elif (fork_source is not None and isinstance(summary, Mapping)
+          and summary.get("session_id") == fork_source):
+        # A fork may compare against its declared source summary without
+        # rewriting ownership or copying source credentials into the fork.
+        summary_session = fork_source
+    else:
+        summary_session = session
+    summary = _validate_summary(summary, summary_session)
     observed = {}
     missing = []
     for field in BEFORE_RETRY_FIELDS + REVIEW_FIELDS:
