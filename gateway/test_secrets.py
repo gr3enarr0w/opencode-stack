@@ -440,23 +440,33 @@ class SecretsModuleTests(unittest.TestCase):
     def test_launcher_scopes_credentials_only_for_gateway(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "probe"
-            binary.write_text("#!/bin/sh\n"
-                              'test "$OPENCODE_GATEWAY_KEY" = synthetic || exit 2\n'
-                              'test "$TERM" = xterm || exit 3\n'
-                              'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 4\n')
+            gateway_value = "fixture-gateway-" + secrets.token_hex(4)
+            orchestrator_value = "fixture-orchestrator-" + secrets.token_hex(4)
+            unrelated_value = "fixture-unrelated-" + secrets.token_hex(4)
+            binary.write_text(
+                "#!/bin/sh\n"
+                f'test "$OPENCODE_GATEWAY_KEY" = "{gateway_value}" || exit 2\n'
+                f'test "$OPENCODE_ORCHESTRATOR_KEY" = "{orchestrator_value}" || exit 3\n'
+                'test "$TERM" = xterm || exit 4\n'
+                'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 5\n'
+            )
             binary.chmod(0o700)
             env = {"OPENCODE_STACK_OPENCODE_BINARY": str(binary),
-                   "OPENCODE_GATEWAY_KEY": "synthetic", "TERM": "xterm",
-                   "UNRELATED_TOKEN": "test-only", "OPENAI_API_KEY": "test-only"}
+                   "OPENCODE_GATEWAY_KEY": gateway_value,
+                   "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
+                   "TERM": "xterm",
+                   "UNRELATED_TOKEN": unrelated_value,
+                   "OPENAI_API_KEY": unrelated_value}
             command = [sys.executable, "-B", str(HERE / "opencode/opencode_stack.py"), "run"]
             result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             env["OPENCODE_GATEWAY_KEY"] = ""
             result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
             self.assertEqual(result.returncode, 1)
-            self.assertNotIn(b"test-only", result.stderr)
+            self.assertIn(b"empty local gateway key", result.stderr)
+            self.assertNotIn(unrelated_value.encode(), result.stderr)
             del env["OPENCODE_GATEWAY_KEY"]
-            binary.write_text('#!/bin/sh\ntest "$UNRELATED_TOKEN" = test-only\n')
+            binary.write_text(f'#!/bin/sh\ntest "$UNRELATED_TOKEN" = "{unrelated_value}"\n')
             self.assertEqual(subprocess.run(command, cwd=tmp, env=env).returncode, 0)
 
     def test_protect_config_denies_shell_without_mutating_source(self):

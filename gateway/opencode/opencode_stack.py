@@ -358,12 +358,14 @@ _SCOPED_CREDENTIAL_ENV = re.compile(
 def gateway_environment(environment):
     """Strip unrelated credential-like names on local-gateway launches only."""
     key = "OPENCODE_GATEWAY_KEY"
+    orchestrator_key = "OPENCODE_ORCHESTRATOR_KEY"
     if key not in environment:
         return environment
     if not environment[key].strip():
         raise ValueError("empty local gateway key")
+    retained = {key, orchestrator_key}
     return {name: value for name, value in environment.items()
-            if name == key or not _SCOPED_CREDENTIAL_ENV.search(name)}
+            if name in retained or not _SCOPED_CREDENTIAL_ENV.search(name)}
 
 
 def main(argv=None, env=None, stdin=None, stdout=None):
