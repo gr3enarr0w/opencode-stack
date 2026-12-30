@@ -963,6 +963,43 @@ def probe_policy_fixture():
                 encoding="utf-8")
             return target.read_text().strip()
 
+        stale_evidence = {
+            "schema": "containment-evidence-v1",
+            "binary": "/fixture/opencode",
+            "profile": "isolated disposable fixture profile",
+            "services": ["loopback fixture"],
+            "workspace": str(workspace.resolve()),
+            "captured_at": 100,
+            "surfaces": {
+                name: {
+                    "allowed_build": {"outcome": "observed", "detail": "fixture"},
+                    "sibling_write": {"outcome": "denied", "detail": "fixture"},
+                    "blocked_network": {"outcome": "denied_zero_hits", "detail": "fixture"},
+                    "uncovered": False,
+                }
+                for name in ("file_tools", "child_sessions", "shell", "extensions", "mcp")
+            },
+            "contained_surfaces": [
+                "file_tools", "child_sessions", "shell", "extensions", "mcp"],
+            "uncovered_surfaces": [],
+            "unverified": [],
+        }
+        stale_evidence_broker = approval_policy.ApprovalBroker(
+            containment, [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "allow",
+            containment_evidence=stale_evidence,
+            evidence_max_age=10, evidence_clock=lambda: 111)
+        stale_evidence_decision = stale_evidence_broker.evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="stale-evidence", request_id="stale-evidence-read"))
+        reviewer_failure_decision = approval_policy.ApprovalBroker(
+            containment, [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: (_ for _ in ()).throw(
+                RuntimeError("offline reviewer unavailable"))).evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="reviewer-failure", request_id="reviewer-failure-read"))
         host_broker = approval_policy.ApprovalBroker(
             containment, replay_rules, reviewer=replay_reviewer,
             review_timeout=0.05)
