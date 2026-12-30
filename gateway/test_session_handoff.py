@@ -589,6 +589,85 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertTrue(unverified["approval_recovery"]["manual_fresh_approval_required"])
         self.assertTrue(unverified["approval_recovery"]["fresh_review_required"])
 
+    def test_exact_surviving_approval_requires_matching_set_and_positive_pending(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        extra = {"id": "frm_extra", "question": "Extra approval"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        extra_digest = session_handoff.approval_digest(extra, owner=self.owner)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        exact = session_handoff.reconnect_brief(
+            self.owner,
+            {"open_approvals": {"pending": True, "pending_digests": [digest]}},
+            summary=summary,
+        )
+        recovery = exact["approval_recovery"]
+        self.assertEqual(recovery["status"], "exact_pending")
+        self.assertTrue(recovery["exact_pending_actionable"])
+        self.assertFalse(recovery["manual_fresh_approval_required"])
+        self.assertFalse(recovery["automatic_retry_allowed"])
+        self.assertFalse(recovery["automatic_grant_performed"])
+        self.assertTrue(exact["lost_approval_recovery"]["visible"])
+        self.assertFalse(exact["lost_approval_recovery"]["requires_fresh_approval"])
+        self.assertFalse(exact["lost_approval_recovery"]["replay_allowed"])
+        self.assertFalse(exact["lost_approval_recovery"]["resubmit_allowed"])
+        for native in (
+            {"pending": False, "pending_digests": [digest]},
+            {"pending": None, "pending_digests": [digest]},
+            {"pending_digests": [digest]},
+            {"pending": True, "pending_digests": [digest, extra_digest]},
+        ):
+            with self.subTest(native=native):
+                brief = session_handoff.reconnect_brief(
+                    self.owner, {"open_approvals": native}, summary=summary)
+                failed = brief["approval_recovery"]
+                self.assertNotEqual(failed["status"], "exact_pending")
+                self.assertFalse(failed["exact_pending_actionable"])
+                self.assertTrue(failed["manual_fresh_approval_required"])
+                self.assertTrue(failed["fresh_review_required"])
+                self.assertFalse(failed["automatic_retry_allowed"])
+                self.assertFalse(failed["automatic_grant_performed"])
+                self.assertTrue(brief["lost_approval_recovery"]["visible"])
+                self.assertTrue(
+                    brief["lost_approval_recovery"]["requires_fresh_approval"])
+                self.assertFalse(brief["lost_approval_recovery"]["replay_allowed"])
+                self.assertTrue(any(
+                    entry.get("kind") == "pending_approval"
+                    for entry in brief["recovery_paths"]))
+
+        fork_native = {
+            "forked_from": self.owner,
+            "open_approvals": {"pending": True, "pending_digests": [digest]},
+        }
+        fork = session_handoff.reconnect_brief(
+            "ses_fixture_fork", fork_native, summary=summary)
+        self.assertEqual(fork["approval_recovery"]["status"], "changed")
+        self.assertTrue(fork["approval_recovery"]["fork_stale_approval"])
+        self.assertTrue(fork["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertFalse(fork["approval_recovery"]["exact_pending_actionable"])
+
+    def test_unavailable_job_state_is_visible_and_fails_closed(self):
+        job_dir = self.jobs / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        (job_dir / "meta.json").write_text("{not valid json")
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        jobs = summary["lost_state"]["background_jobs"]
+        self.assertFalse(jobs["available"])
+        self.assertTrue(jobs["error"])
+        self.assertEqual(jobs["jobs"], [])
+        self.assertTrue(any(
+            entry.get("kind") == "unavailable_job"
+            and entry.get("state") == "unavailable"
+            and entry.get("instruction")
+            for entry in summary["recovery_paths"]))
+        brief = session_handoff.reconnect_brief(self.owner, {}, summary=summary)
+        self.assertIn(
+            "Local job state is unavailable",
+            json.dumps(brief["recovery_paths"]))
+
     def test_missing_pending_authorization_requires_fresh_review_after_restart(self):
         descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
         digest = session_handoff.approval_digest(descriptor, owner=self.owner)
@@ -797,7 +876,13 @@ class SessionHandoffSummaryTests(unittest.TestCase):
     def test_recovery_visibility_requires_visible_lost_approval_and_live_job_without_replay(self):
         integration = load_handoff_integration()
         observed = {
+            "approval_observed": True,
             "approval_status": "lost",
+            "approval_native_observed": True,
+            "approval_native_pending": False,
+            "approval_native_preserved": False,
+            "approval_native_lost": True,
+            "approval_blocked": True,
             "approval_visible": True,
             "approval_requires_fresh": True,
             "approval_automatic_retry": False,
@@ -811,16 +896,59 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             "provider_requests_before_reconnect": 4,
             "provider_requests_after_reconnect": 4,
         }
+        lost_state = integration.approval_state_checks(observed)
+        self.assertTrue(lost_state["lost approval surfaced as blocked"])
+        self.assertTrue(lost_state["approval never auto grants or replays"])
+        self.assertFalse(
+            lost_state["preserved approval verified without fresh review"])
+        self.assertFalse(
+            lost_state["changed or unverified approval surfaced as blocked"])
         checks = integration.recovery_visibility_checks(observed)
         self.assertTrue(all(checks.values()), checks)
+
+        preserved = {**observed, "approval_status": "exact_pending",
+                     "approval_native_pending": True,
+                     "approval_native_preserved": True,
+                     "approval_native_lost": False,
+                     "approval_blocked": False,
+                     "approval_requires_fresh": False}
+        preserved_state = integration.approval_state_checks(preserved)
+        self.assertTrue(
+            preserved_state["preserved approval verified without fresh review"])
+        self.assertTrue(preserved_state["approval never auto grants or replays"])
+        self.assertFalse(preserved_state["lost approval surfaced as blocked"])
+        preserved_checks = integration.recovery_visibility_checks(preserved)
+        self.assertTrue(all(preserved_checks.values()), preserved_checks)
+
+        changed = {**observed, "approval_status": "changed",
+                   "approval_native_pending": True,
+                   "approval_native_preserved": False,
+                   "approval_native_lost": False}
+        changed_state = integration.approval_state_checks(changed)
+        self.assertTrue(
+            changed_state["changed or unverified approval surfaced as blocked"])
+        self.assertTrue(changed_state["approval never auto grants or replays"])
+        self.assertFalse(changed_state["lost approval surfaced as blocked"])
+
         for overrides in (
+            {"approval_observed": False},
+            {"approval_native_observed": False},
+            {"approval_native_observed": None},
+            {"approval_native_pending": True},
+            {"approval_native_pending": None},
+            {"approval_native_preserved": True},
+            {"approval_native_preserved": None},
+            {"approval_native_lost": False},
+            {"approval_blocked": False},
             {"approval_visible": False},
             {"approval_requires_fresh": False},
             {"approval_replay_allowed": True},
             {"approval_resubmit_allowed": True},
             {"approval_automatic_retry": True},
             {"approval_automatic_grant": True},
-            {"approval_status": "exact_pending"},
+            {"approval_status": "unavailable", "approval_requires_fresh": True},
+            {"approval_status": "changed", "approval_requires_fresh": True},
+            {"approval_status": None, "approval_requires_fresh": True},
             {"job_visible": False},
             {"job_recovery_command": False},
             {"job_retry_guidance": False},
@@ -830,6 +958,98 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 failed = integration.recovery_visibility_checks({**observed, **overrides})
                 self.assertFalse(all(failed.values()), failed)
+        for overrides in (
+            {"approval_observed": False},
+            {"approval_native_observed": False},
+            {"approval_native_pending": False},
+            {"approval_native_pending": None},
+            {"approval_native_preserved": False},
+            {"approval_blocked": True},
+            {"approval_requires_fresh": True},
+            {"approval_replay_allowed": True},
+            {"approval_automatic_grant": True},
+            {"approval_status": "lost"},
+            {"job_visible": False},
+        ):
+            with self.subTest(preserved_overrides=overrides):
+                failed = integration.recovery_visibility_checks({**preserved, **overrides})
+                self.assertFalse(all(failed.values()), failed)
+
+    def test_preserved_and_lost_approvals_verify_separately_without_grant_or_replay(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        preserved_native = {"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}
+        preserved = session_handoff.reconnect_brief(
+            self.owner, preserved_native, summary=summary)
+        preserved_recovery = preserved["approval_recovery"]
+        self.assertEqual(preserved_recovery["status"], "exact_pending")
+        self.assertTrue(preserved_recovery["native_approval_preserved"])
+        self.assertFalse(preserved_recovery["native_approval_lost"])
+        self.assertFalse(preserved_recovery["blocked"])
+        self.assertFalse(preserved_recovery["retry_blocked"])
+        self.assertFalse(preserved["retry_blocked"])
+        self.assertTrue(preserved_recovery["exact_pending_actionable"])
+        self.assertFalse(preserved_recovery["manual_fresh_approval_required"])
+        self.assertFalse(preserved_recovery["automatic_retry_allowed"])
+        self.assertFalse(preserved_recovery["automatic_grant_performed"])
+        self.assertFalse(preserved["lost_approval_recovery"]["blocked"])
+        self.assertTrue(
+            preserved["lost_approval_recovery"]["native_approval_preserved"])
+        self.assertFalse(preserved["lost_approval_recovery"]["native_approval_lost"])
+        self.assertFalse(preserved["lost_approval_recovery"]["requires_fresh_approval"])
+        self.assertFalse(preserved["lost_approval_recovery"]["replay_allowed"])
+        self.assertFalse(any(entry.get("kind") == "pending_approval"
+                             for entry in preserved["recovery_paths"]))
+
+        lost_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}
+        lost = session_handoff.reconnect_brief(
+            self.owner, lost_native, summary=summary)
+        lost_recovery = lost["approval_recovery"]
+        self.assertEqual(lost_recovery["status"], "lost")
+        self.assertFalse(lost_recovery["native_approval_preserved"])
+        self.assertTrue(lost_recovery["native_approval_lost"])
+        self.assertTrue(lost_recovery["blocked"])
+        self.assertTrue(lost_recovery["retry_blocked"])
+        self.assertTrue(lost["retry_blocked"])
+        self.assertFalse(lost_recovery["exact_pending_actionable"])
+        self.assertTrue(lost_recovery["manual_fresh_approval_required"])
+        self.assertTrue(lost_recovery["fresh_review_required"])
+        self.assertFalse(lost_recovery["automatic_retry_allowed"])
+        self.assertFalse(lost_recovery["automatic_grant_performed"])
+        self.assertIn("blocked", lost_recovery["instruction"])
+        self.assertIn("fresh review", lost_recovery["instruction"])
+        self.assertIn("fresh manual approval", lost_recovery["instruction"])
+        lost_view = lost["lost_approval_recovery"]
+        self.assertTrue(lost_view["blocked"])
+        self.assertTrue(lost_view["retry_blocked"])
+        self.assertTrue(lost_view["requires_fresh_approval"])
+        self.assertTrue(lost_view["requires_fresh_review"])
+        self.assertFalse(lost_view["native_approval_preserved"])
+        self.assertTrue(lost_view["native_approval_lost"])
+        self.assertFalse(lost_view["replay_allowed"])
+        self.assertFalse(lost_view["resubmit_allowed"])
+        self.assertFalse(lost_view["automatic_grant_performed"])
+        self.assertEqual(
+            session_handoff.reconcile_lost_approval(
+                self.owner, lost_native, summary=summary),
+            lost_view,
+        )
+        self.assertNotEqual(preserved_recovery["status"], lost_recovery["status"])
+        self.assertTrue(any(
+            entry.get("kind") == "pending_approval" and entry.get("state") == "lost"
+            for entry in lost["recovery_paths"]))
 
     def test_tui_control_evidence_requires_distinct_history_and_actual_branch(self):
         integration = load_handoff_integration()
@@ -859,6 +1079,16 @@ class SessionHandoffSummaryTests(unittest.TestCase):
             "history_preserved": True,
             "recall_reply_visible": True,
             "recall_session_matched": True,
+            "standalone_created": True,
+            "standalone_listed": True,
+            "standalone_history_preserved": True,
+            "standalone_recap_preserved": True,
+            "review_preserved": True,
+            "recap_preserved": True,
+            "retained_markers_preserved": True,
+            "live_job_visible": True,
+            "live_job_state_dir_preserved": True,
+            "live_job_recovery_command": True,
             "provider_requests_before": 2,
             "provider_requests_after": 2,
             "message_digest_before": "same",
@@ -875,6 +1105,25 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertFalse(gaps["shared service session recalled"])
         self.assertFalse(gaps["no repeated provider side effect"])
         self.assertFalse(gaps["session payload unchanged"])
+        for field, check in (
+            ("standalone_created", "standalone restart recall preserved"),
+            ("standalone_listed", "standalone restart recall preserved"),
+            ("standalone_history_preserved", "standalone restart recall preserved"),
+            ("standalone_recap_preserved", "standalone restart recall preserved"),
+            ("review_preserved", "pending review and recap state preserved"),
+            ("recap_preserved", "pending review and recap state preserved"),
+            ("retained_markers_preserved", "pending review and recap state preserved"),
+            ("live_job_visible", "live job state visible after restart"),
+            ("live_job_state_dir_preserved", "live job state visible after restart"),
+            ("live_job_recovery_command", "live job state visible after restart"),
+        ):
+            with self.subTest(field=field):
+                failed = integration.shared_restart_recall_checks({
+                    **observed, field: False})
+                self.assertFalse(failed[check], failed)
+        failed_zero = integration.shared_restart_recall_checks({
+            **observed, "provider_requests_before": 0, "provider_requests_after": 0})
+        self.assertFalse(failed_zero["no repeated provider side effect"])
 
     def test_shared_recall_uses_distinct_alternate_marker_not_same_session_recap(self):
         integration = load_handoff_integration()
