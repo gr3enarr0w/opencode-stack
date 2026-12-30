@@ -195,19 +195,35 @@ def probe_command_palette(binary, root, env):
 
         try:
             drain(2.0)
-            opened_with = "ctrl+p"
+            attempts = {}
+
+            # Only output drawn after each palette keypress is evidence for that
+            # attempt; startup/session output before it must be ignored.
             start = len(captured)
             os.write(master, b"\x10")
             drain(1.5)
-            # Only output drawn after the palette keypress is palette evidence;
-            # startup/session output before it must be ignored.
-            report = context_usage.palette_budget_actions(bytes(captured[start:]))
-            if report["status"] == "not_observed":
-                opened_with = "ctrl+k"
-                start = len(captured)
-                os.write(master, b"\x0b")
-                drain(1.0)
-                report = context_usage.palette_budget_actions(bytes(captured[start:]))
+            opened_ctrl_p = context_usage.palette_budget_actions(
+                bytes(captured[start:]))
+            os.write(master, b"budget")
+            drain(1.5)
+            searched_ctrl_p = context_usage.palette_budget_actions(
+                bytes(captured[start:]))
+            attempts["ctrl+p"] = {
+                "opened": opened_ctrl_p,
+                "searched_budget": searched_ctrl_p,
+            }
+
+            # Dismiss any open palette, then probe Ctrl+K independently and keep
+            # its own result rather than replacing the Ctrl+P evidence.
+            os.write(master, b"\x1b")
+            drain(0.5)
+            start = len(captured)
+            os.write(master, b"\x0b")
+            drain(1.5)
+            attempts["ctrl+k"] = {
+                "opened": context_usage.palette_budget_actions(
+                    bytes(captured[start:])),
+            }
         finally:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -221,11 +237,7 @@ def probe_command_palette(binary, root, env):
                 except ProcessLookupError:
                     pass
                 process.wait()
-        return {
-            "status": report["status"],
-            "visible_actions": report["visible_actions"],
-            "opened_with": opened_with,
-        }
+        return {"attempts": attempts}
     finally:
         if slave is not None:
             os.close(slave)
@@ -600,11 +612,18 @@ def main():
 
         # Native disposable PTY command-palette probe for budget/cost controls.
         palette = probe_command_palette(binary, root, env)
-        assert palette["status"] in ("supported", "not_observed"), palette
-        assert isinstance(palette["visible_actions"], list), palette
-        if palette["status"] == "not_observed":
-            assert palette["visible_actions"] == [], palette
-        assert palette["opened_with"] in ("ctrl+p", "ctrl+k"), palette
+        palette_attempts = palette["attempts"]
+        assert set(palette_attempts) == {"ctrl+p", "ctrl+k"}, palette
+        for label, attempt in palette_attempts.items():
+            for stage, report in attempt.items():
+                assert report["status"] in ("supported", "not_observed"), (
+                    label, stage, report)
+                assert isinstance(report["visible_actions"], list), (
+                    label, stage, report)
+                if report["status"] == "not_observed":
+                    assert report["visible_actions"] == [], (label, stage, report)
+                else:
+                    assert report["visible_actions"], (label, stage, report)
 
         # Native API message history also exposes the same token accounting.
         session, history = probe_api_usage(binary, root, env, provider)
@@ -723,12 +742,17 @@ def main():
              if line.strip()], session=session)
         assert after_compaction == before_compaction, (
             "Recap changed the observed compaction state")
+        ctrl_p = palette_attempts["ctrl+p"]
+        ctrl_k = palette_attempts["ctrl+k"]["opened"]
+        searched_budget = ctrl_p["searched_budget"]
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
               "supported/unsupported variants, agent body, model switch status, CLI/API "
               "tokens, native palette budget/cost controls "
-              f"{palette['status']} ({len(palette['visible_actions'])} visible actions via "
-              f"{palette['opened_with']}), latest compaction, advisory stop and local recap "
-              "without compaction.")
+              f"(ctrl+p opened {ctrl_p['opened']['status']}, budget search "
+              f"{searched_budget['status']} with {len(searched_budget['visible_actions'])} "
+              f"visible actions, ctrl+k {ctrl_k['status']} with "
+              f"{len(ctrl_k['visible_actions'])} visible actions), latest compaction, "
+              "advisory stop and local recap without compaction.")
 
 
 if __name__ == "__main__":

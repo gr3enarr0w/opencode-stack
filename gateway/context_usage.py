@@ -954,6 +954,11 @@ def palette_budget_actions(capture):
         return {"status": "not_observed", "visible_actions": []}
     visible = []
     for item in lines[palette_at + 1:]:
+        # A redrawn search input such as "budget" or "> budget" is an echo of
+        # the query, not a visible palette action.
+        query_echo = re.sub(r"^[\s>❯›$#]+", "", item).strip(" \t_:-")
+        if re.fullmatch(r"(?:budget|cost|spend|limit|usage|pricing)", query_echo, re.I):
+            continue
         if re.search(r"\bcompact(?:ion)?\b|\bsummar(?:y|ize)\b|\bmodel switch\b|\bswitch model\b",
                      item, re.I):
             continue

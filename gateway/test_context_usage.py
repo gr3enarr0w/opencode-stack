@@ -463,6 +463,22 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(report["status"], "supported")
         self.assertEqual(report["visible_actions"], ["Token usage report"])
 
+    def test_palette_budget_actions_ignores_echoed_search_term(self):
+        for capture in (
+            "Search commands...\r\nbudget\r\n",
+            "Search commands...\r\n> budget\r\n",
+            "Search commands...\r\n❯ Budget\r\n",
+            "Search commands... budget\r\n",
+            "Search commands...\r\nNo matching commands\r\nbudget\r\n",
+        ):
+            report = palette_budget_actions(capture)
+            self.assertEqual(report, {"status": "not_observed", "visible_actions": []})
+
+        report = palette_budget_actions(
+            "Search commands...\r\n> budget\r\nBudget limit\r\nCost report\r\n")
+        self.assertEqual(report["status"], "supported")
+        self.assertEqual(report["visible_actions"], ["Budget limit", "Cost report"])
+
     def test_partial_spend_conservative_stop_and_invalid_rows(self):
         partial = usage_summary([
             {"session": "parent", "billed_usd": 0.2},
