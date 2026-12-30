@@ -5,7 +5,7 @@ import sys
 
 GATEWAY_FILES = {
     "test_parallel_signoff.py",
-    "outage_recovery.py",
+    "outage_recovery.py", "opencode/test_outage_recovery_integration.py",
     "desktop_parity.py", "test_desktop_parity.py",
     "run_pause.py", "test_run_pause.py",
     "test_verified_versions.py",
