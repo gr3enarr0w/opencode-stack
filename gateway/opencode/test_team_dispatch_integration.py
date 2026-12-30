@@ -77,6 +77,9 @@ WRITER_RESULT_B = "team-writer-result-beta-" + secrets.token_hex(6)
 WRITERS_FINAL = "team-writers-final-" + secrets.token_hex(6)
 
 TUI_PROMPT = "probe-tui-effective-profile-" + secrets.token_hex(6)
+TUI_CHILD = "probe-tui-read-child-" + secrets.token_hex(6)
+TUI_SCOPE = "probe-tui-scope-" + secrets.token_hex(6)
+TUI_RESULT = "probe-tui-result-" + secrets.token_hex(6)
 TUI_REPLY = "probe-tui-reply-" + secrets.token_hex(6)
 
 SCRIPTED_INPUT_TOKENS = 100
@@ -230,7 +233,45 @@ class TeamDispatchProvider(Provider):
 
         if TUI_PROMPT in all_users:
             scenario, role = "tui_effective_profile", "lead"
-            content = TUI_REPLY
+            if not {"read", "subagent"} <= tools:
+                return self.send_error(403)
+            results = completed_results(users)
+            if not subagent_calls:
+                tool_calls = [tool_call(
+                    "subagent",
+                    {
+                        "agent": "explore",
+                        "description": "Read scoped fixture",
+                        "prompt": TUI_CHILD + "\nCriterion: inspect scope.txt read-only.",
+                    },
+                    "call_tui_delegate",
+                )]
+                finish = "tool_calls"
+            elif results:
+                if TUI_RESULT not in results[-1][1]:
+                    return self.send_error(400)
+                content = TUI_REPLY
+            else:
+                content = "Pending"
+        elif TUI_CHILD in all_users:
+            scenario, role = "tui_effective_profile", "child"
+            owner = "explore"
+            if not {"read"} <= tools or tools & {"edit", "write", "subagent"}:
+                return self.send_error(403)
+            reads = named_calls(messages, "read")
+            if not reads:
+                tool_calls = [tool_call(
+                    "read",
+                    {"path": "scope.txt"},
+                    "call_tui_read",
+                )]
+                finish = "tool_calls"
+            elif len(reads) == 1:
+                if reads[0]["args"].get("path") != "scope.txt":
+                    return self.send_error(400)
+                content = TUI_RESULT
+            else:
+                return self.send_error(400)
         elif SMALL_PARENT in all_users:
             scenario, role = "small_fix", "lead"
             if not {"read", "edit", "write", "subagent"} <= tools:
@@ -955,6 +996,7 @@ def exercise_tui_effective_profile(gateway, summary):
     with tempfile.TemporaryDirectory(prefix="opencode-probe-tui-") as tmp:
         root = Path(tmp)
         project, env = prepare_cli_session(gateway, config, root, env_key=False)
+        (project / "scope.txt").write_text(TUI_SCOPE)
         env.update({
             "TERM": "xterm-256color",
             "LANG": "en_US.UTF-8",
@@ -971,20 +1013,41 @@ def exercise_tui_effective_profile(gateway, summary):
     assert rendered_screen and TUI_REPLY in rendered_screen, "Missing reply in rendered TUI capture"
     records = scenario_records(gateway, "tui_effective_profile")
     assert records, "TUI did not reach the scripted provider"
-    lead = records[-1]
-    assert lead["role"] == "lead" and lead["tools"], lead
-    # Child IDs from other scenarios cannot establish navigation in this session.
+    leads = [record for record in records if record["role"] == "lead"]
+    children = [record for record in records if record["role"] == "child"]
+    # One child session sends a request before the read and another with its result.
+    assert leads and len(children) == 2, "Expected one two-turn scoped reader"
+    assert not named_calls_from_record(children[0], "read")
+    lead = leads[-1]
+    child = children[-1]
+    assert any(TUI_SCOPE in result for result in child["tool_results"]), "Missing scoped file content"
+    assert {"read", "subagent"} <= set(lead["tools"]), lead["tools"]
+    assert "read" in child["tools"] and {"edit", "write", "subagent"}.isdisjoint(child["tools"]), child["tools"]
+    parent_calls = named_calls_from_record(lead, "subagent")
+    assert len(parent_calls) == 1, parent_calls
+    assert parent_calls[0]["args"].get("agent") == "explore", parent_calls
+    read_calls = named_calls_from_record(child, "read")
+    assert len(read_calls) == 1 and read_calls[0]["args"].get("path") == "scope.txt", read_calls
+    ids = session_ids_from_parent(records)
+    assert len(ids) == 1, ids
+    # Use only IDs observed in this capture, not child IDs from other scenarios.
     navigation = team_dispatch.summarize_tui_navigation(
-        rendered_screen, parent_session_ids=[], child_session_ids=[],
+        rendered_screen, parent_session_ids=[], child_session_ids=ids,
     )
     navigation.pop("excerpt", None)
     navigation["observation_source"] = "installed_tui_capture"
-    navigation["known_child_session_ids"] = []
+    navigation["known_child_session_ids"] = ids
     summary["tui_effective_profile"] = {
         "rendered_reply": True,
         "provider_model": lead["model"],
         "orchestrator_prompt_observed": lead["system_has_orchestrator"],
         "tool_count": len(lead["tools"]),
+        "child_role": child["role"],
+        "child_tools": sorted(child["tools"]),
+        "child_owner": child.get("owner"),
+        "child_session_ids": ids,
+        "subagent_dispatches": len(parent_calls),
+        "scoped_read_paths": [call["args"].get("path") for call in read_calls],
         "child_navigation_driven": navigation["child_navigation_driven"],
         "team_visibility_driven": navigation["team_visibility_driven"],
         "team_visibility_observation": navigation,
