@@ -16,6 +16,7 @@ import pty
 import re
 import secrets
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -636,6 +637,30 @@ def probe(binary):
                     raise AssertionError(
                         f"Configured worktree controls did not persist: {controls!r}")
                 report["controls"] = controls
+                os_sibling = root / "os-containment-sibling.txt"
+                os_sibling.write_text("sibling sentinel untouched\n", encoding="utf-8")
+                os_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    os_server.bind(("127.0.0.1", 0))
+                    os_server.listen(1)
+                    os_port = os_server.getsockname()[1]
+                    os_report = worktree_isolation.verify_os_containment(
+                        [wt_a, wt_b], os_sibling, os_port, env=client_env,
+                    )
+                finally:
+                    os_server.close()
+                if not os_report["os_containment_verified"]:
+                    raise AssertionError(
+                        f"OS-enforced containment was not verified from real child worktrees: "
+                        f"{os_report!r}")
+                if os_sibling.read_text(encoding="utf-8") != "sibling sentinel untouched\n":
+                    raise AssertionError("Sibling sentinel was modified by the OS containment probe")
+                report["os_containment"] = os_report
+                report["unverified"].append(
+                    "OS-enforced allowed write, sibling denial and network denial were verified "
+                    "from each real child worktree via containment.sandboxed_argv; other child "
+                    "paths and non-sandboxed transports remain unverified."
+                )
                 commit_a = commit_writer(wt_a, "writer a", base_commit, git)
                 commit_b = commit_writer(wt_b, "writer b", base_commit, git)
                 report["conflict"] = exercise_conflict(

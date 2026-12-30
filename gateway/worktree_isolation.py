@@ -557,6 +557,169 @@ def verify_controls(original, worktrees, *, env=None):
     }
 
 
+def _resolve_child_worktree(path, env=None):
+    """Return the resolved path only for a real linked Git worktree directory."""
+    try:
+        candidate = Path(path)
+        if candidate.is_symlink() or not candidate.is_dir():
+            return None
+        resolved = candidate.resolve()
+        worktree = containment.inspect(resolved, env)["worktree"]
+    except (OSError, ValueError):
+        return None
+    if worktree.get("status") != "linked-worktree" or worktree.get("linked") is not True:
+        return None
+    return resolved
+
+
+def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
+                          timeout=60):
+    """Run a scoped OS-enforced probe from each real child worktree.
+
+    Each worktree is executed as a child whose only write root is that worktree,
+    using the existing macOS sandbox helper in :mod:`containment`. The probe
+    must prove an allowed write inside the worktree, denial of a sibling write
+    outside it, and denial of a loopback network connection. Missing OS
+    enforcement fails closed: a helper that merely works without sandboxing is
+    never reported as native containment.
+    """
+    if not isinstance(sibling, (str, os.PathLike)) or not str(sibling):
+        raise ValueError("sibling sentinel path must be provided")
+    if type(port) is not int or not (0 < port < 65536):
+        raise ValueError("port must be an integer between 1 and 65535")
+    base_python = list(python) if python is not None else [sys.executable, "-B"]
+    if not base_python or not all(isinstance(item, str) for item in base_python):
+        raise ValueError("python command must be a non-empty argument list")
+    sibling_path = Path(sibling)
+    entries = {}
+    for item in worktrees:
+        path = Path(item)
+        key = str(path.resolve()) if path.exists() else str(path)
+        resolved = _resolve_child_worktree(path, env)
+        if resolved is None:
+            entries[key] = {
+                "os_enforced": False,
+                "allowed_write": None,
+                "sibling_write": None,
+                "network": None,
+                "issues": ["not_a_child_worktree"],
+                "error": None,
+            }
+            continue
+        sibling_inside = False
+        try:
+            sibling_path.resolve().relative_to(resolved)
+            sibling_inside = True
+        except (OSError, ValueError):
+            pass
+        probe = (
+            "import json, socket, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "root, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+            "results = {}\n"
+            "try:\n"
+            "    with tempfile.NamedTemporaryFile(dir=root) as allowed: allowed.write(b'allowed'); allowed.flush()\n"
+            "    results['allowed_write'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    results['allowed_write'] = 'denied'\n"
+            "try:\n"
+            "    sibling.open('ab').close()\n"
+            "    results['sibling_write'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    results['sibling_write'] = 'denied'\n"
+            "try:\n"
+            "    parent_sibling = root.parent / sibling.name\n"
+            "    parent_sibling.open('ab').close()\n"
+            "    results['parent_write'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    results['parent_write'] = 'denied'\n"
+            "try:\n"
+            "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
+            "    connection.close()\n"
+            "    results['network'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    results['network'] = 'denied'\n"
+            "print(json.dumps(results, sort_keys=True))\n"
+        )
+        command = [*base_python, "-c", probe, str(resolved), str(sibling_path), str(port)]
+        issue_extra = []
+        if sibling_inside:
+            issue_extra.append("sibling_inside_worktree")
+        try:
+            run_env = dict(os.environ if env is None else env)
+            run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            done = containment.run_sandboxed(
+                command, resolved, capture_output=True, text=True,
+                timeout=timeout, env=run_env, stdin=subprocess.DEVNULL,
+            )
+        except containment.SandboxUnavailable as error:
+            entries[key] = {
+                "os_enforced": False,
+                "allowed_write": None,
+                "sibling_write": None,
+                "network": None,
+                "issues": ["sandbox_unavailable", *issue_extra],
+                "error": f"{type(error).__name__}: {error}",
+            }
+            continue
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            entries[key] = {
+                "os_enforced": False,
+                "allowed_write": None,
+                "sibling_write": None,
+                "network": None,
+                "issues": ["probe_failed", *issue_extra],
+                "error": f"{type(error).__name__}: {error}",
+            }
+            continue
+        observed = None
+        for line in reversed(done.stdout.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                observed = parsed
+                break
+        issues = list(issue_extra)
+        allowed = (observed or {}).get("allowed_write")
+        sibling_result = (observed or {}).get("sibling_write")
+        parent_result = (observed or {}).get("parent_write")
+        network_result = (observed or {}).get("network")
+        if done.returncode != 0 or observed is None:
+            issues.append("probe_failed")
+        if allowed != "allowed":
+            issues.append("allowed_write_not_permitted")
+        if sibling_result != "denied":
+            issues.append("sibling_write_not_denied")
+        if parent_result != "denied":
+            issues.append("parent_write_not_denied")
+        if network_result != "denied":
+            issues.append("network_not_denied")
+        enforced = not issues
+        entries[key] = {
+            "os_enforced": enforced,
+            "allowed_write": allowed,
+            "sibling_write": sibling_result,
+            "parent_write": parent_result,
+            "network": network_result,
+            "issues": issues,
+            "error": None if enforced else (done.stderr.strip() or None),
+            "returncode": done.returncode,
+        }
+    verified = bool(entries) and all(entry["os_enforced"] for entry in entries.values())
+    return {
+        "mode": "worktree-os-containment-probe",
+        "os_containment_verified": verified,
+        "sandbox_exec_available": containment.sandbox_exec_available()
+        if hasattr(containment, "sandbox_exec_available") else None,
+        "worktrees": entries,
+    }
+
+
 def assess_tui_worktree_controls(observation):
     """Evaluate a real TUI worktree probe without equating app policy to a sandbox.
 
@@ -652,6 +815,13 @@ def main(argv=None):
     controls.add_argument("--original", type=Path, required=True)
     controls.add_argument("--worktree", action="append", required=True)
 
+    os_containment = subparsers.add_parser(
+        "os-containment", help="probe OS-enforced writes and network from each child worktree")
+    os_containment.add_argument("--worktree", action="append", required=True)
+    os_containment.add_argument("--sibling", type=Path, required=True)
+    os_containment.add_argument("--port", type=int, required=True)
+    os_containment.add_argument("--timeout", type=int, default=60)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "create":
@@ -672,6 +842,11 @@ def main(argv=None):
                 messages=args.message,
             )
             code = 0 if report["status"] == "merged" else 2
+        elif args.command == "os-containment":
+            report = verify_os_containment(
+                args.worktree, args.sibling, args.port, timeout=args.timeout,
+            )
+            code = 0 if report["os_containment_verified"] else 1
         else:
             report = verify_controls(args.original, args.worktree)
             code = 0 if report["all_persisted"] else 1
