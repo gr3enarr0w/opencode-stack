@@ -80,6 +80,7 @@ if label in ("pty-replay", "pty-input"):
             if (root / f"{label}.finish").exists():
                 break
             time.sleep(.5)
+        print(f"442-PTY-FINAL:{token}", flush=True)
         raise SystemExit
     print("442-PTY-INPUT-READY", flush=True)
     for _ in range(240):
@@ -608,10 +609,15 @@ def supervised_scenario(owner_ids, project):
                     f"background_jobs {' '.join(map(str, args))} failed: {result.stderr.strip()}")
         return result
 
-    def start(owner, label, *extra):
-        result = cli("start", "--owner", owner, "--label", label, *extra, "--",
-                     sys.executable, str(worker), label)
-        return json.loads(result.stdout)
+    def start(owner, label, *extra, descendant=False):
+        command = [sys.executable, str(worker), label]
+        if descendant:
+            command = [sys.executable, "-c", "import subprocess, sys; subprocess.Popen(sys.argv[1:])",
+                       *command]
+        result = cli("start", "--owner", owner, "--label", label, *extra, "--", *command)
+        row = json.loads(result.stdout)
+        jobs.append((owner, row["job"]))
+        return row
 
     def status(owner, job):
         return json.loads(cli("status", "--owner", owner, "--job", job).stdout)
@@ -633,16 +639,71 @@ def supervised_scenario(owner_ids, project):
             time.sleep(.1)
         raise AssertionError(f"{reason}; last={last}")
 
+    def exercise_pty():
+        replay_owner, input_owner = owner_ids[:2]
+        replay_job = start(replay_owner, "pty-replay", "--pty")["job"]
+        input_job = start(input_owner, "pty-input", "--pty")["job"]
+
+        def pty_action(action, owner, job, pane, *extra, ok=True):
+            return cli("pty", action, "--owner", owner, "--job", job, "--pane", pane, *extra, ok=ok)
+
+        pty_action("attach", replay_owner, replay_job, "pane-replay")
+        pty_action("attach", input_owner, input_job, "pane-input")
+        wait_for(lambda: "442-PTY-INPUT-READY" in json.loads(pty_action(
+            "replay", input_owner, input_job, "pane-input").stdout)["output"],
+            "Supervised terminal input worker did not become ready")
+        receipt = project / "pty-input.received"
+        denied = pty_action("input", input_owner, input_job, "pane-replay",
+                            "--text", "fixture-input", ok=False)
+        input_spool = state / "jobs" / input_job / "pty.input"
+        require(denied.returncode == 3 and not denied.stdout and not receipt.exists()
+                and input_spool.stat().st_size == 0, "Sibling pane queued input or produced a receipt")
+        report("supervisor_pty_sibling_denied", "observed", exit=denied.returncode, worker_receipts=0)
+
+        sent = json.loads(pty_action("input", input_owner, input_job, "pane-input",
+                                     "--text", "fixture-input").stdout)
+        require(sent["delivered"] == (sent["input_written_bytes"] >= sent["input_end_offset"])
+                and not sent["input_replayed"], "PTY input response did not match relay progress")
+        wait_for(receipt.exists, "Supervised terminal input worker did not write a receipt")
+        wait_status(input_owner, input_job, lambda row: row["state"] == "completed",
+                    "Supervised terminal input worker did not finish")
+        marker = PTY_PREFIX["pty-input"] + (project / "pty-input.token").read_text()
+        received = json.loads(pty_action("replay", input_owner, input_job, "pane-input").stdout)
+        require(received["input_written_bytes"] == sent["input_end_offset"]
+                and received["replay_complete"] and not received["input_replayed"]
+                and marker in received["output"] and pty_receipt(project, "pty-input", marker)
+                and input_spool.read_bytes() == b"fixture-input\n",
+                "Relay and worker did not independently confirm the one explicit line")
+        report("supervisor_pty_input", "observed", initial_outcome=sent["outcome"],
+               input_written_bytes=received["input_written_bytes"], worker_receipts=1)
+
+        (project / "pty-replay.finish").touch()
+        wait_status(replay_owner, replay_job, lambda row: row["state"] == "completed",
+                    "Supervised terminal replay worker did not finish")
+        final = "442-PTY-FINAL:" + (project / "pty-replay.token").read_text()
+        replay = json.loads(pty_action("replay", replay_owner, replay_job, "pane-replay").stdout)
+        require(final in replay["output"] and replay["replay_complete"] and not replay["input_replayed"]
+                and not replay["input_available"] and replay["input_written_bytes"] == 0
+                and starts(project, "pty-replay") == 1
+                and (state / "jobs" / replay_job / "pty.input").stat().st_size == 0
+                and not (project / "pty-replay.received").exists(),
+                "Final PTY replay lost output, sent input, or restarted the fixture")
+        report("supervisor_pty_replay", "observed", replay_complete=True, input_replayed=False,
+               final_marker=True)
+
     jobs = []
     try:
         build = start(owner_ids[0], "sup-build")
-        jobs.append((owner_ids[0], build["job"]))
         sibling = start(owner_ids[1], "sup-sibling")
-        jobs.append((owner_ids[1], sibling["job"]))
         complete = start(owner_ids[2], "sup-complete")
-        jobs.append((owner_ids[2], complete["job"]))
-        timed = start(owner_ids[0], "sup-timeout", "--timeout", "0.4")
-        jobs.append((owner_ids[0], timed["job"]))
+        timed = start(owner_ids[0], "sup-timeout", "--timeout", "0.4", descendant=True)
+        require(not build["pty"]["supported"] and not build["pty"]["input_available"]
+                and not build["pty"]["replay_available"], "Plain job offered PTY controls")
+        offered = json.loads(cli("status", "--owner", owner_ids[0], "--job", build["job"],
+                                 "--native-missing", "recent_output").stdout)
+        require(offered == {"fallback_controls": ["recent_output"]},
+                "A confirmed tail-only gap exposed other controls")
+        report("supervisor_tail_only", "observed", **offered)
         for label in ("sup-build", "sup-sibling", "sup-timeout"):
             wait_for(lambda label=label: heartbeat(project, label) >= 0,
                      f"Supervised {label} did not start")
@@ -812,10 +873,11 @@ def supervised_scenario(owner_ids, project):
                restarted=False, sibling_progressed=True, replay_outcome=timed_replayed["outcome"],
                replay_restarted=False, replay_sibling_progressed=True,
                completed_replay_outcome=completed_replay["outcome"])
+        exercise_pty()
     finally:
         for owner, job in jobs:
             cli("cancel", "--owner", owner, "--job", job, "--grace", "0.5", ok=False)
-        for label in SUPERVISED_LABELS:
+        for label in (*SUPERVISED_LABELS, *PTY_LABELS):
             (project / f"{label}.finish").touch()
 
 

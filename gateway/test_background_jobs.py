@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -272,6 +273,18 @@ class BackgroundJobsTests(unittest.TestCase):
                 self.assertEqual(rows[-1]["outcome"], "observed" if expected else "not_verified")
                 self.assertEqual(rows[-1]["clients"], ["tui", "fixture_pty"])
                 self.assertEqual(rows[-1]["starts"], 1)
+
+    def test_only_demonstrably_missing_controls_are_offered_for_owned_supervised_jobs(self):
+        job = self.start_long(self.owner, "tail-only")
+        job = self.wait_status(self.owner, job["job"], lambda row: row["active"],
+                               "fallback job did not start")
+        native = {"owner": True, "state": True, "recent_output": False,
+                  "approval": True, "cancel": True}
+        self.assertEqual(background_jobs.missing_controls(job, native), ("recent_output",))
+        self.assertEqual(background_jobs.missing_controls(job, native | {"recent_output": True}), ())
+        self.assertEqual(background_jobs.missing_controls(job, native | {"recent_output": None}), ())
+        self.assertEqual(background_jobs.missing_controls(None, native), ())
+        self.assertEqual(background_jobs.missing_controls(job, {"approval": False}), ())
 
     def test_supervised_scenario_reports_cancellation_outcomes(self):
         (self.root / "fixture_build.py").write_text(WORKER)
@@ -615,6 +628,104 @@ class BackgroundJobsTests(unittest.TestCase):
         self.assertEqual(self.cli("output", "--owner", self.owner, "--job", job["job"],
                                   "--tail", "999999", ok=False).returncode, 2)
 
+    def test_pty_supervisor_drains_final_output_before_completion(self):
+        self.check_final_pty_chunk(fail_write=False)
+
+    def test_pty_supervisor_reports_incomplete_replay_on_drain_failure(self):
+        self.check_final_pty_chunk(fail_write=True)
+
+    def check_final_pty_chunk(self, *, fail_write):
+        job_dir = self.state / "jobs" / "job_0123456789abcdef"
+        job_dir.mkdir(parents=True)
+        source = ("from pathlib import Path; import time; "
+                  "print('442-READY', flush=True); "
+                  "exec('while not Path(\"finish\").exists():\\n time.sleep(.01)'); "
+                  "print('442-FINAL-MARKER', flush=True)")
+        (job_dir / "meta.json").write_text(json.dumps({
+            "version": 1, "job": job_dir.name, "owner": self.owner, "state": "starting",
+            "command": [sys.executable, "-c", source], "cwd": str(self.root), "pty": True,
+        }))
+        wrapper = r'''
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import background_jobs
+write = os.write
+
+def delayed(fd, data):
+    if b"442-FINAL-MARKER" in bytes(data):
+        Path("relay-at-final").touch()
+        while not Path("release-relay").exists():
+            time.sleep(.01)
+        if sys.argv[4] == "True":
+            raise OSError("fixture output failure")
+    return write(fd, data)
+
+os.write = delayed
+sys.exit(background_jobs._supervise(sys.argv[2], sys.argv[3]))
+'''
+        with subprocess.Popen([sys.executable, "-B", "-c", wrapper, str(SCRIPT),
+                               str(self.state), job_dir.name, str(fail_write)],
+                              cwd=self.root, start_new_session=True) as supervisor:
+            try:
+                self.wait_for(lambda: "442-READY" in self.output(self.owner, job_dir.name)["output"],
+                              "fixture did not print its first marker")
+                (self.root / "finish").touch()
+                self.wait_for((self.root / "relay-at-final").exists, "relay missed final chunk")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    supervisor.wait(timeout=.3)
+                self.assertEqual(self.status(self.owner, job_dir.name)["state"], "running")
+            finally:
+                (self.root / "finish").touch()
+                (self.root / "release-relay").touch()
+                try:
+                    supervisor.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    supervisor.kill()
+                    raise
+        self.assertEqual(supervisor.returncode, 0)
+        replay = background_jobs.pty_replay(self.state, self.owner, job_dir.name, pane="pane-1")
+        self.assertEqual(replay["state"], "completed")
+        self.assertIn("442-READY", replay["output"])
+        self.assertEqual(replay["replay_complete"], not fail_write)
+        if fail_write:
+            self.assertIn("fixture output failure", replay["replay_error"])
+            self.assertNotIn("442-FINAL-MARKER", replay["output"])
+        else:
+            self.assertIsNone(replay["replay_error"])
+            self.assertIn("442-FINAL-MARKER", replay["output"])
+
+    def test_pty_exit_after_enqueue_is_not_delivery(self):
+        # Stop only the fixture supervisor so the append cannot race the relay.
+        source = ("import pathlib, sys, time; "
+                  "p = pathlib.Path(sys.argv[1]); print('READY', flush=True); "
+                  "exec('while not p.exists():\\n time.sleep(.01)')")
+        job = self.start(self.owner, source, "exit-before-relay", "--pty")
+        job_id = job["job"]
+        job_dir = self.state / "jobs" / job_id
+        self.wait_for(lambda: "READY" in self.output(self.owner, job_id)["output"],
+                      "fixture did not become ready")
+        background_jobs.pty_attach(self.state, self.owner, job_id, pane="pane-1")
+        pid = self.status(self.owner, job_id)["pid"]
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            row = background_jobs.pty_input(self.state, self.owner, job_id,
+                                            pane="pane-1", text="never-consumed")
+            self.assertEqual((job_dir / "pty.input").read_bytes(), b"never-consumed\n")
+            (self.root / "exit-before-relay").touch()
+            self.wait_for(lambda: not background_jobs._group_has_workers(pid),
+                          "worker did not exit while the relay was stopped")
+        finally:
+            (self.root / "exit-before-relay").touch()
+            os.kill(pid, signal.SIGCONT)
+        self.wait_status(self.owner, job_id, lambda status: status["state"] == "completed",
+                         "fixture did not finish")
+        self.assertFalse(row["delivered"])
+        self.assertEqual(row["outcome"], "queued")
+        replay = background_jobs.pty_replay(self.state, self.owner, job_id, pane="pane-1")
+        self.assertEqual(replay["input_written_bytes"], 0)
+        self.assertNotIn("never-consumed", replay["output"])
+
     def test_pty_replay_and_input_do_not_deadlock_on_meta_lock(self):
         job_id = self.start(self.owner, PTY_WORKER, "pty-input-lock", "--pty")["job"]
         job_dir = self.state / "jobs" / job_id
@@ -654,9 +765,13 @@ class BackgroundJobsTests(unittest.TestCase):
             background_jobs.pty_replay(self.state, self.owner, job_id, pane="pane-other")
         sent = run_in_thread(lambda: background_jobs.pty_input(
             self.state, self.owner, job_id, pane="pane-1", text="fixture-input"))
-        self.assertTrue(sent["delivered"])
+        self.assertEqual(sent["delivered"], sent["input_written_bytes"] >= sent["input_end_offset"])
+        self.assertEqual(sent["outcome"], "delivered" if sent["delivered"] else "queued")
         self.assertFalse(sent["input_replayed"])
         self.assertEqual((job_dir / "pty.input").read_text(), "fixture-input\n")
+        self.wait_for(lambda: background_jobs.pty_replay(
+            self.state, self.owner, job_id, pane="pane-1")["input_written_bytes"]
+            == sent["input_end_offset"], "relay did not confirm the full PTY write")
         with self.assertRaises(background_jobs.JobDenied):
             background_jobs.pty_input(self.state, self.other_owner, job_id,
                                       pane="pane-1", text="bad")
@@ -726,8 +841,10 @@ class BackgroundJobsTests(unittest.TestCase):
                                    "--pane", "pane-input", "--text", "fixture-input").stdout)
         self.assertEqual((sent["job"], sent["pane"], sent["input"]),
                          (job["job"], "pane-input", "fixture-input"))
-        self.assertTrue(sent["delivered"])
+        self.assertEqual(sent["delivered"], sent["input_written_bytes"] >= sent["input_end_offset"])
         self.assertFalse(sent["input_replayed"])
+        self.wait_for(lambda: self.status(self.owner, job["job"])["pty"]["input_written_bytes"]
+                      == sent["input_end_offset"], "relay did not acknowledge the entire line")
         self.wait_for(lambda: (self.root / "pty-input-job.received").exists()
                       and (self.root / "pty-input-job.received").read_text() == "fixture-input",
                       "pty input was not received by the fixture worker")
