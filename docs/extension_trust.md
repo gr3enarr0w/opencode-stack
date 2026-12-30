@@ -74,7 +74,7 @@ The probe records:
 - Whether the explicit `safe-open` entry point keeps both project markers absent and the project MCP server uncontacted while the trusted global hook still loads and the trusted loopback MCP server is contacted from the copied trusted profile.
 - The approved fixture hook's origin, bounded event fields and completed outcome in a log written inside the disposable directory.
 - Local loopback MCP lifecycle requests (`initialize`, `tools/list`) for trusted and project servers, and whether a tool is exposed to the model.
-- Same-name `/review` command expansion and which definition (global or project override) reached the model, plus whether a project shell block executed before any observed confirmation.
+- Same-name `/review` command expansion and which definition (global or project override) reached the model, plus the ordered observation sequence for source visibility, shell confirmation and synthetic shell-marker creation. A `/review` that was never submitted is reported as `skipped_not_invoked`, separately from an invoked review whose confirmation prompt was missing (`confirmation_missing_before_marker` or `confirmation_missing_no_marker`). Only event labels are recorded, never raw terminal content.
 - Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed; model-request checks cover serve, run and TUI cases).
 - Whether the real TUI shows the fixture reply and whether project-level `tui.json` has any visible effect.
 - Any path the binary cannot show, listed under `unobserved`, and observed isolation/confirmation gaps under `gaps`.
