@@ -788,6 +788,62 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("invalid", invalid.stderr)
 
+    def test_cli_reconnect_after_restart_blocks_missing_native_approval_for_fresh_review(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        written = self.cli(
+            "write", "--session", self.owner, "--approval-digest", digest)
+        self.assertEqual(written.returncode, 0, written.stderr)
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        stored = path.read_text()
+
+        observations = (
+            ({}, "unverified"),
+            ({"open_approvals": None}, "unverified"),
+            ({"open_approvals": {
+                "pending": False,
+                "question_listed": False,
+                "pending_digests": [],
+            }}, "lost"),
+        )
+        for index, (native, status) in enumerate(observations):
+            native_file = self.root / f"native-missing-approval-{index}.json"
+            native_file.write_text(json.dumps(native))
+            done = self.cli(
+                "reconnect", "--session", self.owner, "--native", native_file)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            brief = json.loads(done.stdout)["brief"]
+            recovery = brief["approval_recovery"]
+            with self.subTest(native=native):
+                self.assertEqual(recovery["status"], status)
+                self.assertFalse(recovery["exact_pending_actionable"])
+                self.assertTrue(recovery["blocked"])
+                self.assertTrue(recovery["retry_blocked"])
+                self.assertTrue(brief["retry_blocked"])
+                self.assertTrue(recovery["manual_fresh_approval_required"])
+                self.assertTrue(recovery["fresh_review_required"])
+                self.assertFalse(recovery["automatic_retry_allowed"])
+                self.assertFalse(recovery["automatic_grant_performed"])
+                self.assertIn("blocked", recovery["instruction"])
+                self.assertIn("fresh review", recovery["instruction"])
+                self.assertIn("fresh manual approval", recovery["instruction"])
+                self.assertIn(recovery["instruction"], done.stdout)
+                self.assertTrue(any(
+                    entry.get("kind") == "pending_approval"
+                    and entry.get("state") == status
+                    and entry.get("instruction") == recovery["instruction"]
+                    for entry in brief["recovery_paths"]))
+                lost = brief["lost_approval_recovery"]
+                self.assertTrue(lost["blocked"])
+                self.assertTrue(lost["retry_blocked"])
+                self.assertTrue(lost["requires_fresh_approval"])
+                self.assertTrue(lost["requires_fresh_review"])
+                self.assertFalse(lost["replay_allowed"])
+                self.assertFalse(lost["resubmit_allowed"])
+                self.assertFalse(lost["automatic_retry_allowed"])
+                self.assertFalse(lost["automatic_grant_performed"])
+                self.assertEqual(path.read_text(), stored)
+
     def test_lost_approval_recovery_is_visible_and_never_replays(self):
         descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
         digest = session_handoff.approval_digest(descriptor, owner=self.owner)
