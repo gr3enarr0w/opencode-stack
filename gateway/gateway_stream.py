@@ -1655,6 +1655,19 @@ class GatewayClient:
             response.close()
             connection.close()
 
+    def journaled_chat(self, request_id, body, recovery=None, *, on_event=None):
+        if self.surface not in CLIENT_SURFACES:
+            raise ConfigError(
+                "journaled requests require a terminal or desktop client"
+            )
+        if recovery is None or not callable(getattr(recovery, "prepare", None)) \
+                or not callable(getattr(recovery, "resume", None)):
+            raise ConfigError(
+                "journaled requests require an injected OutageRecovery"
+            )
+        recovery.prepare(request_id, client=self, body=body)
+        return recovery.resume(request_id, self, on_event=on_event)
+
     def stream_chat(self, body):
         if not isinstance(body, dict) or body.get("stream") is not True:
             raise ConfigError("stream_chat expects a streaming request object")

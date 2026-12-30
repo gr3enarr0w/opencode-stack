@@ -1211,6 +1211,43 @@ class AuthenticationAndBoundaryTests(GatewayStreamTestCase):
 
 
 class StreamingAndToolTests(GatewayStreamTestCase):
+    def test_journaled_chat_is_opt_in_and_duplicate_replay_cannot_resend(self):
+        import outage_recovery
+
+        upstream, adapter = self.make_stack()
+        client = self.client(adapter, adapter.issue("lead", "terminal"))
+        desktop = self.client(adapter, adapter.issue("lead", "desktop"))
+        body = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": "journaled-chat"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with outage_recovery.OutageRecovery(
+                Path(tmp) / "journal.sqlite", enabled=True
+            ) as recovery:
+                first = client.journaled_chat("journal-1", body, recovery)
+                self.assertEqual(first.state, "completed")
+                self.assertEqual(len(upstream.requests), 1)
+                events = []
+                with self.assertRaises(outage_recovery.OutageConflict):
+                    client.journaled_chat(
+                        "journal-1", body, recovery, on_event=events.append
+                    )
+                self.assertEqual(len(upstream.requests), 1)
+                self.assertEqual(events, [])
+                self.assertEqual(
+                    desktop.journaled_chat("journal-2", body, recovery).state,
+                    "completed",
+                )
+        with self.assertRaises(gs.ConfigError):
+            client.journaled_chat("journal-3", body, None)
+        no_surface = gs.GatewayClient(
+            adapter.endpoint, adapter.issue("lead", "terminal").token,
+            expected_identity=IDENTITY,
+        )
+        with self.assertRaises(gs.ConfigError):
+            no_surface.journaled_chat("journal-4", body, object())
+
     def test_model_discovery_is_incremental_and_streams_are_bounded(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")
