@@ -1917,13 +1917,14 @@ def summary_scenario(binary):
             cli_approval = cli_brief.get("approval_recovery") if cli_brief else None
             pending_after_digests = approval_after.get("pending_digests", [])
             if native_worktree.get("native_approval_preserved"):
-                expected_approval_status = "exact_pending"
+                expected_approval_statuses = {"exact_pending"}
             elif not pending_after_digests and not approval_pending and not question_after:
-                expected_approval_status = "lost"
+                expected_approval_statuses = {"lost"}
             elif pending_after_digests:
-                expected_approval_status = "changed"
+                expected_approval_statuses = {"changed"}
             else:
-                expected_approval_status = "unverified"
+                expected_approval_statuses = {"unverified"}
+            expects_fresh_review = "exact_pending" not in expected_approval_statuses
             checks = {
                 "isolation": all(isolation.values()),
                 **shared_restart_checks,
@@ -1946,17 +1947,21 @@ def summary_scenario(binary):
                     and native_worktree.get("approval_question_listed") == question_after),
                 "approval_recovery_matches_native_observation": bool(
                     approval_recovery
-                    and approval_recovery.get("status") == expected_approval_status
+                    and approval_recovery.get("status") in expected_approval_statuses
                     and approval_recovery.get("exact_pending_actionable")
-                    is (expected_approval_status == "exact_pending")
+                    is (not expects_fresh_review)
                     and approval_recovery.get("manual_fresh_approval_required")
-                    is (expected_approval_status != "exact_pending")
+                    is expects_fresh_review
+                    and approval_recovery.get("fresh_review_required")
+                    is expects_fresh_review
                     and approval_recovery.get("automatic_retry_allowed") is False
                     and approval_recovery.get("automatic_grant_performed") is False
                     and (
-                        expected_approval_status == "exact_pending"
+                        not expects_fresh_review
                         or (
                             "fresh manual approval"
+                            in approval_recovery.get("instruction", "")
+                            and "fresh review"
                             in approval_recovery.get("instruction", "")
                             and any(entry.get("kind") == "pending_approval"
                                     for entry in brief.get("recovery_paths", []))
@@ -1966,17 +1971,19 @@ def summary_scenario(binary):
                     )),
                 "cli_reconnect_renders_approval_recovery_instructions": bool(
                     cli_exit == 0 and cli_approval
-                    and cli_approval.get("status") == expected_approval_status
+                    and cli_approval.get("status") in expected_approval_statuses
                     and cli_approval.get("exact_pending_actionable")
-                    is (expected_approval_status == "exact_pending")
+                    is (not expects_fresh_review)
                     and cli_approval.get("manual_fresh_approval_required")
-                    is (expected_approval_status != "exact_pending")
+                    is expects_fresh_review
+                    and cli_approval.get("fresh_review_required")
+                    is expects_fresh_review
                     and cli_approval.get("automatic_retry_allowed") is False
                     and cli_approval.get("automatic_grant_performed") is False
                     and cli_approval.get("instruction")
                     and cli_approval.get("instruction") in cli_stdout
                     and (
-                        expected_approval_status == "exact_pending"
+                        not expects_fresh_review
                         or any(entry.get("kind") == "pending_approval"
                                for entry in (cli_brief or {}).get("recovery_paths", []))
                     )),

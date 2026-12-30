@@ -587,6 +587,69 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(unverified["approval_recovery"]["status"], "unverified")
         self.assertFalse(unverified["approval_recovery"]["exact_pending_actionable"])
         self.assertTrue(unverified["approval_recovery"]["manual_fresh_approval_required"])
+        self.assertTrue(unverified["approval_recovery"]["fresh_review_required"])
+
+    def test_missing_pending_authorization_requires_fresh_review_after_restart(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            approvals=[descriptor],
+        )
+        # A summary loaded again after a process restart keeps the pending
+        # authorization requirement: the missing native form must not look
+        # already reviewed or permit an automatic retry/grant.
+        restarted = session_handoff.read_summary(
+            self.owner, state_dir=self.summaries)
+        self.assertEqual(
+            restarted["lost_state"]["pending_approvals"]["digests"], [digest])
+        for native in (
+            {},
+            {"open_approvals": None},
+            {"open_approvals": {"pending": False, "question_listed": False}},
+            {"open_approvals": {"pending": True, "question_listed": True}},
+        ):
+            with self.subTest(native=native):
+                brief = session_handoff.reconnect_brief(
+                    self.owner, native, summary=restarted)
+                recovery = brief["approval_recovery"]
+                self.assertNotEqual(recovery["status"], "exact_pending")
+                self.assertFalse(recovery["exact_pending_actionable"])
+                self.assertTrue(recovery["manual_fresh_approval_required"])
+                self.assertTrue(recovery["fresh_review_required"])
+                self.assertFalse(recovery["automatic_retry_allowed"])
+                self.assertFalse(recovery["automatic_grant_performed"])
+                self.assertIn("fresh review", recovery["instruction"])
+                self.assertIn("Do not retry", recovery["instruction"])
+                self.assertIn("fresh manual approval", recovery["instruction"])
+                self.assertTrue(any(
+                    entry.get("kind") == "pending_approval"
+                    for entry in brief["recovery_paths"]))
+                self.assertIn("Do not retry the gated action", brief["retry_guidance"])
+
+    def test_unrecorded_missing_authorization_requires_fresh_review(self):
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs)
+        self.assertNotIn("pending_approvals", summary["lost_state"])
+        empty = session_handoff.reconnect_brief(
+            self.owner, {"open_approvals": []}, summary=summary)
+        self.assertFalse(empty["approval_recovery"]["manual_fresh_approval_required"])
+        brief = session_handoff.reconnect_brief(
+            self.owner, {}, summary=summary)
+        recovery = brief["approval_recovery"]
+        self.assertEqual(recovery["status"], "not_recorded")
+        self.assertFalse(recovery["exact_pending_actionable"])
+        self.assertTrue(recovery["manual_fresh_approval_required"])
+        self.assertTrue(recovery["fresh_review_required"])
+        self.assertFalse(recovery["automatic_retry_allowed"])
+        self.assertFalse(recovery["automatic_grant_performed"])
+        self.assertIn("fresh review", recovery["instruction"])
+        path = next(
+            entry for entry in brief["recovery_paths"]
+            if entry.get("kind") == "pending_approval")
+        self.assertEqual(path["state"], "not_recorded")
+        self.assertEqual(path["instruction"], recovery["instruction"])
+        self.assertIn("Do not retry the gated action", brief["retry_guidance"])
 
     def test_cli_reconnect_renders_manual_fresh_approval_recovery_when_lost(self):
         descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}

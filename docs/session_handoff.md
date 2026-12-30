@@ -25,9 +25,11 @@ For a recorded pending approval it stores only an opaque owner-scoped SHA-256
 digest, never the form identifier, question text, fields, or any
 authorization. On reconnect the brief compares native pending-form digests and
 reports whether the exact approval is still actionable, was lost, or changed.
-Lost, changed or unverified approvals block retry guidance and require an
-explicit fresh manual approval in OpenCode; no automatic retry or grant is
-performed. Reports are private JSON files under
+Lost, changed, unverified or unrecorded missing pending authorization blocks retry
+guidance and requires an explicit fresh manual approval and review in OpenCode;
+no automatic retry or grant is performed. The same requirement applies to a
+summary read again after a process restart; native `open_approvals` observations
+are preserved as-is and are never treated as approval to retry. Reports are private JSON files under
 `${XDG_STATE_HOME:-~/.local/state}/opencode/session-handoffs/<session>.json`.
 The existing sprint-handoff Markdown under `opencode/sprint-handoffs/` is
 unchanged.
@@ -160,7 +162,9 @@ terminal bytes and credentials.
   and, when the native form is genuinely absent, requires blocked manual-review
   recovery rather than labeling the missing form preserved. A missing
   pre-restart form fails fixture setup; a replacement or changed form is
-  reported as changed. Neither path resubmits the prompt or answers the form.
+  reported as changed. If no local approval digest was recorded, the missing
+  pending authorization still requires fresh review and blocks retry. Neither
+  path resubmits the prompt or answers the form.
   The report records the before/after form status and match evidence without
   exposing the ID or approval content, and checks both the reconnect brief and
   the CLI-rendered manual fresh approval recovery instruction. The suite

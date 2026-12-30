@@ -49,23 +49,26 @@ APPROVAL_INSTRUCTIONS = {
         "in the session before retrying; no automatic retry or grant is performed."
     ),
     "lost": (
-        "The previously pending approval is missing after reconnect. Do not retry the "
-        "gated action. Request a fresh manual approval in native OpenCode and review it "
-        "before retrying; no automatic retry or grant is performed."
+        "The previously pending approval is missing after reconnect and requires fresh "
+        "review. Do not retry the gated action. Request a fresh manual approval in native "
+        "OpenCode and review it before retrying; no automatic retry or grant is performed."
     ),
     "changed": (
         "The pending approval changed after reconnect and no longer matches the recorded "
-        "exact approval. Do not retry the gated action. Review native OpenCode and obtain "
-        "a fresh manual approval before retrying; no automatic retry or grant is performed."
+        "exact approval; it requires fresh review. Do not retry the gated action. Review "
+        "native OpenCode and obtain a fresh manual approval before retrying; no automatic "
+        "retry or grant is performed."
     ),
     "unverified": (
         "The recorded pending approval could not be matched to an exact actionable native "
-        "form. Do not retry the gated action. Inspect native OpenCode and obtain a fresh "
-        "manual approval before retrying; no automatic retry or grant is performed."
+        "form and requires fresh review. Do not retry the gated action. Inspect native "
+        "OpenCode and obtain a fresh manual approval before retrying; no automatic retry "
+        "or grant is performed."
     ),
     "not_recorded": (
-        "No pending approval digest was recorded for this session. Inspect native OpenCode "
-        "approvals before retrying; no automatic retry or grant is performed."
+        "No pending approval digest was recorded for this session. Missing pending "
+        "authorization requires fresh review in native OpenCode. Request a fresh manual "
+        "approval and review it before retrying; no automatic retry or grant is performed."
     ),
 }
 BEFORE_RETRY_FIELDS = ("worktree", "changed_files", "test_results", "open_approvals")
@@ -646,6 +649,14 @@ def _normalize_services(services):
 
 def _recovery_paths(lost):
     paths = []
+    pending = lost.get("pending_approvals")
+    if pending and pending.get("present"):
+        paths.append({
+            "kind": "pending_approval",
+            "field": "open_approvals",
+            "state": "unverified",
+            "instruction": APPROVAL_INSTRUCTIONS["unverified"],
+        })
     for row in lost["background_jobs"]["jobs"]:
         paths.append({
             "kind": "background_job",
@@ -866,7 +877,7 @@ def _approval_recovery(lost, native, session):
         else:
             status = "unverified" if recorded_present else "not_recorded"
             native_present = False
-    manual = status in ("lost", "changed", "unverified")
+    manual = status != "exact_pending" and (recorded_present or native_present is not False)
     instruction = APPROVAL_INSTRUCTIONS[status]
     return {
         "status": status,
@@ -878,6 +889,7 @@ def _approval_recovery(lost, native, session):
         "matched_digest_count": matched,
         "exact_pending_actionable": status == "exact_pending",
         "manual_fresh_approval_required": manual,
+        "fresh_review_required": manual,
         "automatic_retry_allowed": False,
         "automatic_grant_performed": False,
         "instruction": instruction,
@@ -901,7 +913,10 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
             missing.append(field)
     lost = summary["lost_state"]
     jobs = lost["background_jobs"]["jobs"]
-    recovery = list(summary["recovery_paths"])
+    recovery = [
+        entry for entry in summary["recovery_paths"]
+        if entry.get("kind") != "pending_approval"
+    ]
     for field in missing:
         recovery.append({
             "kind": "native_recheck",
@@ -927,6 +942,8 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
         retry_guidance = (
             "Inspect native worktree, tests and approvals plus local recovery paths before retrying."
         )
+    if active and approval["manual_fresh_approval_required"]:
+        retry_guidance = "Do not retry an active job. " + retry_guidance
     return {
         "version": VERSION,
         "session_id": session,
