@@ -559,6 +559,31 @@ class AttentionProbeHelperTests(unittest.TestCase):
         self.assertIsNone(probe.visible_elapsed_ms(1000, True, None))
         self.assertIsNone(probe.visible_elapsed_ms(None, True, 1350))
 
+    def test_failed_test_detection_uses_visible_failure_report_not_raw_output(self):
+        probe = self._probe()
+        raw = {"visible": True, "visible_ms": 1250}
+        report = {"visible": True, "visible_ms": 1700}
+        timing = probe.failed_test_timing(1000, raw, report)
+        self.assertEqual(timing["failed_test_elapsed_ms"], 700)
+        self.assertEqual(timing["failed_test_detection_source"], "report")
+        self.assertTrue(timing["failed_test_output_visible"])
+        self.assertTrue(timing["failed_test_report_visible"])
+        self.assertEqual(timing["failed_test_output_elapsed_ms"], 250)
+
+        # Raw output may be collapsed/absent while the failure report is visible.
+        timing = probe.failed_test_timing(
+            2000, {"visible": False, "visible_ms": None}, report)
+        self.assertEqual(timing["failed_test_elapsed_ms"], 0)
+        self.assertFalse(timing["failed_test_output_visible"])
+        self.assertIsNone(timing["failed_test_output_elapsed_ms"])
+
+        # No visible failure report is null, never a timeout-derived or raw-output time.
+        timing = probe.failed_test_timing(1000, raw, {"visible": False, "visible_ms": None})
+        self.assertIsNone(timing["failed_test_elapsed_ms"])
+        self.assertIsNone(timing["failed_test_detection_source"])
+        self.assertEqual(timing["failed_test_output_elapsed_ms"], 250)
+        self.assertIsNone(probe.failed_test_timing(1000, None, None)["failed_test_elapsed_ms"])
+
     def test_duplicate_replay_detection_requires_observable_growth_or_requests(self):
         probe = self._probe()
         before = {"rows_with_marker": 1, "occurrences": 1}
