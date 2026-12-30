@@ -122,7 +122,10 @@ control. It produces one redacted JSON document (`opencode-attention-v1`) with:
   is a no-op; replaying a cancel after reconnect does not recreate an item;
 - bounded single-line `preview`/`label` redaction for `sk-` tokens, bearer values,
   password/key fields and explicitly supplied secrets passed as either one string
-  or a sequence of strings.
+  or a sequence of strings. Explicit redaction also applies to `session`,
+  `parent_session`, `worktree`, `worktree_name`, their `target` values and
+  restored previous reports so secret-shaped fixture values do not leak through
+  navigation fields.
 
 The index accepts a JSON event array (or `{"events": [...]}`) from a file or stdin:
 
@@ -133,7 +136,10 @@ python3 -B -m unittest discover -s gateway -p 'test_attention.py'
 ```
 
 Exit `0` prints the report; exit `2` reports malformed input without echoing raw
-input or preview secrets. The integration probe appends `fallback_attention_indicator`,
+input or preview secrets. In the integration probe, an unexpected scenario failure
+is emitted as `status: "error"` with `failure_visible: true`, a scrubbed
+`failure_reason`, and `raw_screen_persisted: false` (never raw terminal frames or
+`sk-` tokens), and it keeps the non-zero exit status. The integration probe appends `fallback_attention_indicator`,
 `fallback_pending_located`, `fallback_pending_located_by_parent_and_worktree`,
 `fallback_pending_navigation_target`, `fallback_failed_test_indicator`,
 `fallback_completed_job_indicator`, `fallback_preview_omits_fake_credential`,

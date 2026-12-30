@@ -350,6 +350,28 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertIn(attention.REDACTED, report["items"][0]["preview"])
         self.assertIn(attention.REDACTED, report["items"][0]["label"])
 
+    def test_explicit_secrets_are_redacted_from_location_fields_and_targets(self):
+        secret = "fixture-location-secret-444"
+        fake = "sk-ant-FAKE-444-LOCATION1234"
+        report = attention.build_report([{
+            "kind": "approval",
+            "id": "approval-location-secret",
+            "session": f"ses-{secret}-{fake}",
+            "parent_session": f"parent-{secret}",
+            "worktree": f"/fixture/{secret}/{fake}",
+            "redact": [secret],
+        }])
+        serialized = json.dumps(report, sort_keys=True)
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn(fake, serialized)
+        item = report["items"][0]
+        for value in (item["session"], item["parent_session"], item["worktree"],
+                      item["worktree_name"], item["target"]["session"],
+                      item["target"]["parent_session"], item["target"]["worktree"]):
+            self.assertNotIn(secret, value)
+            self.assertNotIn(fake, value)
+        self.assertIn(attention.REDACTED, report["indicator"])
+
     def test_single_string_secret_and_all_preview_fields_are_redacted(self):
         one_secret = "fixture-single-secret-444"
         self.assertEqual(
@@ -566,6 +588,22 @@ class AttentionProbeHelperTests(unittest.TestCase):
             resumed=True, provider_requests=0,
             before_stats=None, after_stats=same,
             before_occurrences=1, after_occurrences=1))
+
+    def test_failure_result_is_visible_scrubbed_and_persists_no_screen_data(self):
+        probe = self._probe()
+        exc = RuntimeError(
+            f"terminal frame \x1b[31mraw text\x1b[0m {probe.FAKE_CREDENTIAL} "
+            "and another sk-ant-FAKE-444-ERROR12345 token")
+        failure = probe.failure_result(exc)
+        self.assertEqual(failure["status"], "error")
+        self.assertTrue(failure["failure_visible"])
+        self.assertFalse(failure["raw_screen_persisted"])
+        self.assertEqual(failure["unverified"], [failure["failure_reason"]])
+        serialized = json.dumps(failure, sort_keys=True)
+        self.assertNotIn("raw text", serialized)
+        self.assertNotIn("sk-ant-FAKE", serialized)
+        self.assertNotIn("RuntimeError", serialized)
+        self.assertIn("details omitted", serialized)
 
     def test_duplicate_alert_requires_replay_duplicate_and_visible_alert_word(self):
         probe = self._probe()

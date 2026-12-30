@@ -1436,8 +1436,20 @@ def validate_binary(value):
 
 def scrub_error(exc):
     text = f"{type(exc).__name__}: {exc}"
-    text = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-[redacted]", text)
-    return text[:500]
+    scrubbed = attention.redact_preview(text, limit=500)
+    return scrubbed or type(exc).__name__
+
+
+def failure_result(exc):
+    """Return a visible failure without persisting raw terminal or exception text."""
+    reason = "scenario failed; details omitted"
+    return {
+        "status": "error",
+        "failure_visible": True,
+        "raw_screen_persisted": False,
+        "failure_reason": reason,
+        "unverified": [reason],
+    }
 
 
 def main(argv=None):
@@ -1470,7 +1482,7 @@ def main(argv=None):
                 try:
                     obs = SCENARIOS[name](gateway)
                 except Exception as exc:
-                    obs = {"status": "error", "unverified": [scrub_error(exc)]}
+                    obs = failure_result(exc)
                 evidence["scenarios"][name] = obs
                 if obs.get("status") != "collected":
                     rc = 1

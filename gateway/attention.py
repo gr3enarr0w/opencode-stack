@@ -269,20 +269,22 @@ def _preview_value(record):
 
 
 def _item_from_event(record, kind):
+    secrets = record.get("redact", ())
     session = _first_text(record, "session", "session_id", "owner",
-                          "child_session", "owner_session", limit=120)
+                          "child_session", "owner_session", limit=120,
+                          secrets=secrets)
     parent = _first_text(record, "parent_session", "parent_session_id", "parent",
-                         "parent_id", limit=120)
+                         "parent_id", limit=120, secrets=secrets)
     worktree = _raw_text(record, "worktree", "worktree_path", "workspace", "cwd",
                          "project")
     if worktree is not None:
-        worktree = redact_preview(worktree, limit=500)
+        worktree = redact_preview(worktree, secrets=secrets, limit=500)
     label = _first_text(record, "description", "label", "resource", "file", "path",
                         "job", "job_id", "test", "marker", "command", limit=120,
-                        secrets=record.get("redact", ()))
+                        secrets=secrets)
     preview = redact_preview(
         _preview_value(record),
-        secrets=record.get("redact", ()),
+        secrets=secrets,
         limit=240,
     )
     return {
@@ -345,6 +347,15 @@ class AttentionIndex:
             })
             if not isinstance(restored["target"], dict):
                 restored["target"] = {}
+            for key in ("label", "session", "parent_session", "worktree",
+                        "worktree_name", "preview"):
+                value = restored.get(key)
+                if isinstance(value, str):
+                    restored[key] = redact_preview(value, limit=500)
+            for key in ("session", "parent_session", "worktree"):
+                value = restored["target"].get(key)
+                if isinstance(value, str):
+                    restored["target"][key] = redact_preview(value, limit=500)
             self._items[item_id] = restored
 
     def observe(self, event):
