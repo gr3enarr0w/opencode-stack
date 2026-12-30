@@ -2004,12 +2004,23 @@ def _direct_restore_linux_host(host_name, runtime, domain, baseline):
         raise UpgradeRollbackError(
             f"stale or unverified Linux state on {host_name} during rollback: {conflicts}")
     managed = report.get("managed")
+    phase = managed.get("phase") if isinstance(managed, dict) else None
+    if phase == "rollback":
+        # An earlier uninstall --apply was interrupted after writing the
+        # rollback journal. Finish removing only verified owned unit files.
+        finished = _linux_call("uninstall", runtime, True, host_name)
+        if finished.get("blocked"):
+            conflicts = "; ".join(finished.get("conflicts") or []) or "blocked"
+            raise UpgradeRollbackError(
+                f"Linux rollback blocked on {host_name}: {conflicts}")
+        report = _linux_status(runtime)
+        managed = report.get("managed")
     if isinstance(managed, dict) and managed.get("pending"):
         recovered = _linux_call("recover", runtime, True, host_name)
         if recovered.get("blocked"):
             conflicts = "; ".join(recovered.get("conflicts") or []) or "blocked"
             raise UpgradeRollbackError(
-                f"Linux recovery blocked on {host_name} during rollback: {conflicts}")
+                f"Linux recovery blocked on {host_name}: {conflicts}")
         report = _linux_status(runtime)
     status = report.get("status")
     if status == "drift":

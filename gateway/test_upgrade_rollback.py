@@ -1535,6 +1535,61 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertEqual(seen, [({"fixture": True}, host.home, manager)])
         self.assertEqual(list(host.home.iterdir()), [])
 
+    def test_linux_direct_restore_resumes_interrupted_rollback_with_fake_manager(self):
+        class FakeManager:
+            pass
+
+        host = SyntheticHost(self.root, "host-linux-resume", "linux/1")
+        manager = FakeManager()
+        runtime = {
+            "kind": "linux_services",
+            "home": host.home,
+            "manager": manager,
+            "placement": {"fixture": True},
+        }
+        calls = []
+        original_status = upgrade_rollback.linux_services.status
+        original_uninstall = upgrade_rollback.linux_services.uninstall
+        original_rollback = upgrade_rollback.linux_services.rollback
+        original_observe = upgrade_rollback._observe_baseline
+        original_matches = upgrade_rollback._observe_previous_matches
+        uninstalled = False
+
+        def fake_status(placement, home, **options):
+            return {
+                "blocked": False,
+                "status": "rolled-back" if uninstalled else "interrupted",
+                "managed": {
+                    "phase": "rolled-back" if uninstalled else "rollback",
+                    "pending": [],
+                },
+            }
+
+        def fake_uninstall(placement, home, **options):
+            nonlocal uninstalled
+            calls.append((placement, home, options["manager"]))
+            uninstalled = True
+            return {"blocked": False, "status": "rolled-back"}
+
+        def unexpected_rollback(placement, home, **options):
+            self.fail("interrupted uninstall must be completed before runtime rollback")
+
+        upgrade_rollback.linux_services.status = fake_status
+        upgrade_rollback.linux_services.uninstall = fake_uninstall
+        upgrade_rollback.linux_services.rollback = unexpected_rollback
+        upgrade_rollback._observe_baseline = lambda runtime, domain: {"fixture": "previous"}
+        upgrade_rollback._observe_previous_matches = lambda baseline, current: True
+        try:
+            upgrade_rollback._direct_restore_linux_host(
+                "host-linux-resume", runtime, "linux/1", {"fixture": "previous"})
+        finally:
+            upgrade_rollback.linux_services.status = original_status
+            upgrade_rollback.linux_services.uninstall = original_uninstall
+            upgrade_rollback.linux_services.rollback = original_rollback
+            upgrade_rollback._observe_baseline = original_observe
+            upgrade_rollback._observe_previous_matches = original_matches
+        self.assertEqual(calls, [({"fixture": True}, host.home, manager)])
+
     def test_mixed_host_failed_health_rolls_back_with_fake_linux_manager(self):
         from test_update_journal import LinuxFakeManager, UpdateJournalAcceptanceTests
         journal = UpdateJournalAcceptanceTests()
