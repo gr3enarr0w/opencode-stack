@@ -248,8 +248,16 @@ Failure and live drift are reported without mutating host state and exit 1.
   and validates the stored plan and the explicit runtime JSON; a macOS
   `managed_jobs` runtime must use a `gui/<uid>` domain matching the local user,
   and Linux runtimes must use the supported explicit fields. The installer
-  invokes only the fixed `update_journal.py` subcommand with argument lists
-  (never a shell) and reports the journal's structured result or failure.
+  invokes the fixed `update_journal.py` preview or resume CLI with argument
+  lists (never a shell) for local managed runtimes, and reports the journal's
+  structured result or failure. For a validated mixed host runtime that
+  includes `linux_services`, the Python installer route requires an explicit
+  per-host `manager_factories` mapping of callables bound to that plan host
+  through `update_journal.bind_manager_factory`; it refuses a missing, wrongly
+  bound, serialized or arbitrary manager object. This remains local-only: the
+  CLI never accepts a factory or manager from JSON, and no production manager
+  is supplied by this repository, so a production mixed-host installer manager
+  remains to be provided by the host integration.
 - **Hosted/paid behavior.** No provider credits, hosted calls or user-memory
   writes are exercised by these tests.
 

@@ -239,6 +239,63 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(captured[0][0][3:], [
             'preview', '--deployment', str(deployment), '--runtimes', str(runtimes)])
 
+    def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        (self.source / 'update_journal.py').chmod(0o600)
+        deployment = self.root / 'mixed-deployment'
+        deployment.mkdir(mode=0o700)
+        plan = update_journal.build_plan('mixed-installer', {
+            'mac': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'a' * 64,
+                }},
+            },
+            'linux': {
+                'domain': 'linux/1',
+                'components': {'linux_services': {
+                    'previous': 'absent', 'desired': 'v1', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'mixed-runtimes.json'
+        runtimes.write_text(json.dumps({
+            'mac': {'home': str(self.home), 'stage': str(self.root / 'mac-stage')},
+            'linux': {'kind': 'linux_services', 'home': str(self.root / 'linux-home'),
+                      'stage': str(self.root / 'linux-stage'), 'placement': {}},
+        }), encoding='utf-8')
+
+        with self.assertRaisesRegex(
+                provision_mac.ProvisionError,
+                'installer requires an explicitly bound manager factory'):
+            provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview')
+
+        wrong = {'linux': update_journal.bind_manager_factory(
+            plan, 'mac', lambda host: object())}
+        with self.assertRaisesRegex(
+                provision_mac.ProvisionError,
+                'manager factory is bound to another host'):
+            provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview',
+                manager_factories=wrong)
+
+        manager = object()
+        seen = []
+        factories = {'linux': lambda host: (seen.append(host), manager)[1]}
+        with patch.object(update_journal, 'preview',
+                          return_value={'status': 'preview', 'hosts': {}}) as preview:
+            result = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview',
+                manager_factories=factories)
+        self.assertEqual(result['status'], 'preview')
+        self.assertEqual(seen, ['linux'])
+        call_deployment, call_hosts = preview.call_args.args
+        self.assertEqual(call_deployment, deployment)
+        self.assertIs(call_hosts['linux']['manager'], manager)
+        self.assertNotIn('manager', call_hosts['mac'])
+
     def test_missing_prerequisites_block_apply_without_activation(self):
         findings = ['ERROR: macOS is required by the documented installation.',
                     'ERROR: Missing git; install it before setup.']

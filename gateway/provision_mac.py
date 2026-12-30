@@ -110,7 +110,7 @@ def _run_tool(gateway, script, args, home, env, label, timeout=120):
     return result
 
 
-def _update_journal_runtime(source, deployment, runtimes_path):
+def _update_journal_runtime(source, deployment, runtimes_path, manager_factories=None):
     """Validate explicit journal inputs and local host identities before running."""
     try:
         import update_journal
@@ -118,7 +118,18 @@ def _update_journal_runtime(source, deployment, runtimes_path):
         raise ProvisionError('The update journal tool is unavailable in the gateway source.') from None
     try:
         plan = update_journal.read_plan(deployment)
-        hosts = update_journal.load_cli_runtimes(runtimes_path, plan)
+        if manager_factories is None:
+            hosts = update_journal.load_installer_runtimes(runtimes_path, plan, None)
+        else:
+            _require(isinstance(manager_factories, dict),
+                     'manager factory bindings must be an explicit host mapping')
+            bindings = {}
+            for host_name, factory in manager_factories.items():
+                bindings[host_name] = (
+                    update_journal.bind_manager_factory(plan, host_name, factory)
+                    if callable(factory) else factory
+                )
+            hosts = update_journal.load_installer_runtimes(runtimes_path, plan, bindings)
     except update_journal.UpdateJournalError as exc:
         raise ProvisionError(str(exc)) from None
     except (OSError, ValueError, TypeError, RecursionError):
@@ -129,8 +140,9 @@ def _update_journal_runtime(source, deployment, runtimes_path):
     return update_journal, script, plan, hosts
 
 
-def update_journal_command(source, deployment, runtimes_path, action, apply=False):
-    """Run only the fixed local update_journal preview or resume CLI."""
+def update_journal_command(source, deployment, runtimes_path, action, apply=False,
+                           manager_factories=None):
+    """Run only the fixed local update_journal preview or resume route."""
     _require(action in ('preview', 'resume'), 'unknown update journal installer action')
     _require(action == 'resume' or not apply, 'preview cannot apply changes')
     source = Path(source)
@@ -140,8 +152,19 @@ def update_journal_command(source, deployment, runtimes_path, action, apply=Fals
              'Update deployment must be an absolute path without parent traversal.')
     _require(runtimes_path.is_absolute() and '..' not in runtimes_path.parts,
              'Update runtimes must be an absolute path without parent traversal.')
-    update_journal, script, plan, _ = _update_journal_runtime(
-        source, deployment, runtimes_path)
+    update_journal, script, plan, hosts = _update_journal_runtime(
+        source, deployment, runtimes_path, manager_factories)
+    if any(runtime.get('kind') == 'linux_services' for runtime in hosts.values()):
+        try:
+            if action == 'preview':
+                return update_journal.preview(deployment, hosts)
+            return update_journal.resume(deployment, hosts, apply=apply)
+        except update_journal.UpdateJournalError as exc:
+            raise ProvisionError(str(exc)) from None
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise ProvisionError(
+                'The update journal refused or failed this action; nothing was bypassed.'
+            ) from None
     argv = [sys.executable, '-B', str(script), action,
             '--deployment', str(deployment), '--runtimes', str(runtimes_path)]
     if action == 'resume' and apply:
