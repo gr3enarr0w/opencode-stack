@@ -1248,6 +1248,91 @@ class StreamingAndToolTests(GatewayStreamTestCase):
         with self.assertRaises(gs.ConfigError):
             no_surface.journaled_chat("journal-4", body, object())
 
+    def test_configured_recovery_owns_ordinary_chat_and_stream_requests(self):
+        import outage_recovery
+
+        upstream, adapter = self.make_stack()
+        body = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": "incremental-text"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with outage_recovery.OutageRecovery(
+                Path(tmp) / "journal.sqlite", enabled=True
+            ) as recovery:
+                for surface in gs.CLIENT_SURFACES:
+                    with self.subTest(surface=surface):
+                        issued = adapter.issue("lead", surface)
+                        config = {
+                            "mode": "client-config",
+                            "endpoint": adapter.endpoint,
+                            "server_identity": IDENTITY,
+                            surface: {"endpoint": adapter.endpoint, "server_identity": IDENTITY},
+                        }
+                        client = gs.client_from_config(
+                            config, surface, issued, recovery=recovery,
+                        )
+                        chat_id, stream_id = surface + "-chat", surface + "-stream"
+                        before = len(upstream.requests)
+                        self.assertIn("choices", client.chat(body, request_id=chat_id))
+                        self.assertEqual(recovery.report(chat_id).state, "completed")
+                        with self.assertRaises(outage_recovery.OutageConflict):
+                            client.chat(body, request_id=chat_id)
+                        events = []
+                        stream = client.stream_chat(
+                            dict(body, stream=True), request_id=stream_id,
+                            on_event=events.append,
+                        )
+                        self.assertEqual([event["choices"][0]["delta"]["content"]
+                                          for event in events], ["first", "second"])
+                        self.assertEqual(stream.collect()["text"], "firstsecond")
+                        self.assertEqual(recovery.report(stream_id).state, "completed")
+                        with self.assertRaises(outage_recovery.OutageConflict):
+                            client.stream_chat(dict(body, stream=True), request_id=stream_id)
+                        self.assertEqual(len(upstream.requests), before + 2)
+
+    def test_configured_recovery_does_not_replay_uncertain_requests(self):
+        import outage_recovery
+
+        upstream, adapter = self.make_stack()
+        issued = adapter.issue("lead", "desktop")
+
+        def client(recovery):
+            return gs.GatewayClient(
+                adapter.endpoint, issued.token, expected_identity=IDENTITY,
+                surface="desktop", recovery=recovery,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with outage_recovery.OutageRecovery(
+                Path(tmp) / "journal.sqlite", enabled=True
+            ) as recovery:
+                enabled = client(recovery)
+                for stream, prompt in ((False, "nonstream-malformed"), (True, "missing-done")):
+                    with self.subTest(stream=stream):
+                        body = {
+                            "model": "auto", "stream": stream,
+                            "messages": [{"role": "user", "content": prompt}],
+                        }
+                        send = enabled.stream_chat if stream else enabled.chat
+                        before = len(upstream.requests)
+                        with self.assertRaises(gs.GatewayClientError):
+                            send(body, request_id=prompt)
+                        self.assertEqual(recovery.report(prompt).state, "uncertain")
+                        with self.assertRaises(outage_recovery.OutageConflict):
+                            send(body, request_id=prompt)
+                        self.assertEqual(len(upstream.requests), before + 1)
+
+        disabled = client(False)
+        body = {"model": "auto", "messages": [{"role": "user", "content": "ok"}]}
+        before = len(upstream.requests)
+        self.assertIn("choices", disabled.chat(body, request_id="direct"))
+        self.assertEqual(
+            disabled.stream_chat(dict(body, stream=True), request_id="direct").collect()["text"],
+            "ok",
+        )
+        self.assertEqual(len(upstream.requests), before + 2)
+
     def test_model_discovery_is_incremental_and_streams_are_bounded(self):
         upstream, adapter = self.make_stack()
         credential = adapter.issue("lead", "terminal")
