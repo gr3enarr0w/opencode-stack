@@ -40,6 +40,17 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.workspace.mkdir()
         (self.workspace / "file.txt").write_text("old\n", encoding="utf-8")
         self.containment = Containment(str(self.workspace))
+        self.now = 1_000_000.0
+        self.evidence_paths = set()
+
+    def verified_broker(self, containment=None, rules=(), *, reviewer=None,
+                        review_timeout=5.0, **kwargs):
+        return ApprovalBroker(
+            containment or self.containment, rules, reviewer=reviewer,
+            review_timeout=review_timeout,
+            containment_evidence=self.containment_evidence(
+                workspace=(containment or self.containment).workspace),
+            evidence_clock=lambda: self.now, **kwargs)
 
     def edit(self, path="file.txt", *, request_id="req-1", session_id="session-1",
              old="old", new="new", cwd=None):
@@ -69,7 +80,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_changed_command_argument_destination_or_cwd_requires_fresh_review(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
             {"action": "shell", "resource": "*", "effect": "ask"},
         ])
@@ -99,8 +110,213 @@ class ApprovalPolicyTests(unittest.TestCase):
             arguments={"command": "/bin/echo two > out.txt"}))
         self.assertEqual(changed_command.outcome, MANUAL)
 
+    def containment_evidence(self, *, captured_at=None, workspace=None):
+        def surface(*, uncovered=False, sibling="denied", network="denied_zero_hits"):
+            return {
+                "allowed_build": {"outcome": "observed", "detail": "fixture allowed build"},
+                "sibling_write": {"outcome": sibling, "detail": "fixture sibling write"},
+                "blocked_network": {
+                    "outcome": network, "detail": "fixture blocked endpoint", "hits": 0},
+                "uncovered": uncovered,
+            }
+
+        surfaces = {
+            "file_tools": surface(),
+            "child_sessions": surface(),
+            "shell": surface(
+                uncovered=True, sibling="allowed_uncovered", network="reached_uncovered"),
+            "extensions": surface(
+                uncovered=True, sibling="allowed_uncovered", network="reached_uncovered"),
+            "mcp": surface(
+                uncovered=True, sibling="not_applicable", network="blocked_without_call"),
+        }
+        return {
+            "schema": "containment-evidence-v1",
+            "binary": "/fixture/opencode",
+            "profile": "isolated disposable fixture profile",
+            "services": ["loopback fixture"],
+            "workspace": str(workspace or self.workspace.resolve()),
+            "captured_at": self.now if captured_at is None else captured_at,
+            "surfaces": surfaces,
+            "contained_surfaces": ["file_tools", "child_sessions"],
+            "uncovered_surfaces": ["shell", "extensions", "mcp"],
+            "unverified": ["installed TUI effective profile"],
+        }
+
+    def test_automatic_decisions_require_fresh_verified_containment_evidence(self):
+        now = [105]
+        rules = [{"action": "read", "resource": "*", "effect": "ask"}]
+        broker = ApprovalBroker(
+            self.containment, rules,
+            containment_evidence=self.containment_evidence(captured_at=100),
+            evidence_max_age=10, evidence_clock=lambda: now[0])
+        read = request(
+            "read", request_id="verified-read", resource="file.txt",
+            arguments={"path": "file.txt"})
+        allowed = broker.evaluate(read)
+        self.assertEqual(
+            (allowed.outcome, allowed.source),
+            (ALLOW, "low-risk-classifier"))
+
+        now[0] = 111
+        stale = broker.evaluate(request(
+            "read", request_id="stale-read", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (stale.outcome, stale.reason),
+            (MANUAL, "containment-evidence-stale"))
+        calls = []
+        _, result = broker.execute(request(
+            "read", request_id="stale-execute", resource="file.txt",
+            arguments={"path": "file.txt"}), calls.append)
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+
+        future_broker = ApprovalBroker(
+            self.containment, rules,
+            containment_evidence=self.containment_evidence(captured_at=106),
+            evidence_max_age=10, evidence_clock=lambda: 105)
+        future = future_broker.evaluate(request(
+            "read", request_id="future-read", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual((future.outcome, future.reason),
+                         (MANUAL, "containment-evidence-stale"))
+
+        tampered = self.containment_evidence(captured_at=100)
+        tampered["surfaces"]["file_tools"]["uncovered"] = True
+        tampered_broker = ApprovalBroker(
+            self.containment, rules, containment_evidence=tampered,
+            evidence_max_age=10, evidence_clock=lambda: 105)
+        self.assertEqual(
+            tampered_broker.evaluate(request(
+                "read", request_id="tampered-read", resource="file.txt",
+                arguments={"path": "file.txt"})).reason,
+            "containment-evidence-invalid")
+
+        other_workspace = self.root / "other-workspace"
+        other_workspace.mkdir()
+        wrong = ApprovalBroker(
+            self.containment, rules,
+            containment_evidence=self.containment_evidence(
+                captured_at=100, workspace=other_workspace.resolve()),
+            evidence_max_age=10, evidence_clock=lambda: 105)
+        wrong_decision = wrong.evaluate(request(
+            "read", request_id="wrong-workspace", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (wrong_decision.outcome, wrong_decision.reason),
+            (MANUAL, "containment-evidence-workspace-mismatch"))
+
+        unverified = self.containment_evidence(captured_at=100)
+        unverified["surfaces"]["file_tools"]["uncovered"] = True
+        unverified["contained_surfaces"] = ["child_sessions"]
+        unverified["uncovered_surfaces"] = [
+            "file_tools", "shell", "extensions", "mcp"]
+        unverified_broker = ApprovalBroker(
+            self.containment, rules, containment_evidence=unverified,
+            evidence_max_age=10, evidence_clock=lambda: 105)
+        self.assertEqual(
+            unverified_broker.evaluate(request(
+                "read", request_id="uncovered-read", resource="file.txt",
+                arguments={"path": "file.txt"})).reason,
+            "containment-evidence-uncovered")
+
+    def test_stale_evidence_blocks_scoped_automatic_reuse(self):
+        now = [100]
+        broker = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "manual",
+            containment_evidence=self.containment_evidence(captured_at=100),
+            evidence_max_age=10, evidence_clock=lambda: now[0])
+        first = broker.evaluate(request(
+            "read", request_id="scoped-first", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(first.outcome, MANUAL)
+        broker.resolve(first.decision_id, "allow_session")
+        self.assertEqual(broker.evaluate(request(
+            "read", request_id="scoped-fresh", resource="file.txt",
+            arguments={"path": "file.txt"})).outcome, ALLOW)
+        now[0] = 111
+        reused = broker.evaluate(request(
+            "read", request_id="scoped-stale", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (reused.outcome, reused.reason),
+            (MANUAL, "containment-evidence-stale"))
+
+    def test_reviewer_failure_routes_verified_low_risk_to_manual(self):
+        def broken(payload):
+            raise RuntimeError("reviewer unavailable")
+
+        calls = []
+        broker = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=broken,
+            containment_evidence=self.containment_evidence(captured_at=100),
+            evidence_max_age=10, evidence_clock=lambda: 105)
+        item = request(
+            "read", request_id="reviewer-failure", resource="file.txt",
+            arguments={"path": "file.txt"})
+        decision = broker.evaluate(item)
+        self.assertEqual(
+            (decision.outcome, decision.reason),
+            (MANUAL, "reviewer-failure"))
+        _, result = broker.execute(item, calls.append)
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+
+    def test_absent_containment_evidence_fails_closed_for_low_risk_and_grants(self):
+        broker = ApprovalBroker(
+            self.containment,
+            [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "allow")
+        first = broker.evaluate(request(
+            "read", request_id="absent-first", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (first.outcome, first.reason),
+            (MANUAL, "containment-evidence-missing"))
+        repeated = broker.evaluate(request(
+            "read", request_id="absent-repeat", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (repeated.outcome, repeated.reason),
+            (MANUAL, "containment-evidence-missing"))
+        resolve = broker.resolve(first.decision_id, "allow_session")
+        self.assertEqual(resolve.outcome, ALLOW)
+        reused = broker.evaluate(request(
+            "read", request_id="absent-grant", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (reused.outcome, reused.reason),
+            (MANUAL, "containment-evidence-missing"))
+        retried = broker.evaluate(request(
+            "read", request_id="absent-retry", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        broker.grant_retry(retried.decision_id, operator_approved=True)
+        after_retry = broker.evaluate(request(
+            "read", request_id="absent-retry-use", resource="file.txt",
+            arguments={"path": "file.txt"}))
+        self.assertEqual(
+            (after_retry.outcome, after_retry.reason),
+            (MANUAL, "containment-evidence-missing"))
+
+        configured = ApprovalBroker(
+            self.containment,
+            [{"action": "edit", "resource": "*", "effect": "allow"},
+             {"action": "edit", "resource": "denied.txt", "effect": "deny"}])
+        self.assertEqual(
+            (configured.evaluate(self.edit("file.txt", request_id="allocated")).outcome,
+             configured.evaluate(self.edit("file.txt", request_id="allocated")).reason),
+            (ALLOW, "configured-allow"))
+        self.assertEqual(
+            configured.evaluate(self.edit("denied.txt", request_id="denied")).reason,
+            "explicit-denial")
+
     def test_only_defined_low_risk_action_inside_containment_is_automatic(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
             {"action": "shell", "resource": "*", "effect": "ask"},
         ])
@@ -143,7 +359,7 @@ class ApprovalPolicyTests(unittest.TestCase):
                 return "allow"
             raise RuntimeError("reviewer unavailable")
 
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
             {"action": "read", "resource": "*", "effect": "ask"},
         ], reviewer=reviewer)
@@ -164,7 +380,7 @@ class ApprovalPolicyTests(unittest.TestCase):
     def test_reviewer_denial_wins_and_minimal_payload_omits_secrets(self):
         captured = []
         secret = "sk-proj-fixture-secret-value"
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
         ], reviewer=lambda payload: captured.append(payload) or "manual")
         decision = broker.evaluate(request(
@@ -180,7 +396,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         encoded = json.dumps(payload)
         self.assertNotIn(secret, encoded)
         self.assertNotIn(secret, json.dumps(broker.decision_records()))
-        denied = ApprovalBroker(
+        denied = self.verified_broker(
             self.containment,
             [{"action": "read", "resource": "*", "effect": "ask"}],
             reviewer=lambda payload: {"recommendation": "deny"}).evaluate(request(
@@ -208,7 +424,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(decision.enforced_by, "host")
 
     def test_scoped_manual_retry_requires_policy_and_exact_request(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
         ])
         decision = broker.evaluate(self.edit("file.txt", request_id="retry-me"))
@@ -229,7 +445,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(
             broker.evaluate(self.edit("other.txt", request_id="retry-changed")).outcome,
             MANUAL)
-        disabled = ApprovalBroker(
+        disabled = self.verified_broker(
             self.containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
             allow_manual_retry=False)
         blocked = disabled.evaluate(self.edit("file.txt"))
@@ -249,7 +465,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         def raise_timeout(payload):
             raise TimeoutError("fixture reviewer timeout")
 
-        broker = ApprovalBroker(
+        broker = self.verified_broker(
             self.containment,
             [{"action": "read", "resource": "*", "effect": "ask"}],
             reviewer=stalled, review_timeout=0.05)
@@ -278,7 +494,7 @@ class ApprovalPolicyTests(unittest.TestCase):
                 "read", request_id="timeout-changed", resource="other.txt",
                 arguments={"path": "other.txt"})).outcome,
             MANUAL)
-        raised = ApprovalBroker(
+        raised = self.verified_broker(
             self.containment,
             [{"action": "read", "resource": "*", "effect": "ask"}],
             reviewer=raise_timeout)
@@ -298,7 +514,7 @@ class ApprovalPolicyTests(unittest.TestCase):
             denied_broker.grant_retry(
                 denied.decision_id, operator_approved=True)
 
-        review_broker = ApprovalBroker(
+        review_broker = self.verified_broker(
             self.containment,
             [{"action": "edit", "resource": "*", "effect": "ask"}],
             reviewer=lambda payload: "deny")
@@ -309,7 +525,7 @@ class ApprovalPolicyTests(unittest.TestCase):
             review_broker.grant_retry(
                 reviewer_denied.decision_id, operator_approved=True)
 
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"}])
         rejected = broker.evaluate(self.edit(
             "file.txt", request_id="rejected", session_id="reject-session"))
@@ -414,7 +630,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         target.write_text("old\n", encoding="utf-8")
         containment = Containment(str(owner))
         executed = []
-        broker = ApprovalBroker(containment, [
+        broker = self.verified_broker(containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
             {"action": "edit", "resource": "denied.txt", "effect": "deny"},
         ])
@@ -477,7 +693,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(executed, [(target_path, target_path, "manual")])
         self.assertEqual(allowed_request["arguments"]["newString"], "manual")
 
-        failed = ApprovalBroker(
+        failed = self.verified_broker(
             containment,
             [{"action": "edit", "resource": "*", "effect": "ask"}],
             reviewer=lambda payload: (_ for _ in ()).throw(
@@ -539,7 +755,7 @@ class ApprovalPolicyTests(unittest.TestCase):
                         "value": target.read_text(encoding="utf-8")}
             raise AssertionError(f"unexpected host action: {action}")
 
-        broker = ApprovalBroker(
+        broker = self.verified_broker(
             self.containment, rules, reviewer=reviewer, review_timeout=0.05)
         requests = [
             request(
@@ -614,7 +830,7 @@ class ApprovalPolicyTests(unittest.TestCase):
             ])
 
     def test_delegated_child_cannot_reuse_parent_session_grant(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
         ])
         parent = broker.evaluate(self.edit(
@@ -640,7 +856,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(child.enforced_by, "host")
 
     def test_replay_measures_prompts_and_decisions(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
             {"action": "edit", "resource": "denied.txt", "effect": "deny"},
             {"action": "shell", "resource": "*", "effect": "ask"},
@@ -722,7 +938,9 @@ class ApprovalPolicyTests(unittest.TestCase):
             self.containment,
             {"name": "edit", "arguments": {
                 "path": "file.txt", "oldString": "old", "newString": "new"}},
-            rules=[{"action": "edit", "resource": "*", "effect": "ask"}])
+            rules=[{"action": "edit", "resource": "*", "effect": "ask"}],
+            containment_evidence=self.containment_evidence(),
+            evidence_clock=lambda: self.now)
         self.assertEqual(results["once"]["initial"]["outcome"], MANUAL)
         resolved_once = results["once"]["resolved"]
         self.assertEqual((resolved_once["outcome"], resolved_once["scope"]),
@@ -745,7 +963,7 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertFalse(results["always"]["persistent"])
 
     def test_always_request_is_session_scoped_without_persistent_rule(self):
-        broker = ApprovalBroker(self.containment, [
+        broker = self.verified_broker(self.containment, [
             {"action": "edit", "resource": "*", "effect": "ask"},
         ])
         manual = broker.evaluate(self.edit("file.txt", session_id="same-server-a"))

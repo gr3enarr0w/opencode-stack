@@ -29,6 +29,13 @@ and does not itself enforce a permission: every `Decision` is marked
   automatically. Path traversal, outside paths, symlink escapes, missing or
   ambiguous destinations, reviewer failure, reviewer ambiguity and permissive
   reviewer recommendations for non-low-risk actions all route to `manual`.
+  Automatic low-risk decisions and reuse of scoped grants also require fresh,
+  internally consistent containment evidence for the same resolved workspace,
+  with `file_tools` contained and a recent `captured_at` (`evidence_max_age`,
+  default 300 seconds). Absent, malformed, future-dated, stale,
+  workspace-mismatched or uncovered evidence fails closed to `manual`.
+  Intentional configured allow/deny rules and explicit operator approval remain
+  unchanged.
 - **Reviewer minimization and timeout:** a reviewer callback receives only
   action, workspace-relative destination, relative working directory, command
   basename and an argument digest. Raw arguments, commands, secrets and outside
@@ -44,6 +51,10 @@ and does not itself enforce a permission: every `Decision` is marked
   unchanged request in that session, and leaves changed requests for fresh
   review. It cannot override a configured or reviewer denial or a resolved
   rejection, and it expires with the session.
+- **Reviewer failure:** a reviewer that raises, times out or returns an
+  invalid recommendation cannot produce an automatic allow, including for a
+  verified low-risk action. `execute` and `replay_host` call the host operation
+  only after a recorded `allow`, so failed review never reaches the operation.
 - **Execution-host enforcement:** the helper never executes a tool or mutates
   the workspace. An isolated simulated-host regression gates real fixture file
   mutations on the recorded decision outcome: manual, denied and forged
@@ -75,8 +86,11 @@ and does not itself enforce a permission: every `Decision` is marked
 
 The offline regressions in
 [`test_approvals.py`](../gateway/test_approvals.py) cover these policy paths
-against disposable workspace fixture actions. This is deterministic fixture
-evidence, not proof that the native installed binary uses this helper.
+against disposable workspace fixture actions, including rejection of stale,
+future-dated, tampered, wrong-workspace and uncovered containment evidence,
+stale reuse of scoped grants, and reviewer failure without invoking the host
+operation. This is deterministic fixture evidence, not proof that the native
+installed binary uses this helper.
 
 ## What the fixture exercises
 

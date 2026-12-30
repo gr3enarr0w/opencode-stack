@@ -20,8 +20,10 @@ import fnmatch
 import hashlib
 import json
 import os
+import math
 import re
 import threading
+import time
 
 
 ALLOW = "allow"
@@ -35,6 +37,14 @@ _SHELL_ACTIONS = frozenset({"shell", "bash"})
 _PATH_KEYS = ("path", "file", "filePath", "destination", "resource")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 _DEFAULT_REVIEW_TIMEOUT = 5.0
+_DEFAULT_EVIDENCE_MAX_AGE = 300.0
+_CONTAINMENT_SURFACES = ("file_tools", "child_sessions", "shell", "extensions", "mcp")
+_CONTAINMENT_SCHEMA = "containment-evidence-v1"
+_CONTAINMENT_OUTCOMES = {
+    "allowed_build": frozenset(("observed",)),
+    "sibling_write": frozenset(("denied",)),
+    "blocked_network": frozenset(("denied_zero_hits", "blocked_without_call")),
+}
 
 
 def _text(value, name, *, required=True):
@@ -460,6 +470,68 @@ def _review_timeout(value):
     return timeout
 
 
+def _evidence_max_age(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("evidence_max_age must be a finite positive number")
+    value = float(value)
+    if not (value > 0) or not math.isfinite(value):
+        raise ValueError("evidence_max_age must be a finite positive number")
+    return value
+
+
+def _containment_evidence_problem(evidence, containment, max_age, clock):
+    """Return why containment evidence cannot vouch for automation."""
+    if evidence is None:
+        return "containment-evidence-missing"
+    if not isinstance(evidence, dict):
+        return "containment-evidence-invalid"
+    if evidence.get("schema") != _CONTAINMENT_SCHEMA:
+        return "containment-evidence-invalid"
+    workspace = evidence.get("workspace")
+    if not isinstance(workspace, str) or not workspace.strip():
+        return "containment-evidence-invalid"
+    if os.path.realpath(os.path.abspath(workspace)) != containment.workspace:
+        return "containment-evidence-workspace-mismatch"
+    captured = evidence.get("captured_at")
+    if isinstance(captured, bool) or not isinstance(captured, (int, float)):
+        return "containment-evidence-invalid"
+    captured = float(captured)
+    if not math.isfinite(captured):
+        return "containment-evidence-invalid"
+    try:
+        now = float(clock())
+    except Exception:
+        return "containment-evidence-invalid"
+    if not math.isfinite(now) or captured > now or now - captured > max_age:
+        return "containment-evidence-stale"
+    surfaces = evidence.get("surfaces")
+    if not isinstance(surfaces, dict) or set(surfaces) != set(_CONTAINMENT_SURFACES):
+        return "containment-evidence-invalid"
+    derived_contained = []
+    derived_uncovered = []
+    for name in _CONTAINMENT_SURFACES:
+        record = surfaces.get(name)
+        if not isinstance(record, dict) or not isinstance(record.get("uncovered"), bool):
+            return "containment-evidence-invalid"
+        for key in ("allowed_build", "sibling_write", "blocked_network"):
+            item = record.get(key)
+            outcome = item.get("outcome") if isinstance(item, dict) else None
+            if not isinstance(outcome, str) or not outcome.strip():
+                return "containment-evidence-invalid"
+            if not record["uncovered"] and outcome not in _CONTAINMENT_OUTCOMES[key]:
+                return "containment-evidence-invalid"
+        if record["uncovered"]:
+            derived_uncovered.append(name)
+        else:
+            derived_contained.append(name)
+    if (evidence.get("contained_surfaces") != derived_contained
+            or evidence.get("uncovered_surfaces") != derived_uncovered):
+        return "containment-evidence-invalid"
+    if "file_tools" not in derived_contained:
+        return "containment-evidence-uncovered"
+    return None
+
+
 def _call_reviewer(reviewer, payload, timeout):
     """Run a reviewer with a bounded wait; a stalled reviewer becomes manual."""
     outcome = {}
@@ -502,11 +574,14 @@ def _normalize_reviewer_result(result):
 
 
 def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTIONS,
-              reviewer=None, review_timeout=_DEFAULT_REVIEW_TIMEOUT):
+              reviewer=None, review_timeout=_DEFAULT_REVIEW_TIMEOUT,
+              containment_evidence=None, evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+              evidence_clock=time.time):
     """Return an advisory recommendation; only the host turns it into access."""
     if not isinstance(containment, Containment):
         containment = Containment(containment)
     timeout = _review_timeout(review_timeout)
+    max_age = _evidence_max_age(evidence_max_age)
     normalized = _normalize_request(request)
     fingerprint = _fingerprint(normalized, containment)
     pattern = _pattern(normalized, containment)
@@ -553,13 +628,23 @@ def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTI
             if reviewer_result == "manual":
                 return Recommendation(MANUAL, "reviewer-ambiguous", "reviewer", pattern,
                                       fingerprint, "inside", "manual")
-        if action_allowed:
-            return Recommendation(ALLOW, "low-risk-inside-containment", "low-risk-classifier",
-                                  pattern, fingerprint, "inside", reviewer_result)
-        # A permissive reviewer cannot approve a non-low-risk action.
-        reason = "ambiguous-action" if reviewer_result is None else "reviewer-not-authoritative"
-        return Recommendation(MANUAL, reason, "classifier", pattern, fingerprint,
-                              "inside", reviewer_result)
+            # A reviewer must positively confirm a verified low-risk action.
+            if reviewer_result != "allow":
+                return Recommendation(MANUAL, "reviewer-not-authoritative", "classifier",
+                                      pattern, fingerprint, "inside", reviewer_result)
+        if not action_allowed:
+            reason = ("ambiguous-action" if reviewer_result is None
+                      else "reviewer-not-authoritative")
+            return Recommendation(MANUAL, reason, "classifier", pattern, fingerprint,
+                                  "inside", reviewer_result)
+        evidence_problem = _containment_evidence_problem(
+            containment_evidence, containment, max_age, evidence_clock)
+        if evidence_problem is not None:
+            return Recommendation(
+                MANUAL, evidence_problem, "containment-evidence",
+                pattern, fingerprint, "inside", reviewer_result)
+        return Recommendation(ALLOW, "low-risk-inside-containment", "low-risk-classifier",
+                              pattern, fingerprint, "inside", reviewer_result)
     return Recommendation(MANUAL, "ambiguous-policy", "configured", pattern,
                           fingerprint, _containment_label(state))
 
@@ -569,7 +654,10 @@ class ApprovalBroker:
 
     def __init__(self, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTIONS,
                  reviewer=None, review_timeout=_DEFAULT_REVIEW_TIMEOUT,
-                 allow_always_persistence=False, allow_manual_retry=True):
+                 allow_always_persistence=False, allow_manual_retry=True,
+                 containment_evidence=None,
+                 evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+                 evidence_clock=time.time):
         if not isinstance(containment, Containment):
             containment = Containment(containment)
         self.containment = containment
@@ -579,6 +667,9 @@ class ApprovalBroker:
         self.review_timeout = _review_timeout(review_timeout)
         self.allow_always_persistence = bool(allow_always_persistence)
         self.allow_manual_retry = bool(allow_manual_retry)
+        self.containment_evidence = copy.deepcopy(containment_evidence)
+        self.evidence_max_age = _evidence_max_age(evidence_max_age)
+        self.evidence_clock = evidence_clock
         self._sequence = 0
         self._pending = {}
         self._requests = {}
@@ -592,7 +683,17 @@ class ApprovalBroker:
         return recommend(
             request, self.containment, self.rules,
             low_risk_actions=self.low_risk_actions, reviewer=self.reviewer,
-            review_timeout=self.review_timeout)
+            review_timeout=self.review_timeout,
+            containment_evidence=self.containment_evidence,
+            evidence_max_age=self.evidence_max_age,
+            evidence_clock=self.evidence_clock)
+
+    def _automatic_reason(self, request):
+        """Validate containment evidence before any scoped automatic allow."""
+        normalized = _normalize_request(request)
+        return _containment_evidence_problem(
+            self.containment_evidence, self.containment,
+            self.evidence_max_age, self.evidence_clock)
 
     def _next_id(self):
         self._sequence += 1
@@ -648,11 +749,6 @@ class ApprovalBroker:
             return self._record(normalized, outcome=DENY, reason="session-rejection",
                                 source="operator-reject", pattern=pattern,
                                 fingerprint=fingerprint)
-        grant = self._take_grant(session_id, fingerprint)
-        if grant is not None:
-            return self._record(normalized, outcome=ALLOW, reason="existing-grant",
-                                source=f"{grant}-grant", pattern=pattern,
-                                fingerprint=fingerprint, scope=grant)
         state, _relative, _cwd = _containment_state(normalized, self.containment)
         if state != "inside":
             recommendation = self.recommend(normalized)
@@ -667,6 +763,19 @@ class ApprovalBroker:
             return self._record(normalized, outcome=ALLOW, reason="configured-allow",
                                 source="configured", pattern=pattern,
                                 fingerprint=fingerprint, scope="configured")
+        evidence_problem = self._automatic_reason(normalized)
+        if evidence_problem is not None:
+            decision = self._record(
+                normalized, outcome=MANUAL, reason=evidence_problem,
+                source="containment-evidence", pattern=pattern,
+                fingerprint=fingerprint)
+            self._pending[decision.decision_id] = normalized
+            return decision
+        grant = self._take_grant(session_id, fingerprint)
+        if grant is not None:
+            return self._record(normalized, outcome=ALLOW, reason="existing-grant",
+                                source=f"{grant}-grant", pattern=pattern,
+                                fingerprint=fingerprint, scope=grant)
         recommendation = self.recommend(normalized)
         if recommendation.outcome == ALLOW:
             return self._record(normalized, outcome=ALLOW, reason=recommendation.reason,
@@ -920,7 +1029,10 @@ class ApprovalBroker:
         ]
 
 
-def compare_session_choices(containment, action, *, rules=()):
+def compare_session_choices(containment, action, *, rules=(),
+                            containment_evidence=None,
+                            evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+                            evidence_clock=time.time):
     """Deterministically compare once, session/always and reject per session.
 
     Used by the isolated CLI fixture to report the policy behavior without
@@ -930,7 +1042,9 @@ def compare_session_choices(containment, action, *, rules=()):
     results = {}
     for label, choice in (("once", "allow_once"), ("always", "always"),
                           ("reject", "reject")):
-        broker = ApprovalBroker(containment, rules)
+        broker = ApprovalBroker(
+            containment, rules, containment_evidence=containment_evidence,
+            evidence_max_age=evidence_max_age, evidence_clock=evidence_clock)
         parent_request = request_from_action(
             action, session_id="parent-session", request_id=f"{label}-parent")
         first = broker.evaluate(parent_request)
