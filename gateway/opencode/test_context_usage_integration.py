@@ -29,9 +29,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 SOURCE = Path(__file__).resolve().parent
 GATEWAY = SOURCE.parent
-if str(GATEWAY) not in sys.path:
-    sys.path.insert(0, str(GATEWAY))
+sys.path[:0] = [str(SOURCE), str(GATEWAY)]
 import context_usage
+from mini_screen import MiniScreen
 
 TOKENS_IN = 137
 TOKENS_OUT = 11
@@ -162,6 +162,35 @@ def fixture_env(root):
     return env
 
 
+PALETTE_OPEN_TERMS = (
+    "commands", "command palette", "search commands", "new session",
+    "session list", "model list", "agent list", "switch model",
+    "compact", "export", "undo", "redo", "help", "exit",
+)
+CURSOR_QUERY = b"\x1b[6n"
+
+
+def _screen_lines(screen):
+    return [" ".join(line.split()) for line in screen.splitlines() if line.strip()]
+
+
+def _looks_like_palette(screen, before):
+    """Repository TUI probe convention: real palette rows appear after a key."""
+    if not screen or screen == before:
+        return False
+    previous = set(_screen_lines(before))
+    new_lines = [line for line in _screen_lines(screen) if line not in previous]
+    if len(new_lines) < 2:
+        return False
+    hits = sum(1 for line in new_lines
+               if any(term in line.lower() for term in PALETTE_OPEN_TERMS))
+    return hits >= 2
+
+
+def _screen_text(screen):
+    return "\n".join("".join(row).rstrip() for row in screen.lines)
+
+
 def probe_command_palette(binary, root, env):
     """Open the native command palette in a disposable PTY and inspect drawn text."""
     master, slave = pty.openpty()
@@ -170,7 +199,7 @@ def probe_command_palette(binary, root, env):
         import termios
         import tty
         tty.setraw(slave)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
         process = subprocess.Popen(
             [str(binary), "--standalone"], cwd=root / "project", env=env,
             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
@@ -178,36 +207,89 @@ def probe_command_palette(binary, root, env):
         )
         os.close(slave)
         slave = None
-        captured = bytearray()
+        raw = bytearray()
+        screen = MiniScreen()
+        cursor_screen = MiniScreen()
+        cursor_scan = 0
+        screen_offset = 0
+
+        def pump(timeout):
+            nonlocal cursor_scan, screen_offset
+            ready, _, _ = select.select([master], [], [], timeout)
+            if not ready:
+                return False
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            raw.extend(chunk)
+            while True:
+                index = raw.find(CURSOR_QUERY, cursor_scan)
+                if index < 0:
+                    cursor_scan = max(cursor_scan, len(raw) - (len(CURSOR_QUERY) - 1))
+                    break
+                end = index + len(CURSOR_QUERY)
+                if screen_offset < end:
+                    cursor_screen.feed(bytes(raw[screen_offset:end]))
+                    screen_offset = end
+                row = min(36, cursor_screen.row + 1)
+                column = min(120, cursor_screen.column + 1)
+                cursor_scan = end
+                try:
+                    os.write(master, f"\x1b[{row};{column}R".encode())
+                except OSError:
+                    pass
+            if screen_offset < len(raw):
+                cursor_screen.feed(bytes(raw[screen_offset:]))
+                screen_offset = len(raw)
+            screen.feed(chunk)
+            return True
 
         def drain(seconds):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
-                ready, _, _ = select.select([master], [], [], 0.1)
-                if master in ready:
-                    try:
-                        chunk = os.read(master, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    captured.extend(chunk)
+                if not pump(min(0.1, max(0.01, deadline - time.monotonic()))):
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+        def screen_text():
+            return _screen_text(screen)
 
         try:
             drain(2.0)
-            opened_with = "ctrl+p"
-            start = len(captured)
-            os.write(master, b"\x10")
-            drain(1.5)
-            # Only output drawn after the palette keypress is palette evidence;
-            # startup/session output before it must be ignored.
-            report = context_usage.palette_budget_actions(bytes(captured[start:]))
-            if report["status"] == "not_observed":
-                opened_with = "ctrl+k"
-                start = len(captured)
-                os.write(master, b"\x0b")
-                drain(1.0)
-                report = context_usage.palette_budget_actions(bytes(captured[start:]))
+            attempts = {}
+            for label, key in (("ctrl+p", b"\x10"), ("ctrl+k", b"\x0b")):
+                before = screen_text()
+                os.write(master, key)
+                drain(1.2)
+                opened = screen_text()
+                palette_open = _looks_like_palette(opened, before)
+                attempt = {
+                    "opened": context_usage.palette_budget_actions(opened),
+                    "palette_open": palette_open,
+                }
+                if palette_open:
+                    # Search only inside a detected palette; never type into
+                    # the normal composer when hovered/pressed keys did not open it.
+                    before_search = opened
+                    os.write(master, b"budget")
+                    drain(1.2)
+                    searched = screen_text()
+                    changed = searched != before_search
+                    attempt["searched_budget"] = context_usage.palette_budget_actions(
+                        searched, searched=changed)
+                    # Toggle the palette closed, falling back to Escape only
+                    # while the palette is still visibly open.
+                    os.write(master, key)
+                    drain(0.4)
+                    if _looks_like_palette(screen_text(), before):
+                        os.write(master, b"\x1b")
+                        drain(0.4)
+                    if _looks_like_palette(screen_text(), before):
+                        os.write(master, b"\x1b")
+                        drain(0.4)
+                attempts[label] = attempt
         finally:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -221,11 +303,7 @@ def probe_command_palette(binary, root, env):
                 except ProcessLookupError:
                     pass
                 process.wait()
-        return {
-            "status": report["status"],
-            "visible_actions": report["visible_actions"],
-            "opened_with": opened_with,
-        }
+        return {"attempts": attempts}
     finally:
         if slave is not None:
             os.close(slave)
@@ -600,11 +678,22 @@ def main():
 
         # Native disposable PTY command-palette probe for budget/cost controls.
         palette = probe_command_palette(binary, root, env)
-        assert palette["status"] in ("supported", "not_observed"), palette
-        assert isinstance(palette["visible_actions"], list), palette
-        if palette["status"] == "not_observed":
-            assert palette["visible_actions"] == [], palette
-        assert palette["opened_with"] in ("ctrl+p", "ctrl+k"), palette
+        palette_attempts = palette["attempts"]
+        assert set(palette_attempts) == {"ctrl+p", "ctrl+k"}, palette
+        for label, attempt in palette_attempts.items():
+            assert "searched_budget" not in attempt or attempt["palette_open"], (
+                label, attempt)
+            for stage, report in attempt.items():
+                if stage == "palette_open":
+                    continue
+                assert report["status"] in ("supported", "not_observed", "unsupported"), (
+                    label, stage, report)
+                assert isinstance(report["visible_actions"], list), (
+                    label, stage, report)
+                if report["status"] != "supported":
+                    assert report["visible_actions"] == [], (label, stage, report)
+                else:
+                    assert report["visible_actions"], (label, stage, report)
 
         # Native API message history also exposes the same token accounting.
         session, history = probe_api_usage(binary, root, env, provider)
@@ -723,12 +812,18 @@ def main():
              if line.strip()], session=session)
         assert after_compaction == before_compaction, (
             "Recap changed the observed compaction state")
+        ctrl_p = palette_attempts["ctrl+p"]
+        ctrl_k = palette_attempts["ctrl+k"]["opened"]
+        searched_budget = ctrl_p.get("searched_budget") or {
+            "status": "not_observed", "visible_actions": []}
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
               "supported/unsupported variants, agent body, model switch status, CLI/API "
               "tokens, native palette budget/cost controls "
-              f"{palette['status']} ({len(palette['visible_actions'])} visible actions via "
-              f"{palette['opened_with']}), latest compaction, advisory stop and local recap "
-              "without compaction.")
+              f"(ctrl+p opened {ctrl_p['opened']['status']}, budget search "
+              f"{searched_budget['status']} with {len(searched_budget['visible_actions'])} "
+              f"visible actions, ctrl+k {ctrl_k['status']} with "
+              f"{len(ctrl_k['visible_actions'])} visible actions), latest compaction, "
+              "advisory stop and local recap without compaction.")
 
 
 if __name__ == "__main__":

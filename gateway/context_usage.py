@@ -932,14 +932,16 @@ def _visible_screen(text):
     )
 
 
-def palette_budget_actions(capture):
-    """Detect visible budget/cost palette actions in post-palette PTY output.
+def palette_budget_actions(capture, *, searched=False):
+    """Detect visible budget/cost palette actions in drawn palette output.
 
     Only drawn text after a visible command-palette/search prompt is considered;
     OSC/CSI controls, hidden titles, raw session content before the palette and
     known non-budget actions are excluded. A blank or slow PTY, a missing
     palette or an empty/unrelated palette search stays ``not_observed`` rather
-    than inferring that native controls are unsupported.
+    than inferring that native controls are unsupported. Once a real search was
+    performed and the palette drew actual result rows (or an explicit no-match
+    state), an absent budget action is reported as ``unsupported``.
     """
     lines = []
     for line in _visible_screen(capture).splitlines():
@@ -953,15 +955,38 @@ def palette_budget_actions(capture):
     if palette_at is None:
         return {"status": "not_observed", "visible_actions": []}
     visible = []
+    result_rows = []
+    no_match = False
+    query_seen = False
     for item in lines[palette_at + 1:]:
+        low = item.strip().lower()
+        if re.match(r"^(?:esc|enter|↑|↓|type|press|ctrl|tab)\b", low):
+            continue
+        if re.search(r"\bno matching(?: commands?| results?)?\b|\bno commands? found\b|\bno results?\b",
+                     low):
+            no_match = True
+            continue
+        # A redrawn search input such as "budget" or "> budget" is an echo of
+        # the query, not a visible palette action or an actual result row.
+        query_echo = re.sub(r"^[\s>❯›$#]+", "", item).strip(" \t_:-")
+        if re.fullmatch(r"(?:budget|cost|spend|limit|usage|pricing)", query_echo, re.I):
+            query_seen = True
+            continue
+        result_rows.append(item)
         if re.search(r"\bcompact(?:ion)?\b|\bsummar(?:y|ize)\b|\bmodel switch\b|\bswitch model\b",
                      item, re.I):
             continue
         if _PALETTE_CONTROL.search(item):
             visible.append(item)
     unique = list(OrderedDict.fromkeys(visible))
+    if unique:
+        status = "supported"
+    elif searched and (no_match or (query_seen and result_rows)):
+        status = "unsupported"
+    else:
+        status = "not_observed"
     return {
-        "status": "supported" if unique else "not_observed",
+        "status": status,
         "visible_actions": unique,
     }
 
