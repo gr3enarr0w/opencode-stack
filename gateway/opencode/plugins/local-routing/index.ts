@@ -824,7 +824,7 @@ export default Plugin.define({
         if (actorRole) rememberBounded(typedActorRoles, event.sessionID, actorRole)
         else typedActorRoles.delete(event.sessionID)
         signals.activate(event.sessionID, event.messages)
-        const latestUserText = () => {
+        const latestUserText = (directOnly = false) => {
           const textOf = (message: { content?: unknown } | undefined) => {
             const content = message?.content
             if (typeof content === "string") return content
@@ -832,8 +832,11 @@ export default Plugin.define({
               .filter((part) => part?.type === "text" && typeof part.text === "string")
               .map((part) => part.text as string).join("\n")
           }
-          const message = [...event.messages].reverse().find((item) =>
-            item?.role === "user" && !/^\s*<background-result\b/.test(textOf(item)))
+          const message = [...event.messages].reverse().find((item) => {
+            if (item?.role !== "user" || /^\s*<background-result\b/.test(textOf(item))) return false
+            const metadata = item.metadata as Record<string, unknown> | undefined
+            return !directOnly || (!metadata?.childID && metadata?.source !== "subagent")
+          })
           return textOf(message)
         }
         if ((event.agent === "stack-auto" || event.agent === "stack-orchestrator"
@@ -940,18 +943,16 @@ export default Plugin.define({
           const promptText = latestUserText()
           // A direct request may narrow this turn to coordination. It cannot
           // approve a plan, alter worker ownership, or grant tool permissions.
-          const explicitGsdExecution = (text: string) => {
-            const source = [...event.messages].reverse().find(item => item?.role === "user")
-            const metadata = source?.metadata as Record<string, unknown> | undefined
-            if (metadata?.childID || metadata?.source === "subagent") return false
-            const visible = text.trim().replace(/\s+/g, " ")
+          const explicitGsdExecution = () => {
+            // Returned worker reports must neither start nor end coordination.
+            const visible = latestUserText(true).trim().replace(/\s+/g, " ")
             return /^(?:please )?(?:execute|implement|run|start|proceed with|carry out) (?:the |this |our )?approved phased GSD plan[.!]?$/i.test(visible)
           }
           const testChanges = !nativeAutoSelected && requestsTestChanges(promptText)
           const producerConsumer = !nativeAutoSelected && Boolean(event.tools.read)
             ? producerConsumerGraph(promptText) : undefined
           const phasedGsd = !nativeAutoSelected && Boolean(event.tools.read)
-            && explicitGsdExecution(promptText)
+            && explicitGsdExecution()
           const readOnlyParent = testChanges || Boolean(producerConsumer) || phasedGsd
           if (readOnlyParent) {
             if (!trustedDispatch) {

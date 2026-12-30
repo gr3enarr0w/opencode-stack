@@ -32,6 +32,7 @@ BLOCKER_ONE = "blocker-one-" + secrets.token_hex(6)
 BLOCKER_TWO = "blocker-two-" + secrets.token_hex(6)
 FINAL = "final-" + secrets.token_hex(6)
 ACCEPTED = "accepted-" + secrets.token_hex(6)
+GSD_PARENT = "Execute the approved phased GSD plan."
 NATIVE_PARENT = "Fix add and add a regression " + secrets.token_hex(6)
 NATIVE_CHILD = "native-child-" + secrets.token_hex(6)
 NATIVE_BRIEF = NATIVE_CHILD + "\nCriterion: write assigned content\nCriterion: leave sibling untouched"
@@ -288,7 +289,7 @@ class DelegationProvider(Provider):
             stage = "consult-review"
             choice = DECISION_TWO if any(BLOCKER_TWO in u for u in users) else DECISION_ONE
             delta["content"] = "DECISION: " + choice + " | evidence: contract"
-        elif NATIVE_PARENT in users or any(NATIVE_CHILD in text for text in users):
+        elif NATIVE_PARENT in users or GSD_PARENT in users or any(NATIVE_CHILD in text for text in users):
             results = [body for _, body in completed_results(users)]
             if any(NATIVE_CHILD in text for text in users):
                 if not tools.issuperset({"read", "write", "edit"}):
@@ -1589,7 +1590,7 @@ def exercise_orchestrator_permission_mismatch(gateway):
     assert texts and texts[-1] == MISMATCH_FINAL, (stages, texts)
 
 
-def exercise_native_cli_scope(gateway):
+def exercise_native_cli_scope(gateway, prompt=NATIVE_PARENT):
     config = metered_config(gateway)
     log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
     log.write_text("")
@@ -1661,7 +1662,7 @@ def exercise_native_cli_scope(gateway):
         checked.append(True)
 
     result = run_cli(
-        gateway, config, "Native CLI scope regression", NATIVE_PARENT, verify=verify
+        gateway, config, "Native CLI scope regression", prompt, verify=verify
     )
     assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
     events = [json.loads(line) for line in result.stdout.splitlines()]
@@ -2683,6 +2684,7 @@ if __name__ == "__main__":
         exercise_distinct_adviser_outage(fixture)
         exercise_distinct_separate_provider(fixture)
         exercise_native_cli_scope(fixture)
+        exercise_native_cli_scope(fixture, GSD_PARENT)
         exercise_native_reload(fixture)
         exercise_consult(fixture)
         exercise(fixture, False)
