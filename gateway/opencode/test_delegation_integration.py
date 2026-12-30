@@ -343,6 +343,9 @@ class DelegationProvider(Provider):
                     with open(self.reload_plugin, "a") as handle:
                         handle.write("\n")
                     time.sleep(2)
+                dispatch = next(t["function"] for t in data["tools"] if t["function"]["name"] == "subagent")
+                if "Scoped delegation active" not in dispatch.get("description", ""):
+                    return self.send_error(400, "Missing scoped worker contract")
                 stage = "native-dispatch"
                 args = {
                     "agent": "general",

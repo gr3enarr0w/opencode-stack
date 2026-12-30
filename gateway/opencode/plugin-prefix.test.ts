@@ -615,7 +615,23 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
               metadata: { localRoutingTask: "task-orchestrator-scoped" },
             }],
           })
+          const shared = { description: "Start a worker" }
+          coordinated.tools.subagent = shared
           await harness.applyContext(coordinated)
+          const tool = coordinated.tools.subagent as { description: string }
+          assert.match(tool.description, /Scoped delegation active/)
+          assert.match(tool.description, /EDIT <path>/)
+          assert.match(tool.description, /REVIEW <worker sessionID>/)
+          assert.match(tool.description, /RESUME/)
+          assert.equal(shared.description, "Start a worker")
+          const call = (description: string, id: string) => harness.runToolBefore({
+            sessionID: coordinated.sessionID, agent: "orchestrator", tool: "subagent", id,
+            input: { agent: "general", description, prompt: "Fix add.ts" },
+          })
+          await assert.rejects(call("Fix add", "freeform"), /Worker scope/)
+          await assert.rejects(call("EDIT ../outside.ts", "escape"))
+          await call("EDIT add.ts", "exact")
+
           assert.deepEqual(coordinated.system.map((part) => part.text),
             event.system.map((part) => part.text),
             "ordinary and coordinated turns share the exact same stable system text")
