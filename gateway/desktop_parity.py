@@ -50,6 +50,7 @@ OBSERVATION_FIELDS = {
     "effective_config_digest",
     "observed",
     "evidence",
+    "cases",
 }
 OPTIONAL_OBSERVATION_FIELDS = {"related_issues"}
 DESKTOP_GUI_FIELDS = ("gui_observed", "shell_bootstrap", "app_window_observed")
@@ -69,6 +70,37 @@ NOT_ESTABLISHED = [
     "release_signoff",
     "windows_and_linux",
 ]
+
+# Every capability must record an ordinary outcome and at least one failure,
+# denial, recovery or preservation outcome. A "passed" observation alone does
+# not show that a client actually handled its failure path.
+EXPECTED_OUTCOMES = (
+    "succeeded",
+    "denied",
+    "failed_safely",
+    "recovered",
+    "preserved",
+    "reported",
+)
+FAILURE_OUTCOMES = tuple(
+    value for value in EXPECTED_OUTCOMES if value != "succeeded"
+)
+CASE_FIELDS = {"id", "expected_outcome", "observed_outcome", "result", "evidence"}
+# Each case also needs at least one redacted evidence reference.
+DESKTOP_CASE_FIELDS = {"gui_observed", "app_window_observed", "shell_bootstrap"}
+MAX_CASES = 12
+# Lifecycle evidence is incomplete unless every required phase was observed in
+# each client, including the failed upgrade, rollback and uninstall paths.
+REQUIRED_CASE_IDS = {
+    "installation.lifecycle": (
+        "fresh-install",
+        "adopt-customized",
+        "update",
+        "failed-upgrade",
+        "rollback",
+        "uninstall",
+    ),
+}
 
 INVENTORY_NOTE = (
     "Versioned capability inventory for macOS terminal and real OpenCode Desktop. "
@@ -1141,6 +1173,66 @@ def _validate_pin(pin):
     return {key: pin[key] for key in PIN_FIELDS}
 
 
+FIXTURE_CASE_TEMPLATES = {
+    "installation.lifecycle": (
+        ("fresh-install", "succeeded"),
+        ("adopt-customized", "preserved"),
+        ("update", "recovered"),
+        ("failed-upgrade", "failed_safely"),
+        ("rollback", "recovered"),
+        ("uninstall", "preserved"),
+    ),
+    "installation.desktop-launch": (
+        ("finder-launch", "succeeded"),
+        ("version-drift-detected", "reported"),
+    ),
+    "security.approval-revocation": (
+        ("approve", "succeeded"),
+        ("deny", "denied"),
+        ("revoke", "recovered"),
+        ("changed-approval", "denied"),
+    ),
+    "security.scoped-retry": (
+        ("scoped-retry", "succeeded"),
+        ("out-of-scope-denied", "denied"),
+    ),
+    "handoff.cross-client": (
+        ("ordinary-handoff", "succeeded"),
+        ("terminal-to-desktop", "recovered"),
+        ("desktop-to-terminal", "recovered"),
+        ("after-restart", "preserved"),
+    ),
+}
+
+
+def _fixture_cases(capability, client):
+    prefix = "fixture-" + client + "-" + capability
+    template = FIXTURE_CASE_TEMPLATES.get(
+        capability,
+        (("ordinary", "succeeded"), ("failure-or-recovery", "reported")),
+    )
+    cases = [
+        {
+            "id": case_id,
+            "expected_outcome": outcome,
+            "observed_outcome": outcome,
+            "result": "passed",
+            "evidence": [f"{prefix}-{case_id}"],
+        }
+        for case_id, outcome in template
+    ]
+    if client == "desktop":
+        for case in cases:
+            case.update(
+                {
+                    "gui_observed": True,
+                    "app_window_observed": True,
+                    "shell_bootstrap": False,
+                }
+            )
+    return cases
+
+
 def _fixture_document():
     pin = {
         "stack": "opencode-stack@fixture",
@@ -1169,6 +1261,7 @@ def _fixture_document():
                 "effective_config_digest": pin["effective_config_digest"],
                 "observed": "Synthetic fixture: terminal expected result observed.",
                 "evidence": ["fixture-terminal-" + row["id"]],
+                "cases": _fixture_cases(row["id"], "terminal"),
             }
         )
         observations.append(
@@ -1193,6 +1286,7 @@ def _fixture_document():
                 "effective_config_digest": pin["effective_config_digest"],
                 "observed": "Synthetic fixture: Desktop GUI expected result observed.",
                 "evidence": ["fixture-desktop-" + row["id"]],
+                "cases": _fixture_cases(row["id"], "desktop"),
             }
         )
     return {
@@ -1216,6 +1310,83 @@ def _gap(capability, client, code, detail):
         "code": code,
         "detail": detail,
     }
+
+
+def _evaluate_cases(entry, client, row):
+    """Validate observed ordinary and failure/recovery outcomes per client."""
+    problems = []
+
+    def fail(code, detail):
+        problems.append((code, detail))
+
+    cases = entry.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return [("missing_outcome_coverage", "at least one observed outcome is required")]
+    if len(cases) > MAX_CASES:
+        return [("invalid_observation", "too many outcome cases")]
+    seen = set()
+    success_seen = False
+    failure_seen = False
+    for case in cases:
+        if not isinstance(case, dict):
+            fail("invalid_observation", "each outcome case must be an object")
+            continue
+        allowed = CASE_FIELDS | (DESKTOP_CASE_FIELDS if client == "desktop" else set())
+        required = set(CASE_FIELDS) | (set(DESKTOP_CASE_FIELDS) if client == "desktop" else set())
+        keys = set(case)
+        if keys - allowed or required - keys:
+            fail("invalid_observation", "outcome case fields are incomplete or unexpected")
+            continue
+        case_id = case.get("id")
+        if not _safe_label(case_id):
+            fail("invalid_observation", "outcome case id is invalid")
+            continue
+        if case_id in seen:
+            fail("duplicate_evidence", "outcome case ids must be unique")
+            continue
+        seen.add(case_id)
+        expected = case.get("expected_outcome")
+        observed = case.get("observed_outcome")
+        if expected not in EXPECTED_OUTCOMES or observed not in EXPECTED_OUTCOMES:
+            fail("invalid_observation", "outcome values are not recognized")
+            continue
+        if case.get("result") != "passed":
+            fail("not_passed", "outcome case was not verified as passed")
+        elif observed != expected:
+            fail("outcome_mismatch", "observed outcome differs from the expected outcome")
+        case_evidence = case.get("evidence")
+        if (
+            not isinstance(case_evidence, list)
+            or not case_evidence
+            or len(case_evidence) > 64
+            or any(not isinstance(item, str) or not item.strip() or len(item) > 500
+                   for item in case_evidence)
+        ):
+            fail("invalid_observation", "outcome case evidence must be redacted references")
+        if client == "desktop":
+            if case.get("gui_observed") is not True or case.get("app_window_observed") is not True:
+                fail("missing_gui_evidence", "Desktop outcome case requires GUI observation")
+            if case.get("shell_bootstrap") is not False:
+                fail("desktop_shell_bootstrap", "Desktop outcome case must not use shell bootstrap")
+        if case.get("result") == "passed" and observed == expected:
+            if expected == "succeeded":
+                success_seen = True
+            elif expected in FAILURE_OUTCOMES:
+                failure_seen = True
+    if not success_seen:
+        fail("missing_outcome_coverage", "an observed ordinary success outcome is required")
+    if not failure_seen:
+        fail(
+            "missing_outcome_coverage",
+            "an observed denial, failure, recovery or preservation outcome is required",
+        )
+    for case_id in REQUIRED_CASE_IDS.get(row["id"], ()):
+        if case_id not in seen:
+            fail(
+                "missing_outcome_coverage",
+                "required lifecycle outcome case is not recorded: " + case_id,
+            )
+    return problems
 
 
 def _evaluate_observation(entry, client, row, pin):
@@ -1305,6 +1476,11 @@ def _evaluate_observation(entry, client, row, pin):
     ):
         fail("invalid_observation", "evidence must be a nonempty list of short redacted references")
 
+    if "cases" not in keys:
+        fail("missing_outcome_coverage", "observed outcome cases are required")
+    else:
+        problems.extend(_evaluate_cases(entry, client, row))
+
     return problems
 
 
@@ -1364,6 +1540,7 @@ def check_evidence(document, *, fixture=False):
         groups[(capability, client)].append(entry)
 
     statuses = {}
+    observed_outcomes = {}
     for (capability, client), entries in groups.items():
         row = rows[capability]
         if len(entries) > 1:
@@ -1380,6 +1557,21 @@ def check_evidence(document, *, fixture=False):
                 gaps.append(_gap(capability, client, code, detail))
         else:
             statuses[(capability, client)] = "passed"
+        cases = entries[0].get("cases")
+        if isinstance(cases, list):
+            observed_outcomes[(capability, client)] = [
+                {
+                    "id": case.get("id") if _safe_label(case.get("id")) else "<invalid>",
+                    "expected_outcome": case.get("expected_outcome")
+                    if case.get("expected_outcome") in EXPECTED_OUTCOMES else "<invalid>",
+                    "observed_outcome": case.get("observed_outcome")
+                    if case.get("observed_outcome") in EXPECTED_OUTCOMES else "<invalid>",
+                    "result": case.get("result") if case.get("result") in OBSERVATION_RESULTS
+                    else "<invalid>",
+                }
+                for case in cases[:MAX_CASES]
+                if isinstance(case, dict)
+            ]
 
     for row in rows_sorted:
         for client in CLIENTS:
@@ -1407,6 +1599,8 @@ def check_evidence(document, *, fixture=False):
                 "gap_owner": row["gap_owner"],
                 "terminal": statuses.get((row["id"], "terminal"), "missing"),
                 "desktop": statuses.get((row["id"], "desktop"), "missing"),
+                "terminal_outcomes": observed_outcomes.get((row["id"], "terminal"), []),
+                "desktop_outcomes": observed_outcomes.get((row["id"], "desktop"), []),
             }
         )
 
@@ -1448,6 +1642,10 @@ def check_evidence(document, *, fixture=False):
     }:
         recovery.append(
             "Capture independent live evidence in each client: the normal terminal profile and the real Desktop application launched from Finder or the Dock without shell bootstrap."
+        )
+    if gaps_codes & {"missing_outcome_coverage", "outcome_mismatch", "not_passed"}:
+        recovery.append(
+            "Record observed ordinary success plus denial, safe failure, recovery or preservation outcomes for each capability and client; a failing or mismatched case stays open until reproduced and fixed."
         )
 
     failed = bool(gaps)

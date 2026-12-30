@@ -285,6 +285,127 @@ class ParityEvidenceTest(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn((record["capability"], "desktop", "invalid_observation"), gap_codes(report))
 
+    def test_evidence_requires_observed_ordinary_and_failure_outcomes(self):
+        for client in ("terminal", "desktop"):
+            with self.subTest(client=client, missing="cases"):
+                document = live_document()
+                record = observations(document, client=client)[0]
+                del record["cases"]
+                report = check_evidence(document)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn(
+                    (record["capability"], client, "missing_outcome_coverage"),
+                    gap_codes(report),
+                )
+
+            with self.subTest(client=client, missing="failure"):
+                document = live_document()
+                record = observations(document, client=client)[0]
+                record["cases"] = [record["cases"][0]]
+                report = check_evidence(document)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn(
+                    (record["capability"], client, "missing_outcome_coverage"),
+                    gap_codes(report),
+                )
+
+            with self.subTest(client=client, missing="success"):
+                document = live_document()
+                record = observations(document, client=client)[0]
+                record["cases"] = [record["cases"][1]]
+                report = check_evidence(document)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn(
+                    (record["capability"], client, "missing_outcome_coverage"),
+                    gap_codes(report),
+                )
+
+    def test_outcome_mismatch_failed_case_and_bad_desktop_case_fail(self):
+        document = live_document()
+        record = observations(document, client="desktop")[0]
+        record["cases"][1]["observed_outcome"] = "succeeded"
+        report = check_evidence(document)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn((record["capability"], "desktop", "outcome_mismatch"), gap_codes(report))
+
+        document = live_document()
+        record = observations(document, client="terminal")[0]
+        record["cases"][1]["result"] = "failed"
+        report = check_evidence(document)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn((record["capability"], "terminal", "not_passed"), gap_codes(report))
+
+        for field, value, code in (
+            ("gui_observed", False, "missing_gui_evidence"),
+            ("app_window_observed", False, "missing_gui_evidence"),
+            ("shell_bootstrap", True, "desktop_shell_bootstrap"),
+        ):
+            with self.subTest(field=field):
+                document = live_document()
+                record = observations(document, client="desktop")[0]
+                record["cases"][1][field] = value
+                report = check_evidence(document)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn((record["capability"], "desktop", code), gap_codes(report))
+
+    def test_lifecycle_and_failure_cases_are_explicit_and_reported(self):
+        report = check_evidence(live_document())
+        rows = {row["id"]: row for row in report["capabilities"]}
+        lifecycle = rows["installation.lifecycle"]
+        for client in ("terminal_outcomes", "desktop_outcomes"):
+            ids = [case["id"] for case in lifecycle[client]]
+            self.assertEqual(
+                ids,
+                ["fresh-install", "adopt-customized", "update", "failed-upgrade", "rollback", "uninstall"],
+            )
+            outcomes = {case["id"]: case["observed_outcome"] for case in lifecycle[client]}
+            self.assertEqual(outcomes["failed-upgrade"], "failed_safely")
+            self.assertEqual(outcomes["rollback"], "recovered")
+            self.assertEqual(outcomes["uninstall"], "preserved")
+        self.assertIn("failed_safely", {case["observed_outcome"]
+                                         for case in lifecycle["desktop_outcomes"]})
+        self.assertTrue(all(
+            row["terminal_outcomes"] and row["desktop_outcomes"]
+            for row in report["capabilities"]
+        ))
+
+    def test_fixture_demonstrates_success_and_recovery_for_both_clients(self):
+        document = fixture_document()
+        report = check_evidence(document, fixture=True)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["scope"], "fixture_validation")
+
+        handoff = {}
+        for observation in document["observations"]:
+            outcomes = {case["observed_outcome"] for case in observation["cases"]}
+            self.assertIn("succeeded", outcomes)
+            self.assertTrue(outcomes & set(desktop_parity.FAILURE_OUTCOMES))
+            if observation["capability"] == "handoff.cross-client":
+                handoff[observation["client"]] = observation["cases"]
+        self.assertEqual(set(handoff), {"terminal", "desktop"})
+        for client in ("terminal", "desktop"):
+            self.assertEqual(
+                [case["id"] for case in handoff[client]],
+                ["ordinary-handoff", "terminal-to-desktop", "desktop-to-terminal", "after-restart"],
+            )
+
+        for client in ("terminal", "desktop"):
+            with self.subTest(client=client, missing="success"):
+                document = fixture_document()
+                record = next(
+                    item for item in document["observations"]
+                    if item["capability"] == "handoff.cross-client" and item["client"] == client
+                )
+                record["cases"] = [
+                    case for case in record["cases"] if case["observed_outcome"] != "succeeded"
+                ]
+                report = check_evidence(document, fixture=True)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn(
+                    ("handoff.cross-client", client, "missing_outcome_coverage"),
+                    gap_codes(report),
+                )
+
     def test_structural_errors_never_echo_input(self):
         with self.assertRaises(EvidenceError):
             load_evidence('{"secret":"SYNTHETIC_MARKER","secret":"again"}')
