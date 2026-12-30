@@ -792,6 +792,120 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         source_as_other.alternate_reply = source_as_other.source_reply
         self.assertFalse(integration.shared_recall_observed(source_as_other, passed))
 
+    def test_reconnect_brief_accepts_only_declared_fork_source_summary(self):
+        source = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            expected_jobs=[MISSING_JOB],
+        )
+        fork = "ses_fixture_fork"
+        native = {
+            "open_approvals": {"pending": False, "pending_digests": []},
+            "forked_from": self.owner,
+        }
+        brief = session_handoff.reconnect_brief(fork, native, summary=source)
+        self.assertEqual(brief["session_id"], fork)
+        self.assertEqual(brief["approval_recovery"]["fork_source"], self.owner)
+        self.assertEqual(
+            session_handoff.read_summary(self.owner, state_dir=self.summaries), source)
+        with self.assertRaises(ValueError):
+            session_handoff.reconnect_brief(
+                fork, native, summary={**source, "session_id": self.other})
+        with self.assertRaises(ValueError):
+            session_handoff.reconnect_brief(
+                fork, {**native, "forked_from": fork}, summary=source)
+
+    def test_fork_isolation_requires_distinct_source_unchanged_and_fresh_approval_review(self):
+        integration = load_handoff_integration()
+        recovery = {
+            "fork_source": "session-original",
+            "fork_stale_approval": True,
+            "status": "changed",
+            "exact_pending_actionable": False,
+            "manual_fresh_approval_required": True,
+            "fresh_review_required": True,
+            "automatic_retry_allowed": False,
+            "automatic_grant_performed": False,
+        }
+        observed = {
+            "source_session": "session-original",
+            "api_restart_observed": True,
+            "source_session_listed": True,
+            "fork_created": True,
+            "fork_distinct": True,
+            "fork_source_history_present": True,
+            "source_payload_unchanged": True,
+            "source_approval_unchanged": True,
+            "fork_pending_approval_observed": True,
+            "fork_approval_recovery": recovery,
+        }
+        # A pending approval copied into the fork must fail, even though the
+        # stale status still tells the user to obtain fresh review.
+        copied_approval = integration.fork_isolation_checks(observed)
+        self.assertFalse(
+            copied_approval["fork approval requires fresh review"], copied_approval)
+        outcomes = integration.fork_isolation_outcomes(observed, copied_approval)
+        self.assertEqual(outcomes["status"], "failed")
+        self.assertEqual(outcomes["failed"], ["fork approval requires fresh review"])
+        self.assertEqual(outcomes["missing"], [])
+
+        no_observed_pending = integration.fork_isolation_outcomes({
+            **observed, "fork_pending_approval_observed": None})
+        self.assertEqual(no_observed_pending["status"], "missing")
+        self.assertEqual(
+            no_observed_pending["missing"], ["fork approval requires fresh review"])
+
+        # The original had a pending request. Its absence on a new fork must
+        # leave no grant and must still require a new review before retry.
+        lost = {**observed, "fork_pending_approval_observed": False,
+                "fork_approval_recovery": {**recovery, "status": "lost",
+                    "native_pending": False, "recorded_present": True,
+                    "fork_stale_approval": False}}
+        self.assertEqual(integration.fork_isolation_outcomes(lost)["status"], "passed")
+        lost["fork_approval_recovery"]["fresh_review_required"] = False
+        self.assertEqual(integration.fork_isolation_outcomes(lost)["status"], "failed")
+
+        no_pending = integration.fork_isolation_checks({
+            **observed,
+            "fork_pending_approval_observed": False,
+            "fork_approval_recovery": {
+                **recovery,
+                "fork_stale_approval": False,
+                "status": "not_recorded",
+                "manual_fresh_approval_required": False,
+                "fresh_review_required": False,
+            },
+        })
+        self.assertTrue(all(no_pending.values()), no_pending)
+        no_pending_outcomes = integration.fork_isolation_outcomes(observed, no_pending)
+        self.assertEqual(no_pending_outcomes["status"], "failed")
+        self.assertEqual(
+            no_pending_outcomes["failed"], ["fork approval requires fresh review"])
+        for overrides in (
+            {"source_session": "different-session"},
+            {"fork_pending_approval_observed": None},
+            {"fork_pending_approval_observed": False},
+            {"fork_distinct": False},
+            {"fork_created": False},
+            {"fork_source_history_present": False},
+            {"source_payload_unchanged": False},
+            {"source_approval_unchanged": False},
+            {"fork_approval_recovery": {**recovery, "status": "exact_pending",
+                                        "exact_pending_actionable": True,
+                                        "manual_fresh_approval_required": False,
+                                        "fresh_review_required": False}},
+            {"fork_approval_recovery": {**recovery, "fork_stale_approval": False,
+                                        "status": "not_recorded",
+                                        "manual_fresh_approval_required": False,
+                                        "fresh_review_required": False}},
+            {"fork_approval_recovery": {**recovery, "automatic_retry_allowed": True}},
+            {"fork_approval_recovery": {**recovery, "automatic_grant_performed": True}},
+            {"fork_approval_recovery": None},
+        ):
+            with self.subTest(overrides=overrides):
+                failed = integration.fork_isolation_checks({**observed, **overrides})
+                self.assertFalse(all(failed.values()), failed)
+                self.assertFalse(failed["fork approval requires fresh review"], failed)
+
     def test_changed_paths_select_cli_regressions(self):
         for path in (
             "gateway/session_handoff.py",

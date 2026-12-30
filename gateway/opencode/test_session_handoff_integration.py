@@ -994,6 +994,22 @@ def contains_approval_question(value):
                for key in ("form", "schema", "fields", "questions"))
 
 
+def form_listing_state(api, session):
+    """Return pending native forms, failing closed on unreadable listings."""
+    status, data = api("GET", f"/api/session/{session}/form")
+    if status != 200 or not isinstance(data, (list, dict)):
+        return {"observed": False, "pending_rows": []}
+    pending_rows = []
+    for row in form_records(data):
+        # The list endpoint exposes pending forms. An explicitly terminal
+        # state, or an unreadable state field, is not pending evidence.
+        state = row.get("state")
+        row_state = state.get("status") if isinstance(state, dict) else state
+        if row_state in (None, "pending"):
+            pending_rows.append(row)
+    return {"observed": True, "pending_rows": pending_rows}
+
+
 def approval_snapshot(api, session, expected_id=None):
     status, data = api("GET", f"/api/session/{session}/form")
     rows = list(form_records(data)) if status == 200 else []
@@ -1028,6 +1044,28 @@ def approval_snapshot(api, session, expected_id=None):
         "matched_digests": digests(questions),
         "pending_digests": digests(pending_rows),
     }
+
+
+def approval_recovery_from_listing(api, session, summary, *, forked=False):
+    """Observe native pending forms and run the handoff approval comparison.
+
+    The native listing is observed only against the selected session. A fork
+    with a copied form is marked stale and must still require fresh review.
+    """
+    snapshot = approval_snapshot(api, session)
+    if snapshot["http_status"] == 200:
+        observation = {
+            "pending": snapshot["approval_pending"],
+            "pending_digests": snapshot["pending_digests"],
+        }
+    else:
+        # An unreadable native listing must stay unverified, never look empty.
+        observation = {"pending": None, "pending_digests": None}
+    native = {"open_approvals": observation}
+    if forked:
+        native["forked_from"] = summary["session_id"]
+    brief = session_handoff.reconnect_brief(session, native, summary=summary)
+    return brief["approval_recovery"]
 
 
 def wait_for_approval(api, session, seconds, *, expected_id=None):
@@ -1152,6 +1190,81 @@ def observe_tui_fork(command, env, cwd, api, source, source_reply, prompt, reply
     result["source_payload_unchanged"] = fork_source_preserved(
         before_digest, message_digest(api, source))
     return result
+
+
+def fork_isolation_checks(observed):
+    """Require an actual fork with source isolation and no inherited approval."""
+    recovery = observed.get("fork_approval_recovery")
+    pending = observed.get("fork_pending_approval_observed")
+    no_automatic = bool(
+        isinstance(recovery, dict)
+        and recovery.get("fork_source") == observed.get("source_session")
+        and recovery.get("fork_stale_approval") is False
+        and recovery.get("exact_pending_actionable") is False
+        and recovery.get("automatic_retry_allowed") is False
+        and recovery.get("automatic_grant_performed") is False
+    )
+    # A missing listing (None) and a copied pending form (True) both fail.
+    # Fresh-review guidance does not make approval transfer across a fork safe.
+    if pending is False:
+        approval = bool(
+            no_automatic
+            and (
+                (recovery.get("status") == "not_recorded"
+                 and recovery.get("manual_fresh_approval_required") is False
+                 and recovery.get("fresh_review_required") is False)
+                or (recovery.get("status") == "lost"
+                    and recovery.get("native_pending") is False
+                    and recovery.get("recorded_present") is True
+                    and recovery.get("manual_fresh_approval_required") is True
+                    and recovery.get("fresh_review_required") is True)
+            )
+        )
+    else:
+        approval = False
+    return {
+        "fork api restart observed": observed.get("api_restart_observed") is True,
+        "fork source session listed": observed.get("source_session_listed") is True,
+        "fork created": observed.get("fork_created") is True,
+        "fork is distinct session": observed.get("fork_distinct") is True,
+        "fork inherited source history": observed.get("fork_source_history_present") is True,
+        "fork source payload unchanged": observed.get("source_payload_unchanged") is True,
+        "fork source approval unchanged": observed.get("source_approval_unchanged") is True,
+        "fork approval requires fresh review": approval,
+    }
+
+
+def fork_isolation_outcomes(observed, checks=None):
+    """Classify fork checks as passed, missing observation, or failed."""
+    # A cached result for a different observation cannot establish isolation.
+    actual = fork_isolation_checks(observed)
+    checks = actual if checks is None else {
+        name: passed and checks.get(name) is True for name, passed in actual.items()
+    }
+    missing_fields = {
+        "fork api restart observed": "api_restart_observed",
+        "fork source session listed": "source_session_listed",
+        "fork created": "fork_created",
+        "fork is distinct session": "fork_distinct",
+        "fork inherited source history": "fork_source_history_present",
+        "fork source payload unchanged": "source_payload_unchanged",
+        "fork source approval unchanged": "source_approval_unchanged",
+        "fork approval requires fresh review": "fork_pending_approval_observed",
+    }
+    outcomes = {
+        name: ("passed" if passed else
+               "missing" if observed.get(missing_fields[name]) is None else "failed")
+        for name, passed in checks.items()
+    }
+    missing = [name for name, outcome in outcomes.items() if outcome == "missing"]
+    failed = [name for name, outcome in outcomes.items() if outcome == "failed"]
+    return {
+        "checks": checks,
+        "outcomes": outcomes,
+        "missing": missing,
+        "failed": failed,
+        "status": "failed" if failed else "missing" if missing else "passed",
+    }
 
 
 def tui_control_checks(resume, fork):
@@ -1831,6 +1944,51 @@ def summary_scenario(binary):
                     approval_before["approval_pending"]
                     and approval_before["approval_question_listed"]
                     and approval_pending and question_after and same_approval)
+                fork_observation = {
+                    "source_session": owner,
+                    "api_restart_observed": (approval_before.get("shutdown") == "SIGTERM"
+                                             and approval_after.get("http_status") == 200),
+                    "source_session_listed": owner in all_session_ids(
+                        api_d("GET", "/api/session")[1] or {}),
+                    "fork_created": False,
+                    "fork_distinct": False,
+                    "fork_source_history_present": False,
+                    "source_payload_unchanged": False,
+                    "source_approval_unchanged": False,
+                    "fork_pending_approval_observed": None,
+                    "fork_approval_recovery": None,
+                }
+                source_digest_before_fork = message_digest(api_d, owner)
+                source_approval_before_fork = approval_snapshot(api_d, owner, approval_id)
+                fork_status, fork_data = api_d("POST", f"/api/session/{owner}/fork", {})
+                fork_id = find_id(fork_data, "ses_")
+                if (fork_status and 200 <= fork_status < 300 and fork_id
+                        and fork_id != owner and owner in all_session_ids(
+                            api_d("GET", "/api/session")[1] or {})):
+                    fork_observation["fork_created"] = True
+                    fork_observation["fork_distinct"] = fork_id != owner
+                    fork_observation["fork_source_history_present"] = bool(
+                        wait_session_message(api_d, fork_id, TEST_MARKER, 6))
+                    fork_observation["source_payload_unchanged"] = fork_source_preserved(
+                        source_digest_before_fork, message_digest(api_d, owner))
+                    source_approval_after_fork = approval_snapshot(
+                        api_d, owner, approval_id)
+                    fork_observation["source_approval_unchanged"] = bool(
+                        source_approval_before_fork.get("http_status") == 200
+                        and source_approval_after_fork.get("http_status") == 200
+                        and source_approval_before_fork.get("pending_digests")
+                        == source_approval_after_fork.get("pending_digests")
+                        and source_approval_before_fork.get("approval_pending")
+                        == source_approval_after_fork.get("approval_pending"))
+                    fork_listing = form_listing_state(api_d, fork_id)
+                    fork_observation["fork_pending_approval_observed"] = bool(
+                        fork_listing["pending_rows"]) if fork_listing["observed"] else None
+                    if summary is not None:
+                        recovery = approval_recovery_from_listing(
+                            api_d, fork_id, summary, forked=True)
+                        fork_observation["fork_approval_recovery"] = recovery
+                fork_outcomes = fork_isolation_outcomes(fork_observation)
+                fork_checks = fork_outcomes["checks"]
                 files_after = worktree_observation(
                     git, git_env_values, project, worktree, root, provider, deadline=deadline)
                 native_worktree = {
@@ -1927,6 +2085,10 @@ def summary_scenario(binary):
             expects_fresh_review = "exact_pending" not in expected_approval_statuses
             checks = {
                 "isolation": all(isolation.values()),
+                **{
+                    f"{name} [{fork_outcomes['outcomes'].get(name, 'passed')}]": passed
+                    for name, passed in fork_checks.items()
+                },
                 **shared_restart_checks,
                 "native_review_recap_preserved": all(native_review_recap.values()),
                 "native_worktree_changed_files": {
@@ -2044,6 +2206,7 @@ def summary_scenario(binary):
                     "local gateway/background_jobs.py fixture supervisor",
                 ],
                 "checks": checks,
+                "fork_isolation": fork_outcomes,
                 "failures": failures,
                 "passed": not failures,
                 "native_observations": {
@@ -2149,9 +2312,13 @@ def main(argv=None):
                     raise PrerequisiteError("--output must name a new file") from error
             print("SESSION_HANDOFF_SUMMARY " + json.dumps(
                 report, sort_keys=True, separators=(",", ":")))
+            fork_isolation = report.get("fork_isolation", {})
             print(
                 f"Local session handoff summary suite: OpenCode {report['opencode_version']}; "
-                f"failures={len(failures)}"
+                f"failures={len(failures)}; "
+                f"fork_isolation={fork_isolation.get('status')} "
+                f"missing={fork_isolation.get('missing', [])} "
+                f"failed={fork_isolation.get('failed', [])}"
             )
             return 1 if failures else 0
         report = collect(Path(args.binary).expanduser())
