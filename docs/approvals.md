@@ -64,6 +64,14 @@ and does not itself enforce a permission: every `Decision` is marked
   including prompts and their resolutions; `decision_records()` retains the
   broker's full history. Routing claims, preapproval flags and delegation
   metadata never approve an action independently.
+- **Host approval replay:** `ApprovalBroker.replay_host` evaluates each request,
+  applies an optional operator choice or explicit manual retry, and invokes a
+  real host operation only for `allow` decisions, against a defensive bound
+  copy. The offline regression and policy probe replay low-risk contained reads,
+  configured and timeout/manual-retry edits, and verify that boundary crossings,
+  explicit denials, changed arguments and timed-out requests leave files and
+  host call records untouched. Results come from observed host operations and
+  file contents, not only outcome counters.
 
 The offline regressions in
 [`test_approvals.py`](../gateway/test_approvals.py) cover these policy paths

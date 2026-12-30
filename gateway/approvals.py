@@ -850,6 +850,60 @@ class ApprovalBroker:
             "audit_records": audit_records,
         }
 
+    def replay_host(self, requests, operation, *, choices=None,
+                    manual_retries=()):
+        """Replay requests through host enforcement of real allowed operations.
+
+        ``operation`` runs only for a final ``allow`` decision, with a defensive
+        copy of the evaluated request. Manual retries still require an explicit
+        host operator approval through ``grant_retry``.
+        """
+        choices = choices or {}
+        manual_retries = set(manual_retries)
+        audit_start = len(self._records)
+        results = []
+        executions = []
+        prompt_count = 0
+        # Choices and manual retries are keyed by ID. Validate the complete
+        # batch before the first side effect so one approval cannot match twice.
+        batch = [copy.deepcopy(_normalize_request(item)) for item in requests]
+        if len({item["request_id"] for item in batch}) != len(batch):
+            raise ValueError("duplicate request ID in host replay")
+        for request in batch:
+            request_id = request["request_id"]
+            decision = self.evaluate(request)
+            if decision.outcome == MANUAL:
+                prompt_count += 1
+                choice = choices.get(request_id) if isinstance(choices, dict) else None
+                if choice is not None:
+                    decision = self.resolve(decision.decision_id, choice)
+                elif request_id in manual_retries:
+                    self.grant_retry(decision.decision_id, operator_approved=True)
+                    decision = self.evaluate(copy.deepcopy(request))
+            if decision.outcome == ALLOW:
+                bound = copy.deepcopy(_normalize_request(copy.deepcopy(request)))
+                executions.append({
+                    "request_id": request_id,
+                    "result": operation(bound),
+                })
+            results.append(decision.as_dict())
+        counts = {}
+        for result in results:
+            key = f"{result['outcome']}:{result['source']}"
+            counts[key] = counts.get(key, 0) + 1
+        audit_records = [dict(record) for record in self._records[audit_start:]]
+        result_ids = {result["decision_id"] for result in results}
+        return {
+            "prompt_count": prompt_count,
+            "decision_count": len(results),
+            "decisions": results,
+            "executions": executions,
+            "counts": counts,
+            "records": [dict(record) for record in audit_records
+                        if record["decision_id"] in result_ids],
+            "audit_records": audit_records,
+        }
+
     def decision_records(self):
         return [dict(record) for record in self._records]
 
