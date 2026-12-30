@@ -115,6 +115,8 @@ class Scenario:
         self.review_reply = f"SESSION_HANDOFF_REVIEW_NOTE {nonce}"
         self.recap_prompt = f"SESSION_HANDOFF_RECAP {nonce}"
         self.recap_reply = f"SESSION_HANDOFF_RECAP_REPLY {nonce}"
+        self.alternate_prompt = f"SESSION_HANDOFF_ALTERNATE {nonce}"
+        self.alternate_reply = f"SESSION_HANDOFF_ALTERNATE_REPLY {nonce}"
         self.continue_prompt = f"SESSION_HANDOFF_CONTINUE {nonce}"
         self.continue_reply = f"SESSION_HANDOFF_CONTINUE_REPLY {nonce}"
         self.explicit_prompt = f"SESSION_HANDOFF_EXPLICIT {nonce}"
@@ -235,6 +237,7 @@ class HandoffProvider(Provider):
             ("shared-fork", scenario.shared_fork_prompt),
             ("standalone-fork", scenario.standalone_fork_prompt),
             ("recap", scenario.recap_prompt),
+            ("alternate", scenario.alternate_prompt),
             ("tui", scenario.tui_prompt),
             ("source", scenario.source_prompt),
             ("selected", scenario.selected_prompt),
@@ -287,6 +290,8 @@ class HandoffProvider(Provider):
             delta = {"role": "assistant", "content": scenario.standalone_fork_reply}
         elif label == "recap":
             delta = {"role": "assistant", "content": scenario.recap_reply}
+        elif label == "alternate":
+            delta = {"role": "assistant", "content": scenario.alternate_reply}
         elif label == "tui":
             delta = {"role": "assistant", "content": scenario.tui_reply}
         elif label == "source":
@@ -1065,6 +1070,38 @@ def fork_source_preserved(before, after):
     return before is not None and before == after
 
 
+def shared_recall_observed(scenario, recall):
+    """Require source history on screen without the distinct alternate session."""
+    expected = scenario.source_reply
+    other = scenario.alternate_reply
+    return bool(
+        expected and other and expected != other
+        and other != scenario.recap_reply
+        and recall.get("expected_history_displayed") is True
+        and recall.get("other_history_displayed") is False
+    )
+
+
+def shared_restart_recall_checks(observed):
+    """Require a restarted isolated shared service to recall one session unchanged."""
+    return {
+        "shared service session recalled": all(observed.get(key) is True for key in (
+            "api_restart_observed",
+            "session_created",
+            "session_listed",
+            "history_preserved",
+            "recall_reply_visible",
+            "recall_session_matched",
+        )),
+        "no repeated provider side effect": (
+            isinstance(observed.get("provider_requests_before"), int)
+            and observed.get("provider_requests_before") == observed.get("provider_requests_after")
+        ),
+        "session payload unchanged": fork_source_preserved(
+            observed.get("message_digest_before"), observed.get("message_digest_after")),
+    }
+
+
 def opened_cli_fork(result, known_sessions):
     sessions = result["event_sessions"]
     if (result["exit"] == 0 and not result["timeout"] and result["error_events"] == 0
@@ -1645,16 +1682,51 @@ def summary_scenario(binary):
                         wait_session_message(api_a, source, reply)
 
             retained_markers = {}
+            shared_restart_recall = {}
             with opencode_server(
                 binary, env, project, root / "summary-b.log", deadline=deadline,
             ) as server_b:
                 api_b = server_b["api"]
-                list_status, _ = api_b("GET", "/api/session")
+                list_status, list_data = api_b("GET", "/api/session")
+                listed_b = all_session_ids(list_data or {})
+                _, alternate = api_session(api_b, "Handoff summary alternate")
+                if alternate == source:
+                    alternate = None
+                alternate_history = False
+                if alternate:
+                    api_b("POST", f"/api/session/{alternate}/prompt",
+                          {"text": scenario.alternate_prompt})
+                    alternate_history = bool(wait_session_message(
+                        api_b, alternate, scenario.alternate_reply, 8))
+                history_before = bool(
+                    source and wait_session_message(api_b, source, scenario.source_reply, 8))
+                digest_before = message_digest(api_b, source) if source else None
+                requests_before = len(provider_requests(provider))
+                shared_command, shared_env = shared_tui_client(binary, server_b, root)
+                recall = observe_tui_resume(
+                    shared_command, shared_env, project, ["--session", source],
+                    scenario.source_reply, scenario.alternate_reply) if source else {}
+                requests_after = len(provider_requests(provider))
+                shared_restart_recall = {
+                    "api_restart_observed": list_status == 200,
+                    "session_created": bool(source),
+                    "session_listed": bool(source and source in listed_b),
+                    "history_preserved": history_before,
+                    "recall_reply_visible": recall.get("expected_history_displayed") is True,
+                    "recall_session_matched": bool(
+                        alternate and alternate != source and alternate_history
+                        and source and source in listed_b
+                        and shared_recall_observed(scenario, recall)),
+                    "provider_requests_before": requests_before,
+                    "provider_requests_after": requests_after,
+                    "message_digest_before": digest_before,
+                    "message_digest_after": message_digest(api_b, source) if source else None,
+                }
+                shared_restart_checks = shared_restart_recall_checks(shared_restart_recall)
                 native_review_recap = {
                     "api_restart_observed": list_status == 200,
                     "source_created": bool(source),
-                    "source_history_preserved": bool(
-                        source and wait_session_message(api_b, source, scenario.source_reply, 8)),
+                    "source_history_preserved": history_before,
                     "review_preserved": bool(
                         source and wait_session_message(api_b, source, scenario.review_reply, 8)),
                     "recap_preserved": bool(
@@ -1845,15 +1917,17 @@ def summary_scenario(binary):
             cli_approval = cli_brief.get("approval_recovery") if cli_brief else None
             pending_after_digests = approval_after.get("pending_digests", [])
             if native_worktree.get("native_approval_preserved"):
-                expected_approval_status = "exact_pending"
+                expected_approval_statuses = {"exact_pending"}
             elif not pending_after_digests and not approval_pending and not question_after:
-                expected_approval_status = "lost"
+                expected_approval_statuses = {"lost"}
             elif pending_after_digests:
-                expected_approval_status = "changed"
+                expected_approval_statuses = {"changed"}
             else:
-                expected_approval_status = "unverified"
+                expected_approval_statuses = {"unverified"}
+            expects_fresh_review = "exact_pending" not in expected_approval_statuses
             checks = {
                 "isolation": all(isolation.values()),
+                **shared_restart_checks,
                 "native_review_recap_preserved": all(native_review_recap.values()),
                 "native_worktree_changed_files": {
                     "app.py", "test_app.py",
@@ -1873,17 +1947,21 @@ def summary_scenario(binary):
                     and native_worktree.get("approval_question_listed") == question_after),
                 "approval_recovery_matches_native_observation": bool(
                     approval_recovery
-                    and approval_recovery.get("status") == expected_approval_status
+                    and approval_recovery.get("status") in expected_approval_statuses
                     and approval_recovery.get("exact_pending_actionable")
-                    is (expected_approval_status == "exact_pending")
+                    is (not expects_fresh_review)
                     and approval_recovery.get("manual_fresh_approval_required")
-                    is (expected_approval_status != "exact_pending")
+                    is expects_fresh_review
+                    and approval_recovery.get("fresh_review_required")
+                    is expects_fresh_review
                     and approval_recovery.get("automatic_retry_allowed") is False
                     and approval_recovery.get("automatic_grant_performed") is False
                     and (
-                        expected_approval_status == "exact_pending"
+                        not expects_fresh_review
                         or (
                             "fresh manual approval"
+                            in approval_recovery.get("instruction", "")
+                            and "fresh review"
                             in approval_recovery.get("instruction", "")
                             and any(entry.get("kind") == "pending_approval"
                                     for entry in brief.get("recovery_paths", []))
@@ -1893,17 +1971,19 @@ def summary_scenario(binary):
                     )),
                 "cli_reconnect_renders_approval_recovery_instructions": bool(
                     cli_exit == 0 and cli_approval
-                    and cli_approval.get("status") == expected_approval_status
+                    and cli_approval.get("status") in expected_approval_statuses
                     and cli_approval.get("exact_pending_actionable")
-                    is (expected_approval_status == "exact_pending")
+                    is (not expects_fresh_review)
                     and cli_approval.get("manual_fresh_approval_required")
-                    is (expected_approval_status != "exact_pending")
+                    is expects_fresh_review
+                    and cli_approval.get("fresh_review_required")
+                    is expects_fresh_review
                     and cli_approval.get("automatic_retry_allowed") is False
                     and cli_approval.get("automatic_grant_performed") is False
                     and cli_approval.get("instruction")
                     and cli_approval.get("instruction") in cli_stdout
                     and (
-                        expected_approval_status == "exact_pending"
+                        not expects_fresh_review
                         or any(entry.get("kind") == "pending_approval"
                                for entry in (cli_brief or {}).get("recovery_paths", []))
                     )),
@@ -1968,6 +2048,7 @@ def summary_scenario(binary):
                 "passed": not failures,
                 "native_observations": {
                     "review_recap": native_review_recap,
+                    "shared_restart_recall": shared_restart_recall,
                     "worktree": native_worktree,
                     "approval": {
                         "native_approval_preserved": native_worktree.get(

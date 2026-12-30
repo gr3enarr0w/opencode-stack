@@ -25,9 +25,11 @@ For a recorded pending approval it stores only an opaque owner-scoped SHA-256
 digest, never the form identifier, question text, fields, or any
 authorization. On reconnect the brief compares native pending-form digests and
 reports whether the exact approval is still actionable, was lost, or changed.
-Lost, changed or unverified approvals block retry guidance and require an
-explicit fresh manual approval in OpenCode; no automatic retry or grant is
-performed. Reports are private JSON files under
+Lost, changed, unverified or unrecorded missing pending authorization blocks retry
+guidance and requires an explicit fresh manual approval and review in OpenCode;
+no automatic retry or grant is performed. The same requirement applies to a
+summary read again after a process restart; native `open_approvals` observations
+are preserved as-is and are never treated as approval to retry. Reports are private JSON files under
 `${XDG_STATE_HOME:-~/.local/state}/opencode/session-handoffs/<session>.json`.
 The existing sprint-handoff Markdown under `opencode/sprint-handoffs/` is
 unchanged.
@@ -107,7 +109,12 @@ terminal bytes and credentials.
 - **Reconnect persistence:** creates titled source, review, and selected
   sessions through an isolated loopback `opencode serve`, disconnects that
   server, restarts it on the same temporary state, and checks session listing,
-  history, and payload preservation.
+  history, and payload preservation. In the `--suite` scenario a separate
+  isolated shared client then reconnects to the restarted fixture server by
+  explicit session ID, recalls the source history without showing another
+  session, and confirms no provider request or side effect repeated and the
+  session payload is unchanged. The alternate-session marker is distinct from
+  the same-session recap reply, so missing selection cannot pass on recap text.
 - **Continuation and explicit selection:** runs `opencode run --standalone
   --format json` with `--continue` and with `--session <id>`, checking the
   selected session ID and that the scripted provider received the expected
@@ -142,6 +149,10 @@ terminal bytes and credentials.
   reply became visible.
 - **Local lost-state summary (`--suite`):** reconnects fixture sessions to
   carry review/recap history and recover worktree changes and test evidence.
+  It also restarts an isolated loopback shared service, recalls one existing
+  session from a separate shared client, and requires the same session, intact
+  history, unchanged payload and no additional provider request, so recall
+  cannot trigger a repeated side effect.
   Before requesting shutdown, it requires one native form response to confirm
   the exact fixture question on a pending form and records only its opaque
   owner-scoped digest in the local summary. After the old process exits and
@@ -151,7 +162,9 @@ terminal bytes and credentials.
   and, when the native form is genuinely absent, requires blocked manual-review
   recovery rather than labeling the missing form preserved. A missing
   pre-restart form fails fixture setup; a replacement or changed form is
-  reported as changed. Neither path resubmits the prompt or answers the form.
+  reported as changed. If no local approval digest was recorded, the missing
+  pending authorization still requires fresh review and blocks retry. Neither
+  path resubmits the prompt or answers the form.
   The report records the before/after form status and match evidence without
   exposing the ID or approval content, and checks both the reconnect brief and
   the CLI-rendered manual fresh approval recovery instruction. The suite
