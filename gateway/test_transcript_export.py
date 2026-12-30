@@ -532,6 +532,79 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(json.loads(rendered)["session"]["id"], "ses_parent")
 
 
+class EditorTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_export_to_editor_is_sanitized_private_and_never_calls_clipboard(self):
+        capture = self.root / "editor-capture.md"
+        clipboard_marker = self.root / "clipboard-called"
+        stub = self.root / "editor.sh"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "cp \"$1\" \"$EDITOR_CAPTURE.tmp\"\n"
+            "mv \"$EDITOR_CAPTURE.tmp\" \"$EDITOR_CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        shim_dir = self.root / "bin"
+        shim_dir.mkdir()
+        for name in ("pbcopy", "xclip", "xsel", "wl-copy"):
+            shim = shim_dir / name
+            shim.write_text(
+                "#!/bin/sh\ntouch \"$CLIPBOARD_MARKER\"\n", encoding="utf-8",
+            )
+            shim.chmod(0o700)
+        env = {
+            "PATH": str(shim_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "EDITOR_CAPTURE": str(capture),
+            "CLIPBOARD_MARKER": str(clipboard_marker),
+        }
+        path = exporter.export_to_editor(
+            fixture_transcript(),
+            editor=str(stub),
+            directory=str(self.root),
+            env=env,
+        )
+        self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+        written = capture.read_text(encoding="utf-8")
+        for marker in (
+            USER_CODE, FINAL_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF,
+            CHILD_REPLY, CHILD_TOOL_READ, CHILD_CODE, "echo fixture-child-tool-code",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, written)
+        self.assertIn("print('" + CHILD_CODE + "')", written)
+        self.assertIn(exporter.REDACTED, written)
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertFalse(clipboard_marker.exists())
+
+    def test_editor_export_refuses_existing_destination_without_launching_editor(self):
+        destination = self.root / "existing.md"
+        sentinel = b"LOCAL FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        launch_marker = self.root / "editor-launched"
+        stub = self.root / "editor.sh"
+        stub.write_text(
+            "#!/bin/sh\ntouch \"$LAUNCH_MARKER\"\n", encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        with self.assertRaises(exporter.OverwriteBlocked):
+            exporter.export_to_editor(
+                fixture_transcript(),
+                destination,
+                editor=str(stub),
+                env={"LAUNCH_MARKER": str(launch_marker)},
+            )
+        self.assertEqual(destination.read_bytes(), sentinel)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(launch_marker.exists())
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

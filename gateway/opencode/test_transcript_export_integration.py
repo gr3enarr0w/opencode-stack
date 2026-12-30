@@ -1108,6 +1108,32 @@ def local_export_evidence():
             source, existing, format="markdown", sanitize=True, force=True,
         )
         overwritten = existing.read_bytes() != sentinel
+        editor_stub, editor_capture = create_editor_stub(root)
+        clipboard_stub, clipboard_capture, shim_dir = create_clipboard_stub(root)
+        editor_env = {
+            "PATH": str(shim_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "TRANSCRIPT_EDITOR_CAPTURE": str(editor_capture),
+            "TRANSCRIPT_CLIPBOARD_CAPTURE": str(clipboard_capture),
+            "TRANSCRIPT_CLIPBOARD_STUB": str(clipboard_stub),
+        }
+        editor_path = transcript_export.export_to_editor(
+            source,
+            editor=str(editor_stub),
+            directory=str(root),
+            env=editor_env,
+        )
+        editor_text = editor_capture.read_text(encoding="utf-8")
+        editor_counts = {
+            name: editor_text.count(marker) for name, marker in MARKERS.items()
+        }
+        editor_details_preserved = all(
+            editor_counts[name] > 0
+            for name in (
+                "user_code", "final_code", "tool_read_output", "tool_write",
+                "child_brief", "child_tool_read", "child_code", "child_reply",
+                "nested_child_tool",
+            )
+        )
         evidence = {
             "raw_marker_counts": raw_counts,
             "sanitized_marker_counts": sanitized_counts,
@@ -1134,6 +1160,14 @@ def local_export_evidence():
             "overwrite_unchanged": unchanged,
             "overwrite_mode_unchanged": mode_unchanged,
             "forced_overwrite_completed": overwritten,
+            "editor_export_mode": oct(Path(editor_path).stat().st_mode & 0o777),
+            "editor_details_preserved": editor_details_preserved,
+            "editor_credential_removed": (
+                editor_counts["fake_credential"] == 0
+                and transcript_export.REDACTED in editor_text
+            ),
+            "editor_capture_present": editor_capture.is_file(),
+            "editor_clipboard_untouched": not clipboard_capture.is_file(),
         }
     evidence_line = json.dumps(evidence, sort_keys=True)
     if FAKE_CREDENTIAL in evidence_line:
@@ -1151,6 +1185,11 @@ def local_export_evidence():
         and evidence["overwrite_unchanged"]
         and evidence["overwrite_mode_unchanged"]
         and evidence["forced_overwrite_completed"]
+        and evidence["editor_export_mode"] == "0o600"
+        and evidence["editor_details_preserved"]
+        and evidence["editor_credential_removed"]
+        and evidence["editor_capture_present"]
+        and evidence["editor_clipboard_untouched"]
     ):
         raise AssertionError("Local transcript export fixture failed: " + evidence_line)
     return evidence
