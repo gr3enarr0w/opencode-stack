@@ -1,6 +1,9 @@
 import os
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 from gateway.run_pause import (
@@ -726,6 +729,124 @@ class RunCheckpointTests(unittest.TestCase):
             self.assertNotIn(forbidden, text.lower())
         leftovers = [name for name in os.listdir(self.tmp.name) if name.startswith(".")]
         self.assertEqual(leftovers, [])
+
+
+class OwnedProcessTests(unittest.TestCase):
+    def setUp(self):
+        from gateway.run_pause import OwnedProcess
+        self.OwnedProcess = OwnedProcess
+        self.clock = Clock()
+
+    def test_requires_verified_group_and_acknowledges_descendant_state(self):
+        code = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(os.getpid(), child.pid, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        try:
+            leader, descendant = map(int, process.stdout.readline().split())
+            owned = self.OwnedProcess(leader, leader)
+            self.assertTrue(owned.stop())
+            self.assertEqual(
+                self.OwnedProcess._state(leader, leader), "stopped")
+            self.assertEqual(
+                self.OwnedProcess._state(descendant, leader), "stopped")
+            self.assertTrue(owned.resume())
+            self.assertEqual(
+                self.OwnedProcess._state(descendant, leader), "running")
+        finally:
+            # This fixture starts a new session, so its PID is the isolated
+            # process-group ID. Kill the whole group before reaping its leader.
+            import os
+            import signal
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+            process.stdout.close()
+        self.assertFalse(owned.stop())
+        with self.assertRaises(ValueError):
+            self.OwnedProcess(leader + 1, leader)
+        with self.assertRaises(ValueError):
+            self.OwnedProcess(1, 1)
+        for pid, pgid in ((True, 1), ("1", 1), (2, True)):
+            with self.assertRaises(ValueError):
+                self.OwnedProcess(pid, pgid)
+
+    def test_restart_refuses_stale_identity_and_never_signals_unowned_group(self):
+        import signal
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            supervisor = RunSupervisor(self.clock, lambda _: True)
+            run_id = supervisor.add(
+                "alice", "p", RunBudget(100, self.clock, 500), remote=True)
+            supervisor.save_checkpoint(root, "alice", "p")
+            restored = RunSupervisor(self.clock, lambda _: True, local_resume=lambda _: True)
+            restored.load_checkpoint(root, "alice", "p")
+            self.assertFalse(restored.pause("alice", "p") == {run_id: PAUSED})
+            with patch("gateway.run_pause.os.killpg") as killpg:
+                self.assertFalse(restored.resume(
+                    "alice", "p", run_id, restored.revision("alice", "p", run_id),
+                    (), 1, 600))
+                killpg.assert_not_called()
+        rows = {4321: (4321, "S", 4242)}
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"), \
+                patch.object(self.OwnedProcess, "_rows", return_value=rows), \
+                patch("gateway.run_pause.os.geteuid", return_value=4242), \
+                patch("gateway.run_pause.os.killpg", side_effect=PermissionError) as killpg:
+            self.assertFalse(self.OwnedProcess(4321, 4321).stop())
+            killpg.assert_called_once_with(4321, signal.SIGSTOP)
+
+    def test_missing_remote_ack_is_uncertain_without_replay(self):
+        from unittest.mock import patch
+        sent = []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            remote = self.OwnedProcess(
+                10, 10, owner_id="alice",
+                remote_send=lambda *args: sent.append(args) and False)
+        supervisor = RunSupervisor(self.clock, lambda _: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, 500), (), remote=True)
+        self.assertEqual(remote.send_remote("pause", "alice"), False)
+        self.assertEqual(sent, [("pause", 10, "recorded", "alice")])
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, supervisor.revision("alice", "p", run_id),
+            (), 1, 600))
+        self.assertEqual(remote.send_remote("pause", "bob"), False)
+        self.assertEqual(len(sent), 1)
+
+    def test_bound_owned_process_requires_ack_and_resume_handler(self):
+        from unittest.mock import patch
+        stopped, resumed = [], []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            process = self.OwnedProcess(
+                4321, 4321, expected_start="recorded", remote_send=None)
+        process.stop = lambda: stopped.append(True) or True
+        process.resume = lambda: resumed.append(True) or False
+        supervisor = RunSupervisor(
+            self.clock, lambda _: False,
+            local_resume=lambda _: True,
+        )
+        run_id = supervisor.add("alice", "p", RunBudget(100, self.clock, 500))
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("bob", "p", run_id, process)
+        supervisor.bind_process("alice", "p", run_id, process)
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, (), 1, 600))
+        self.assertEqual(stopped, [True])
+        self.assertEqual(resumed, [True])
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN)
 
 
 class RunPauseCliTests(unittest.TestCase):

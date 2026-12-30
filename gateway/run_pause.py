@@ -3,8 +3,11 @@
 import json
 import math
 import os
+import signal
 import stat
+import subprocess
 import tempfile
+import time
 from numbers import Real
 
 ACTIVE = "active"
@@ -195,6 +198,179 @@ class RunBudget:
         return budget
 
 
+class OwnedProcess:
+    """Pause or continue one owned, verified process group and its descendants.
+
+    Construction accepts only integer process/group identifiers recorded for a
+    group leader, never arbitrary PIDs or signal numbers. State is acknowledged
+    only after every live member of the group is observed in the requested
+    state. Failures return False rather than guessing or signalling another group.
+    """
+
+    OBSERVE_SECONDS = 2.0
+
+    def __init__(self, pid, pgid, *, expected_start=None, owner_id=None,
+                 remote_send=None):
+        if type(pid) is not int or type(pgid) is not int:
+            raise ValueError("pid and pgid must be integers")
+        if pid <= 1 or pgid <= 1 or pid != pgid:
+            raise ValueError("owned process must be its own group leader")
+        if expected_start is not None and (
+            not isinstance(expected_start, str) or not expected_start
+        ):
+            raise ValueError("expected_start must be a recorded identity string")
+        if owner_id is not None and (
+            not isinstance(owner_id, str) or not owner_id
+        ):
+            raise ValueError("owner_id must be a non-empty string")
+        if remote_send is not None and not callable(remote_send):
+            raise ValueError("remote_send must be callable")
+        self.pid = pid
+        self.pgid = pgid
+        self.owner_id = owner_id
+        self._remote_send = remote_send
+        self._start = self._identity(pid)
+        if self._start is None:
+            raise ValueError("process is not available")
+        if expected_start is not None and self._start != expected_start:
+            raise ValueError("process identity changed")
+        self.expected_start = self._start
+
+    @staticmethod
+    def _rows():
+        try:
+            result = subprocess.run(
+                ["ps", "-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "uid="],
+                capture_output=True, text=True, timeout=2, check=True,
+                start_new_session=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        rows = {}
+        try:
+            for line in result.stdout.splitlines():
+                pid, pgid, state, uid = line.split()
+                rows[int(pid)] = (int(pgid), state, int(uid))
+        except (ValueError, TypeError):
+            return None
+        return rows
+
+    @classmethod
+    def _identity(cls, pid):
+        try:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=2, check=False,
+                start_new_session=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        value = result.stdout.strip()
+        return value if result.returncode == 0 and value else None
+
+    @classmethod
+    def _state(cls, pid, pgid):
+        if type(pid) is not int or type(pgid) is not int:
+            return None
+        rows = cls._rows()
+        if rows is None or pid not in rows:
+            return None
+        member_group, state, _ = rows[pid]
+        if member_group != pgid:
+            return None
+        if state.startswith("Z") or "X" in state:
+            return None
+        if "T" in state:
+            return "stopped"
+        return "running"
+
+    def _members(self):
+        rows = self._rows()
+        if rows is None or self.pgid not in rows:
+            return None
+        if self.pid not in rows:
+            return None
+        leader_group, _, leader_uid = rows[self.pid]
+        if (leader_group != self.pgid or leader_uid != os.geteuid()
+                or self._identity(self.pid) != self.expected_start):
+            return None
+        members = [
+            (pid, state) for pid, (group, state, uid) in rows.items()
+            if group == self.pgid and not state.startswith("Z") and "X" not in state
+            and uid == leader_uid
+        ]
+        return members or None
+
+    def _signal(self, name):
+        members = self._members()
+        if members is None:
+            return False
+        try:
+            os.killpg(self.pgid, getattr(signal, name))
+        except OSError:
+            raise ValueError("could not signal owned process group") from None
+        return True
+
+    def _observe(self, stopping, sent):
+        deadline = time.monotonic() + self.OBSERVE_SECONDS
+        while True:
+            members = self._members()
+            if members is None:
+                return False
+            states = [state for _, state in members]
+            # Recheck the leader identity and group membership on every sample.
+            if stopping:
+                done = all("T" in state for state in states)
+            else:
+                done = all("T" not in state and "Z" not in state for state in states)
+            if done:
+                return True
+            # A member may continue or stop on its own; only the one observed
+            # signal is ever sent. Report no acknowledgement if it did not take.
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+    def stop(self):
+        members = self._members()
+        if members is None:
+            return False
+        if all("T" in state for _, state in members):
+            return True
+        try:
+            if not self._signal("SIGSTOP"):
+                return False
+        except ValueError:
+            return False
+        return self._observe(True, True)
+
+    def resume(self):
+        members = self._members()
+        if members is None:
+            return False
+        if all("T" not in state for _, state in members):
+            return True
+        try:
+            if not self._signal("SIGCONT"):
+                return False
+        except ValueError:
+            return False
+        return self._observe(False, True)
+
+    def send_remote(self, action, owner_id=None):
+        """Send one ownership-bound remote request; missing ack is not retried."""
+        if action not in ("pause", "resume"):
+            raise ValueError("invalid remote action")
+        if self.owner_id is None or owner_id != self.owner_id:
+            return False
+        if self._remote_send is None:
+            return False
+        try:
+            return self._remote_send(action, self.pid, self.expected_start, owner_id) is True
+        except Exception:
+            return False
+
+
 class _Run:
     def __init__(self, owner, project, run_id, budget, permissions, remote, revision):
         self.owner = owner
@@ -223,7 +399,16 @@ class RunSupervisor:
         self._local_stop = local_stop
         self._local_resume = local_resume
         self._runs = {}
+        self._processes = {}
         self._next_id = 0
+
+    def bind_process(self, owner, project, run_id, process):
+        """Bind one run to an already ownership-verified OwnedProcess."""
+        if not isinstance(process, OwnedProcess):
+            raise ValueError("process must be an OwnedProcess")
+        if self._get(owner, project, run_id) is None:
+            raise ValueError("run ownership mismatch")
+        self._processes[(owner, project, run_id)] = process
 
     CHECKPOINT_KEYS = frozenset(("version", "owner", "project", "runs"))
     RUN_KEYS = frozenset((
@@ -445,8 +630,12 @@ class RunSupervisor:
                     run.budget.mark_in_flight()
                 else:
                     run.stop_issued = True
+                    process = self._processes.get((owner, project, run.run_id))
                     try:
-                        ack = self._local_stop(run.run_id) is True
+                        if process is not None:
+                            ack = process.stop() is True
+                        else:
+                            ack = self._local_stop(run.run_id) is True
                     except Exception:
                         ack = False
                     if ack:
@@ -492,8 +681,12 @@ class RunSupervisor:
         authorization, lease_expires, now = validation
         if not run.budget._activate_resume(authorization, lease_expires, now):
             return False
+        process = self._processes.get((owner, project, run_id))
         try:
-            ack = self._local_resume(run.run_id) is True
+            if process is not None:
+                ack = process.resume() is True
+            else:
+                ack = self._local_resume(run.run_id) is True
         except Exception:
             ack = False
         if not ack:
