@@ -2017,6 +2017,7 @@ def summary_scenario(binary):
                 retained_status, retained_data = (
                     api_b("GET", f"/api/session/{source}/message")
                     if source else (None, None))
+                retained_markers = {}
                 retained_blob = json.dumps(retained_data or {})
                 for name, prompt, reply in (
                     ("source", scenario.source_prompt, scenario.source_reply),

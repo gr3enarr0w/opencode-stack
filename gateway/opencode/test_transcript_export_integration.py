@@ -105,7 +105,7 @@ DEFAULT_BINARY = Path.home() / ".local/bin/opencode"
 class TuiExportRegressionTests(unittest.TestCase):
     def test_tui_export_analysis_requires_markdown_and_child_content(self):
         snapshot = (
-            "# Transcript\n\n```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
+            "# Transcript ses_parent ses_child\n\n```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
             + PARENT_PROMPT + "\n" + CHILD_REPLY
         )
         analysis = analyze_tui_export(snapshot, "ses_parent", {"ses_child"})
