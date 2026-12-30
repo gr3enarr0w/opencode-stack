@@ -640,7 +640,7 @@ class RunSupervisor:
                         ack = False
                     if ack:
                         if run.budget.stop_ack():
-                            run.local_stopped = self._local_resume is not None
+                            run.local_stopped = process is not None or self._local_resume is not None
             if run.budget.state != before:
                 run.revision += 1
             result[run.run_id] = run.budget.state
@@ -671,8 +671,25 @@ class RunSupervisor:
         validation = run.budget._resume_validation(authorization, lease_expires)
         if validation is None:
             return False
-        if run.local_stopped and (run.remote or self._local_resume is None):
+        process = self._processes.get((owner, project, run_id))
+        if run.local_stopped and (run.remote or (process is None and self._local_resume is None)):
             return False
+        if run.remote:
+            if process is None:
+                return False
+            authorization, lease_expires, now = validation
+            if not run.budget._activate_resume(authorization, lease_expires, now):
+                return False
+            try:
+                ack = process.send_remote("resume", run.owner) is True
+            except Exception:
+                ack = False
+            if not ack:
+                run.budget.mark_resume_uncertain()
+                run.revision += 1
+                return False
+            run.revision += 1
+            return True
         if not run.local_stopped:
             if not run.budget.resume(authorization, lease_expires):
                 return False
@@ -681,7 +698,6 @@ class RunSupervisor:
         authorization, lease_expires, now = validation
         if not run.budget._activate_resume(authorization, lease_expires, now):
             return False
-        process = self._processes.get((owner, project, run_id))
         try:
             if process is not None:
                 ack = process.resume() is True

@@ -8,8 +8,16 @@ import unittest
 
 from gateway.run_pause import (
     ACTIVE, CANCELLED, COMPLETED, PAUSED, PAUSE_REQUESTED, TIMED_OUT, UNCERTAIN,
-    RunBudget, RunSupervisor,
+    RunBudget, RunSupervisor, OwnedProcess,
 )
+
+
+def bind_remote_fixture(supervisor, run_id):
+    from unittest.mock import patch
+    with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+        process = OwnedProcess(4321, 4321, expected_start="recorded", owner_id="alice",
+                               remote_send=lambda action, *_: action == "resume")
+    supervisor.bind_process("alice", "p", run_id, process)
 
 
 class Clock:
@@ -321,7 +329,12 @@ class RunSupervisorTests(unittest.TestCase):
         )
 
     def test_remote_resume_never_replays_local_resume_callback(self):
-        resumed = []
+        from unittest.mock import patch
+        resumed, sent = [], []
+        with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+            process = OwnedProcess(
+                4321, 4321, expected_start="recorded", owner_id="alice",
+                remote_send=lambda *args: sent.append(args) or True)
         supervisor = RunSupervisor(
             self.clock, lambda run_id: True,
             local_resume=lambda run_id: resumed.append(run_id) or True,
@@ -330,13 +343,72 @@ class RunSupervisorTests(unittest.TestCase):
             "alice", "p", RunBudget(100, self.clock, lease_expires=500),
             ("read",), remote=True,
         )
+        supervisor.bind_process("alice", "p", run_id, process)
         supervisor.pause("alice", "p")
         supervisor.reconcile("alice", "p", run_id)
         rev = supervisor.revision("alice", "p", run_id)
         self.assertTrue(supervisor.resume(
             "alice", "p", run_id, rev, ("read",), 1, 600
         ))
+        self.assertEqual(sent, [("resume", 4321, "recorded", "alice")])
         self.assertEqual(resumed, [])
+
+    def test_remote_resume_requires_bound_ack_without_speculation_or_retry(self):
+        from unittest.mock import patch
+        for reply in (False, None, "yes", RuntimeError("boom")):
+            with self.subTest(reply=reply):
+                sent = []
+
+                def send(*args):
+                    sent.append(args)
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+
+                with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+                    process = OwnedProcess(
+                        4321, 4321, expected_start="recorded", owner_id="alice",
+                        remote_send=send)
+                supervisor = RunSupervisor(
+                    self.clock, lambda run_id: True,
+                    local_resume=lambda run_id: True,
+                )
+                run_id = supervisor.add(
+                    "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+                    ("read",), remote=True,
+                )
+                supervisor.bind_process("alice", "p", run_id, process)
+                supervisor.pause("alice", "p")
+                supervisor.reconcile("alice", "p", run_id)
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 1, 600
+                ))
+                self.assertEqual(sent, [("resume", 4321, "recorded", "alice")])
+                new_rev = supervisor.revision("alice", "p", run_id)
+                self.assertNotEqual(new_rev, rev)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, new_rev, ("read",), 2, 700
+                ))
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(
+                    supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN)
+
+        unsent = []
+        supervisor = RunSupervisor(self.clock, lambda run_id: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+            ("read",), remote=True,
+        )
+        supervisor.pause("alice", "p")
+        supervisor.reconcile("alice", "p", run_id)
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(unsent, [])
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], PAUSED)
 
     def test_unacked_local_stop_stays_pause_requested(self):
         self.ack = False
@@ -362,6 +434,10 @@ class RunSupervisorTests(unittest.TestCase):
         ))
         self.assertTrue(self.supervisor.reconcile("alice", "p", run_id))
         rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        bind_remote_fixture(self.supervisor, run_id)
         self.assertTrue(self.supervisor.resume(
             "alice", "p", run_id, rev, ("read",), 1, 600
         ))
@@ -622,6 +698,10 @@ class RunCheckpointTests(unittest.TestCase):
             False,
         )
         rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        bind_remote_fixture(restored, run_id)
         self.assertTrue(restored.resume(
             "alice", "p", run_id, rev, ("read", "write"), 1, 600
         ))

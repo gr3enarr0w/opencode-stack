@@ -52,6 +52,17 @@ class OwnedProcessIntegrationTests(unittest.TestCase):
         proc.wait(timeout=5)
         proc.stdout.close()
 
+    def test_bound_process_resumed_without_redundant_callback(self):
+        clock = Clock()
+        managed = RunSupervisor(clock, lambda _: False)
+        run_id = managed.add("owner", "project", RunBudget(100, clock, 500))
+        proc, descendant = self.spawn()
+        managed.bind_process("owner", "project", run_id, OwnedProcess(proc.pid, proc.pid))
+        self.assertEqual(managed.pause("owner", "project"), {run_id: PAUSED})
+        rev = managed.revision("owner", "project", run_id)
+        self.assertTrue(managed.resume("owner", "project", run_id, rev, (), 1, 600))
+        self.assertEqual(OwnedProcess._state(descendant, proc.pid), "running")
+
     def test_verified_group_descendants_and_restart(self):
         proc, descendant = self.spawn()
         owned = OwnedProcess(proc.pid, proc.pid)
