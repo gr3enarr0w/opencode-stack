@@ -1062,6 +1062,55 @@ def _write_protected_config(directory, data):
     return config_path, xdg_config
 
 
+def _child_output_canaries(plan):
+    """Return authorized credential values eligible for opt-in output redaction."""
+    environment = plan.get("environment") or {}
+    names = set()
+    for group in ("required_env", "allowed_env"):
+        names.update(
+            name for name in (plan.get(group) or ())
+            if isinstance(name, str) and _CREDENTIAL_ENV.search(name)
+        )
+    return {
+        name: environment[name]
+        for name in sorted(names)
+        if isinstance(environment.get(name), str) and environment[name]
+    }
+
+
+def _redact_child_bytes(data, canaries):
+    variants = set()
+    for value in _normalize_canaries(canaries).values():
+        variants.add(value)
+        variants.add(json.dumps(value)[1:-1])
+        variants.add(json.dumps(value, ensure_ascii=False)[1:-1])
+    for value in sorted(variants, key=len, reverse=True):
+        data = data.replace(value.encode("utf-8"), REDACTED.encode("utf-8"))
+    return data
+
+
+def _run_with_inherited_output(command, environment):
+    """Run without capturing or redirecting streams for interactive clients."""
+    return subprocess.run(command, env=environment).returncode
+
+
+def _run_with_redacted_output(command, environment, canaries):
+    result = subprocess.run(command, env=environment, capture_output=True)
+    stdout = _redact_child_bytes(result.stdout, canaries)
+    stderr = _redact_child_bytes(result.stderr, canaries)
+    try:
+        sys.stdout.buffer.write(stdout)
+        sys.stdout.buffer.flush()
+        sys.stderr.buffer.write(stderr)
+        sys.stderr.buffer.flush()
+    except AttributeError:
+        sys.stdout.write(stdout.decode("utf-8", errors="replace"))
+        sys.stdout.flush()
+        sys.stderr.write(stderr.decode("utf-8", errors="replace"))
+        sys.stderr.flush()
+    return result.returncode
+
+
 def _safe_run_command(args):
     config_path = args.config or os.environ.get("OPENCODE_CONFIG")
     plan = safe_execution_plan(
@@ -1076,6 +1125,13 @@ def _safe_run_command(args):
         command = command[1:]
     if not command:
         raise ValueError("supply a command after --")
+    if getattr(args, "redact_output", False):
+        child_canaries = _child_output_canaries(plan)
+        runner = lambda command, environment: _run_with_redacted_output(
+            command, environment, child_canaries,
+        )
+    else:
+        runner = _run_with_inherited_output
     if plan["protected_credentials"]:
         with tempfile.TemporaryDirectory(prefix="opencode-safe-") as directory:
             config_file, xdg_config = _write_protected_config(
@@ -1100,13 +1156,13 @@ def _safe_run_command(args):
                 xdg_cache_home=isolated_xdg["XDG_CACHE_HOME"],
             )
             try:
-                return subprocess.run(command, env=environment).returncode
+                return runner(command, environment)
             except OSError as error:
                 raise ValueError(
                     "could not launch command: " + (error.strerror or "launch failed")
                 ) from error
     try:
-        return subprocess.run(command, env=plan["environment"]).returncode
+        return runner(command, plan["environment"])
     except OSError as error:
         raise ValueError(
             "could not launch command: " + (error.strerror or "launch failed")
@@ -1199,6 +1255,14 @@ def main(argv=None):
         help="run a command with a minimal environment and optional credential protection",
     )
     safe_parser.add_argument("--config", help="OpenCode configuration to protect in a temporary copy")
+    safe_parser.add_argument(
+        "--redact-output",
+        action="store_true",
+        help=(
+            "capture and redact authorized credential values in child stdout/stderr; "
+            "opt-in for bounded noninteractive helpers (buffers output until exit)"
+        ),
+    )
     safe_parser.add_argument("--required-env", action="append", default=[])
     safe_parser.add_argument("--allow-env", action="append", default=[])
     safe_parser.add_argument(

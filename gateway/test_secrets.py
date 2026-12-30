@@ -584,6 +584,7 @@ class SecretsModuleTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(required, result.stdout)
             output = json.loads(result.stdout)
             self.assertEqual(output["required"], required)
             self.assertEqual(output["allowed"], str(root / "allowed.txt"))
@@ -641,6 +642,118 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertEqual(rejected.returncode, 2)
             self.assertNotIn("NO", rejected.stdout)
             self.assertIn("not a list", rejected.stderr)
+
+    def test_redact_child_bytes_covers_json_escaped_unicode_variants(self):
+        secret = 'q"b\\é'
+        canaries = {"OPENCODE_GATEWAY_KEY": secret}
+        data = b"|".join(s.encode() for s in (
+            secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]
+        ))
+        self.assertEqual(
+            diagnostic._redact_child_bytes(data, canaries).decode(),
+            f"{diagnostic.REDACTED}|{diagnostic.REDACTED}|{diagnostic.REDACTED}",
+        )
+
+    def test_safe_run_redacts_required_credential_from_child_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "fixture-child-output-secret-" + secrets.token_hex(8)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "OPENCODE_GATEWAY_KEY": secret,
+            }
+            child_code = (
+                "import os, sys;"
+                "value = os.environ['OPENCODE_GATEWAY_KEY'];"
+                "print('stdout-prefix=' + value + '-suffix');"
+                "print('stderr-prefix=' + value + '-suffix', file=sys.stderr);"
+                "sys.exit(7)"
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--redact-output", "--required-env", "OPENCODE_GATEWAY_KEY", "--",
+                 sys.executable, "-c", child_code],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertIn("stdout-prefix=[redacted]-suffix", result.stdout)
+            self.assertIn("stderr-prefix=[redacted]-suffix", result.stderr)
+            allowed_only = "fixture-allowed-only-secret-" + secrets.token_hex(8)
+            allowed_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "SERVICE_API_TOKEN": allowed_only,
+            }
+            allowed_result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--redact-output", "--allow-env", "SERVICE_API_TOKEN", "--",
+                 sys.executable, "-c",
+                 "import os; print(os.environ['SERVICE_API_TOKEN'])"],
+                env=allowed_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(allowed_result.returncode, 0, allowed_result.stderr)
+            self.assertEqual(allowed_result.stdout, "[redacted]\n")
+            self.assertNotIn(allowed_only, allowed_result.stdout + allowed_result.stderr)
+
+    def test_safe_run_does_not_redact_non_credential_or_buffer_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            required = "fixture-safe-required-" + secrets.token_hex(8)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "SAFE_REQUIRED": required,
+            }
+            command = [
+                sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                "--required-env", "SAFE_REQUIRED", "--",
+                sys.executable, "-c", "import os; print('SAFE_REQUIRED=' + os.environ['SAFE_REQUIRED'])",
+            ]
+            default = subprocess.run(
+                command, env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertIn("SAFE_REQUIRED=" + required, default.stdout)
+            redacted = subprocess.run(
+                command[:4] + ["--redact-output"] + command[4:],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(redacted.returncode, 0, redacted.stderr)
+            self.assertIn("SAFE_REQUIRED=" + required, redacted.stdout)
+            self.assertNotIn("[redacted]", redacted.stdout + redacted.stderr)
+
+            args = type("Args", (), {
+                "config": None,
+                "required_env": ["SAFE_REQUIRED"],
+                "allow_env": [],
+                "protect_credentials": False,
+                "safe_command": ["--", sys.executable, "-c", "pass"],
+                "redact_output": False,
+            })()
+            original_run = diagnostic.subprocess.run
+
+            def fake_run(cmd, **kwargs):
+                fake_run.call = (cmd, kwargs)
+                return type("Completed", (), {"returncode": 0})()
+
+            diagnostic.subprocess.run = fake_run
+            try:
+                previous = os.environ.copy()
+                os.environ.clear()
+                os.environ.update(env)
+                try:
+                    self.assertEqual(diagnostic._safe_run_command(args), 0)
+                finally:
+                    os.environ.clear()
+                    os.environ.update(previous)
+            finally:
+                diagnostic.subprocess.run = original_run
+            cmd, kwargs = fake_run.call
+            self.assertEqual(cmd, [sys.executable, "-c", "pass"])
+            self.assertEqual(set(kwargs), {"env"})
+            self.assertNotIn("capture_output", kwargs)
 
     def test_tooling_changes_wires_secret_diagnostics_and_integration(self):
         sys.path.insert(0, str(HERE))
