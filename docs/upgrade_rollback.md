@@ -124,6 +124,14 @@ extended.
   is recorded in redacted evidence and triggers rollback to the previous
   release. A persistent bad binary also fails rollback health and is reported
   as `rollback-incomplete` until repaired and resumed.
+- **Installer health results.** An optional per-host `installer_health` runtime
+  value (or `health` map entry / callable) supplies the installer's validated
+  `steps`, `status`, `activated` flag and health result without editing the
+  installer. A successful report requires `status: applied`, a verified health
+  step, no error/conflicts, or an explicit `ok: true`. A failed health result
+  restores every host changed by the journal, even if the health report says
+  activation never completed. A rejected preflight leaves both hosts unchanged.
+  Missing or malformed results fail closed.
 - **Failure-driven restoration.** Failed journal application, failed activation,
   stale live state and failed health checks trigger restoration in a safe order:
   recover/downgrade managed services, restore owned metadata and service inputs,
@@ -168,7 +176,10 @@ newer user edits plus unmanaged files across resume), and pre-apply refusal when
 a host is unreachable.
 `gateway/upgrade_rollback.py` and `gateway/test_upgrade_rollback.py` are
 registered in `gateway/tooling_changes.py` so `./test.sh --cli` selects the
-affected integration checks. Run `./test.sh --changed origin/main` and
+affected integration checks. The focused integration scenario in
+`gateway/opencode/test_upgrade_rollback_integration.py` reuses a real
+`update_journal` journal fixture and verifies partial rollback with retained
+installer stage evidence. Run `./test.sh --changed origin/main` and
 `./test.sh --cli` from a feature branch as described in
 [verification](reference/verification.md).
 
