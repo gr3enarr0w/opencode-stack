@@ -56,6 +56,7 @@ FAKE_CREDENTIAL = "sk-proj-FAKE" + TOKEN + "000000000000000000000000000000"
 CHILD_REPLY_MARKER = "CHILD-REPLY-" + TOKEN
 CHILD_TOOL_READ_MARKER = "CHILD-READ-" + TOKEN
 CHILD_CODE_MARKER = "fixture_child_code_marker_" + TOKEN
+NESTED_CHILD_TOOL_MARKER = "NESTED-CHILD-TOOL-" + TOKEN
 CHILD_REPLY = (
     CHILD_REPLY_MARKER + "\n\n```python\nprint('" + CHILD_CODE_MARKER + "')\n"
     "# credential=" + FAKE_CREDENTIAL + "\n```\n"
@@ -85,6 +86,7 @@ MARKERS = {
     "child_tool_read": CHILD_TOOL_READ_MARKER,
     "child_code": CHILD_CODE_MARKER,
     "child_reply": CHILD_REPLY_MARKER,
+    "nested_child_tool": NESTED_CHILD_TOOL_MARKER,
     "fake_credential": FAKE_CREDENTIAL,
 }
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
@@ -111,6 +113,42 @@ class TuiExportRegressionTests(unittest.TestCase):
         self.assertTrue(analysis["markers"]["child_code"])
         self.assertTrue(analysis["mentions_parent_session"])
         self.assertTrue(analysis["mentions_child_session"])
+
+    def test_editor_and_clipboard_stubs_capture_only_disposable_files(self):
+        with tempfile.TemporaryDirectory(prefix="opencode-stub-test-") as tmp:
+            root = Path(tmp)
+            payload = "synthetic " + CHILD_REPLY
+            editor_path = root / "transcript.md"
+            editor_path.write_text(payload, encoding="utf-8")
+            editor_stub, editor_capture = create_editor_stub(root)
+            editor_env = {
+                "PATH": os.environ["PATH"],
+                "TRANSCRIPT_EDITOR_CAPTURE": str(editor_capture),
+            }
+            subprocess.run(
+                [str(editor_stub), str(editor_path)],
+                env=editor_env, check=True, input="", text=True,
+                capture_output=True,
+            )
+            self.assertEqual(editor_capture.read_text(encoding="utf-8"), payload)
+
+            clipboard_stub, clipboard_capture, shim_dir = create_clipboard_stub(root)
+            clipboard_env = {
+                "PATH": str(shim_dir) + os.pathsep + os.environ["PATH"],
+                "TRANSCRIPT_CLIPBOARD_CAPTURE": str(clipboard_capture),
+                "TRANSCRIPT_CLIPBOARD_STUB": str(clipboard_stub),
+            }
+            for name in ("pbcopy", "xclip", "xsel", "wl-copy"):
+                with self.subTest(name=name):
+                    clipboard_capture.unlink(missing_ok=True)
+                    subprocess.run(
+                        [str(shim_dir / name)],
+                        env=clipboard_env, check=True, input=payload,
+                        text=True, capture_output=True,
+                    )
+                    self.assertEqual(
+                        clipboard_capture.read_text(encoding="utf-8"), payload,
+                    )
 
 
 def strip_ansi(text):
@@ -159,6 +197,35 @@ def create_editor_stub(root):
     )
     stub.chmod(0o700)
     return stub, capture
+
+
+def create_clipboard_stub(root):
+    """Create a disposable clipboard capture stub; never calls a real clipboard."""
+    root = Path(root)
+    capture = root / "clipboard-capture.md"
+    stub = root / "capture-clipboard.sh"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "umask 077\n"
+        "if [ -n \"${TRANSCRIPT_CLIPBOARD_CAPTURE:-}\" ]; then\n"
+        "  cat > \"$TRANSCRIPT_CLIPBOARD_CAPTURE.tmp\"\n"
+        "  mv \"$TRANSCRIPT_CLIPBOARD_CAPTURE.tmp\" \"$TRANSCRIPT_CLIPBOARD_CAPTURE\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o700)
+    shim_dir = root / "clipboard-bin"
+    shim_dir.mkdir(exist_ok=True)
+    for name in ("pbcopy", "xclip", "xsel", "wl-copy"):
+        shim = shim_dir / name
+        shim.write_text(
+            "#!/bin/sh\nexec \"$TRANSCRIPT_CLIPBOARD_STUB\" \"$@\"\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+    return stub, capture, shim_dir
 
 
 def version_matches_target(text):
@@ -843,7 +910,7 @@ def strict_failures(report):
     for name in (
         "user_code", "final_code", "tool_read_output", "tool_write",
         "child_brief", "child_tool_read", "child_code", "child_reply",
-        "fake_credential",
+        "nested_child_tool", "fake_credential",
     ):
         if not markers.get(name):
             failures.append("raw export missing " + name)
@@ -862,6 +929,7 @@ def strict_failures(report):
         for name in (
             "user_code", "final_code", "tool_read_output", "tool_write",
             "child_brief", "child_tool_read", "child_code", "child_reply",
+            "nested_child_tool",
         ):
             if scope.get(name, {}).get("sanitized_count", 0) == 0:
                 failures.append("sanitize removed " + name)
@@ -980,6 +1048,28 @@ def local_export_evidence():
                     "text": CHILD_REPLY,
                 }],
             }],
+            "children": [{
+                "session": {
+                    "id": "ses_fixture_nested_child",
+                    "parentID": "ses_fixture_child",
+                    "title": "Nested fixture child",
+                },
+                "messages": [{
+                    "role": "assistant",
+                    "parts": [{
+                        "type": "tool",
+                        "tool": "read",
+                        "state": {
+                            "status": "completed",
+                            "output": (
+                                NESTED_CHILD_TOOL_MARKER + "\n"
+                                "credential=" + FAKE_CREDENTIAL + "\n"
+                                "```sh\necho fixture-nested-tool-code\n```\n"
+                            ),
+                        },
+                    }],
+                }],
+            }],
         }],
     }
     raw_text = transcript_export.render_markdown(fixture)
@@ -1028,13 +1118,14 @@ def local_export_evidence():
             "code_block_credential_redacted": (
                 "# credential=" + transcript_export.REDACTED in sanitized
             ),
-            "raw_credential_removed": raw_counts["fake_credential"] == 5
+            "raw_credential_removed": raw_counts["fake_credential"] == 6
             and sanitized_counts["fake_credential"] == 0,
             "details_preserved": all(
                 sanitized_counts[name] > 0
                 for name in (
                     "user_code", "final_code", "tool_read_output", "tool_write",
                     "child_brief", "child_tool_read", "child_code", "child_reply",
+                    "nested_child_tool",
                 )
             ),
             "mode": oct(fresh.stat().st_mode & 0o777),
@@ -1471,13 +1562,17 @@ def run_tui_editor_export(
 
 
 def tui_export_evidence(binary, project, env, parent_session, child_sessions):
-    """Capture TUI export-to-editor markdown via an isolated editor stub."""
+    """Capture TUI editor and clipboard exports via isolated stubs."""
     tui_root = Path(env["TMPDIR"]).parent / "tui-export"
     tui_root.mkdir(parents=True, exist_ok=True)
     stub, capture = create_editor_stub(tui_root)
+    clipboard_stub, clipboard_capture, shim_dir = create_clipboard_stub(tui_root)
     tui_env = dict(env)
     tui_env["EDITOR"] = str(stub)
     tui_env["TRANSCRIPT_EDITOR_CAPTURE"] = str(capture)
+    tui_env["TRANSCRIPT_CLIPBOARD_CAPTURE"] = str(clipboard_capture)
+    tui_env["TRANSCRIPT_CLIPBOARD_STUB"] = str(clipboard_stub)
+    tui_env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
     tui_env["OPENCODE_DISABLE_CLIPBOARD"] = "true"
     try:
         attempt = run_tui_editor_export(
@@ -1491,27 +1586,51 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
         }
     evidence = {
         "clipboard_accessed": False,
+        "clipboard_stub": clipboard_stub.name,
         "editor_stub": stub.name,
         "source": attempt["source"],
         "capture_present": attempt["captured"] is not None,
+        "clipboard_capture_present": clipboard_capture.is_file(),
         "sent_keys": attempt["sent_keys"],
         "returncode": attempt["returncode"],
         "screen_mentions_export_control": attempt["screen_mentions_editor"],
     }
-    if attempt["captured"] is not None:
-        analysis = analyze_tui_export(
-            attempt["captured"], parent_session, child_sessions,
-        )
-        evidence["analysis"] = analysis
-        evidence["markdown_and_child_content"] = (
+    for name, text in (
+        ("editor", attempt["captured"]),
+        (
+            "clipboard",
+            clipboard_capture.read_text(encoding="utf-8", errors="replace")
+            if clipboard_capture.is_file() else None,
+        ),
+    ):
+        if text is None:
+            continue
+        analysis = analyze_tui_export(text, parent_session, child_sessions)
+        evidence[name + "_analysis"] = analysis
+        evidence[name + "_markdown_and_child_content"] = (
             analysis["markdown"]
             and analysis["code_fence"]
             and analysis["child_content"]
             and analysis["parent_content"]
         )
+    if attempt["captured"] is not None:
+        analysis = evidence["editor_analysis"]
+        evidence["analysis"] = analysis
+        evidence["markdown_and_child_content"] = (
+            evidence["editor_markdown_and_child_content"]
+        )
+    elif evidence["clipboard_capture_present"]:
+        evidence["source"] = "clipboard-stub"
+        evidence["captured"] = True
+        analysis = evidence["clipboard_analysis"]
+        evidence["analysis"] = analysis
+        evidence["markdown_and_child_content"] = (
+            evidence["clipboard_markdown_and_child_content"]
+        )
     else:
+        evidence["captured"] = False
         evidence["unverified"] = (
-            "No new transcript file or editor capture was observed"
+            "No new transcript file, editor capture or clipboard capture was observed"
         )
     rendered = json.dumps(evidence, sort_keys=True)
     if FAKE_CREDENTIAL in rendered:

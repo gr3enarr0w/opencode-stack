@@ -150,6 +150,94 @@ class RenderTests(unittest.TestCase):
         # The outer fence is longer than the inner triple backticks.
         self.assertIn("````", rendered)
 
+    def test_arbitrary_tool_data_preserved_and_structured_text_narrowly_rendered(self):
+        transcript = {
+            "session": {"id": "ses_parts", "title": "Nested content fixture"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool",
+                        "tool": "report",
+                        "state": {
+                            "status": "completed",
+                            "input": {
+                                "type": "report",
+                                "code": "REPORT-" + TOKEN,
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "nested",
+                        "state": {
+                            "status": "completed",
+                            "input": {"parts": [{
+                                "type": "text",
+                                "text": "PARTS-" + TOKEN,
+                            }]},
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "mixed",
+                        "state": {
+                            "status": "completed",
+                            "input": [
+                                {"type": "text", "text": "TEXT-" + TOKEN},
+                                {"count": "COUNT-" + TOKEN},
+                                {"type": "text", "metadata": "META-" + TOKEN},
+                            ],
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "fenced",
+                        "state": {
+                            "status": "completed",
+                            "output": (
+                                "```sh\necho FENCE-" + TOKEN + "\n"
+                                "credential=" + FAKE_CREDENTIAL + "\n```"
+                            ),
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "unknown",
+                        "state": {
+                            "status": "completed",
+                            "output": {
+                                "type": "report",
+                                "code": "UNKNOWN-" + TOKEN,
+                                "credential": FAKE_CREDENTIAL,
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool",
+                        "tool": "opaque",
+                        "state": {
+                            "status": "completed",
+                            "output": [{"type": "report", "code": "LIST-" + TOKEN}],
+                        },
+                    },
+                ],
+            }],
+        }
+        rendered = exporter.render_markdown(transcript, sanitize=True)
+        for marker in (
+            "REPORT-" + TOKEN, "PARTS-" + TOKEN, "TEXT-" + TOKEN,
+            "COUNT-" + TOKEN, "META-" + TOKEN, "FENCE-" + TOKEN, "UNKNOWN-" + TOKEN,
+            "LIST-" + TOKEN,
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, rendered)
+        self.assertIn('"type": "report"', rendered)
+        self.assertIn('"count": "COUNT-' + TOKEN + '"', rendered)
+        self.assertIn("```sh\necho FENCE-" + TOKEN, rendered)
+        self.assertNotIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn(exporter.REDACTED, rendered)
+
     def test_json_output_is_valid_and_jsonl_input_is_accepted(self):
         rows = [
             {"role": "user", "content": "hello " + TOOL_READ},
@@ -190,6 +278,64 @@ class SanitizationTests(unittest.TestCase):
         # inside the code block is replaced.
         self.assertIn("print('" + CHILD_CODE + "')", sanitized)
         self.assertIn("# credential=" + exporter.REDACTED, sanitized)
+
+    def test_nested_child_sessions_keep_fenced_code_and_redact_credentials(self):
+        transcript = {
+            "session": {"id": "ses_root", "title": "Nested child fixture"},
+            "messages": [{
+                "role": "user",
+                "parts": [{"type": "text", "text": "Root task " + CHILD_BRIEF}],
+            }],
+            "children": [{
+                "session": {
+                    "id": "ses_child", "parentID": "ses_root", "title": "Child",
+                },
+                "messages": [{
+                    "role": "assistant",
+                    "parts": [{
+                        "type": "text",
+                        "text": (
+                            "Child reply " + CHILD_REPLY + "\n\n"
+                            "```python\nprint('" + CHILD_CODE + "')\n"
+                            "# credential=" + FAKE_CREDENTIAL + "\n```\n"
+                        ),
+                    }],
+                }],
+                "children": [{
+                    "session": {
+                        "id": "ses_grandchild",
+                        "parentID": "ses_child",
+                        "title": "Nested helper",
+                    },
+                    "messages": [{
+                        "role": "assistant",
+                        "parts": [{
+                            "type": "tool",
+                            "tool": "read",
+                            "state": {
+                                "status": "completed",
+                                "output": (
+                                    CHILD_TOOL_READ + "\ncredential="
+                                    + FAKE_CREDENTIAL
+                                    + "\n```sh\necho nested-tool-code\n```\n"
+                                ),
+                            },
+                        }],
+                    }],
+                }],
+            }],
+        }
+        rendered = exporter.render_markdown(transcript, sanitize=True)
+        self.assertIn("ses_grandchild", rendered)
+        self.assertIn("Nested helper", rendered)
+        self.assertIn(CHILD_REPLY, rendered)
+        self.assertIn("print('" + CHILD_CODE + "')", rendered)
+        self.assertIn(CHILD_TOOL_READ, rendered)
+        self.assertIn("echo nested-tool-code", rendered)
+        self.assertIn("# credential=" + exporter.REDACTED, rendered)
+        self.assertIn("credential=" + exporter.REDACTED, rendered)
+        self.assertNotIn(FAKE_CREDENTIAL, rendered)
+        self.assertIn("````", rendered)
 
     def test_redact_text_covers_common_credential_shapes(self):
         values = [
@@ -279,6 +425,54 @@ class SanitizationTests(unittest.TestCase):
         self.assertEqual(
             exporter.redact_text("password=" + plain + " keep"),
             "password=" + exporter.REDACTED + " keep",
+        )
+
+    def test_nested_json_encoded_tool_arguments_redact_synthetic_api_key(self):
+        nested = {"credential": "sensitive field " + FAKE_CREDENTIAL,
+                  "description": "keep " + FAKE_CREDENTIAL + " tail"}
+        encoded = json.dumps(nested)
+        transcript = {
+            "session": {"id": "ses_nested_json", "title": "Nested args fixture"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "command": json.dumps({"apiKey": "arbitrary-test-key-sealed"}),
+                            "nested": {"arguments": encoded},
+                        },
+                    },
+                }],
+            }],
+        }
+        for rendered in (
+            exporter.render_markdown(transcript, sanitize=True),
+            exporter.render_json(transcript, sanitize=True),
+        ):
+            self.assertNotIn(FAKE_CREDENTIAL, rendered)
+            self.assertIn(exporter.REDACTED, rendered)
+            self.assertNotIn("arbitrary-test-key-sealed", rendered)
+            self.assertIn("keep ", rendered)
+            self.assertIn(" tail", rendered)
+        cleaned = exporter.sanitize_data(transcript)
+        self.assertEqual(
+            json.loads(cleaned["messages"][0]["parts"][0]["state"]["input"]["command"]),
+            {"apiKey": exporter.REDACTED},
+        )
+        self.assertEqual(
+            json.loads(
+                cleaned["messages"][0]["parts"][0]["state"]["input"]["nested"]["arguments"]
+            ),
+            {"credential": exporter.REDACTED,
+             "description": "keep " + exporter.REDACTED + " tail"},
+        )
+        # The raw opt-in still preserves the original content verbatim.
+        self.assertIn(
+            FAKE_CREDENTIAL,
+            exporter.render_json(transcript, sanitize=False),
         )
 
 
