@@ -834,6 +834,59 @@ class GSDRunTests(unittest.TestCase):
             run.assert_not_called()
 
 
+    def test_orchestrator_entry_validates_approved_objective_and_scope_before_dispatch(self):
+        calls = []
+
+        def native(project, tasks, approved, alias, gate, **options):
+            calls.append((project, tasks, approved, alias, gate, options))
+            return {"alpha", "beta", "join"}
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(dispatch, "_plan") as planner, \
+                patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch") as run, \
+                patch.object(gsd_waves, "dispatch_waves", side_effect=native) as wave_run, \
+                redirect_stdout(out), redirect_stderr(err):
+            code = dispatch.orchestrate_approved_plan(
+                "normal objective", set(APPROVED), phased_plan(),
+                project=self.project, gateway_alias="local",
+            )
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertIn("accepted: alpha, beta, join", out.getvalue())
+        planner.assert_not_called()
+        preflight.assert_called_once_with("local")
+        run.assert_not_called()
+        wave_run.assert_called_once()
+        project, tasks, approved, alias, gate, options = calls[0]
+        self.assertEqual(project, self.project)
+        self.assertEqual([task["id"] for task in tasks], ["alpha", "beta", "join"])
+        self.assertEqual(approved, APPROVED)
+        self.assertEqual(alias, "local")
+        self.assertIs(gate, dispatch._gate)
+        self.assertEqual(options, {})
+
+        widened = phased_plan()
+        widened["phases"][0]["tasks"][0]["writes"] = ["src/unapproved.py"]
+        mismatched = dict(phased_plan(), objective="a different objective")
+        for label, objective, plan, message in (
+            ("scope widening", "normal objective", widened, "outside approved scope"),
+            ("objective mismatch", "normal objective", mismatched, "objective does not match"),
+        ):
+            with self.subTest(label), patch.object(dispatch, "_preflight") as preflight, \
+                    patch.object(dispatch, "_plan") as planner, \
+                    patch.object(dispatch, "_dispatch") as run, \
+                    patch.object(gsd_waves, "dispatch_waves") as wave_run:
+                with self.assertRaisesRegex(ValueError, message):
+                    dispatch.orchestrate_approved_plan(
+                        objective, set(APPROVED), plan,
+                        project=self.project, gateway_alias="local",
+                    )
+                planner.assert_not_called()
+                preflight.assert_not_called()
+                run.assert_not_called()
+                wave_run.assert_not_called()
+
+
 class ToolingRegistrationTests(unittest.TestCase):
     def test_tooling_changes_registers_gsd_wave_adapter_and_tests(self):
         from tooling_changes import affects_cli

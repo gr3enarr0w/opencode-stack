@@ -870,6 +870,36 @@ def _approved_phased_plan(value, objective):
     return value["plan"]
 
 
+def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None):
+    """Trusted Orchestrator entry point for an explicitly approved phased plan.
+
+    Objective and file scope are supplied independently by the caller, never
+    derived from prompts or repository files. The plan is validated against
+    that scope before main is invoked, and the same objective is used for the
+    dispatch and the in-memory approved plan.
+    """
+    if not isinstance(objective, str) or not objective.strip():
+        raise ValueError("objective must be nonempty")
+    if isinstance(approved, (str, bytes)) or not isinstance(approved, (set, frozenset, list, tuple)):
+        raise ValueError("approved scope must be an explicit collection of paths")
+    approved_scope = list(approved)
+    if not approved_scope or any(not isinstance(path, str) or not path.strip() for path in approved_scope):
+        raise ValueError("approved scope must contain explicit paths")
+    if not isinstance(plan, dict):
+        raise ValueError("invalid approved phased plan")
+    if "objective" in plan and plan["objective"] != objective:
+        raise ValueError("approved phased plan objective does not match")
+    _gsd_waves_module().translate_plan(plan, set(approved_scope))
+    argv = [
+        objective,
+        "--project", str(project),
+        "--approved", *sorted(approved_scope),
+    ]
+    if gateway_alias is not None:
+        argv.extend(["--gateway-alias", gateway_alias])
+    return main(argv, approved_phased_plan={"objective": objective, "plan": plan})
+
+
 def _gsd_waves_module():
     try:
         from .. import gsd_waves
