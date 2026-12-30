@@ -63,6 +63,36 @@ class OwnedProcessIntegrationTests(unittest.TestCase):
         self.assertTrue(managed.resume("owner", "project", run_id, rev, (), 1, 600))
         self.assertEqual(OwnedProcess._state(descendant, proc.pid), "running")
 
+    def test_supervisor_starts_binds_pauses_resumes_and_closes_child_group(self):
+        clock = Clock()
+        managed = RunSupervisor(clock, lambda _: False)
+        run_id = managed.add("owner", "project", RunBudget(100, clock, 500))
+        code = (
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        handle = managed.start_process(
+            "owner", "project", run_id,
+            [sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.1)
+            self.assertEqual(
+                managed.pause("owner", "project"), {run_id: PAUSED})
+            self.assertEqual(OwnedProcess._state(handle.pid, handle.pid), "stopped")
+            rev = managed.revision("owner", "project", run_id)
+            self.assertTrue(managed.resume(
+                "owner", "project", run_id, rev, (), 1, 600))
+            self.assertEqual(OwnedProcess._state(handle.pid, handle.pid), "running")
+            with self.assertRaises(ValueError):
+                managed.start_process("owner", "project", run_id, ["fixture"])
+        finally:
+            self.assertTrue(managed.close_process("owner", "project", run_id))
+        self.assertIsNotNone(handle.poll())
+        self.assertFalse(managed.close_process("owner", "project", run_id))
+
     def test_verified_group_descendants_and_restart(self):
         proc, descendant = self.spawn()
         owned = OwnedProcess(proc.pid, proc.pid)

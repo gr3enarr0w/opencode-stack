@@ -903,6 +903,66 @@ class OwnedProcessTests(unittest.TestCase):
         self.assertEqual(remote.send_remote("pause", "bob"), False)
         self.assertEqual(len(sent), 1)
 
+    def test_start_process_binds_child_requires_ack_and_closes_group(self):
+        from unittest.mock import patch
+        stopped, resumed = [], []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            owned = self.OwnedProcess(4321, 4321, expected_start="recorded")
+        owned.stop = lambda: stopped.append(True) or True
+        owned.resume = lambda: resumed.append(True) or True
+        supervisor = RunSupervisor(self.clock, lambda _: False)
+        run_id = supervisor.add("alice", "p", RunBudget(100, self.clock, 500))
+        closed = []
+        class Handle:
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                closed.append(timeout)
+        with patch.object(
+            self.OwnedProcess, "start_group",
+            return_value=(Handle(), owned),
+        ) as start:
+            handle = supervisor.start_process("alice", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.start_process("alice", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.start_process("bob", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.bind_process("bob", "p", run_id, owned)
+            start.assert_called_once_with(
+                ["fixture"], remote_send=None, owner_id=None, cwd=None,
+                env=None, stdin=None, stdout=None, stderr=None,
+            )
+            self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+            rev = supervisor.revision("alice", "p", run_id)
+            self.assertTrue(supervisor.resume(
+                "alice", "p", run_id, rev, (), 1, 600))
+            self.assertEqual(stopped, [True])
+            self.assertEqual(resumed, [True])
+            self.assertFalse(supervisor.close_process("alice", "q", run_id))
+            self.assertTrue(supervisor.close_process("alice", "p", run_id))
+            self.assertFalse(supervisor.close_process("alice", "p", run_id))
+            self.assertIsNotNone(handle)
+            self.assertEqual(closed, [])
+        with self.assertRaises(ValueError):
+            self.OwnedProcess.start_group(["fixture"], stdout=subprocess.PIPE)
+
+    def test_start_process_rejects_arbitrary_pid_inputs_and_remote_owner(self):
+        from unittest.mock import patch
+        supervisor = RunSupervisor(self.clock, lambda _: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, 500), (), remote=True)
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            wrong_owner = self.OwnedProcess(4321, 4321, owner_id="bob")
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("alice", "p", run_id, wrong_owner)
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("alice", "q", run_id, wrong_owner)
+        self.assertFalse(supervisor.close_process("alice", "p", run_id))
+        for command in (None, [], ["fixture", ""], ["fixture", 1], "fixture"):
+            with self.assertRaises(ValueError):
+                self.OwnedProcess.start_group(command)
+
     def test_bound_owned_process_requires_ack_and_resume_handler(self):
         from unittest.mock import patch
         stopped, resumed = [], []

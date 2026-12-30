@@ -357,6 +357,40 @@ class OwnedProcess:
             return False
         return self._observe(False, True)
 
+    @classmethod
+    def start_group(cls, command, *, remote_send=None, owner_id=None,
+                    cwd=None, env=None, stdin=None, stdout=None, stderr=None):
+        """Start an owned command as its own session/group and bind it later."""
+        if (
+            not isinstance(command, (list, tuple)) or not command
+            or any(not isinstance(part, str) or not part for part in command)
+        ):
+            raise ValueError("command must be a non-empty string sequence")
+        if owner_id is not None and (
+            not isinstance(owner_id, str) or not owner_id
+        ):
+            raise ValueError("owner_id must be a non-empty string")
+        if remote_send is not None and not callable(remote_send):
+            raise ValueError("remote_send must be callable")
+        if any(value == subprocess.PIPE for value in (stdin, stdout, stderr)):
+            raise ValueError("pipe handles are not supported for owned groups")
+        process = subprocess.Popen(
+            list(command), start_new_session=True, cwd=cwd, env=env,
+            stdin=stdin, stdout=stdout, stderr=stderr,
+        )
+        try:
+            return process, cls(
+                process.pid, process.pid, owner_id=owner_id,
+                remote_send=remote_send,
+            )
+        except Exception:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (AttributeError, OSError):
+                pass
+            process.wait()
+            raise
+
     def send_remote(self, action, owner_id=None):
         """Send one ownership-bound remote request; missing ack is not retried."""
         if action not in ("pause", "resume"):
@@ -401,14 +435,54 @@ class RunSupervisor:
         self._runs = {}
         self._processes = {}
         self._next_id = 0
+        self._bindings = {}
 
     def bind_process(self, owner, project, run_id, process):
         """Bind one run to an already ownership-verified OwnedProcess."""
         if not isinstance(process, OwnedProcess):
             raise ValueError("process must be an OwnedProcess")
-        if self._get(owner, project, run_id) is None:
+        run = self._get(owner, project, run_id)
+        if run is None or (run.remote and run.owner != process.owner_id):
             raise ValueError("run ownership mismatch")
         self._processes[(owner, project, run_id)] = process
+
+    def start_process(self, owner, project, run_id, command, remote_send=None,
+                      *, cwd=None, env=None, stdin=None, stdout=None,
+                      stderr=None):
+        """Start and bind a supervised child group without caller-supplied PIDs."""
+        run = self._get(owner, project, run_id)
+        if run is None:
+            raise ValueError("run ownership mismatch")
+        key = (owner, project, run_id)
+        if key in self._bindings:
+            raise ValueError("run already has a supervised process")
+        owner_id = run.owner if run.remote else None
+        process_handle, process = OwnedProcess.start_group(
+            command, remote_send=remote_send, owner_id=owner_id, cwd=cwd,
+            env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+        )
+        self._bindings[key] = process_handle
+        self._processes[key] = process
+        return process_handle
+
+    def close_process(self, owner, project, run_id, timeout=5):
+        """Stop and reap a child started by this supervisor."""
+        key = (owner, project, run_id)
+        handle = self._bindings.pop(key, None)
+        self._processes.pop(key, None)
+        if handle is None:
+            return False
+        if handle.poll() is None:
+            try:
+                os.killpg(handle.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                handle.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                handle.kill()
+                handle.wait(timeout=timeout)
+        return True
 
     CHECKPOINT_KEYS = frozenset(("version", "owner", "project", "runs"))
     RUN_KEYS = frozenset((
