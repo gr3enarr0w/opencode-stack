@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -60,6 +61,20 @@ print("442-QUICK-RECENT", flush=True)
 '''
 
 FAILING_WORKER = QUICK_WORKER + "raise SystemExit(7)\n"
+
+PTY_WORKER = r'''
+import pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+with path.with_name(path.name + ".starts").open("a") as stream:
+    stream.write("start\n")
+print("442-PTY-RECENT-" + path.name, flush=True)
+if path.name.startswith("pty-input"):
+    line = sys.stdin.readline().strip()
+    path.parent.joinpath(path.name + ".received").write_text(line)
+    print("442-PTY-RECEIPT:" + line, flush=True)
+for tick in range(400):
+    time.sleep(.05)
+'''
 
 
 class BackgroundJobsTests(unittest.TestCase):
@@ -599,6 +614,160 @@ class BackgroundJobsTests(unittest.TestCase):
                                   "--tail", "0", ok=False).returncode, 2)
         self.assertEqual(self.cli("output", "--owner", self.owner, "--job", job["job"],
                                   "--tail", "999999", ok=False).returncode, 2)
+
+    def test_pty_replay_and_input_do_not_deadlock_on_meta_lock(self):
+        job_id = self.start(self.owner, PTY_WORKER, "pty-input-lock", "--pty")["job"]
+        job_dir = self.state / "jobs" / job_id
+        self.wait_for(lambda: (job_dir / "output.log").exists() and
+                      b"442-PTY-RECENT-pty-input-lock" in (job_dir / "output.log").read_bytes(),
+                      "worker did not enter its terminal")
+
+        def run_in_thread(fn):
+            result = {}
+
+            def target():
+                try:
+                    result["value"] = fn()
+                except BaseException as exc:
+                    result["error"] = exc
+
+            thread = threading.Thread(target=target, daemon=True)
+            thread.start()
+            thread.join(2)
+            self.assertFalse(thread.is_alive(), "PTY control blocked on metadata lock")
+            if "error" in result:
+                raise result["error"]
+            return result["value"]
+
+        replay = run_in_thread(lambda: background_jobs.pty_replay(
+            self.state, self.owner, job_id, pane="pane-1", tail=4096))
+        self.assertIn("442-PTY-RECENT-pty-input-lock", replay["output"])
+        self.assertFalse(replay["input_available"])
+        with self.assertRaises(background_jobs.JobDenied):
+            background_jobs.pty_input(self.state, self.owner, job_id, pane="pane-1", text="bad")
+        background_jobs.pty_attach(self.state, self.owner, job_id, pane="pane-1")
+        self.assertEqual(replay["pane"], "pane-1")
+        self.assertFalse(replay["input_replayed"])
+        with self.assertRaises(background_jobs.JobDenied):
+            background_jobs.pty_replay(self.state, self.other_owner, job_id, pane="pane-1")
+        with self.assertRaises(background_jobs.JobDenied):
+            background_jobs.pty_replay(self.state, self.owner, job_id, pane="pane-other")
+        sent = run_in_thread(lambda: background_jobs.pty_input(
+            self.state, self.owner, job_id, pane="pane-1", text="fixture-input"))
+        self.assertTrue(sent["delivered"])
+        self.assertFalse(sent["input_replayed"])
+        self.assertEqual((job_dir / "pty.input").read_text(), "fixture-input\n")
+        with self.assertRaises(background_jobs.JobDenied):
+            background_jobs.pty_input(self.state, self.other_owner, job_id,
+                                      pane="pane-1", text="bad")
+        with self.assertRaises(background_jobs.JobDenied):
+            background_jobs.pty_input(self.state, self.owner, job_id,
+                                      pane="pane-other", text="bad")
+
+    def test_pty_fallback_replays_by_owner_and_pane_after_reconnect_without_new_start(self):
+        job = self.start(self.owner, PTY_WORKER, "pty-replay-job", "--pty")
+        self.assertTrue(job["pty"]["supported"])
+        self.wait_for(lambda: "442-PTY-RECENT-pty-replay-job" in
+                      json.loads(self.cli("pty", "replay", "--owner", self.owner,
+                                          "--job", job["job"], "--pane", "pane-1").stdout)["output"],
+                      "pty replay did not recover terminal output")
+        seen = self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                        "--pane", "pane-1", "--tail", "4096")
+        replay = json.loads(seen.stdout)
+        self.assertEqual((replay["owner"], replay["job"], replay["pane"]),
+                         (self.owner, job["job"], "pane-1"))
+        self.assertIn("442-PTY-RECENT-pty-replay-job", replay["output"])
+        self.assertTrue(replay["active"])
+        self.assertFalse(replay["input_replayed"])
+        self.assertEqual(self.start_count("pty-replay-job"), 1)
+        # Same owner and pane replay after a disconnect returns the same recovered bytes.
+        replay_cwd = self.root / "pty-reconnected-client"
+        replay_cwd.mkdir()
+        again = json.loads(self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                                    "--pane", "pane-1", "--tail", "4096", cwd=replay_cwd).stdout)
+        self.assertEqual(again["output"], replay["output"])
+        self.assertEqual(self.start_count("pty-replay-job"), 1)
+        # Cross-owner and wrong-pane accesses are denied and never expose output.
+        denied = self.cli("pty", "replay", "--owner", self.other_owner, "--job", job["job"],
+                          "--pane", "pane-1", ok=False)
+        self.assertEqual(denied.returncode, 3)
+        self.assertEqual(denied.stdout, "")
+        wrong_pane = self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                              "--pane", "pane-other", ok=False)
+        self.assertEqual(wrong_pane.returncode, 3)
+        self.assertEqual(wrong_pane.stdout, "")
+        # Replay bound the owner's pane above, and a same-owner attach on that
+        # pane remains compatible; a different pane still cannot attach or input.
+        self.assertEqual(self.cli("pty", "attach", "--owner", self.owner, "--job", job["job"],
+                                  "--pane", "pane-other", ok=False).returncode, 3)
+        self.assertEqual(self.cli("pty", "attach", "--owner", self.owner, "--job", job["job"],
+                                  "--pane", "pane-1").returncode, 0)
+        self.wait_status(self.owner, job["job"], lambda row: row["state"] == "running",
+                         "pty replay job did not reach running")
+        self.assertEqual(self.cli("pty", "input", "--owner", self.owner, "--job", job["job"],
+                                  "--pane", "pane-1", "--text", "replay-owner-input").returncode, 0)
+        self.cli("cancel", "--owner", self.owner, "--job", job["job"], "--grace", "1")
+        tail = json.loads(self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                                   "--pane", "pane-1").stdout)
+        self.assertIn("442-PTY-RECENT-pty-replay-job", tail["output"])
+        self.assertFalse(tail["active"])
+
+    def test_pty_fallback_input_is_owner_pane_scoped_and_rejects_sibling_or_unsupported_job(self):
+        job = self.start(self.owner, PTY_WORKER, "pty-input-job", "--pty")
+        sibling = self.start(self.other_owner, LONG_WORKER, "pty-input-sibling")
+        self.wait_heartbeat("pty-input-sibling")
+        self.assertTrue(job["pty"]["supported"])
+        attached = self.cli("pty", "attach", "--owner", self.owner, "--job", job["job"],
+                            "--pane", "pane-input")
+        self.assertEqual(attached.returncode, 0)
+        self.wait_status(self.owner, job["job"], lambda row: row["state"] == "running",
+                         "pty input job did not reach running")
+        sent = json.loads(self.cli("pty", "input", "--owner", self.owner, "--job", job["job"],
+                                   "--pane", "pane-input", "--text", "fixture-input").stdout)
+        self.assertEqual((sent["job"], sent["pane"], sent["input"]),
+                         (job["job"], "pane-input", "fixture-input"))
+        self.assertTrue(sent["delivered"])
+        self.assertFalse(sent["input_replayed"])
+        self.wait_for(lambda: (self.root / "pty-input-job.received").exists()
+                      and (self.root / "pty-input-job.received").read_text() == "fixture-input",
+                      "pty input was not received by the fixture worker")
+        # Replay recovers worker output/receipt and never replays or duplicates input.
+        self.wait_for(lambda: "442-PTY-RECEIPT:fixture-input" in
+                      json.loads(self.cli("pty", "replay", "--owner", self.owner, "--job",
+                                          job["job"], "--pane", "pane-input").stdout)["output"],
+                      "pty receipt was not replayed")
+        replayed = json.loads(self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                                       "--pane", "pane-input").stdout)
+        self.assertEqual(replayed["input_replayed"], False)
+        self.assertEqual((self.root / "pty-input-job.received").read_text(), "fixture-input")
+        # A different owner or pane cannot input into this job, and siblings keep running.
+        denied = self.cli("pty", "input", "--owner", self.other_owner, "--job", job["job"],
+                          "--pane", "pane-input", "--text", "bad", ok=False)
+        self.assertEqual(denied.returncode, 3)
+        wrong_pane = self.cli("pty", "input", "--owner", self.owner, "--job", job["job"],
+                              "--pane", "pane-other", "--text", "bad", ok=False)
+        self.assertEqual(wrong_pane.returncode, 3)
+        # Unsupported jobs (started without --pty) expose no input control.
+        plain = self.start(self.owner, LONG_WORKER, "non-pty")
+        self.wait_heartbeat("non-pty")
+        self.assertFalse(plain["pty"]["supported"])
+        unsupported = self.cli("pty", "input", "--owner", self.owner, "--job", plain["job"],
+                               "--pane", "pane-input", "--text", "bad", ok=False)
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertIn("unsupported", unsupported.stderr.lower())
+        self.assertTrue(self.status(self.other_owner, sibling["job"])["active"])
+        self.assertEqual(self.start_count("pty-input-job"), 1)
+        self.assertEqual(self.start_count("pty-input-sibling"), 1)
+        # Cancelling the job releases its PTY controls and replay still reads the persisted tail.
+        self.cli("cancel", "--owner", self.owner, "--job", job["job"], "--grace", "1")
+        closed = self.cli("pty", "input", "--owner", self.owner, "--job", job["job"],
+                          "--pane", "pane-input", "--text", "bad", ok=False)
+        self.assertNotEqual(closed.returncode, 0)
+        tail = json.loads(self.cli("pty", "replay", "--owner", self.owner, "--job", job["job"],
+                                   "--pane", "pane-input").stdout)
+        self.assertIn("442-PTY-RECEIPT:fixture-input", tail["output"])
+        self.assertFalse(tail["active"])
+        self.assertTrue(self.status(self.other_owner, sibling["job"])["active"])
 
 
 if __name__ == "__main__":
