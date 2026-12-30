@@ -7,10 +7,12 @@ launchd or user state is touched.
 
 import json
 import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import plistlib
 import stat
 import tempfile
+import threading
 import unittest
 
 import managed_jobs
@@ -1145,6 +1147,236 @@ class UpgradeRollbackTests(unittest.TestCase):
         for host_name in ("host-one", "host-two"):
             for check in upgrade_rollback.HEALTH_CHECKS:
                 self.assertIn((host_name, check, "release-1"), calls)
+
+    def test_failed_probe_callbacks_roll_back_and_wrong_client_version_fails(self):
+        for case_index, failing in enumerate(
+            ("terminal", "desktop", "discovery", "wrong-version")
+        ):
+            with self.subTest(probe=failing):
+                fixture = self.prepare_upgrade(
+                    f"probes-{case_index}", domain_base=2900 + case_index * 10
+                )
+                hosts = fixture["hosts"]
+
+                def discovery_probe(**context):
+                    if failing == "discovery" and context["revision"] == "release-2":
+                        return {"ok": False, "error": "authenticated discovery returned 401"}
+                    return {"ok": True, "authenticated": True}
+
+                def client_probe(**context):
+                    if context["revision"] == "release-1":
+                        return {"ok": True, "version": "1.0.0"}
+                    if failing == "wrong-version":
+                        return {"ok": True, "version": "9.9.9"}
+                    if context["check"] == failing:
+                        return {"ok": False, "error": f"{failing} version probe failed"}
+                    return {
+                        "ok": True,
+                        "version": context["expected_version"],
+                    }
+
+                runtimes = self.make_runtimes(hosts, fixture["stage_v2"])
+                for runtime in runtimes.values():
+                    runtime["discovery_probe"] = discovery_probe
+                    runtime["client_probe"] = client_probe
+                result = upgrade_rollback.apply(fixture["directory"], runtimes)
+                self.assertEqual(result["status"], "rolled-back")
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["failure"]["operation"], "activate")
+                for host in hosts:
+                    self.assert_stage_applied(
+                        host, fixture["stage_v1"], fixture["artifacts_v1"]
+                    )
+                    self.assert_registered(host)
+                    self.assert_preserved(host, fixture["baselines"][host.name])
+                evidence = upgrade_rollback.read_evidence(fixture["directory"])
+                expected_checks = ("terminal",) if failing == "wrong-version" else (failing,)
+                for check in expected_checks:
+                    self.assertTrue(any(
+                        not entry["ok"]
+                        and entry["operation"] == "activate"
+                        and entry["check"] == check
+                        and entry["host"] == "host-one"
+                        for entry in evidence
+                    ))
+
+    def test_missing_discovery_refused_before_install(self):
+        fixture = self.prepare_upgrade("installed-probe", domain_base=2950)
+        hosts = fixture["hosts"]
+        runtimes = self.make_runtimes(hosts, fixture["stage_v2"])
+        before = [host.launchctl.mutations() for host in hosts]
+        with self.assertRaisesRegex(upgrade_rollback.UpgradeRollbackError, "discovery"):
+            upgrade_rollback.apply(fixture["directory"], runtimes)
+        self.assertEqual(before, [host.launchctl.mutations() for host in hosts])
+        for host in hosts:
+            self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+
+    def test_default_probes_pinned_loopback_and_persistent_bad_binary_recovery(self):
+        allowed = "upgrade-rollback-fixture-scoped-token"
+        state = {"replies": []}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer " + allowed:
+                    self.send_error(401)
+                    return
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/other")
+                    self.end_headers()
+                    return
+                reply = state["replies"].pop(0) if state["replies"] else (200, b"[]")
+                status, body = reply
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        runtime = {"discovery_token": allowed}
+        env = {"OPENCODE_GATEWAY_DISCOVERY_TOKEN": allowed}
+
+        state["replies"] = [(200, b'{"data":[{"id":"auto"}]}')]
+        probe = upgrade_rollback._default_discovery_probe(
+            {**runtime, "discovery_url": base + "/ok"}, home=self.root, env={})
+        self.assertEqual(probe, {"ok": True, "authenticated": True})
+
+        for url in (
+            base + "/ok",
+            "http://user:pass@127.0.0.1:%d/ok" % server.server_port,
+            "http://example.invalid:%d/ok" % server.server_port,
+            "http://127.0.0.1:%d/redirect" % server.server_port,
+        ):
+            result = upgrade_rollback._default_discovery_probe(
+                {**runtime, "discovery_url": url}, home=self.root, env={})
+            self.assertFalse(result["ok"], url)
+            self.assertNotIn(str(server.server_port), result["error"])
+
+        # No activation when discovery is unset or only a provider/generic token exists.
+        self.assertFalse(upgrade_rollback._default_discovery_probe(
+            {}, home=self.root, env={})["ok"])
+        for bad_env in (
+            {"PROVIDER_API_KEY": "provider-secret-123456"},
+            {"GATEWAY_API_KEY": "gateway-secret-123456"},
+            {"OPENCODE_GATEWAY_TOKEN": "generic-secret-123456"},
+        ):
+            self.assertFalse(upgrade_rollback._default_discovery_probe(
+                {"discovery_url": base + "/ok"}, home=self.root, env=bad_env)["ok"])
+        self.assertFalse(upgrade_rollback._default_discovery_probe(
+            {"discovery_url": base + "/ok", "token": "generic-secret-123456"},
+            home=self.root, env={})["ok"])
+        self.assertFalse(upgrade_rollback._default_discovery_probe(
+            {"discovery_url": "http://example.invalid:1/ok", "discovery_token": allowed},
+            home=self.root, env={})["ok"])
+        for body in (b"not-json", b'{"models": "bad"}', b'{"ok": false}'):
+            state["replies"] = [(200, body)]
+            self.assertFalse(upgrade_rollback._default_discovery_probe(
+                {**runtime, "discovery_url": base + "/ok"},
+                home=self.root, env={})["ok"])
+
+        # Explicit client paths only; no PATH search, inherited credentials, or raw errors.
+        marker = self.root / "env-leak"
+        client_dir = self.root / "clients"
+        client_dir.mkdir()
+        leaking = client_dir / "leak.sh"
+        leaking.write_text(
+            "#!/bin/sh\necho \"$PROVIDER_API_KEY|$OPENCODE_GATEWAY_TOKEN\"\n",
+            encoding="utf-8")
+        leaking.chmod(0o700)
+        state_name = self.root / "client-state"
+        state_name.write_text("v2.7.0", encoding="utf-8")
+        script = client_dir / "opencode"
+        script.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then\n"
+            f"  printf '%s\\n' \"$(cat '{state_name}')\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8")
+        script.chmod(0o700)
+        path_runtime = {"env": {"PATH": str(self.root / "missing")}, "home": self.root}
+        self.assertFalse(upgrade_rollback._default_client_probe(
+            path_runtime, check="terminal", home=self.root, env={},
+            expected_version="2.7.0")["ok"])
+        self.assertFalse(upgrade_rollback._default_client_probe(
+            {"client_binaries": {"terminal": str(leaking)}}, check="terminal",
+            home=self.root, env={"PROVIDER_API_KEY": "provider-secret-123456",
+                                 "OPENCODE_GATEWAY_TOKEN": "generic-secret-123456"},
+            expected_version="2.7.0")["ok"])
+        self.assertTrue(upgrade_rollback._default_client_probe(
+            {"client_binaries": {"terminal": str(script)}}, check="terminal",
+            home=self.root, env={}, expected_version="2.7.0")["ok"])
+        self.assertFalse(upgrade_rollback._default_client_probe(
+            {"client_binaries": {"terminal": str(self.root / "absent.sh")}},
+            check="terminal", home=self.root, env={},
+            expected_version="2.7.0")["ok"])
+        for raw in (
+            {"discovery_url": base + "/ok"},
+            {"discovery_url": base + "/ok", "discovery_token": ""},
+        ):
+            result = upgrade_rollback._default_discovery_probe(
+                raw, home=self.root, env={})
+            self.assertFalse(result["ok"])
+            self.assertNotIn("Traceback", result["error"])
+        state["replies"] = [(500, b"boom")]
+        result = upgrade_rollback._default_discovery_probe(
+            {**runtime, "discovery_url": base + "/ok"}, home=self.root, env={})
+        self.assertFalse(result["ok"])
+        self.assertNotIn(allowed, result["error"])
+
+        fixture = self.prepare_upgrade("default-probes", domain_base=2970)
+        hosts = fixture["hosts"]
+        state["replies"] = [(200, b'{"data":[{"id":"auto"}]}') for _ in range(8)]
+        for host in hosts:
+            host_bin = host.home / "bin"
+            host_bin.mkdir(parents=True, exist_ok=True)
+            (host_bin / "opencode").symlink_to(script)
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"],
+            env={"OPENCODE_GATEWAY_DISCOVERY_TOKEN": allowed},
+        )
+        for host in hosts:
+            runtimes[host.name]["discovery_url"] = base + "/ok"
+            runtimes[host.name]["client_binaries"] = {
+                "terminal": str(host.home / "bin/opencode"),
+                "desktop": str(host.home / "bin/opencode"),
+            }
+        result = upgrade_rollback.apply(fixture["directory"], runtimes)
+        self.assertEqual(result["status"], "rollback-incomplete")
+        self.assertFalse(result["complete"])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            not entry["ok"] and entry["operation"] == "activate"
+            and entry["check"] == "terminal" and entry["host"] == hosts[0].name
+            for entry in evidence))
+        self.assertFalse(any(
+            not entry["ok"] and entry["operation"] == "activate"
+            and entry["check"] == "desktop"
+            for entry in evidence))
+
+        state_name.write_text("1.0.0", encoding="utf-8")
+        state["replies"] = [(200, b'{"data":[{"id":"auto"}]}') for _ in range(8)]
+        resumed = upgrade_rollback.resume(
+            fixture["directory"], runtimes, apply=True)
+        self.assertEqual(resumed["status"], "rolled-back")
+        self.assertTrue(resumed["complete"])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            not entry["ok"] and entry["check"] == "terminal"
+            for entry in evidence))
+        for host in hosts:
+            self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+            self.assert_registered(host)
 
     def test_tooling_changes_registers_upgrade_rollback_paths(self):
         self.assertTrue(tooling_changes.affects_cli("gateway/upgrade_rollback.py"))

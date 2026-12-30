@@ -25,11 +25,16 @@ from __future__ import annotations
 from contextlib import ExitStack
 from hashlib import sha256
 import inspect
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import install_inventory
 import managed_jobs
@@ -838,7 +843,8 @@ def _add_evidence(directory, plan, state, homes, host, operation, check, ok, det
     return entry
 
 
-def _invoke_callback(function, *, home, env, check, revision, host, phase):
+def _invoke_callback(function, *, home, env, check, revision, host, phase,
+                     expected_version=None):
     available = {
         "home": home,
         "env": env,
@@ -847,6 +853,7 @@ def _invoke_callback(function, *, home, env, check, revision, host, phase):
         "revision": revision,
         "host": host,
         "phase": phase,
+        "expected_version": expected_version,
     }
     try:
         signature = inspect.signature(function)
@@ -928,7 +935,233 @@ def _invoke_context(function, available, positional_order):
     return function(*(available[name] for name in positional_order[:count]))
 
 
+def _explicit_client_binary(runtime, check):
+    """Only an explicitly configured client path is accepted; never search PATH."""
+    binaries = runtime.get("client_binaries")
+    if not isinstance(binaries, dict):
+        return None
+    configured = binaries.get(check) or binaries.get("cli" if check == "terminal" else check)
+    if not isinstance(configured, str) or not configured.strip():
+        return None
+    path = Path(configured)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    return str(path)
+
+
+def _client_probe_env(env):
+    """Minimal environment: no inherited provider or generic credentials."""
+    safe = {}
+    if isinstance(env, dict):
+        for key in ("HOME", "LANG", "LC_ALL", "TMPDIR"):
+            value = env.get(key)
+            if isinstance(value, str) and value:
+                safe[key] = value
+    return safe
+
+
+def _parse_client_version(output):
+    """Parse opencode v2.7.0 and plain/semver style --version output."""
+    text = (output or "").strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^(?:opencode\s+)?v?(\d+(?:\.\d+)+(?:[-+][A-Za-z0-9.-]+)?)$", line, re.I)
+        if match:
+            return match.group(1)
+    match = re.search(r"\bv?(\d+(?:\.\d+)+(?:[-+][A-Za-z0-9.-]+)?)\b", text)
+    return match.group(1) if match else ""
+
+
+def _default_client_probe(runtime, *, check, home, env, expected_version):
+    """Probe the explicitly configured client binary for the expected version."""
+    binary = _explicit_client_binary(runtime, check)
+    if not binary:
+        return {
+            "ok": False,
+            "error": f"installed {check} client binary path is not explicitly configured",
+        }
+    try:
+        completed = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=_client_probe_env(env),
+            check=False,
+        )
+    except Exception:
+        return {"ok": False, "error": f"{check} client version probe could not run"}
+    if completed.returncode != 0:
+        return {
+            "ok": False,
+            "error": f"{check} client version probe exited {completed.returncode}",
+        }
+    version = _parse_client_version(completed.stdout or completed.stderr)
+    if not version:
+        return {"ok": False, "error": f"{check} client version probe returned no version"}
+    if expected_version is not None and version != expected_version:
+        return {
+            "ok": False,
+            "version": version,
+            "error": f"{check} client version {version} does not match {expected_version}",
+        }
+    return {"ok": True, "version": version}
+
+
+def _loopback_hostname(hostname):
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _pinned_loopback_discovery_url(raw_url):
+    """Accept only an http(s) URL pinned to a literal loopback endpoint."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if not parsed.hostname or not _loopback_hostname(parsed.hostname):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname.lower()
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, parsed.query, ""))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def _default_discovery_probe(runtime, *, home, env):
+    """Verify explicit scoped discovery credential against pinned loopback only."""
+    url = runtime.get("discovery_url") or runtime.get("gateway_url")
+    if url is None and isinstance(env, dict):
+        url = env.get("OPENCODE_GATEWAY_DISCOVERY_URL")
+    pinned = _pinned_loopback_discovery_url(url)
+    if pinned is None:
+        return {
+            "ok": False,
+            "error": "authenticated discovery requires an explicit loopback endpoint",
+        }
+    token = runtime.get("discovery_token")
+    if token is None and isinstance(env, dict):
+        token = env.get("OPENCODE_GATEWAY_DISCOVERY_TOKEN")
+    if not isinstance(token, str) or not token.strip() or "\r" in token or "\n" in token:
+        return {"ok": False, "error": "authenticated discovery scoped token is missing"}
+    token = token.strip()
+    request = urllib.request.Request(
+        pinned,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+    try:
+        with opener.open(request, timeout=5) as response:
+            if response.status != 200:
+                return {"ok": False, "error": f"authenticated discovery returned {response.status}"}
+            if getattr(response, "geturl", lambda: pinned)() != pinned:
+                return {"ok": False, "error": "authenticated discovery endpoint changed"}
+            body = response.read(2 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"authenticated discovery returned HTTP {exc.code}"}
+    except Exception:
+        return {"ok": False, "error": "authenticated discovery request failed"}
+    if len(body) > 2 * 1024 * 1024:
+        return {"ok": False, "error": "authenticated discovery response is too large"}
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return {"ok": False, "error": "authenticated discovery response is not JSON"}
+    if isinstance(payload, dict):
+        if payload.get("ok") is False or payload.get("status") in ("error", "unauthenticated"):
+            return {"ok": False, "error": "authenticated discovery reported failure"}
+        models = payload.get("data", payload.get("models"))
+    else:
+        models = None
+    if not isinstance(models, list) or not models or any(
+        not isinstance(model, dict) or not isinstance(model.get("id"), str)
+        or not model["id"].strip() for model in models
+    ):
+        return {"ok": False, "error": "authenticated discovery model list is invalid"}
+    return {"ok": True, "authenticated": True}
+
+
+def _default_health_controls(runtime, home, env):
+    discovery_probe = runtime.get("discovery_probe")
+    client_probe = runtime.get("client_probe")
+
+    def discovery(**context):
+        probe = discovery_probe if callable(discovery_probe) else _default_discovery_probe
+        if callable(discovery_probe):
+            return _invoke_context(
+                discovery_probe,
+                context,
+                ("home", "env", "check", "revision", "host", "phase", "expected_version"),
+            )
+        try:
+            return _default_discovery_probe(runtime, home=home, env=env)
+        except Exception:
+            return {"ok": False, "error": "authenticated discovery failed"}
+
+    def client(check):
+        def probe(**context):
+            if callable(client_probe):
+                return _invoke_context(
+                    client_probe,
+                    context,
+                    ("home", "env", "check", "revision", "host", "phase", "expected_version"),
+                )
+            try:
+                return _default_client_probe(
+                    runtime,
+                    check=context.get("check", check),
+                    home=home,
+                    env=env,
+                    expected_version=context.get("expected_version"),
+                )
+            except Exception:
+                return {"ok": False, "error": f"{check} client version probe failed"}
+        return probe
+
+    return {
+        "discovery": discovery,
+        "terminal": client("terminal"),
+        "desktop": client("desktop"),
+    }
+
+
 def _resolve_health_controls(host_name, runtime, health):
+    defaults = None if health is not None or runtime.get("health") is not None else (
+        _default_health_controls(
+            runtime,
+            Path(runtime["home"]),
+            runtime.get("env") if isinstance(runtime.get("env"), dict) else os.environ,
+        )
+    )
     source = health if health is not None else runtime.get("health")
     if source is None:
         source = runtime
@@ -978,6 +1211,19 @@ def _resolve_health_controls(host_name, runtime, health):
         discovery = terminal = desktop = source
     else:
         discovery = terminal = desktop = None
+    if defaults is not None:
+        env = runtime.get("env") or {}
+        url = runtime.get("discovery_url") or runtime.get("gateway_url") or env.get("OPENCODE_GATEWAY_DISCOVERY_URL")
+        token = runtime.get("discovery_token") or env.get("OPENCODE_GATEWAY_DISCOVERY_TOKEN")
+        if callable(runtime.get("discovery_probe")) or (
+            _pinned_loopback_discovery_url(url) and isinstance(token, str) and token.strip()
+            and "\r" not in token and "\n" not in token
+        ):
+            discovery = discovery or defaults["discovery"]
+        if callable(runtime.get("client_probe")) or _explicit_client_binary(runtime, "terminal"):
+            terminal = terminal or defaults["terminal"]
+        if callable(runtime.get("client_probe")) or _explicit_client_binary(runtime, "desktop"):
+            desktop = desktop or defaults["desktop"]
     return {"discovery": discovery, "terminal": terminal, "desktop": desktop}
 
 
@@ -1050,8 +1296,20 @@ def _check_host_health(directory, plan, state, host_name, runtime, release, heal
                 revision=release["revision"],
                 host=host_name,
                 phase=operation,
+                expected_version=release["components"]["client"],
             )
             detail = _health_failure_detail(result)
+            if (
+                detail is None
+                and check in CLIENT_LAUNCH_PATHS
+                and isinstance(result, dict)
+                and "version" in result
+                and str(result["version"]) != release["components"]["client"]
+            ):
+                detail = (
+                    f"{check} client version {result['version']} does not match "
+                    f"{release['components']['client']}"
+                )
             if detail is not None:
                 raise HealthCheckError(detail)
         except Exception as exc:

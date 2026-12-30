@@ -106,10 +106,24 @@ extended.
   lifecycle and managed-jobs metadata, private service profile/wrapper/setup
   record, migration record and OpenCode configuration. Backups are retained for
   rollback and never placed in world-readable locations.
-- **Healthy revision gates.** Injected `discovery`, `terminal` and `desktop`
-  controls must all succeed on every host before an applied revision is marked
-  healthy. Authenticated discovery and both client launch paths are checked
-  separately; a missing control refuses the operation before writes.
+- **Healthy revision gates.** `discovery`, `terminal` and `desktop` controls
+  must all succeed on every host before an applied revision is marked healthy.
+  Injected callbacks still win and refuse the operation before writes when a
+  required callback is missing from an explicit map. Otherwise the defaults
+  perform an authenticated discovery request only against an explicitly
+  configured pinned loopback endpoint (`discovery_url` or
+  `OPENCODE_GATEWAY_DISCOVERY_URL`) using the scoped
+  `discovery_token`/`OPENCODE_GATEWAY_DISCOVERY_TOKEN` (never provider keys or
+  generic gateway tokens), rejecting userinfo, proxies, redirects, non-loopback
+  hosts and invalid model-list JSON with redacted errors. Client probes run
+  only explicitly configured `client_binaries` paths with a minimal environment
+  (no PATH search or inherited credentials), parse OpenCode v2.7.0 output and
+  compare it to the release's `client` component. `discovery_probe` and
+  `client_probe` runtime callbacks replace those probes for fixtures; a failed,
+  timed-out, missing-binary, invalid-configuration or mismatched-version probe
+  is recorded in redacted evidence and triggers rollback to the previous
+  release. A persistent bad binary also fails rollback health and is reported
+  as `rollback-incomplete` until repaired and resumed.
 - **Failure-driven restoration.** Failed journal application, failed activation,
   stale live state and failed health checks trigger restoration in a safe order:
   recover/downgrade managed services, restore owned metadata and service inputs,
@@ -163,9 +177,11 @@ affected integration checks. Run `./test.sh --changed origin/main` and
 - Hosts are local disposable homes with supplied `launchctl` doubles. Real SSH
   transport, remote stage copying, macOS `launchd` registration, Keychain
   resolution and installed services remain unverified here.
-- Health controls are injected callbacks; this module does not itself speak to a
-  live gateway or launch an OpenCode client. Live-service checks must run
-  separately under explicit authorization and without spending provider credits.
+- Health controls default to an authenticated discovery request and installed
+  client `--version` probes, but tests replace them with injectable
+  `discovery_probe`/`client_probe` callbacks or synthetic fixture binaries.
+  Live-service checks must still run separately under explicit authorization
+  and without spending provider credits.
 - The underlying journal coordinates the managed LaunchAgent/artifact upgrade
   path. Broader package upgrades and real cross-host transport are separate
   work.
