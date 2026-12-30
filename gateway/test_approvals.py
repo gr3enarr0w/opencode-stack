@@ -63,6 +63,28 @@ class ApprovalPolicyTests(unittest.TestCase):
             fields["working_directory"] = cwd
         return request("edit", request_id=request_id, session_id=session_id, **fields)
 
+    def test_host_stale_and_ambiguous_edit_rejected(self):
+        target = self.workspace / "file.txt"
+        for initial,changed in (("old\n","old changed\n"), ("old old\n",None),
+                                ("old\n","old\n"), ("other\n", None)):
+            with self.subTest(initial=initial,changed=changed):
+                target.write_text(initial)
+                host = LocalExecutionHost(self.containment,
+                    [{"action":"edit","resource":"*","effect":"ask"}],
+                    reviewer=lambda payload:"allow", containment_evidence=self.containment_evidence(),
+                    evidence_clock=lambda:self.now)
+                req = self.edit()
+                decision,_ = host.execute(req)
+                host.grant_retry(decision.decision_id,operator_approved=True)
+                if changed is not None:
+                    replacement = self.workspace / "replacement"
+                    replacement.write_text(changed)
+                    replacement.replace(target)
+                decision,value = host.execute(req)
+                self.assertNotEqual(decision.outcome, ALLOW)
+                self.assertIsNone(value)
+                self.assertEqual(target.read_text(), changed or initial)
+
     def test_explicit_denial_wins_over_allow_and_skips_reviewer(self):
         calls = []
         rules = [

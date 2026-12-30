@@ -22,6 +22,7 @@ import json
 import os
 import math
 import re
+import stat
 import threading
 import time
 
@@ -1085,9 +1086,51 @@ class LocalExecutionHost:
             return None
         return action, target
 
+    def _open_edit(self, target, write=False):
+        # Pin every directory and the file. Do not reopen by pathname to write.
+        if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+            raise OSError("descriptor-relative access required")
+        parts = os.path.relpath(target, self.containment.workspace).split(os.sep)
+        if any(part in ("", ".", "..") for part in parts):
+            raise OSError("invalid target")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(self.containment.workspace, flags)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            mode = os.O_RDWR if write else os.O_RDONLY
+            fd = os.open(parts[-1], mode | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("not a unique ordinary file")
+            return os.fdopen(fd, "r+b" if write else "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _revision(handle, data):
+        info = os.fstat(handle.fileno())
+        return [info.st_dev, info.st_ino, info.st_ctime_ns, hashlib.sha256(data).hexdigest()]
+
     def execute(self, request):
         """Evaluate and, only for an allowed contained read/edit, run locally."""
         bound = copy.deepcopy(_normalize_request(request))
+        if bound["action"] == "edit" and isinstance(bound["arguments"], dict):
+            args = bound["arguments"]
+            args.pop("_host_revision", None)
+            target = self._local_target(bound)
+            if target and _configured_effect(bound, self.broker.rules, self.containment) != DENY:
+                try:
+                    with self._open_edit(target[1]) as handle:
+                        args["_host_revision"] = self._revision(handle, handle.read())
+                except OSError:
+                    pass
         decision = self.evaluate(bound)
         if decision.outcome != ALLOW:
             return decision, None
@@ -1116,18 +1159,23 @@ class LocalExecutionHost:
                     source="host", pattern=_pattern(bound, self.containment),
                     fingerprint=_fingerprint(bound, self.containment)), None
         try:
-            with open(target, "r", encoding="utf-8") as handle:
-                current = handle.read()
-        except OSError:
+            with self._open_edit(target, write=True) as handle:
+                data = handle.read()
+                old = arguments["oldString"].encode("utf-8")
+                if (not old or data.find(old) < 0 or data.find(old) != data.rfind(old)
+                        or self._revision(handle, data) != arguments.get("_host_revision")):
+                    raise ValueError("stale or ambiguous edit")
+                updated = data.replace(old, arguments["newString"].encode("utf-8"), 1)
+                text = updated.decode("utf-8")
+                handle.seek(0)
+                handle.write(updated)
+                handle.truncate()
+                return decision, text
+        except (OSError, ValueError):
             return self.broker._record(
-                bound, outcome=MANUAL, reason="unsupported-local-action",
+                bound, outcome=MANUAL, reason="stale-or-ambiguous-edit",
                 source="host", pattern=_pattern(bound, self.containment),
                 fingerprint=_fingerprint(bound, self.containment)), None
-        updated = current.replace(
-            arguments["oldString"], arguments["newString"], 1)
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(updated)
-        return decision, updated
 
 
 def compare_session_choices(containment, action, *, rules=(),
