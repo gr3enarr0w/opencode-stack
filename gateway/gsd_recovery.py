@@ -829,7 +829,7 @@ class RecoveryStore:
                 "SELECT * FROM tasks WHERE delivery_id=? ORDER BY position",
                 (delivery_id,),
             ))
-            ready = set(self._ready_ids(conn, delivery))
+            ready = set() if mismatch else set(self._ready_ids(conn, delivery))
             recovering = tuple(
                 row["task_id"] for row in task_rows if row["status"] == "active"
             )
@@ -857,7 +857,9 @@ class RecoveryStore:
                 publication.get("state") if isinstance(publication, dict) else None
             )
             counts = self._counts(conn, delivery_id)
-            if recovering:
+            if mismatch:
+                next_action = "revalidate-branch"
+            elif recovering:
                 next_action = "recover-task"
             elif dispatch:
                 next_action = "dispatch-task"

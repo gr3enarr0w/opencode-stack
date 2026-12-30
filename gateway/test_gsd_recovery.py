@@ -237,6 +237,21 @@ class RecoveryStoreTests(unittest.TestCase):
             gsd_recovery.RecoveryStore(path, root=self.fixture.project, profile="work")
         os.chmod(path, 0o600)
 
+    def test_status_rejects_dispatch_after_branch_or_revision_drift(self):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )
+        for branch, head in [("different", HEAD), (BRANCH, "e" * 40)]:
+            status = self.store.handoff_status(
+                delivery["delivery_id"], owner=self.owner, authorized=True,
+                branch=branch, head=head,
+            )
+            self.assertEqual(status["next_action"], "revalidate-branch")
+            self.assertFalse(status["dispatch_tasks"])
+            self.assertFalse(status["ready_tasks"])
+            self.assertFalse(status["tasks"][0]["dispatchable"])
+
     def test_resumable_handoff_status_is_read_only_and_avoids_redispatch(self):
         delivery = self.store.create_delivery(
             quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
