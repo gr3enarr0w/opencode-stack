@@ -2,7 +2,10 @@ from contextlib import redirect_stdout
 import fcntl
 import io
 import json
+import os
 from pathlib import Path
+import pty
+import select
 import stat
 import subprocess
 import sys
@@ -14,7 +17,8 @@ from unittest.mock import patch
 import background_jobs
 
 from opencode.test_background_jobs_integration import (
-    TIMEOUT_CALL_ID, WORKER, supervised_scenario, timeout_tool_result, worker_status,
+    PTY_PREFIX, TIMEOUT_CALL_ID, WORKER, pty_receipt, replay_matches, supervised_scenario,
+    timeout_tool_result, worker_status,
 )
 
 SCRIPT = Path(__file__).with_name("background_jobs.py").resolve()
@@ -171,18 +175,62 @@ class BackgroundJobsTests(unittest.TestCase):
         witness.unlink()
         self.assertEqual(worker_status(self.root, label), "unknown")
 
+    def test_replay_requires_same_owner_pane_and_marker_on_a_later_attachment(self):
+        before = (self.owner, "fixture-pane", "old-marker", 2)
+        self.assertTrue(replay_matches(before, self.owner, "fixture-pane", "old-marker", 3))
+        for current in (
+            (self.owner, "fixture-pane", "old-marker", 2),
+            (self.other_owner, "fixture-pane", "old-marker", 3),
+            (self.owner, "different-pane", "old-marker", 3),
+            (self.owner, "fixture-pane", "new-marker", 3),
+        ):
+            self.assertFalse(replay_matches(before, *current))
+        self.assertFalse(replay_matches(None, self.owner, "fixture-pane", "old-marker", 3))
+
     def test_terminal_fixtures_keep_replay_and_input_separate(self):
         worker = self.root / "fixture_build.py"
         worker.write_text(WORKER)
-        for label, expected in (
-            ("pty-replay", ["442-PTY-REPLAY"]),
-            ("pty-input", ["442-PTY-INPUT-READY", "442-PTY-INPUT:fixture-input"]),
-        ):
+        for label, ready in (("pty-replay", b"442-PTY-REPLAY:"), ("pty-input", b"442-PTY-INPUT-READY")):
             with self.subTest(label=label):
-                result = subprocess.run([sys.executable, "-B", str(worker), label], cwd=self.root,
-                                        input="fixture-input\n", capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), expected)
+                master, slave = pty.openpty()
+                try:
+                    with subprocess.Popen([sys.executable, "-B", str(worker), label], cwd=self.root,
+                                          stdin=slave, stdout=slave, stderr=slave) as child:
+                        output = b""
+
+                        def read_until(marker):
+                            nonlocal output
+                            deadline = time.monotonic() + 4
+                            while marker not in output and time.monotonic() < deadline:
+                                if select.select([master], [], [], .1)[0]:
+                                    output += os.read(master, 4096)
+                            self.assertIn(marker, output)
+
+                        try:
+                            read_until(ready)
+                            token = (self.root / f"{label}.token").read_text()
+                            marker = PTY_PREFIX[label] + token
+                            if label == "pty-input":
+                                self.assertFalse(pty_receipt(self.root, label, marker))
+                                os.write(master, b"fixture-input\n")
+                            read_until(marker.encode())
+                            self.assertTrue(pty_receipt(self.root, label, marker))
+                            self.assertFalse(pty_receipt(self.root, label, "fixture-input"))
+                            if label == "pty-replay":
+                                self.assertFalse((self.root / f"{label}.received").exists())
+                            (self.root / f"{label}.starts").write_text("first\nsecond\n")
+                            self.assertFalse(pty_receipt(self.root, label, marker))
+                        finally:
+                            (self.root / f"{label}.finish").touch()
+                            try:
+                                child.wait(timeout=4)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                                raise
+                        self.assertEqual(child.returncode, 0)
+                finally:
+                    os.close(slave)
+                    os.close(master)
 
     def test_supervised_scenario_reports_cancellation_outcomes(self):
         (self.root / "fixture_build.py").write_text(WORKER)
