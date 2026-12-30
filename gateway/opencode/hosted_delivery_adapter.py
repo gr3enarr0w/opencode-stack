@@ -47,9 +47,12 @@ for _entry in (str(HERE), str(GATEWAY)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+from dataclasses import dataclass
+
 import delegation_progress
 import delivery_accounting
 import delivery_comparison_harness as harness
+import gsd_recovery
 import install_development_agents
 import verify_live_delivery
 
@@ -74,6 +77,188 @@ class AdapterError(RuntimeError):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+@dataclass(frozen=True)
+class RecoveryAction:
+    """Fixed, redacted result of a reviewed handoff action."""
+
+    status: str
+    reason: str | None = None
+    handoff: object | None = None
+    pr: object | None = None
+    approval: object | None = None
+    gaps: tuple = ()
+
+
+def _recovery_status(store, delivery_id, *, owner, authorized,
+                     branch=None, head=None):
+    return gsd_recovery.recovery_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+
+
+def recovery_handoff_status(store, delivery_id, *, owner, authorized,
+                            branch=None, head=None):
+    """Return the read-only durable recovery status for a reopened client."""
+    try:
+        return _recovery_status(
+            store, delivery_id, owner=owner, authorized=authorized,
+            branch=branch, head=head,
+        )
+    except KeyError:
+        return {
+            "delivery_id": None,
+            "status": "blocked",
+            "accepted": False,
+            "read_only": True,
+            "next_action": "delivery-unavailable",
+            "publication_allowed": False,
+            "publication_blocked_reason": "delivery_unavailable",
+        }
+    except gsd_recovery.RecoveryConflict as exc:
+        return {
+            "delivery_id": None,
+            "status": "blocked",
+            "accepted": False,
+            "read_only": True,
+            "next_action": "blocked",
+            "publication_allowed": False,
+            "publication_blocked_reason": "recovery-state-unavailable",
+            "detail": str(exc),
+        }
+
+
+def revalidate_delivery(store, delivery_id, *, owner, authorized,
+                        branch=None, head=None):
+    """Revalidate durable work after restart and invalidate stale tasks."""
+    return store.revalidate(
+        delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+
+
+def prepare_reviewed_handoff(store, delivery_id, *, owner, authorized,
+                             title, branch=None, head=None,
+                             changes=None, risks=None, links=None):
+    """Prepare an accepted handoff only when recovery state is safe."""
+    status = _recovery_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+    if (
+        status["next_action"] == "revalidate-branch"
+        or any(gap.name == "branch" for gap in status["gaps"])
+    ):
+        return RecoveryAction(
+            "blocked", "branch-stale", gaps=tuple(status["gaps"]),
+        )
+    if not status["accepted"]:
+        return RecoveryAction(
+            "blocked", "delivery-not-accepted", gaps=tuple(status["gaps"]),
+        )
+    try:
+        handoff = store.prepare_handoff(
+            delivery_id, title=title, owner=owner, authorized=authorized,
+            branch=branch, head=head, changes=changes, risks=risks,
+            links=links,
+        )
+    except gsd_recovery.RecoveryConflict as exc:
+        return RecoveryAction("blocked", "delivery-not-accepted")
+    return RecoveryAction("prepared", None, handoff=handoff)
+
+
+def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
+                             broker, session_id, request_id, forge, remote,
+                             base_branch="main", branch=None, head=None):
+    """Publish only an accepted, prepared, non-stale handoff at most once."""
+    status = _recovery_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+    if (
+        status["next_action"] == "revalidate-branch"
+        or any(gap.name == "branch" for gap in status["gaps"])
+    ):
+        return RecoveryAction(
+            "blocked", "branch-stale", gaps=tuple(status["gaps"]),
+        )
+    if not status["handoff_prepared"]:
+        return RecoveryAction("blocked", "handoff-not-prepared")
+    if status["publication_allowed"] and status["publication_state"] in (
+        None, "pending_approval",
+    ):
+        return store.publish_handoff(
+            delivery_id, owner=owner, authorized=authorized, broker=broker,
+            session_id=session_id, request_id=request_id, forge=forge,
+            remote=remote, base_branch=base_branch, branch=branch, head=head,
+        )
+    # Replaying a terminal or in-flight effect must not call the publisher
+    # callback again. Branch identity was checked above, so the store can
+    # replay its durable state with an inert callback and fail closed.
+    return store.publish_handoff(
+        delivery_id, owner=owner, authorized=authorized, broker=broker,
+        session_id=session_id, request_id=request_id,
+        forge=lambda payload: _no_publication(),
+        remote=remote, base_branch=base_branch, branch=branch, head=head,
+    )
+
+
+def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
+                            branch=None, head=None, changes=None, risks=None,
+                            links=None, broker=None, session_id=None,
+                            request_id=None, forge=None, remote=None,
+                            base_branch="main"):
+    """Resume a durable reviewed handoff using explicit recovery inputs.
+
+    Status is read first so stale work and missing publication inputs fail
+    closed without mutation. Preparation and publication still require an
+    accepted delivery and independent review through the existing guards.
+    """
+    status = recovery_handoff_status(
+        store, delivery_id, owner=owner, authorized=authorized,
+        branch=branch, head=head,
+    )
+    if status["next_action"] in ("delivery-unavailable", "blocked"):
+        return RecoveryAction(
+            "blocked", status["publication_blocked_reason"],
+            gaps=tuple(status.get("gaps", ())),
+        )
+    if not status["handoff_prepared"]:
+        return prepare_reviewed_handoff(
+            store, delivery_id, owner=owner, authorized=authorized,
+            title=title, branch=branch, head=head, changes=changes,
+            risks=risks, links=links,
+        )
+    if (
+        status["next_action"] == "revalidate-branch"
+        or any(gap.name == "branch" for gap in status["gaps"])
+    ):
+        return RecoveryAction(
+            "blocked", "branch-stale", gaps=tuple(status["gaps"]),
+        )
+    if not status["accepted"]:
+        return RecoveryAction(
+            "blocked", "delivery-not-accepted", gaps=tuple(status["gaps"]),
+        )
+    if (
+        broker is None or session_id is None or request_id is None
+        or forge is None or remote is None
+    ):
+        return RecoveryAction(
+            "blocked", "publication-inputs-required",
+            gaps=tuple(status["gaps"]),
+        )
+    return publish_reviewed_handoff(
+        store, delivery_id, owner=owner, authorized=authorized, broker=broker,
+        session_id=session_id, request_id=request_id, forge=forge,
+        remote=remote, base_branch=base_branch, branch=branch, head=head,
+    )
+
+
+def _no_publication():
+    raise RuntimeError("publication replay must not invoke publisher")
 
 
 def validate_opt_in(opt_in):
