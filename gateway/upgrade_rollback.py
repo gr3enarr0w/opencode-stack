@@ -1388,6 +1388,7 @@ def _apply_installer_health(directory, plan, state, hosts, health, operation):
     """
     homes = [str(Path(runtime["home"])) for runtime in hosts.values()] + [str(directory)]
     secrets = _all_runtime_secrets(hosts)
+    first_failure = None
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         entry = state["hosts"][host_name]
         runtime = hosts[host_name]
@@ -1414,10 +1415,14 @@ def _apply_installer_health(directory, plan, state, hosts, health, operation):
                 directory, plan, state, homes, host_name, operation, "installer", False,
                 str(exc) or exc.__class__.__name__, secrets=secrets, stage="installer",
             )
-            return host_name, False
+            if first_failure is None:
+                first_failure = host_name
+            continue
         if not ok:
-            return host_name, False
-    return None, True
+            if first_failure is None:
+                first_failure = host_name
+            continue
+    return first_failure, first_failure is None
 
 
 def _check_host_health(directory, plan, state, host_name, runtime, release, health, operation):

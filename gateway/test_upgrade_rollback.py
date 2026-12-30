@@ -1421,6 +1421,49 @@ class UpgradeRollbackTests(unittest.TestCase):
             and entry["check"] == "restore" and entry["ok"]
             for entry in evidence))
 
+    def test_installer_health_runs_all_callbacks_when_first_host_fails(self):
+        fixture = self.prepare_upgrade(
+            "installer-health-callbacks", domain_base=3020)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls)
+        calls = {"host-one": 0, "host-two": 0}
+
+        def failing_health(**_):
+            calls["host-one"] += 1
+            return None
+
+        def verified_health(**_):
+            calls["host-two"] += 1
+            return {
+                "status": "applied",
+                "steps": {"activation": "applied", "health": "verified"},
+                "health": "local roster verified",
+            }
+
+        runtimes["host-one"]["installer_health"] = failing_health
+        runtimes["host-two"]["installer_health"] = verified_health
+        result = upgrade_rollback.apply(
+            fixture["directory"], runtimes, health=controls)
+        self.assertEqual(calls, {"host-one": 1, "host-two": 1})
+        self.assertEqual(result["status"], "rolled-back")
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["failure"]["operation"], "activate")
+        self.assertIn("host-one", result["failure"]["message"])
+        status = upgrade_rollback.status(fixture["directory"])
+        self.assertEqual(status["phase"], "rolled-back")
+        for host_name in calls:
+            self.assertTrue(status["hosts"][host_name]["rolled_back"])
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v1"], fixture["artifacts_v1"])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            entry["host"] == "host-one" and entry["check"] == "installer"
+            and not entry["ok"] and entry["stage"] == "installer"
+            for entry in evidence))
+
     def test_installer_stage_failure_preserves_evidence_without_host_changes(self):
         fixture = self.prepare_upgrade("installer-stage", domain_base=3040)
         hosts = fixture["hosts"]
