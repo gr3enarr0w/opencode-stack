@@ -105,25 +105,47 @@ class RunBudget:
             return True
         return False
 
-    def resume(self, authorization, lease_expires):
+    def _resume_validation(self, authorization, lease_expires):
         try:
             authorization = _finite_number(authorization, "authorization")
             lease_expires = _finite_number(lease_expires, "lease_expires")
         except ValueError:
-            return False
+            return None
         now = self._sync()
         if now is None:
             now = _finite_number(self._clock(), "clock")
         if self.state == ACTIVE:
-            return self.lease_expires > now
+            if self.lease_expires > now:
+                return authorization, lease_expires, now
+            return None
         if self.state != PAUSED or not self._reconciled:
-            return False
+            return None
         if authorization <= self._authorization or lease_expires <= now:
+            return None
+        return authorization, lease_expires, now
+
+    def _activate_resume(self, authorization, lease_expires, now):
+        if self.state != PAUSED or not self._reconciled:
             return False
         self._authorization = authorization
         self.lease_expires = lease_expires
         self._last = now
         self.state = ACTIVE
+        return True
+
+    def resume(self, authorization, lease_expires):
+        validation = self._resume_validation(authorization, lease_expires)
+        if validation is None:
+            return False
+        if self.state == ACTIVE:
+            return True
+        return self._activate_resume(*validation)
+
+    def mark_resume_uncertain(self):
+        if self.state not in (PAUSED, ACTIVE):
+            return False
+        self.state = UNCERTAIN
+        self._reconciled = False
         return True
 
     def cancel(self):
@@ -183,6 +205,7 @@ class _Run:
         self.remote = remote
         self.revision = revision
         self.stop_issued = False
+        self.local_stopped = False
         self.completed_steps = set()
 
 
@@ -191,19 +214,23 @@ class RunSupervisor:
 
     SUMMARY_FIELDS = ("run_id", "state", "remaining", "revision", "completed_steps")
 
-    def __init__(self, clock, local_stop):
+    def __init__(self, clock, local_stop, local_resume=None):
         if not callable(local_stop):
             raise ValueError("local_stop must be callable")
+        if local_resume is not None and not callable(local_resume):
+            raise ValueError("local_resume must be callable")
         self._clock = clock
         self._local_stop = local_stop
+        self._local_resume = local_resume
         self._runs = {}
         self._next_id = 0
 
     CHECKPOINT_KEYS = frozenset(("version", "owner", "project", "runs"))
     RUN_KEYS = frozenset((
         "run_id", "owner", "project", "budget", "permissions", "remote",
-        "revision", "completed_steps",
+        "revision", "completed_steps", "local_stopped",
     ))
+    LEGACY_RUN_KEYS = RUN_KEYS - frozenset(("local_stopped",))
     BUDGET_KEYS = frozenset((
         "limit", "used", "lease_expires", "state", "authorization",
     ))
@@ -259,6 +286,7 @@ class RunSupervisor:
                 "remote": bool(run.remote),
                 "revision": run.revision,
                 "completed_steps": sorted(run.completed_steps),
+                "local_stopped": bool(run.local_stopped),
             })
         payload = {
             "version": 1,
@@ -283,7 +311,10 @@ class RunSupervisor:
             raise
         return path
 
-    def load_checkpoint(self, directory, owner, project, expected_revisions=None):
+    def load_checkpoint(self, directory, owner, project, expected_revisions=None,
+                        preserve_running_states=False):
+        if not isinstance(preserve_running_states, bool):
+            raise ValueError("preserve_running_states must be a boolean")
         self._ensure_private_directory(directory)
         path = self._checkpoint_path(directory, owner, project)
         try:
@@ -309,8 +340,11 @@ class RunSupervisor:
         staged = []
         seen = set()
         for item in payload["runs"]:
-            if not isinstance(item, dict) or set(item) != self.RUN_KEYS:
+            if not isinstance(item, dict) or set(item) not in (
+                self.RUN_KEYS, self.LEGACY_RUN_KEYS,
+            ):
                 raise ValueError("invalid run checkpoint fields")
+
             run_id = item["run_id"]
             if not isinstance(run_id, str) or not run_id or run_id in seen:
                 raise ValueError("invalid or duplicate run id")
@@ -333,7 +367,7 @@ class RunSupervisor:
             if not isinstance(budget_data, dict) or set(budget_data) != self.BUDGET_KEYS:
                 raise ValueError("invalid budget checkpoint fields")
             budget = RunBudget.restore(budget_data, self._clock)
-            if budget.state in (ACTIVE, PAUSE_REQUESTED):
+            if not preserve_running_states and budget.state in (ACTIVE, PAUSE_REQUESTED):
                 budget.state = UNCERTAIN
             permissions = item["permissions"]
             completed = item["completed_steps"]
@@ -349,11 +383,18 @@ class RunSupervisor:
                 raise ValueError("duplicate completed steps")
             if not isinstance(item["remote"], bool):
                 raise ValueError("invalid remote flag")
+            if "local_stopped" in item:
+                local_stopped = item["local_stopped"]
+                if not isinstance(local_stopped, bool):
+                    raise ValueError("invalid local stop flag")
+            else:
+                local_stopped = False
             staged.append(_Run(
                 owner, project, run_id, budget, frozenset(permissions),
                 item["remote"], revision,
             ))
             staged[-1].completed_steps = set(completed)
+            staged[-1].local_stopped = local_stopped
         if expected_revisions is not None and set(expected_revisions) != seen:
             raise ValueError("checkpoint revision scope mismatch")
         for run in staged:
@@ -409,7 +450,8 @@ class RunSupervisor:
                     except Exception:
                         ack = False
                     if ack:
-                        run.budget.stop_ack()
+                        if run.budget.stop_ack():
+                            run.local_stopped = self._local_resume is not None
             if run.budget.state != before:
                 run.revision += 1
             result[run.run_id] = run.budget.state
@@ -435,10 +477,31 @@ class RunSupervisor:
             return False
         if permissions != run.permissions:
             return False
-        if run.budget.state != PAUSED:
+        if run.budget.state != PAUSED or not run.budget._reconciled:
             return False
-        if not run.budget.resume(authorization, lease_expires):
+        validation = run.budget._resume_validation(authorization, lease_expires)
+        if validation is None:
             return False
+        if run.local_stopped and (run.remote or self._local_resume is None):
+            return False
+        if not run.local_stopped:
+            if not run.budget.resume(authorization, lease_expires):
+                return False
+            run.revision += 1
+            return True
+        authorization, lease_expires, now = validation
+        if not run.budget._activate_resume(authorization, lease_expires, now):
+            return False
+        try:
+            ack = self._local_resume(run.run_id) is True
+        except Exception:
+            ack = False
+        if not ack:
+            run.local_stopped = True
+            run.budget.mark_resume_uncertain()
+            run.revision += 1
+            return False
+        run.local_stopped = False
         run.revision += 1
         return True
 
@@ -475,3 +538,120 @@ class RunSupervisor:
             }
             runs.append({key: values[key] for key in self.SUMMARY_FIELDS})
         return {"runs": runs, "counts": dict(sorted(counts.items()))}
+
+    def run_permissions(self, owner, project, run_id):
+        run = self._get(owner, project, run_id)
+        return None if run is None else sorted(run.permissions)
+
+
+def _run_pause_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None,
+                   local_resume=None):
+    """Run explicit owned pause/resume/status operations on a private checkpoint."""
+    import argparse
+    import sys
+    import time
+
+    parser = argparse.ArgumentParser(prog="run_pause")
+    parser.add_argument("--directory", required=True)
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--project", required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status")
+    pause_parser = sub.add_parser("pause")
+    pause_parser.add_argument("--run-id")
+    reconcile_parser = sub.add_parser("reconcile")
+    reconcile_parser.add_argument("--run-id", required=True)
+    resume_parser = sub.add_parser("resume")
+    resume_parser.add_argument("--run-id", required=True)
+    resume_parser.add_argument("--revision", required=True, type=int)
+    resume_parser.add_argument("--permissions", nargs="+", required=True)
+    resume_parser.add_argument("--authorization", required=True, type=float)
+    resume_parser.add_argument("--lease-expires", required=True, type=float)
+    resume_parser.add_argument("--reconcile", action="store_true")
+    args = parser.parse_args(argv)
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+    clock = clock if clock is not None else time.monotonic
+    local_stop = local_stop if local_stop is not None else (lambda run_id: False)
+    if not callable(clock) or not callable(local_stop):
+        raise ValueError("clock and local_stop must be callable")
+    if local_resume is not None and not callable(local_resume):
+        raise ValueError("local_resume must be callable")
+    supervisor = RunSupervisor(clock, local_stop, local_resume)
+    try:
+        # Control never dispatches run steps, so it can inspect and pause a
+        # checkpointed active run without first treating it as interrupted.
+        supervisor.load_checkpoint(
+            args.directory, args.owner, args.project,
+            preserve_running_states=True,
+        )
+    except ValueError as error:
+        print(str(error), file=err)
+        return 1
+    if args.command == "status":
+        print(json.dumps(supervisor.summary(args.owner, args.project), sort_keys=True), file=out)
+        return 0
+    if args.command == "pause":
+        result = supervisor.pause(args.owner, args.project, args.run_id)
+        if args.run_id is not None and args.run_id not in result:
+            print("run ownership mismatch", file=err)
+            return 1
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps(result, sort_keys=True), file=out)
+        return 0
+    if supervisor._get(args.owner, args.project, args.run_id) is None:
+        print("run ownership mismatch", file=err)
+        return 1
+    if args.command == "reconcile":
+        changed = supervisor.reconcile(args.owner, args.project, args.run_id)
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps({"reconciled": changed}, sort_keys=True), file=out)
+        return 0 if changed else 1
+    if args.command == "resume":
+        if args.reconcile and supervisor.revision(
+            args.owner, args.project, args.run_id
+        ) == args.revision:
+            if supervisor.reconcile(args.owner, args.project, args.run_id):
+                args.revision = supervisor.revision(
+                    args.owner, args.project, args.run_id
+                )
+        if not supervisor.resume(
+            args.owner, args.project, args.run_id, args.revision,
+            args.permissions, args.authorization, args.lease_expires,
+        ):
+            # A failed local resume acknowledgement leaves an uncertain run;
+            # persist it so a restart cannot bypass reconciliation.
+            if supervisor.revision(args.owner, args.project, args.run_id) != args.revision and any(
+                row["run_id"] == args.run_id and row["state"] == UNCERTAIN
+                for row in supervisor.summary(args.owner, args.project)["runs"]
+            ):
+                supervisor.save_checkpoint(args.directory, args.owner, args.project)
+            print("resume rejected", file=err)
+            return 1
+        supervisor.save_checkpoint(args.directory, args.owner, args.project)
+        print(json.dumps(supervisor.summary(args.owner, args.project), sort_keys=True), file=out)
+        return 0
+    return 1
+
+
+def run_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None,
+            local_resume=None):
+    """Return nonzero instead of raising for rejected or invalid control operations."""
+    import argparse
+    import sys
+    err = stderr if stderr is not None else sys.stderr
+    try:
+        from contextlib import redirect_stderr
+        with redirect_stderr(err):
+            return _run_pause_cli(
+                argv, clock, local_stop, stdout, stderr, local_resume
+            )
+    except SystemExit as error:
+        return error.code if isinstance(error.code, int) else 1
+    except (ValueError, OSError, argparse.ArgumentError) as error:
+        print(str(error), file=err)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli(__import__("sys").argv[1:]))

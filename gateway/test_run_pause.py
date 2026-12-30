@@ -213,6 +213,128 @@ class RunSupervisorTests(unittest.TestCase):
             "alice", "p", other_project, 1, ("read",), 1, 600
         ))
 
+    def test_local_resume_callback_required_and_acked_after_validation(self):
+        resumed = []
+
+        def resume(run_id):
+            resumed.append(run_id)
+            return True
+
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: self.calls.append(run_id) or True,
+            local_resume=resume,
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500), ("read",)
+        )
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev + 1, ("read",), 1, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("write",), 1, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 0, 600
+        ))
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, self.clock()
+        ))
+        self.assertEqual(resumed, [])
+        self.assertTrue(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(resumed, [run_id])
+        self.assertEqual(supervisor.summary("alice", "p")["runs"][0]["state"], ACTIVE)
+
+    def test_budget_only_local_caller_remains_compatible(self):
+        run_id = self.add()
+        self.supervisor.pause("alice", "p")
+        rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertTrue(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+
+    def test_stopped_process_requires_resume_handler_after_restart(self):
+        managed = RunSupervisor(self.clock, lambda _: True, local_resume=lambda _: True)
+        run_id = managed.add("alice", "p", RunBudget(100, self.clock, 500))
+        managed.pause("alice", "p")
+        with tempfile.TemporaryDirectory() as root:
+            managed.save_checkpoint(root, "alice", "p")
+            restored = RunSupervisor(self.clock, lambda _: True)
+            restored.load_checkpoint(root, "alice", "p")
+            restored.reconcile("alice", "p", run_id)
+            revision = restored.revision("alice", "p", run_id)
+            self.assertFalse(restored.resume(
+                "alice", "p", run_id, revision, (), 1, 600))
+            self.assertEqual(restored.summary("alice", "p")["runs"][0]["state"], PAUSED)
+
+    def test_failed_local_resume_ack_is_uncertain_and_needs_reconcile(self):
+        for resume in (lambda run_id: False, lambda run_id: "yes"):
+            with self.subTest(resume=resume):
+                supervisor = RunSupervisor(
+                    self.clock, lambda run_id: True, local_resume=resume
+                )
+                run_id = supervisor.add(
+                    "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+                    ("read",),
+                )
+                supervisor.pause("alice", "p")
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 1, 600
+                ))
+                self.assertEqual(
+                    supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+                )
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 2, 700
+                ))
+                self.assertTrue(supervisor.reconcile("alice", "p", run_id))
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 2, 700
+                ))
+
+    def test_failed_local_resume_exception_is_uncertain(self):
+        def resume(run_id):
+            raise RuntimeError("failed")
+
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: True, local_resume=resume
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500), ("read",)
+        )
+        supervisor.pause("alice", "p")
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN
+        )
+
+    def test_remote_resume_never_replays_local_resume_callback(self):
+        resumed = []
+        supervisor = RunSupervisor(
+            self.clock, lambda run_id: True,
+            local_resume=lambda run_id: resumed.append(run_id) or True,
+        )
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+            ("read",), remote=True,
+        )
+        supervisor.pause("alice", "p")
+        supervisor.reconcile("alice", "p", run_id)
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertTrue(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(resumed, [])
+
     def test_unacked_local_stop_stays_pause_requested(self):
         self.ack = False
         run_id = self.add()
@@ -604,6 +726,160 @@ class RunCheckpointTests(unittest.TestCase):
             self.assertNotIn(forbidden, text.lower())
         leftovers = [name for name in os.listdir(self.tmp.name) if name.startswith(".")]
         self.assertEqual(leftovers, [])
+
+
+class RunPauseCliTests(unittest.TestCase):
+    def setUp(self):
+        from gateway.run_pause import run_cli
+        self.run_cli = run_cli
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = Clock(now=100.0)
+        self.acks = []
+        self.ack = False
+
+        def stop(run_id):
+            self.acks.append(run_id)
+            return self.ack
+
+        self.supervisor = RunSupervisor(self.clock, stop)
+        self.run_id = self.supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+            ("read",), remote=False,
+        )
+        self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+
+    def invoke(self, *args):
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            "--directory", self.tmp.name, "--owner", "alice",
+            "--project", "p", *args,
+        ]
+        code = self.run_cli(
+            argv, clock=self.clock, local_stop=lambda run_id: (
+                self.acks.append(run_id) or self.ack
+            ), stdout=out, stderr=err,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_status_and_unacked_pause_are_safe_control(self):
+        code, out, err = self.invoke("status")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "active"', out)
+        code, out, err = self.invoke("pause")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"pause_requested"', out)
+        self.assertEqual(self.acks, [self.run_id])
+        code, out, err = self.invoke("status")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "pause_requested"', out)
+
+    def test_cli_resume_requires_revision_permissions_and_fresh_lease(self):
+        self.ack = True
+        self.assertEqual(self.invoke("pause")[0], 0)
+        rev = RunSupervisor(self.clock, lambda run_id: True)
+        rev.load_checkpoint(self.tmp.name, "alice", "p")
+        expected_rev = rev.revision("alice", "p", self.run_id)
+        code, _, err = self.invoke(
+            "resume", "--run-id", self.run_id, "--revision", str(expected_rev),
+            "--permissions", "write", "--authorization", "1",
+            "--lease-expires", "600", "--reconcile",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("resume rejected", err)
+        code, out, err = self.invoke(
+            "resume", "--run-id", self.run_id, "--revision", str(expected_rev),
+            "--permissions", "read", "--authorization", "1",
+            "--lease-expires", "600", "--reconcile",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "active"', out)
+        code, _, _ = self.invoke(
+            "resume", "--run-id", self.run_id, "--revision", str(expected_rev),
+            "--permissions", "read", "--authorization", "2",
+            "--lease-expires", "700", "--reconcile",
+        )
+        self.assertEqual(code, 1)
+
+    def test_cli_rejects_ownership_mismatch_and_raw_signal_inputs(self):
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        code = self.run_cli(
+            ["--directory", self.tmp.name, "--owner", "bob", "--project", "p",
+             "status"], clock=self.clock, local_stop=lambda run_id: True,
+            stdout=out, stderr=err,
+        )
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        out, err = io.StringIO(), io.StringIO()
+        code = self.run_cli(
+            ["--directory", self.tmp.name, "--owner", "alice", "--project", "p",
+             "pause", "--run-id", "run-999"],
+            clock=self.clock, local_stop=lambda run_id: True,
+            stdout=out, stderr=err,
+        )
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertIn("run ownership mismatch", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        code, out_text, err_text = self.invoke(
+            "pause", "--pid", "123",
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out_text, "")
+        self.assertIn("unrecognized arguments", err_text)
+        for option in ("--pid", "--signal", "--kill"):
+            out, err = io.StringIO(), io.StringIO()
+            code = self.run_cli(
+                ["--directory", self.tmp.name, "--owner", "alice",
+                 "--project", "p", "pause", option, "123"],
+                clock=self.clock, local_stop=lambda run_id: True,
+                stdout=out, stderr=err,
+            )
+            self.assertNotEqual(code, 0, err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("unrecognized arguments", err.getvalue())
+        self.assertEqual(self.acks, [])
+
+    def test_cli_never_reports_paused_on_unacked_or_claimed_stop(self):
+        import io
+        import json
+        for claim in (1, "yes", False, object()):
+            out, err = io.StringIO(), io.StringIO()
+            code = self.run_cli(
+                ["--directory", self.tmp.name, "--owner", "alice",
+                 "--project", "p", "pause"],
+                clock=self.clock, local_stop=lambda run_id, c=claim: c,
+                stdout=out, stderr=err,
+            )
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), {self.run_id: "pause_requested"})
+            # A new supervisor per call: reloading sees pause_requested.
+            out, err = io.StringIO(), io.StringIO()
+            code = self.run_cli(
+                ["--directory", self.tmp.name, "--owner", "alice",
+                 "--project", "p", "status"],
+                clock=self.clock, local_stop=lambda run_id: True,
+                stdout=out, stderr=err,
+            )
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertIn('"state": "pause_requested"', out.getvalue())
+            # Reset to active for the next claim by reloading a fresh run.
+            self.supervisor = RunSupervisor(self.clock, lambda run_id: True)
+            self.supervisor.load_checkpoint(
+                self.tmp.name, "alice", "p", preserve_running_states=True
+            )
+            run = self.supervisor._get("alice", "p", self.run_id)
+            run.budget.state = "active"
+            self.supervisor.save_checkpoint(self.tmp.name, "alice", "p")
+        out, err = io.StringIO(), io.StringIO()
+        code = self.run_cli(
+            ["--directory", self.tmp.name, "--owner", "alice",
+             "--project", "p", "pause"],
+            clock=self.clock, stdout=out, stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertNotIn('"state": "paused"', out.getvalue())
 
 
 if __name__ == "__main__":
