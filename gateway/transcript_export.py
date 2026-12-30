@@ -748,7 +748,10 @@ def export_to_editor(
     data = load_transcript(source)
     fmt = _normalize_format(format)
     text = render(data, format=fmt, sanitize=sanitize)
-    editor_command = editor or os.environ.get("EDITOR") or os.environ.get("VISUAL")
+    effective_env = os.environ if env is None else env
+    editor_command = (
+        editor or effective_env.get("EDITOR") or effective_env.get("VISUAL")
+    )
     if not editor_command or not str(editor_command).strip():
         raise TranscriptExportError(
             "no editor configured; pass --editor or set EDITOR"

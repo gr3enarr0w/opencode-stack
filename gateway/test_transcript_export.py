@@ -604,6 +604,72 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
         self.assertFalse(launch_marker.exists())
 
+    def test_editor_export_uses_disposable_profile_editor_environment(self):
+        capture = self.root / "captured.md"
+        path_capture = self.root / "captured-path.txt"
+        stub = self.root / "profile-editor.sh"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "printf '%s\\n' \"$1\" > \"$PATH_CAPTURE.tmp\"\n"
+            "mv \"$PATH_CAPTURE.tmp\" \"$PATH_CAPTURE\"\n"
+            "cp \"$1\" \"$CAPTURE.tmp\"\n"
+            "mv \"$CAPTURE.tmp\" \"$CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "EDITOR": str(stub),
+            "VISUAL": str(self.root / "ignored-visual.sh"),
+            "CAPTURE": str(capture),
+            "PATH_CAPTURE": str(path_capture),
+        }
+        path = exporter.export_to_editor(
+            fixture_transcript(),
+            directory=str(self.root),
+            env=env,
+        )
+        self.assertEqual(path_capture.read_text(encoding="utf-8").strip(), path)
+        self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+        written = capture.read_text(encoding="utf-8")
+        for marker in (
+            USER_CODE, TOOL_READ, TOOL_WRITE, CHILD_BRIEF, CHILD_REPLY,
+            CHILD_TOOL_READ, CHILD_CODE,
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, written)
+        self.assertNotIn(FAKE_CREDENTIAL, written)
+        self.assertIn("credential=" + exporter.REDACTED, written)
+        self.assertIn("# credential=" + exporter.REDACTED, written)
+
+    def test_editor_export_prefers_visual_when_editor_missing_and_fails_closed(self):
+        capture = self.root / "visual-capture.md"
+        stub = self.root / "visual.sh"
+        stub.write_text(
+            "#!/bin/sh\nset -eu\ncp \"$1\" \"$CAPTURE.tmp\"\nmv \"$CAPTURE.tmp\" \"$CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        path = exporter.export_to_editor(
+            fixture_transcript(),
+            directory=str(self.root),
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "VISUAL": str(stub),
+                "CAPTURE": str(capture),
+            },
+        )
+        self.assertTrue(capture.is_file())
+        self.assertIn(CHILD_CODE, capture.read_text(encoding="utf-8"))
+        with self.assertRaises(exporter.TranscriptExportError):
+            exporter.export_to_editor(
+                fixture_transcript(),
+                directory=str(self.root),
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+        self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self):
