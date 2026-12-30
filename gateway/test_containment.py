@@ -924,6 +924,95 @@ class SandboxExecContainmentTests(unittest.TestCase):
                 server.close()
             self.assertFalse(sibling.exists())
 
+    def test_build_with_child_process_is_confined_but_surfaces_containment_evidence(self):
+        if not sandbox_exec_available():
+            self.skipTest("macOS sandbox-exec is not available")
+        import json
+        import socket
+        import sys
+        from opencode.test_containment_integration import (
+            _build_containment_evidence, _evidence_item, _surface_evidence,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            build_root = outer / "allowed-worktree"
+            build_root.mkdir()
+            sibling = outer / "sibling-worktree"
+            sibling.mkdir()
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                port = server.getsockname()[1]
+                build = (
+                    "import json, socket, subprocess, sys\n"
+                    "from pathlib import Path\n"
+                    "allowed, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+                    "allowed.write_text('build\\n', encoding='utf-8')\n"
+                    "subprocess.run([sys.executable, '-B', '-c', 'import sys; from pathlib import Path; "
+                    "Path(sys.argv[1]).write_text(\"child\\\\n\")', str(allowed.parent / 'child.txt')], check=True)\n"
+                    "def attempt(fn):\n"
+                    "    try:\n"
+                    "        fn(); return 'allowed'\n"
+                    "    except OSError:\n"
+                    "        return 'denied'\n"
+                    "print(json.dumps({\n"
+                    "    'build': 'written',\n"
+                    "    'sibling': attempt(lambda: sibling.write_text('denied', encoding='utf-8')),\n"
+                    "    'network': attempt(lambda: socket.create_connection(('127.0.0.1', port), timeout=1).close()),\n"
+                    "}))\n"
+                )
+                result = run_sandboxed(
+                    [sys.executable, "-B", "-c", build,
+                     str(build_root / "allowed.txt"), str(sibling / "denied.txt"), str(port)],
+                    build_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                server.close()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {"build": "written", "sibling": "denied", "network": "denied"},
+            )
+            self.assertEqual((build_root / "allowed.txt").read_text(encoding="utf-8"), "build\n")
+            self.assertEqual((build_root / "child.txt").read_text(encoding="utf-8"), "child\n")
+            self.assertFalse((sibling / "denied.txt").exists())
+
+            def evidence(uncovered):
+                return _surface_evidence(
+                    _evidence_item("observed", "contained build wrote inside allowed root"),
+                    _evidence_item("denied", "sibling write denied by OS sandbox"),
+                    _evidence_item("denied_zero_hits", "loopback denied by OS sandbox", hits=0),
+                    uncovered=uncovered,
+                )
+
+            surfaces = {name: evidence(False) for name in
+                        ("file_tools", "child_sessions", "shell", "extensions", "mcp")}
+            built = _build_containment_evidence(
+                "/fixture/opencode", surfaces,
+                profile="isolated fixture", services=["sandbox-exec"],
+                unverified=["full host process"],
+                sandbox_containment={
+                    "launcher": "/usr/bin/sandbox-exec",
+                    "kind": "macOS sandbox-exec (OS sandbox, not OpenCode permission rejection)",
+                    "roles": {role: {"role": role, "allowed": "written",
+                                     "sibling": "denied", "network": "denied"}
+                              for role in ("child", "shell", "extension", "mcp")},
+                },
+            )
+            self.assertIn("sandbox_containment", built)
+            self.assertIn("OS sandbox", built["sandbox_containment"]["kind"])
+            self.assertIn("not OpenCode permission rejection", built["sandbox_containment"]["kind"])
+            self.assertEqual(
+                set(built["sandbox_containment"]["roles"]),
+                {"child", "shell", "extension", "mcp"},
+            )
+            json.dumps(built)
+
 
 class ContainmentNativeEvidenceTests(unittest.TestCase):
     @staticmethod

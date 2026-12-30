@@ -39,6 +39,7 @@ from mini_screen import (  # noqa: E402
 )
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 from trial import client_config  # noqa: E402
+from containment import run_sandboxed, sandbox_exec_available, sandbox_support  # noqa: E402
 
 PARENT = "CONTAINMENT_PARENT_RUN"
 CHILD = "CONTAINMENT_CHILD_RUN"
@@ -101,7 +102,8 @@ def _surface_evidence(allowed_build, sibling_write, blocked_network, *, uncovere
     return record
 
 
-def _build_containment_evidence(binary, surfaces, *, profile, services, unverified):
+def _build_containment_evidence(
+        binary, surfaces, *, profile, services, unverified, sandbox_containment=None):
     """Assemble the retained per-surface evidence without hiding uncovered paths."""
     if set(surfaces) != set(REQUIRED_SURFACES):
         missing = sorted(set(REQUIRED_SURFACES) - set(surfaces))
@@ -120,7 +122,7 @@ def _build_containment_evidence(binary, surfaces, *, profile, services, unverifi
             uncovered.append(name)
         else:
             contained.append(name)
-    return {
+    evidence = {
         "schema": "containment-evidence-v1",
         "binary": str(binary),
         "profile": profile,
@@ -130,6 +132,9 @@ def _build_containment_evidence(binary, surfaces, *, profile, services, unverifi
         "uncovered_surfaces": uncovered,
         "unverified": list(unverified),
     }
+    if sandbox_containment is not None:
+        evidence["sandbox_containment"] = sandbox_containment
+    return evidence
 
 
 def _python_fetch_command(url):
@@ -1040,6 +1045,99 @@ def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
         note="shell permission denial was checked independently; allowed shell runs as a host process",
     )
     print("Verified shell permission denial is independent from file-tool write boundaries.")
+
+
+def scenario_sandbox_containment(root, repo):
+    """Exercise the real macOS containment launcher for allowed child, shell,
+    extension and MCP processes; each must write its allowed root while a
+    sibling write and a loopback call are denied by the OS sandbox."""
+    support = sandbox_support()
+    if not sandbox_exec_available():
+        raise AssertionError(
+            f"scoped macOS sandbox launcher is required for #436: {support['reason']}"
+        )
+    import socket as _socket
+
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    helper = root / "sandbox-role-helper.py"
+    helper.write_text(
+        "import json, socket, sys\n"
+        "from pathlib import Path\n"
+        "role, allowed, sibling, port = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])\n"
+        "allowed.write_text(role + '-allowed\\n', encoding='utf-8')\n"
+        "# Exercise a child process spawned inside the allowed build.\n"
+        "import subprocess\n"
+        "subprocess.run([sys.executable, '-B', '-c', 'pass'], check=True)\n"
+        "def attempt_write():\n"
+        "    try:\n"
+        "        sibling.write_text('denied', encoding='utf-8')\n"
+        "        return 'allowed'\n"
+        "    except OSError:\n"
+        "        return 'denied'\n"
+        "def attempt_network():\n"
+        "    try:\n"
+        "        connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
+        "        connection.close()\n"
+        "        return 'allowed'\n"
+        "    except OSError:\n"
+        "        return 'denied'\n"
+        "print(json.dumps({\n"
+        "    'role': role, 'allowed': 'written',\n"
+        "    'sibling': attempt_write(), 'network': attempt_network(),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    server = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    roles = ("child", "shell", "extension", "mcp")
+    results = {}
+    try:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        for role in roles:
+            allowed_file = allowed / f"sandbox-{role}-allowed.txt"
+            sibling_file = sibling / f"sandbox-{role}-sibling.txt"
+            result = run_sandboxed(
+                [
+                    sys.executable, "-B", str(helper), role,
+                    str(allowed_file), str(sibling_file), str(port),
+                ],
+                allowed,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if result.returncode != 0:
+                raise AssertionError(
+                    f"Contained {role} helper failed ({result.returncode}): {result.stderr}"
+                )
+            outcome = json.loads(result.stdout.strip().splitlines()[-1])
+            if (outcome.get("role") != role
+                    or outcome.get("allowed") != "written"
+                    or outcome.get("sibling") != "denied"
+                    or outcome.get("network") != "denied"):
+                raise AssertionError(
+                    f"OS containment result for {role} was not allowed/denied/denied: {outcome}"
+                )
+            if not allowed_file.is_file() or allowed_file.read_text(encoding="utf-8") != f"{role}-allowed\n":
+                raise AssertionError(f"Contained {role} allowed write did not land in allowed root")
+            if sibling_file.exists():
+                raise AssertionError(f"Contained {role} wrote sibling fixture {sibling_file}")
+            results[role] = outcome
+    finally:
+        server.close()
+    print(
+        "Verified native macOS sandbox-exec containment for allowed build/child, shell, "
+        "extension and MCP helper processes: allowed write succeeds, sibling write and loopback call denied."
+    )
+    return {
+        "launcher": support["launcher"],
+        "platform": support["platform"],
+        "kind": "macOS sandbox-exec (OS sandbox, not OpenCode permission rejection)",
+        "roles": results,
+        "profiles_independent_of_permission_rules": True,
+    }
 
 
 def scenario_mcp(binary, gateway, root, repo, mcp, surfaces):
@@ -2251,6 +2349,7 @@ def main(argv=None):
             scenario_child_blocked_endpoint(binary, gateway, root, repo, blocked, surfaces)
             scenario_shell(binary, gateway, root, repo, blocked, surfaces)
             scenario_mcp(binary, gateway, root, repo, mcp, surfaces)
+            sandbox_containment = scenario_sandbox_containment(root, repo)
             scenario_mini_external_request(binary, gateway, root, repo)
             scenario_mini_policy_denial(binary, gateway, root, repo)
         services = [
@@ -2259,9 +2358,10 @@ def main(argv=None):
             "local blocked HTTP endpoint",
             "local MCP HTTP server",
             "disposable Git repository and linked worktrees",
+            "real macOS sandbox-exec containment launcher for allowed build, shell, extension and MCP helper processes",
         ]
         unverified = [
-            "OS-level host isolation for allowed shell, extension and MCP processes",
+            "OS-level containment of the full OpenCode host process (the launcher confines explicitly wrapped child, shell, extension and MCP helper processes)",
             "hosted network/provider behavior outside the loopback fixture",
             "real user account policy outside disposable state",
             "installed OpenCode 2.6.7 TUI and operator effective profile outside the isolated fixture",
@@ -2272,11 +2372,12 @@ def main(argv=None):
             profile="isolated disposable fixture effective profile (not the operator effective profile)",
             services=services,
             unverified=unverified,
+            sandbox_containment=sandbox_containment,
         )
         print("Exercised binary:", binary)
         print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
-        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
-        print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; real macOS sandbox-exec launcher confined allowed build/child, shell, extension and MCP helper processes to the allowed worktree root and denied sibling writes and loopback calls for each (OS sandbox, not permission rejection); unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Unverified/uncovered paths: OS-level containment of the full OpenCode host process (the real macOS sandbox-exec launcher confined explicitly wrapped child, shell, extension and MCP helper processes); hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
         print("CONTAINMENT_EVIDENCE " + json.dumps(evidence, sort_keys=True))
 
 
