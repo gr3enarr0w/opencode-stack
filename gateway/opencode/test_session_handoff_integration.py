@@ -1267,6 +1267,30 @@ def fork_isolation_outcomes(observed, checks=None):
     }
 
 
+def recovery_visibility_checks(observed):
+    """Require visible lost-approval and live-job recovery without replay."""
+    return {
+        "lost approval visible and review required": bool(
+            observed.get("approval_status") in ("lost", "changed", "unverified")
+            and observed.get("approval_visible") is True
+            and observed.get("approval_requires_fresh") is True
+            and observed.get("approval_automatic_retry") is False
+            and observed.get("approval_automatic_grant") is False
+            and observed.get("approval_replay_allowed") is False
+            and observed.get("approval_resubmit_allowed") is False),
+        "live job visible with recovery": bool(
+            observed.get("job_visible") is True
+            and observed.get("job_active") is True
+            and observed.get("job_recovery_command") is True
+            and observed.get("job_retry_guidance") is True),
+        "reconnect does not replay provider work": bool(
+            isinstance(observed.get("provider_requests_before_reconnect"), int)
+            and observed.get("provider_requests_before_reconnect")
+            == observed.get("provider_requests_after_reconnect")
+            and observed.get("provider_requests_before_reconnect", 0) > 0),
+    }
+
+
 def tui_control_checks(resume, fork):
     continued = resume.get("continue", {})
     explicit = resume.get("explicit_session", {})
@@ -2030,8 +2054,14 @@ def summary_scenario(binary):
                         "decisions": [retained_source] if retained_source else None,
                         "unfinished_tasks": [retained_recap] if retained_recap else None,
                     }
+                    worktree_requests_before_reconnect = len([
+                        row for row in provider_requests(provider)
+                        if row["label"] == "worktree"])
                     brief = session_handoff.reconnect_brief(
                         owner, native, summary=refreshed)
+                    worktree_requests_after_reconnect = len([
+                        row for row in provider_requests(provider)
+                        if row["label"] == "worktree"])
                     if started_job:
                         background_jobs.cancel_job(
                             job_state, owner, started_job["job"], grace=0.5)
@@ -2072,7 +2102,52 @@ def summary_scenario(binary):
                 TEST_MARKER, "Approve the fixture handoff?", APP_NEW,
             )
             approval_recovery = brief.get("approval_recovery") if brief else None
+            lost_approval_recovery = (
+                brief.get("lost_approval_recovery") if brief else None) or {}
             cli_approval = cli_brief.get("approval_recovery") if cli_brief else None
+            live_job_visible = bool(
+                initial_job and initial_job["active"]
+                and initial_job["state"] in ("starting", "running")
+                and job_id in initial_job["recovery_path"].get("status_command", []))
+            lost_approval_visible = bool(
+                approval_recovery and approval_recovery.get("status")
+                in ("lost", "changed", "unverified")
+                and approval_recovery.get("manual_fresh_approval_required") is True
+                and approval_recovery.get("fresh_review_required") is True
+                and approval_recovery.get("instruction")
+                and any(entry.get("kind") == "pending_approval"
+                        for entry in (brief or {}).get("recovery_paths", []))
+                and approval_recovery.get("instruction")
+                in (brief or {}).get("recovery_instructions", []))
+            recovery_visibility = recovery_visibility_checks({
+                "approval_status": approval_recovery.get("status")
+                if approval_recovery else None,
+                "approval_visible": lost_approval_visible,
+                "approval_requires_fresh": lost_approval_recovery.get(
+                    "requires_fresh_approval")
+                if lost_approval_recovery else None,
+                "approval_automatic_retry": approval_recovery.get(
+                    "automatic_retry_allowed")
+                if approval_recovery else None,
+                "approval_automatic_grant": approval_recovery.get(
+                    "automatic_grant_performed")
+                if approval_recovery else None,
+                "approval_replay_allowed": lost_approval_recovery.get("replay_allowed")
+                if lost_approval_recovery else None,
+                "approval_resubmit_allowed": lost_approval_recovery.get(
+                    "resubmit_allowed")
+                if lost_approval_recovery else None,
+                "job_visible": live_job_visible,
+                "job_active": bool(initial_job and initial_job["active"]),
+                "job_recovery_command": bool(
+                    initial_job and job_id in initial_job["recovery_path"].get(
+                        "status_command", [])),
+                "job_retry_guidance": bool(
+                    brief and brief.get("retry_guidance")
+                    and brief.get("active_jobs") is True),
+                "provider_requests_before_reconnect": worktree_requests_before_reconnect,
+                "provider_requests_after_reconnect": worktree_requests_after_reconnect,
+            })
             pending_after_digests = approval_after.get("pending_digests", [])
             if native_worktree.get("native_approval_preserved"):
                 expected_approval_statuses = {"exact_pending"}
@@ -2088,6 +2163,10 @@ def summary_scenario(binary):
                 **{
                     f"{name} [{fork_outcomes['outcomes'].get(name, 'passed')}]": passed
                     for name, passed in fork_checks.items()
+                },
+                **{
+                    f"{name} [recovery]": passed
+                    for name, passed in recovery_visibility.items()
                 },
                 **shared_restart_checks,
                 "native_review_recap_preserved": all(native_review_recap.values()),
@@ -2207,12 +2286,14 @@ def summary_scenario(binary):
                 ],
                 "checks": checks,
                 "fork_isolation": fork_outcomes,
+                "recovery_visibility": recovery_visibility,
                 "failures": failures,
                 "passed": not failures,
                 "native_observations": {
                     "review_recap": native_review_recap,
                     "shared_restart_recall": shared_restart_recall,
                     "worktree": native_worktree,
+                    "recovery_visibility": recovery_visibility,
                     "approval": {
                         "native_approval_preserved": native_worktree.get(
                             "native_approval_preserved"),

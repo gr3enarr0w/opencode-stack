@@ -709,6 +709,71 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 2)
         self.assertIn("invalid", invalid.stderr)
 
+    def test_lost_approval_recovery_is_visible_and_never_replays(self):
+        descriptor = {"id": "frm_fixture", "question": "APPROVAL_SECRET_QUESTION"}
+        digest = session_handoff.approval_digest(descriptor, owner=self.owner)
+        summary = session_handoff.write_summary(
+            self.owner, state_dir=self.summaries, job_state_dir=self.jobs,
+            expected_jobs=[MISSING_JOB], approvals=[descriptor],
+        )
+        path = session_handoff.summary_path(self.owner, self.summaries)
+        before = path.read_text()
+        lost_native = {"open_approvals": {
+            "pending": False,
+            "question_listed": False,
+            "pending_digests": [],
+        }}
+        brief = session_handoff.reconnect_brief(
+            self.owner, lost_native, summary=summary)
+        losing = brief["lost_approval_recovery"]
+        self.assertEqual(losing["status"], "lost")
+        self.assertTrue(losing["visible"])
+        self.assertTrue(losing["recovered"])
+        self.assertTrue(losing["requires_fresh_approval"])
+        self.assertTrue(losing["requires_fresh_review"])
+        self.assertFalse(losing["replay_allowed"])
+        self.assertFalse(losing["resubmit_allowed"])
+        self.assertFalse(losing["automatic_retry_allowed"])
+        self.assertFalse(losing["automatic_grant_performed"])
+        self.assertTrue(losing["lost_job_visible"])
+        self.assertEqual(losing["lost_job_count"], 1)
+        self.assertTrue(losing["next_steps"])
+        self.assertIn("do not replay", losing["instruction"])
+        self.assertEqual(
+            session_handoff.reconcile_lost_approval(
+                self.owner, lost_native, summary=summary),
+            losing,
+        )
+        # The focused view must not persist or grant anything.
+        self.assertEqual(path.read_text(), before)
+        self.assertNotIn(digest, json.dumps(losing))
+
+        exact_native = {"open_approvals": {
+            "pending": True,
+            "question_listed": True,
+            "pending_digests": [digest],
+        }}
+        exact = session_handoff.reconnect_brief(
+            self.owner, exact_native, summary=summary)
+        exact_recovery = exact["lost_approval_recovery"]
+        self.assertEqual(exact_recovery["status"], "exact_pending")
+        self.assertFalse(exact_recovery["requires_fresh_approval"])
+        self.assertFalse(exact_recovery["recovered"])
+        self.assertFalse(exact_recovery["replay_allowed"])
+        self.assertTrue(exact_recovery["visible"])
+        self.assertTrue(exact_recovery["lost_job_visible"])
+
+        lost_file = self.root / "native-lost-recovery.json"
+        lost_file.write_text(json.dumps(lost_native))
+        done = self.cli(
+            "reconnect", "--session", self.owner, "--native", lost_file)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        reported = json.loads(done.stdout)["brief"]["lost_approval_recovery"]
+        self.assertTrue(reported["visible"])
+        self.assertTrue(reported["requires_fresh_approval"])
+        self.assertFalse(reported["replay_allowed"])
+        self.assertEqual(path.read_text(), before)
+
     def test_native_fork_evidence_rejects_existing_sessions_and_unreadable_source(self):
         integration = load_handoff_integration()
         result = {
@@ -728,6 +793,43 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertFalse(integration.fork_source_preserved(None, None))
         self.assertFalse(integration.fork_source_preserved("before", "after"))
         self.assertTrue(integration.fork_source_preserved("same", "same"))
+
+    def test_recovery_visibility_requires_visible_lost_approval_and_live_job_without_replay(self):
+        integration = load_handoff_integration()
+        observed = {
+            "approval_status": "lost",
+            "approval_visible": True,
+            "approval_requires_fresh": True,
+            "approval_automatic_retry": False,
+            "approval_automatic_grant": False,
+            "approval_replay_allowed": False,
+            "approval_resubmit_allowed": False,
+            "job_visible": True,
+            "job_active": True,
+            "job_recovery_command": True,
+            "job_retry_guidance": True,
+            "provider_requests_before_reconnect": 4,
+            "provider_requests_after_reconnect": 4,
+        }
+        checks = integration.recovery_visibility_checks(observed)
+        self.assertTrue(all(checks.values()), checks)
+        for overrides in (
+            {"approval_visible": False},
+            {"approval_requires_fresh": False},
+            {"approval_replay_allowed": True},
+            {"approval_resubmit_allowed": True},
+            {"approval_automatic_retry": True},
+            {"approval_automatic_grant": True},
+            {"approval_status": "exact_pending"},
+            {"job_visible": False},
+            {"job_recovery_command": False},
+            {"job_retry_guidance": False},
+            {"provider_requests_after_reconnect": 5},
+            {"provider_requests_before_reconnect": 0, "provider_requests_after_reconnect": 0},
+        ):
+            with self.subTest(overrides=overrides):
+                failed = integration.recovery_visibility_checks({**observed, **overrides})
+                self.assertFalse(all(failed.values()), failed)
 
     def test_tui_control_evidence_requires_distinct_history_and_actual_branch(self):
         integration = load_handoff_integration()
