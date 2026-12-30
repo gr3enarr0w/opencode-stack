@@ -76,8 +76,8 @@ WRITER_RESULT_A = "team-writer-result-alpha-" + secrets.token_hex(6)
 WRITER_RESULT_B = "team-writer-result-beta-" + secrets.token_hex(6)
 WRITERS_FINAL = "team-writers-final-" + secrets.token_hex(6)
 
-TUI_PROMPT = "team-tui-effective-profile-" + secrets.token_hex(6)
-TUI_REPLY = "team-tui-reply-" + secrets.token_hex(6)
+TUI_PROMPT = "probe-tui-effective-profile-" + secrets.token_hex(6)
+TUI_REPLY = "probe-tui-reply-" + secrets.token_hex(6)
 
 SCRIPTED_INPUT_TOKENS = 100
 SCRIPTED_OUTPUT_TOKENS = 10
@@ -712,6 +712,7 @@ def exercise_profile_and_small_fix(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "subagent_dispatches": len(named_calls_from_record(leads[-1], "subagent")),
         "team_tool_calls_observed": [],
         "scripted_tokens": scripted_tokens(records),
@@ -806,6 +807,7 @@ def exercise_parallel_investigation(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "named_owners": descriptions,
         "overlapped_children": overlapped,
         "reconciled_result": True,
@@ -889,6 +891,7 @@ def exercise_id_followup(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "follow_up_used_same_session_id": True,
         "subagent_dispatches": len(parent_calls),
         "scripted_tokens": scripted_tokens(records),
@@ -937,6 +940,7 @@ def exercise_parallel_writers(gateway, summary):
         "elapsed_ms": elapsed_ms,
         "provider_requests": len(records),
         "child_sessions": len(ids),
+        "child_session_ids": ids,
         "shared_path_writes_observed": len(writes),
         "final_content": "alpha" if observed[-1] == WRITER_CONTENT_A else "beta",
         "separate_worktree_isolation_observed": False,
@@ -946,9 +950,9 @@ def exercise_parallel_writers(gateway, summary):
 
 
 def exercise_tui_effective_profile(gateway, summary):
-    config = generated_orchestrator_config(gateway, "team-tui-routing")
+    config = generated_orchestrator_config(gateway, "probe-tui-routing")
     reset_records(gateway)
-    with tempfile.TemporaryDirectory(prefix="opencode-team-tui-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="opencode-probe-tui-") as tmp:
         root = Path(tmp)
         project, env = prepare_cli_session(gateway, config, root, env_key=False)
         env.update({
@@ -956,25 +960,34 @@ def exercise_tui_effective_profile(gateway, summary):
             "LANG": "en_US.UTF-8",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
         })
-        terminal(
+        rendered_screen = terminal(
             [os.environ["OPENCODE_TEST_BINARY"], "--standalone", "--prompt", TUI_PROMPT],
             root,
             env,
             Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests",
-            turns=[(TUI_PROMPT, TUI_REPLY)],
+            turns=[(TUI_PROMPT, TUI_REPLY)], capture_screen=True,
         )
         assert project.is_dir()
+    assert rendered_screen and TUI_REPLY in rendered_screen, "Missing reply in rendered TUI capture"
     records = scenario_records(gateway, "tui_effective_profile")
     assert records, "TUI did not reach the scripted provider"
     lead = records[-1]
     assert lead["role"] == "lead" and lead["tools"], lead
+    # Child IDs from other scenarios cannot establish navigation in this session.
+    navigation = team_dispatch.summarize_tui_navigation(
+        rendered_screen, parent_session_ids=[], child_session_ids=[],
+    )
+    navigation.pop("excerpt", None)
+    navigation["observation_source"] = "installed_tui_capture"
+    navigation["known_child_session_ids"] = []
     summary["tui_effective_profile"] = {
         "rendered_reply": True,
         "provider_model": lead["model"],
         "orchestrator_prompt_observed": lead["system_has_orchestrator"],
         "tool_count": len(lead["tools"]),
-        "child_navigation_driven": False,
-        "team_visibility_driven": False,
+        "child_navigation_driven": navigation["child_navigation_driven"],
+        "team_visibility_driven": navigation["team_visibility_driven"],
+        "team_visibility_observation": navigation,
     }
 
 
@@ -1331,9 +1344,10 @@ def main():
         missing.append("budget")
     if not controls["cancellation"]:
         missing.append("cancellation")
-    if not controls["team_visibility"]:
+    tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
+    if not controls["team_visibility"] and not tui_observation["team_visibility_observed"]:
         missing.append("team_visibility")
-    if not controls["child_navigation"]:
+    if not controls["child_navigation"] and not tui_observation["child_navigation_driven"]:
         missing.append("child_navigation")
     if not controls["worktree_create_tools"]:
         missing.append("worktree_isolation")
@@ -1360,6 +1374,15 @@ def main():
         "orchestrator_prompt_observed"
     ]:
         raise AssertionError("TUI did not observe the configured Orchestrator prompt")
+    tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
+    if args.require_team_controls and not tui_observation["team_visibility_driven"]:
+        raise AssertionError("TUI did not drive real parent and child team visibility")
+    if not args.require_team_controls and summary["tui_effective_profile"][
+        "orchestrator_prompt_observed"
+    ] and controls["team_visibility"] and not tui_observation["team_visibility_driven"]:
+        summary["tui_visibility_note"] = (
+            "tool metadata mentions team visibility but TUI navigation did not show it"
+        )
 
 
 if __name__ == "__main__":

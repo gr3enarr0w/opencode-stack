@@ -217,7 +217,7 @@ def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") ->
     return re.search(mini_summary(model), tail) is not None
 
 
-def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
+def terminal(command, root, env, calls, *, turns=None, display_model="Work", capture_screen=False):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
@@ -346,6 +346,8 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work"):
             if index or "--prompt" not in command:
                 submit(prompt)
             expect(marker.encode() if isinstance(marker, str) else marker, turn_number=index + 1)
+        if capture_screen:
+            return "\n".join("".join(row).rstrip() for row in cursor_screen.lines).strip()
     finally:
         os.close(master)
         if child.poll() is None:

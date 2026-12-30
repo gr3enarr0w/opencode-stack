@@ -824,6 +824,70 @@ def dispatch(request, *, transport, opt_in=False, max_seconds=30.0,
     )
 
 
+_ANSI_PATTERN = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TUI_TERMS = ("child session", "parent", "session", "child", "team", "peer", "board", "owner")
+_TUI_NEGATIONS = ("no ", "not ", "none", "absent", "missing", "without")
+
+
+def summarize_tui_navigation(rendered, *, parent_session_ids=(), child_session_ids=()):
+    """Record what the captured TUI screen actually exposed, without assuming controls.
+
+    The caller supplies the rendered terminal text and any session IDs known
+    from other observed evidence. A term only counts as positive evidence when
+    it appears on a line that is not a denial such as ``No team controls``.
+    The probe does not synthesize keypresses, so navigation flags remain
+    measured facts supplied by observation, not defaults of success.
+    """
+    if not isinstance(rendered, str):
+        raise InvalidDispatch("rendered TUI observation must be text")
+    parent_ids = [item for item in parent_session_ids if isinstance(item, str) and item]
+    child_ids = [item for item in child_session_ids if isinstance(item, str) and item]
+    text = _ANSI_PATTERN.sub("", rendered).replace("\r\n", "\n").replace("\r", "\n")
+    lowered = text.lower()
+    matched_terms = [term for term in _TUI_TERMS if term in lowered]
+    positive_lines = [
+        line for line in lowered.splitlines()
+        if line.strip() and not any(word in line for word in _TUI_NEGATIONS)
+    ]
+    positive_text = "\n".join(positive_lines)
+    positive_terms = [term for term in _TUI_TERMS if re.search(r"\b" + re.escape(term) + r"\b", positive_text)]
+    parent_id_seen = any(session_id in text for session_id in parent_ids)
+    child_id_seen = any(session_id in text for session_id in child_ids)
+    parent_visible = bool(
+        parent_id_seen
+        or ("parent" in positive_terms and "session" in positive_terms)
+    )
+    child_visible = bool(
+        child_id_seen
+        or "child session" in positive_terms
+        or ("child" in positive_terms and "session" in positive_terms)
+    )
+    team_visibility_observed = bool(
+        {"team", "peer", "board", "owner"} & set(positive_terms)
+    )
+    navigation_terms = ("navigate", "next child", "previous child", "session list", "switch session")
+    navigation_observed = any(term in positive_text for term in navigation_terms)
+    excerpt = " | ".join(line.strip() for line in text.splitlines() if line.strip())
+    return {
+        "rendered_chars": len(rendered),
+        "excerpt": excerpt[:500],
+        "matched_terms": matched_terms,
+        "positive_terms": positive_terms,
+        "parent_session_ids": parent_ids,
+        "child_session_ids": child_ids,
+        "parent_visible": parent_visible,
+        "child_visible": child_visible,
+        "team_visibility_observed": team_visibility_observed,
+        "navigation_controls_observed": navigation_observed,
+        "child_navigation_driven": bool(
+            child_visible and navigation_observed
+        ),
+        "team_visibility_driven": bool(
+            team_visibility_observed and parent_visible and child_visible
+        ),
+    }
+
+
 def compare_to_solo_baseline(team_result, solo_result):
     """Record elapsed time, tokens, rework and child count against a solo run."""
     def metrics_of(value, label):
