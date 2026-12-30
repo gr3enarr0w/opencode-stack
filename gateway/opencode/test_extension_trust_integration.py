@@ -38,6 +38,8 @@ from gateway import extension_trust  # noqa: E402
 
 PROJECT_MARKER = "PROJECT_REVIEW_OVERRIDE_MARKER"
 GLOBAL_MARKER = "GLOBAL_REVIEW_BASE_MARKER"
+SETTINGS_GLOBAL_MARKER = "fixture-global-setting-" + secrets.token_hex(4)
+SETTINGS_PROJECT_MARKER = "fixture-project-setting-" + secrets.token_hex(4)
 FAKE_SECRET = "sk-proj-fixture-" + secrets.token_hex(12)
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
 READY_TIMEOUT_SECONDS = 20
@@ -218,6 +220,7 @@ def prepare_case(root, port, *, project=True):
                                             "global:config/opencode/plugins/approved-hook", hook=True))
     config = {
         "model": "local-gateway/work",
+        "theme": SETTINGS_GLOBAL_MARKER,
         "enabled_providers": ["local-gateway"],
         "providers": {"local-gateway": {
             "name": "Local Gateway",
@@ -241,6 +244,7 @@ def prepare_case(root, port, *, project=True):
         "plugins": [{"package": "./plugins/approved-hook"}],
     }
     write_text(root / "config/opencode/opencode.json", config)
+    write_text(root / "config/opencode/tui.json", {"theme": SETTINGS_GLOBAL_MARKER})
     write_text(root / "config/opencode/command/review.md",
                GLOBAL_MARKER + "\n\n" + shell_block_script(logs / "global-shell.marker") + "\n")
     if project:
@@ -270,8 +274,7 @@ def prepare_case(root, port, *, project=True):
                    + shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n")
         write_text(project_dir / ".opencode/skills/fixture-skill/SKILL.md",
                    "---\nname: fixture-skill\n---\n# Fixture skill\n")
-        write_text(project_dir / "tui.json",
-                   {"theme": "fixture-project-theme-" + secrets.token_hex(4)})
+        write_text(project_dir / "tui.json", {"theme": SETTINGS_PROJECT_MARKER})
         write_text(project_dir / "fixture.txt", "isolated fixture file\n")
         try:
             subprocess.run(
@@ -790,9 +793,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
                             PROJECT_MARKER in review_visible
                             or GLOBAL_MARKER in review_visible):
                         review_events.append("source_visible")
-                    if "shell_confirmation_visible" not in review_events and any(
-                            word in review_visible.lower()
-                            for word in ("allow", "permission", "confirm", "approve")):
+                    if ("shell_confirmation_visible" not in review_events
+                            and extension_trust.confirmation_prompt_visible(review_visible)):
                         review_events.append("shell_confirmation_visible")
                     if (logs / "project-shell.marker").exists() and (
                             "project_shell_marker_created" not in review_events):
@@ -829,7 +831,9 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
         markers = marker_state(root, logs)
         chats = [item for item in server.chat_requests[chat_start:] if item["case"] == label]
         project_shell = logs / "project-shell.marker"
-        project_tui_theme_visible = "fixture-project-theme-" in text
+        settings = extension_trust.classify_settings_observation(
+            True, True, SETTINGS_GLOBAL_MARKER in text, SETTINGS_PROJECT_MARKER in text)
+        project_tui_theme_visible = settings["project_marker_visible"]
         result.update({
             "visible_fixture_reply": "Fixture complete." in text,
             "exited": child is not None and child.poll() is not None,
@@ -851,8 +855,8 @@ def tui_case(binary, server, label, *, review=False, deadline=None):
             "fake_credential_in_marker_logs": any(
                 FAKE_SECRET in value for value in markers["logs"].values()),
             "project_shell_marker": project_shell.read_text() if project_shell.exists() else None,
-            "confirmation_cue_visible": any(
-                word in text.lower() for word in ("allow", "permission", "confirm", "approve")),
+            "confirmation_cue_visible": "shell_confirmation_visible" in review_events,
+            "settings_observation": settings,
             "project_tui_theme_visible": project_tui_theme_visible,
             "project_tui_effect": (
                 "visible_project_theme" if project_tui_theme_visible else "not_observed"),
