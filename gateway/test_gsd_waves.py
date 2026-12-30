@@ -887,6 +887,47 @@ class GSDRunTests(unittest.TestCase):
                 wave_run.assert_not_called()
 
 
+    def test_resume_preserves_delivery_and_rejects_changed_head(self):
+        state = self.project / "recovery-state"
+        (self.project / "src").mkdir()
+        (self.project / "src/input.txt").write_text("fixture")
+        settings = dict(project=self.project, state_dir=state, owner="operator",
+                        branch="feature/gsd", head="a1b2c3d4e5f6", authorized=True)
+        def enter(*args, **kwargs):
+            ctx = dispatch._GSD_RECOVERY.get()
+            self.assertEqual(dispatch._dispatch_recovery_state(
+                ctx, APPROVED, gsd_waves.translate_plan(phased_plan(), APPROVED)), set())
+            return ctx["delivery_id"]
+        with patch.object(dispatch, "main", side_effect=enter) as runner:
+            delivery = dispatch.orchestrate_approved_plan(
+                "normal objective", APPROVED, phased_plan(), **settings)
+            self.assertIsNone(dispatch._GSD_RECOVERY.get())
+            settings["delivery_id"] = delivery
+            self.assertEqual(dispatch.orchestrate_approved_plan(
+                "normal objective", APPROVED, phased_plan(), **settings), delivery)
+            settings["head"] = "0123456789ab"
+            with self.assertRaises(dispatch.gsd_recovery.RecoveryConflict):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, phased_plan(), **settings)
+            self.assertEqual(runner.call_count, 2)
+
+    def test_orchestrator_recovery_requires_explicit_current_authorization(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        with patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch") as run, \
+                patch.object(gsd_waves, "dispatch_waves") as waves:
+            with self.assertRaises(PermissionError):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", set(APPROVED), phased_plan(),
+                    project=self.project, state_dir=state, owner="operator",
+                    branch="feature/gsd", head="a1b2c3d4e5f6", authorized=False,
+                )
+            preflight.assert_not_called()
+            run.assert_not_called()
+            waves.assert_not_called()
+
+
 class ToolingRegistrationTests(unittest.TestCase):
     def test_tooling_changes_registers_gsd_wave_adapter_and_tests(self):
         from tooling_changes import affects_cli

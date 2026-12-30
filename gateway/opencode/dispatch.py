@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import child_brief
 import claude_routes
 import claude_sdk
+import gsd_recovery
 import install_development_agents
 import plan_readiness as readiness
 from delivery_evidence import Candidate, ReviewEvidence
@@ -32,6 +34,7 @@ PLANNER = "plan-readonly"
 DELIVERY = "stack-delivery"
 RESOURCES = ("id", "reads", "writes", "depends_on")
 _RECOVERY_TYPE = "account_recovery_required"
+_GSD_RECOVERY = ContextVar("_GSD_RECOVERY", default=None)
 _CLAUDE_ALIASES = frozenset(claude_sdk.MODELS.values())
 _NATIVE_READ_DATA = (
     " Current contents of every assigned approved file are supplied in the JSON prompt's"
@@ -709,9 +712,88 @@ class _JournalFeedback:
                                        evidence=checks, review=review, **self.context)
 
 
+_RECOVERY_TASK_FIELDS = (
+    "phase", "objective", "source_requirements", "requirement_ids", "reads",
+    "writes", "depends_on", "checks", "commands", "decisions", "evidence",
+    "prerequisites", "expected_result", "worker",
+)
+
+
+def _dispatch_recovery_state(context, approved, plan):
+    """Verify the durable binding and return tasks already safe to reuse."""
+    store = context["store"]
+    delivery_id = context["delivery_id"]
+    owner = context["owner"]
+    branch, head = context["branch"], context["head"]
+    delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+    if delivery["project"] != store.root or delivery["profile"] != store.profile:
+        raise gsd_recovery.RecoveryConflict("recovery delivery belongs to another project")
+    if set(delivery["approved_paths"]) != set(approved):
+        raise gsd_recovery.RecoveryConflict("delivery approved scope does not match")
+    if (delivery["branch"], delivery["head"]) != (branch, head):
+        raise gsd_recovery.RecoveryConflict(
+            "branch or head changed; revalidate the delivery first"
+        )
+    saved_tasks = {row["id"]: row["task"] for row in delivery["tasks"]}
+    current_tasks = {row["id"]: row for row in plan}
+    if set(saved_tasks) != set(current_tasks):
+        raise gsd_recovery.RecoveryConflict("delivery tasks do not match the approved plan")
+    for task_id, current in current_tasks.items():
+        saved = saved_tasks[task_id]
+        if any(saved.get(field) != current.get(field) for field in _RECOVERY_TASK_FIELDS):
+            raise gsd_recovery.RecoveryConflict(
+                f"delivery task does not match the approved plan: {task_id}"
+            )
+    accepted = set()
+    for row in delivery["tasks"]:
+        status = row["status"]
+        if status == "accepted":
+            accepted.add(row["id"])
+        elif status == "completed":
+            result = store.accept_task(
+                delivery_id, row["id"], owner=owner, authorized=True,
+                branch=branch, head=head,
+            )
+            if not result.accepted:
+                detail = ", ".join(f"{gap.name}:{gap.reason}" for gap in result.gaps)
+                raise gsd_recovery.RecoveryConflict(
+                    f"completed task is not acceptable: {row['id']}: {detail}"
+                )
+            accepted.add(row["id"])
+        elif status == "failed":
+            # One bounded targeted repair per persisted failure; denials are not retried.
+            store.repair_task(delivery_id, row["id"], owner=owner, authorized=True)
+        elif status in ("denied", "cancelled", "blocked"):
+            raise gsd_recovery.RecoveryConflict(
+                f"task is {status} and cannot be resumed: {row['id']}"
+            )
+    return accepted
+
+
+def _record_recovery_failure(context, task_id, token, *, status="failed", checks=None):
+    """Persist a deterministic failed outcome for an unaccepted task."""
+    if not isinstance(status, str) or status not in ("failed", "denied", "blocked", "cancelled"):
+        status = "failed"
+    outcome = {"status": status}
+    if checks:
+        outcome["checks"] = checks
+        failed = [name for name, value in checks.items() if value != "passed"]
+        if failed:
+            outcome["failed_checks"] = failed
+    context["store"].complete_task(
+        context["delivery_id"], task_id, token, outcome,
+        owner=context["owner"], authorized=True,
+        branch=context["branch"], head=context["head"],
+    )
+
+
 def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, owner=None):
     _decomposition(plan, approved)
-    accepted = set()
+    recovery = _GSD_RECOVERY.get()
+    if recovery is None:
+        accepted = set()
+    else:
+        accepted = _dispatch_recovery_state(recovery, approved, plan)
     preflighted = False
     while True:
         pending = [item for item in _project(plan) if item["id"] not in accepted]
@@ -727,6 +809,20 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
         feedback = {} if journal is None else {
             item["id"]: _JournalFeedback(journal, owner, project, item) for item in wave
         }
+        recovery_tokens = {}
+        if recovery is not None:
+            store = recovery["store"]
+            delivery_id = recovery["delivery_id"]
+            current = store.get_delivery(
+                delivery_id, owner=recovery["owner"], authorized=True
+            )
+            statuses = {row["id"]: row["status"] for row in current["tasks"]}
+            for item in wave:
+                recovery_tokens[item["id"]] = store.claim_task(
+                    delivery_id, item["id"], owner=recovery["owner"], authorized=True,
+                    recovering=statuses.get(item["id"]) == "active",
+                    branch=recovery["branch"], head=recovery["head"],
+                )
 
         def execute(item):
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
@@ -737,6 +833,29 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
         for item, raw in results:
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
             _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, **options)
+            if recovery is not None:
+                store = recovery["store"]
+                delivery_id = recovery["delivery_id"]
+                store.complete_task(
+                    delivery_id, item["id"], recovery_tokens[item["id"]],
+                    {
+                        "status": "completed",
+                        "checks": {check: "passed" for check in item["checks"]},
+                    },
+                    owner=recovery["owner"], authorized=True,
+                    branch=recovery["branch"], head=recovery["head"],
+                )
+                task_acceptance = store.accept_task(
+                    delivery_id, item["id"], owner=recovery["owner"], authorized=True,
+                    branch=recovery["branch"], head=recovery["head"],
+                )
+                if not task_acceptance.accepted:
+                    detail = ", ".join(
+                        f"{gap.name}:{gap.reason}" for gap in task_acceptance.gaps
+                    )
+                    raise gsd_recovery.RecoveryConflict(
+                        f"task acceptance failed: {item['id']}: {detail}"
+                    )
             accepted.add(item["id"])
 
 
@@ -870,13 +989,92 @@ def _approved_phased_plan(value, objective):
     return value["plan"]
 
 
-def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None):
+def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
+                           head, authorized, profile, delivery_id):
+    """Open or create the durable delivery for an orchestrated approved plan."""
+    if authorized is not True:
+        raise PermissionError("explicit current authorization is required")
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("invalid owner")
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("branch and head must be supplied together")
+    if not isinstance(head, str) or not head:
+        raise ValueError("branch and head must be supplied together")
+    if state_dir is None:
+        raise ValueError("state_dir is required for recovery")
+    if isinstance(project, (str, bytes)) or not isinstance(project, Path):
+        raise ValueError("project must be a Path")
+    if project.is_symlink() or not project.is_dir():
+        raise ValueError("project must be a real directory")
+    root = project.resolve(strict=True)
+    store = gsd_recovery.open_project_store(state_dir, root, profile=profile)
+    existing = None
+    if delivery_id is not None:
+        try:
+            existing = store.get_delivery(delivery_id, owner=owner, authorized=True)
+        except KeyError:
+            raise ValueError("unknown recovery delivery") from None
+    else:
+        matches = []
+        for candidate in store.list_deliveries(owner=owner, authorized=True):
+            try:
+                saved = store.get_delivery(candidate, owner=owner, authorized=True)
+            except KeyError:
+                continue
+            if saved["approved_paths"] == sorted(set(approved)):
+                matches.append(saved)
+        if len(matches) > 1:
+            raise gsd_recovery.RecoveryConflict(
+                "multiple recovery deliveries match this approved scope"
+            )
+        existing = matches[0] if matches else None
+    if existing is None:
+        delivery = store.create_delivery(
+            plan, sorted(set(approved)), owner=owner, authorized=True,
+            branch=branch, head=head,
+            delivery_id=delivery_id,
+        )
+        delivery_id = delivery["delivery_id"]
+    else:
+        delivery_id = existing["delivery_id"]
+        if existing["approved_paths"] != sorted(set(approved)):
+            raise gsd_recovery.RecoveryConflict("delivery approved scope does not match")
+        if (existing["branch"], existing["head"]) != (branch, head):
+            raise gsd_recovery.RecoveryConflict(
+                "branch or head changed; revalidate the delivery first"
+            )
+        store.revalidate(
+            delivery_id, owner=owner, authorized=True, branch=branch, head=head,
+        )
+    status = gsd_recovery.resumable_handoff_status(
+        store, delivery_id, owner=owner, authorized=True,
+        branch=branch, head=head,
+    )
+    if status["next_action"] == "revalidate-branch":
+        raise gsd_recovery.RecoveryConflict(
+            "branch or head changed; revalidate the delivery first"
+        )
+    return {
+        "store": store,
+        "delivery_id": delivery_id,
+        "owner": owner,
+        "branch": branch,
+        "head": head,
+        "profile": profile,
+    }
+
+
+def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None,
+                              state_dir=None, owner=None, branch=None, head=None,
+                              authorized=None, profile="work", delivery_id=None):
     """Trusted Orchestrator entry point for an explicitly approved phased plan.
 
     Objective and file scope are supplied independently by the caller, never
     derived from prompts or repository files. The plan is validated against
     that scope before main is invoked, and the same objective is used for the
-    dispatch and the in-memory approved plan.
+    dispatch and the in-memory approved plan. Supplying recovery inputs binds
+    the delivery to durable project/profile state and requires explicit current
+    authorization before preflight, planning, dispatch or store mutation.
     """
     if not isinstance(objective, str) or not objective.strip():
         raise ValueError("objective must be nonempty")
@@ -889,7 +1087,18 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
         raise ValueError("invalid approved phased plan")
     if "objective" in plan and plan["objective"] != objective:
         raise ValueError("approved phased plan objective does not match")
+    recovery_inputs = (state_dir, owner, branch, head, authorized, delivery_id)
+    recovery_requested = any(value is not None for value in recovery_inputs)
+    if recovery_requested and authorized is not True:
+        raise PermissionError("explicit current authorization is required")
     _gsd_waves_module().translate_plan(plan, set(approved_scope))
+    recovery = None
+    if recovery_requested:
+        recovery = _orchestrator_recovery(
+            project, approved_scope, plan, state_dir=state_dir, owner=owner,
+            branch=branch, head=head, authorized=authorized, profile=profile,
+            delivery_id=delivery_id,
+        )
     argv = [
         objective,
         "--project", str(project),
@@ -897,7 +1106,12 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
     ]
     if gateway_alias is not None:
         argv.extend(["--gateway-alias", gateway_alias])
-    return main(argv, approved_phased_plan={"objective": objective, "plan": plan})
+    token = _GSD_RECOVERY.set(recovery) if recovery is not None else None
+    try:
+        return main(argv, approved_phased_plan={"objective": objective, "plan": plan})
+    finally:
+        if token is not None:
+            _GSD_RECOVERY.reset(token)
 
 
 def _gsd_waves_module():
