@@ -197,6 +197,65 @@ class AttentionIndexTests(unittest.TestCase):
         self.assertEqual(len(index.items()), 1)
         self.assertEqual(index.invalid_events, 1)
 
+    def test_unread_tab_fallback_is_compact_cancellable_and_does_not_change_base_counts(self):
+        report = attention.build_report([{
+            "kind": "unread_tab",
+            "id": "unread-1",
+            "session": "ses_inactive",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktrees/unread",
+            "resource": "unread-child.txt",
+        }])
+        self.assertEqual(len(report["items"]), 1)
+        item = report["items"][0]
+        self.assertEqual(item["kind"], "unread_tab")
+        self.assertEqual(item["status"], "unread")
+        self.assertEqual(item["priority"], 3)
+        self.assertEqual(item["target"], {
+            "session": "ses_inactive",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktrees/unread",
+        })
+        self.assertEqual(report["counts"], {
+            "approval": 0, "failed_test": 0, "completed_job": 0, "unread_tab": 1,
+        })
+        self.assertEqual(
+            report["indicator"], "attention: 1 unread tab (unread @ ses_inactive)")
+        with_secret = attention.build_report([{
+            "kind": "unread_tab",
+            "session": "ses-unread-secret",
+            "preview": "unread sk-ant-FAKE-444-UNREAD1234 token",
+            "redact": "ses-unread-secret",
+        }])
+        serialized = json.dumps(with_secret, sort_keys=True)
+        self.assertNotIn("ses-unread-secret", serialized)
+        self.assertNotIn("sk-ant-FAKE", serialized)
+        self.assertIn(attention.REDACTED, serialized)
+        index = attention.AttentionIndex()
+        index.ingest([{
+            "kind": "unread_tab",
+            "id": "unread-1",
+            "session": "ses_inactive",
+            "parent_session": "ses_parent",
+            "worktree": "/fixture/worktrees/unread",
+        }])
+        self.assertIsNotNone(index.locate(kind="unread_tab", session="ses_inactive"))
+        self.assertIsNotNone(index.locate(kind="unread_tab", session="ses_parent"))
+        index.ingest([{"kind": "unread_tab_resolved", "target_id": "unread-1"}])
+        self.assertEqual(index.items(), [])
+        index.ingest([
+            {"kind": "unread_tab", "id": "unread-2", "session": "ses_inactive"},
+            {"kind": "unread_tab", "id": "unread-3", "session": "ses_other"},
+        ])
+        index.ingest([{"kind": "unread_tab_cancelled"}])
+        self.assertEqual(index.items(), [])
+        self.assertEqual(index.invalid_events, 0)
+        # Existing reports without unread rows keep the original counts shape.
+        base = attention.build_report([])
+        self.assertEqual(base["counts"], {
+            "approval": 0, "failed_test": 0, "completed_job": 0,
+        })
+
     def test_failed_test_and_completed_job_are_compact_and_ordered(self):
         report = attention.build_report([
             {
@@ -642,6 +701,157 @@ class AttentionProbeHelperTests(unittest.TestCase):
             duplicate_replay=None, alert_words_visible=True))
         self.assertIsNone(probe.duplicate_alert_observed(
             duplicate_replay=True, alert_words_visible=None))
+
+    def test_unread_tab_record_preserves_native_observation_and_fallback_decision(self):
+        probe = self._probe()
+        observed = probe.unread_tab_record({
+            "native_unread_indicator_observed": True,
+            "active_view_contains_inactive_title": True,
+            "active_view_contains_unread_word": False,
+            "session_list_opened": True,
+            "session_list_shows_inactive_title": True,
+            "session_list_shows_both_titles": True,
+        })
+        self.assertTrue(observed["native_unread_tab_observed"])
+        self.assertEqual(
+            observed["fallback_decision"],
+            "native_unread_tab_observed_fallback_not_required")
+        self.assertEqual(observed["effective_profile"], probe.PROFILE_RECORD)
+        self.assertFalse(observed["effective_profile"]["effective_operator_profile"])
+
+        not_observed = probe.unread_tab_record({
+            "native_unread_indicator_observed": False,
+            "active_view_contains_inactive_title": False,
+            "active_view_contains_unread_word": False,
+            "session_list_opened": True,
+            "session_list_shows_inactive_title": True,
+            "session_list_shows_both_titles": True,
+        })
+        self.assertFalse(not_observed["native_unread_tab_observed"])
+        self.assertEqual(
+            not_observed["fallback_decision"],
+            "native_unread_tab_not_observed_fallback_attention_index")
+
+        unverified = probe.unread_tab_record({})
+        self.assertIsNone(unverified["native_unread_tab_observed"])
+        self.assertEqual(
+            unverified["fallback_decision"], "unread_tab_unverified")
+
+    def test_fallback_decision_reuses_child_navigation_and_redaction_observations(self):
+        probe = self._probe()
+        evidence = {"scenarios": {
+            "unread": {"native_unread_indicator_observed": False},
+            "approval": {"child_session_navigated": False},
+            "redaction": {"preview_omits_fake_credential": True},
+        }}
+        decision = probe.fallback_decision_record(evidence)
+        self.assertEqual(
+            decision["decision"],
+            "native_unread_tab_not_observed_use_compact_fallback")
+        self.assertEqual(decision["reused_observations"], {
+            "child_session_navigated": False,
+            "preview_omits_fake_credential": True,
+        })
+        self.assertEqual(decision["effective_profile"], probe.PROFILE_RECORD)
+
+        evidence["scenarios"]["approval"]["child_session_navigated"] = True
+        self.assertEqual(
+            probe.fallback_decision_record(evidence)["decision"],
+            "fallback_decision_unverified")
+        evidence["scenarios"]["approval"]["child_session_navigated"] = False
+        evidence["scenarios"]["redaction"]["preview_omits_fake_credential"] = False
+        self.assertEqual(
+            probe.fallback_decision_record(evidence)["decision"],
+            "fallback_decision_unverified")
+        evidence["scenarios"]["unread"]["native_unread_indicator_observed"] = True
+        self.assertEqual(
+            probe.fallback_decision_record(evidence)["decision"],
+            "native_unread_tab_observed_fallback_not_required")
+        self.assertEqual(
+            probe.fallback_decision_record({})["decision"],
+            "fallback_decision_unverified")
+
+    def test_acceptance_evidence_requires_both_timings_even_when_collection_exits_zero(self):
+        probe = self._probe()
+        evidence = {"scenarios": {"failed_job": {
+            "status": "collected",
+            "failed_test_elapsed_ms": 700,
+            "completed_job_elapsed_ms": 0,
+        }}}
+        accepted = probe.acceptance_evidence(evidence)
+        self.assertFalse(accepted["failure_visible"])
+        self.assertEqual(accepted["missing_required_timings"], [])
+        self.assertEqual(
+            accepted["required_timings"],
+            ["failed_test_elapsed_ms", "completed_job_elapsed_ms"])
+
+        for missing in (
+                {"failed_test_elapsed_ms": 700},
+                {"completed_job_elapsed_ms": 0},
+                {"failed_test_elapsed_ms": None, "completed_job_elapsed_ms": 0},
+                {"failed_test_elapsed_ms": 700, "completed_job_elapsed_ms": None},
+                {"failed_test_elapsed_ms": True, "completed_job_elapsed_ms": 0},
+                {"failed_test_elapsed_ms": -1, "completed_job_elapsed_ms": 0},
+        ):
+            with self.subTest(missing=missing):
+                record = probe.acceptance_evidence({
+                    "scenarios": {"failed_job": {"status": "collected", **missing}}
+                })
+                self.assertTrue(record["failure_visible"])
+                self.assertTrue(record["missing_required_timings"])
+        missing_job = probe.acceptance_evidence({"scenarios": {}})
+        self.assertTrue(missing_job["failure_visible"])
+        self.assertEqual(
+            missing_job["missing_required_timings"],
+            ["failed_test_elapsed_ms", "completed_job_elapsed_ms"])
+        malformed = probe.acceptance_evidence({"scenarios": {"failed_job": []}})
+        self.assertTrue(malformed["failure_visible"])
+        self.assertEqual(
+            malformed["missing_required_timings"],
+            ["failed_test_elapsed_ms", "completed_job_elapsed_ms"])
+        malformed_decision = probe.fallback_decision_record(
+            {"scenarios": {"unread": [], "approval": [], "redaction": []}})
+        self.assertEqual(malformed_decision["decision"], "fallback_decision_unverified")
+        self.assertEqual(malformed_decision["effective_profile"], probe.PROFILE_RECORD)
+        fallback_with_missing_timings = probe.acceptance_evidence({
+            "scenarios": {
+                "failed_job": {"failed_test_elapsed_ms": 700},
+                "unread": {"native_unread_indicator_observed": False},
+                "approval": {"child_session_navigated": False},
+                "redaction": {"preview_omits_fake_credential": True},
+            },
+        })
+        self.assertTrue(fallback_with_missing_timings["failure_visible"])
+        self.assertEqual(
+            fallback_with_missing_timings["missing_required_timings"],
+            ["completed_job_elapsed_ms"])
+        self.assertEqual(
+            fallback_with_missing_timings["fallback_decision"]["decision"],
+            "native_unread_tab_not_observed_use_compact_fallback")
+
+    def test_strict_acceptance_fails_missing_scenarios_and_timings(self):
+        probe = self._probe()
+        complete = {"scenarios": {
+            "failed_job": {"status": "collected",
+                           "failed_test_elapsed_ms": 700,
+                           "completed_job_elapsed_ms": 250},
+            "unread": {"status": "collected"},
+        }}
+        self.assertEqual(probe.strict_acceptance_failures(complete), [])
+
+        incomplete = {"scenarios": {
+            "failed_job": {"status": "collected", "failed_test_elapsed_ms": 700},
+            "unread": {"status": "unverified"},
+        }}
+        failures = probe.strict_acceptance_failures(incomplete)
+        self.assertIn("scenario unread was not collected", failures)
+        self.assertIn("required timing missing: completed_job_elapsed_ms", failures)
+        self.assertTrue(probe.acceptance_evidence(incomplete)["failure_visible"])
+        self.assertEqual(
+            probe.strict_acceptance_failures({"scenarios": {"failed_job": []}}),
+            ["scenario failed_job was not collected",
+             "required timing missing: failed_test_elapsed_ms",
+             "required timing missing: completed_job_elapsed_ms"])
 
 
 class AttentionToolingPathTests(unittest.TestCase):

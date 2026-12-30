@@ -2,7 +2,8 @@
 """Compact attention/navigation fallback for OpenCode sessions (#444).
 
 This module is a local, read-only index for operator-facing attention items:
-pending child approvals, failed tests and completed jobs. It does not start
+pending child approvals, failed tests, completed jobs and the fallback unread-tab
+indicator used only when native unread tabs are not observed. It does not start
 OpenCode, change profiles, or claim that a native TUI control exists. It turns
 observed session/job/event records into compact indicators with session, parent
 and worktree navigation targets, suppresses duplicate alerts across reconnect
@@ -27,17 +28,24 @@ KIND_PRIORITY = {
     "approval": 0,
     "failed_test": 1,
     "completed_job": 2,
+    "unread_tab": 3,
 }
 KIND_STATUS = {
     "approval": "pending",
     "failed_test": "failed",
     "completed_job": "completed",
+    "unread_tab": "unread",
 }
 KIND_LABELS = {
     "approval": "pending approval",
     "failed_test": "failed test",
     "completed_job": "completed job",
+    "unread_tab": "unread tab",
 }
+# The three original item kinds are always present in report counts; unread_tab
+# is counted only when observed so older opencode-attention-v1 consumers keep
+# their existing count shape unless an unread fallback item is present.
+_BASE_COUNTS = ("approval", "failed_test", "completed_job")
 _KIND_ALIASES = {
     "approval": "approval",
     "approval_request": "approval",
@@ -54,6 +62,12 @@ _KIND_ALIASES = {
     "job_completed": "completed_job",
     "background_job_completed": "completed_job",
     "completed": "completed_job",
+    "unread_tab": "unread_tab",
+    "unread_tabs": "unread_tab",
+    "unread": "unread_tab",
+    "inactive_session": "unread_tab",
+    "unread_session": "unread_tab",
+    "session_unread": "unread_tab",
 }
 _CANCEL_ALIASES = {
     "cancel",
@@ -88,6 +102,9 @@ _CANCEL_KIND_PREFIXES = (
     ("failed", "failed_test"),
     ("completed_job", "completed_job"),
     ("job", "completed_job"),
+    ("unread_tab", "unread_tab"),
+    ("unread", "unread_tab"),
+    ("inactive_session", "unread_tab"),
 )
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
@@ -425,7 +442,7 @@ class AttentionIndex:
 
     def snapshot(self, *, alerts=None):
         items = self.items()
-        counts = {kind: 0 for kind in KIND_PRIORITY}
+        counts = {kind: 0 for kind in _BASE_COUNTS}
         for item in items:
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
         return {
@@ -448,7 +465,7 @@ def compact_indicator(items):
     for item in items:
         grouped.setdefault(item.get("kind"), []).append(item)
     parts = []
-    for kind in ("approval", "failed_test", "completed_job"):
+    for kind in _BASE_COUNTS + ("unread_tab",):
         rows = grouped.get(kind) or []
         if not rows:
             continue
