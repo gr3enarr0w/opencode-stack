@@ -12,7 +12,7 @@ Delegation states are observation-based:
   reported delegation unavailable (observed notice or valid DECISION marker).
 * ``unused`` -- no subagent call was observed and no unavailable signal exists.
 * ``denied`` -- a subagent call was attempted and denied/rejected.
-* ``completed`` -- at least one subagent dispatch completed.
+* ``completed`` -- all observed parent dispatches completed.
 * ``failed``/``pending``/``unknown`` preserve other observed subagent outcomes
   instead of guessing a successful delegation.
 
@@ -357,8 +357,12 @@ def analyze(events, malformed_input=False):
     parent_report = _session_report(parent_key, "parent", parent_state)
     parent_counts = parent_state["delegation"]
 
-    if parent_counts["completed"]:
+    # Keep individual completion counts for diagnostics. A later success
+    # cannot turn a partially rejected run into a clean acceptance result.
+    if parent_counts["completed"] and parent_counts["completed"] == parent_counts["attempted"]:
         status = "completed"
+    elif parent_counts["completed"] and parent_counts["denied"]:
+        status = "failed"
     elif parent_counts["denied"]:
         status = "denied"
     elif parent_counts["failed"]:
