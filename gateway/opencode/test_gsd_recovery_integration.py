@@ -360,9 +360,33 @@ def run(binary):
             reopened = gsd_recovery.open_project_store(
                 state_dir, work_project, profile="work"
             )
+            alpha_status = gsd_recovery.resumable_handoff_status(
+                reopened, multi_id, owner="operator", authorized=True
+            )
+            assert alpha_status["read_only"] is True
+            assert alpha_status["dispatch_tasks"] == ("alpha", "beta"), alpha_status
+            assert alpha_status["recovering_tasks"] == (), alpha_status
             alpha_token = reopened.claim_task(
                 multi_id, "alpha", owner="operator", authorized=True
             )
+            observed_before_status = tuple(OBSERVED)
+            active_status = gsd_recovery.resumable_handoff_status(
+                reopened, multi_id, owner="operator", authorized=True
+            )
+            assert active_status["read_only"] is True
+            assert active_status["dispatch_tasks"] == ("beta",), active_status
+            assert active_status["recovering_tasks"] == ("alpha",), active_status
+            assert active_status["next_action"] == "recover-task", active_status
+            active_tasks = {row["id"]: row for row in active_status["tasks"]}
+            assert active_tasks["alpha"]["dispatchable"] is False, active_status
+            assert active_tasks["beta"]["status"] == "pending", active_status
+
+            # Polling reports eligibility without claiming work or calling the provider.
+            repeated_status = gsd_recovery.resumable_handoff_status(
+                reopened, multi_id, owner="operator", authorized=True
+            )
+            assert repeated_status == active_status, repeated_status
+            assert tuple(OBSERVED) == observed_before_status
             opencode(work_project, "Repair regression", "REPAIR-APPLIED")
             assert (work_project / "src/alpha.py").read_text() == "good value\n"
             passed_check = subprocess.run(
@@ -487,6 +511,13 @@ def run(binary):
             )
             assert saved["publication"]["state"] == "published"
             assert saved["publication"]["pr"]["number"] == 11
+            published_status = gsd_recovery.resumable_handoff_status(
+                personal, personal_id, owner="operator", authorized=True
+            )
+            assert published_status["read_only"] is True
+            assert published_status["publication_state"] == "published"
+            assert published_status["dispatch_tasks"] == ()
+            assert published_status["next_action"] == "already-published"
             assert (personal_project / "notes.txt").read_text() == "unrelated user note\n"
 
             # 4. Interrupted handoff publication is durable across a store

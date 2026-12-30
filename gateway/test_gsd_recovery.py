@@ -237,6 +237,117 @@ class RecoveryStoreTests(unittest.TestCase):
             gsd_recovery.RecoveryStore(path, root=self.fixture.project, profile="work")
         os.chmod(path, 0o600)
 
+    def test_status_rejects_dispatch_after_branch_or_revision_drift(self):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )
+        for branch, head in [("different", HEAD), (BRANCH, "e" * 40)]:
+            status = self.store.handoff_status(
+                delivery["delivery_id"], owner=self.owner, authorized=True,
+                branch=branch, head=head,
+            )
+            self.assertEqual(status["next_action"], "revalidate-branch")
+            self.assertFalse(status["dispatch_tasks"])
+            self.assertFalse(status["ready_tasks"])
+            self.assertFalse(status["tasks"][0]["dispatchable"])
+
+    def test_resumable_handoff_status_is_read_only_and_avoids_redispatch(self):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )
+        delivery_id = delivery["delivery_id"]
+        token = self.store.claim_task(
+            delivery_id, "fix", owner=self.owner, authorized=True
+        )
+        # Reopen after the first client closed with an active task. Status must
+        # report recovery instead of offering the task for a duplicate dispatch.
+        self.store = self.fixture.open("work")
+        before = Path(self.store.path).read_bytes()
+        status = self.store.handoff_status(
+            delivery_id, owner=self.owner, authorized=True
+        )
+        self.assertEqual(
+            status,
+            gsd_recovery.resumable_handoff_status(
+                self.store, delivery_id, owner=self.owner, authorized=True
+            ),
+        )
+        self.assertTrue(status["read_only"])
+        self.assertEqual(status["recovering_tasks"], ("fix",))
+        self.assertEqual(status["dispatch_tasks"], ())
+        self.assertEqual(status["next_action"], "recover-task")
+        self.assertFalse(status["accepted"])
+        self.assertEqual(status["tasks"][0]["status"], "active")
+        self.assertEqual(Path(self.store.path).read_bytes(), before)
+        self.assertEqual(self.count(delivery_id).duplicate_attempts, 0)
+        with self.assertRaises(PermissionError):
+            self.store.handoff_status(
+                delivery_id, owner=self.owner, authorized=False
+            )
+        self.assertEqual(Path(self.store.path).read_bytes(), before)
+
+        recovered = self.store.claim_task(
+            delivery_id, "fix", owner=self.owner, authorized=True, recovering=True
+        )
+        self.assertNotEqual(recovered, token)
+        self.store.complete_task(
+            delivery_id, "fix", recovered,
+            {"status": "completed", "checks": {"regression passes": "passed"}},
+            owner=self.owner, authorized=True,
+        )
+        self.assertTrue(
+            self.store.accept_task(
+                delivery_id, "fix", owner=self.owner, authorized=True
+            ).accepted
+        )
+        prepared = self.store.prepare_handoff(
+            delivery_id, title="Status quick fix", owner=self.owner,
+            authorized=True,
+        )
+        self.store = self.fixture.open("work")
+        attempt_before = next(
+            task["attempt"]
+            for task in self.store.get_delivery(
+                delivery_id, owner=self.owner, authorized=True
+            )["tasks"]
+            if task["id"] == "fix"
+        )
+        before = Path(self.store.path).read_bytes()
+        status = self.store.handoff_status(
+            delivery_id, owner=self.owner, authorized=True
+        )
+        self.assertEqual(status["tasks"][0]["status"], "accepted")
+        self.assertEqual(status["tasks"][0]["attempt"], attempt_before)
+        self.assertEqual(status["ready_tasks"], ())
+        self.assertEqual(status["dispatch_tasks"], ())
+        self.assertEqual(status["recovering_tasks"], ())
+        self.assertTrue(status["accepted"])
+        self.assertEqual(status["gaps"], ())
+        self.assertTrue(status["handoff_prepared"])
+        self.assertEqual(status["handoff_digest"], prepared["digest"])
+        self.assertEqual(status["next_action"], "publish-handoff")
+        attempt_after = next(
+            task["attempt"]
+            for task in self.store.get_delivery(
+                delivery_id, owner=self.owner, authorized=True
+            )["tasks"]
+            if task["id"] == "fix"
+        )
+        self.assertEqual(attempt_after, attempt_before)
+        self.assertEqual(Path(self.store.path).read_bytes(), before)
+        self.assertEqual(self.count(delivery_id).duplicate_attempts, 0)
+        # Repeating the read-only status must not claim, redispatch or mutate.
+        reread = self.store.handoff_status(
+            delivery_id, owner=self.owner, authorized=True
+        )
+        self.assertEqual(reread["tasks"][0]["attempt"], attempt_before)
+        self.assertEqual(reread["dispatch_tasks"], ())
+        self.assertEqual(reread["recovering_tasks"], ())
+        self.assertEqual(Path(self.store.path).read_bytes(), before)
+        self.assertEqual(self.count(delivery_id).duplicate_attempts, 0)
+
     def test_interrupted_multiphase_failed_test_repair_stale_revalidation_and_duplicate_effects(self):
         delivery = self.store.create_delivery(
             multi_plan(), MULTI_PATHS, owner=self.owner, authorized=True,

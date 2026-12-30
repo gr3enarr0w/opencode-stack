@@ -275,6 +275,22 @@ def open_project_store(state_dir: str | os.PathLike[str], root: str | os.PathLik
     return RecoveryStore(path, root=root, profile=profile)
 
 
+def resumable_handoff_status(store: RecoveryStore, delivery_id: str, *,
+                             owner: str, authorized: bool,
+                             branch: str | None = None,
+                             head: str | None = None) -> dict:
+    """Read-only status command for reopened client handoff workflows.
+
+    Delegates to ``RecoveryStore.handoff_status`` without dispatching work or
+    changing persisted state. Active tasks are surfaced for explicit recovery.
+    """
+    if not isinstance(store, RecoveryStore):
+        raise TypeError("store must be a RecoveryStore")
+    return store.handoff_status(
+        delivery_id, owner=owner, authorized=authorized, branch=branch, head=head,
+    )
+
+
 def _open_private_file(path: str, *, create: bool) -> tuple[int, int]:
     flags = os.O_RDWR | _LOCAL_FLAGS
     if create:
@@ -788,6 +804,111 @@ class RecoveryStore:
                 task_id for task_id in ready
                 if statuses.get(task_id) in ("pending", "stale")
             )
+
+    def handoff_status(self, delivery_id: str, *, owner: str, authorized: bool,
+                       branch: str | None = None, head: str | None = None) -> dict:
+        """Return a read-only resumable handoff status snapshot.
+
+        This is a status command for a reopened TUI/desktop client: it opens a
+        deferred read transaction, never claims tasks, writes counters,
+        revalidates or mutates delivery state. Active tasks are reported as
+        ``recovering_tasks`` and are excluded from ``dispatch_tasks`` so a
+        reopened client resumes them explicitly with ``claim_task(...,
+        recovering=True)`` instead of redispatching duplicate work.
+        """
+        supplied = self._current_branch(None, branch, head)
+        with self._tx(write=False) as conn:
+            delivery = self._delivery_row(conn, delivery_id, owner, authorized)
+            mismatch = supplied is not None and supplied != (
+                delivery["branch"], delivery["head"]
+            )
+            acceptance = self._evaluate_delivery(
+                conn, delivery, branch_mismatch=mismatch
+            )
+            task_rows = list(conn.execute(
+                "SELECT * FROM tasks WHERE delivery_id=? ORDER BY position",
+                (delivery_id,),
+            ))
+            ready = set() if mismatch else set(self._ready_ids(conn, delivery))
+            recovering = tuple(
+                row["task_id"] for row in task_rows if row["status"] == "active"
+            )
+            dispatch = tuple(
+                row["task_id"] for row in task_rows
+                if row["status"] in ("pending", "stale") and row["task_id"] in ready
+            )
+            tasks = tuple({
+                "id": row["task_id"],
+                "phase": row["phase"],
+                "status": row["status"],
+                "attempt": row["attempt"],
+                "worker": row["worker"],
+                "recovering": row["status"] == "active",
+                "dispatchable": row["task_id"] in dispatch,
+                "last_outcome": (
+                    json.loads(row["last_outcome"]) if row["last_outcome"] else None
+                ),
+            } for row in task_rows)
+            handoff = json.loads(delivery["handoff"]) if delivery["handoff"] else None
+            publication = (
+                json.loads(delivery["publication"]) if delivery["publication"] else None
+            )
+            publication_state = (
+                publication.get("state") if isinstance(publication, dict) else None
+            )
+            counts = self._counts(conn, delivery_id)
+            if mismatch:
+                next_action = "revalidate-branch"
+            elif recovering:
+                next_action = "recover-task"
+            elif dispatch:
+                next_action = "dispatch-task"
+            elif publication_state == "published":
+                next_action = "already-published"
+            elif publication_state == "denied":
+                next_action = "resolve-publication-denial"
+            elif publication_state == "pending_approval":
+                next_action = "await-publication-approval"
+            elif publication_state is not None:
+                next_action = "reconcile-publication"
+            elif handoff is not None:
+                next_action = "publish-handoff"
+            elif acceptance.accepted:
+                next_action = "prepare-handoff"
+            elif any(row["status"] == "completed" for row in task_rows):
+                next_action = "accept-task"
+            elif any(row["status"] in ("failed", "blocked") for row in task_rows):
+                next_action = "resolve-task"
+            elif any(row["status"] in ("denied", "cancelled") for row in task_rows):
+                next_action = "stopped"
+            elif any(row["status"] in ("pending", "stale") for row in task_rows):
+                next_action = "wait-for-dependencies"
+            else:
+                next_action = "resolve-gaps"
+            return {
+                "delivery_id": delivery_id,
+                "owner": delivery["owner"],
+                "profile": self._profile,
+                "forge_enabled": self.forge_enabled,
+                "branch": delivery["branch"],
+                "head": delivery["head"],
+                "scope_digest": delivery["scope_digest"],
+                "read_only": True,
+                "status": delivery["status"],
+                "tasks": tasks,
+                "ready_tasks": tuple(
+                    row["task_id"] for row in task_rows if row["task_id"] in ready
+                ),
+                "dispatch_tasks": dispatch,
+                "recovering_tasks": recovering,
+                "accepted": acceptance.accepted,
+                "gaps": acceptance.gaps,
+                "handoff_prepared": isinstance(handoff, dict),
+                "handoff_digest": handoff.get("digest") if isinstance(handoff, dict) else None,
+                "publication_state": publication_state,
+                "counts": counts,
+                "next_action": next_action,
+            }
 
     # --- task claims, outcomes, repair and evidence ---------------------
     def _counted_tx(self, delivery_id: str):
