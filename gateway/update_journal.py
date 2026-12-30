@@ -904,6 +904,27 @@ def _verify_ssh_payload(report, runtime, snapshot, host_name):
              f'invalid SSH staging revision on {host_name}')
 
 
+def _require_ssh_manager_binding(runtime, host_name):
+    """Refuse a local manager or a manager bound to another SSH transport."""
+    config = runtime.get('ssh')
+    if config is None:
+        return
+    _require(isinstance(config, dict), f'invalid SSH staging configuration: {host_name}')
+    runner = config.get('runner')
+    destination = config.get('destination')
+    port = config.get('port')
+    if port is None:
+        port = 22
+    manager = runtime.get('manager')
+    bound_port = getattr(manager, 'effective_port', None)
+    _require(
+        isinstance(destination, str) and bool(destination.strip())
+        and getattr(manager, 'ssh_destination', None) == destination
+        and type(port) is int and type(bound_port) is int and port == bound_port
+        and runner is not None and getattr(manager, 'ssh_runner', None) is runner,
+        f'SSH staging requires a matching remote manager for host identity on {host_name}')
+
+
 def _preview_ssh_host(runtime, snapshot, host_name):
     settings = _ssh_stage_settings(runtime, snapshot, host_name)
     if settings is None:
@@ -928,6 +949,7 @@ def _preview_ssh_host(runtime, snapshot, host_name):
     _require(report.get('status') == 'ready',
              f'SSH staging is not ready on {host_name}')
     _verify_ssh_payload(report, runtime, snapshot, host_name)
+    _require_ssh_manager_binding(runtime, host_name)
     return {'settings': settings, 'report': report}
 
 
@@ -1335,6 +1357,8 @@ def _rollback(fd, plan, hosts, apply):
         raise UpdateJournalError('no update journal to roll back')
     _validate_journal_backends(journal, runtimes)
     order = sorted(plan['hosts'])
+    for host_name in order:
+        _require_ssh_manager_binding(runtimes[host_name], host_name)
     if journal['phase'] == 'rolled-back':
         return {
             'status': 'noop',
