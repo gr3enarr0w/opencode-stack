@@ -5,7 +5,7 @@ import io, json, os, plistlib, shutil, tempfile, types, unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import gsd_install, managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service
+import gsd_install, managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service, update_journal
 from test_gsd_install import integrity_for, make_tar
 
 SECRET = 'provision-mac-fixture-provider-secret-41'
@@ -165,6 +165,79 @@ class ProvisionMacTest(unittest.TestCase):
         transcript = out.getvalue() + err.getvalue()
         self.assertNotIn(str(self.root), transcript)
         self.assertNotIn(SECRET, transcript)
+
+    def test_update_journal_requires_explicit_validated_deployment_and_runtime(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        (self.source / 'update_journal.py').chmod(0o600)
+        deployment = self.root / 'deployment'
+        deployment.mkdir(mode=0o700)
+        plan = update_journal.build_plan('fixture-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'a' * 64,
+                }},
+            },
+        })
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'runtimes.json'
+        runtimes.write_text(json.dumps({
+            'host-one': {
+                'home': str(self.home),
+                'stage': str(self.root / 'stage'),
+            },
+        }), encoding='utf-8')
+        response = provision_mac.subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({'status': 'preview', 'hosts': {}}), stderr='')
+        captured = []
+
+        def run(argv, **kwargs):
+            captured.append((argv, kwargs))
+            return response
+
+        with patch.object(provision_mac.subprocess, 'run', new=run):
+            preview = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview')
+            resumed_preview = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'resume')
+            resumed = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'resume', apply=True)
+        self.assertEqual(preview['mode'], 'preview')
+        self.assertEqual(resumed_preview['apply'], False)
+        self.assertEqual(resumed['apply'], True)
+        self.assertEqual(sorted(preview['hosts']), ['host-one'])
+        self.assertEqual(len(captured), 3)
+        for argv, kwargs in captured:
+            self.assertEqual(argv[:3], [provision_mac.sys.executable, '-B',
+                                        str(self.source / 'update_journal.py')])
+            self.assertNotIn('shell', kwargs)
+            self.assertFalse(kwargs.get('shell', False))
+        self.assertEqual(captured[0][0][3:], [
+            'preview', '--deployment', str(deployment), '--runtimes', str(runtimes)])
+        self.assertEqual(captured[1][0][3:], [
+            'resume', '--deployment', str(deployment), '--runtimes', str(runtimes)])
+        self.assertEqual(captured[2][0][3:], [
+            'resume', '--deployment', str(deployment), '--runtimes', str(runtimes), '--apply'])
+
+        with self.assertRaises(provision_mac.ProvisionError):
+            provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview', apply=True)
+        bad_runtimes = self.root / 'bad-runtimes.json'
+        bad_runtimes.write_text(json.dumps({'host-one': {
+            'home': str(self.home), 'stage': str(self.root / 'stage'), 'manager': 'evil',
+        }}), encoding='utf-8')
+        with self.assertRaises(provision_mac.ProvisionError):
+            provision_mac.update_journal_command(
+                self.source, deployment, bad_runtimes, 'preview')
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = provision_mac.main(
+                ['--update-deployment', str(deployment), '--update-runtimes',
+                 str(runtimes), '--apply'], env=self.env)
+        self.assertEqual(code, 1)
+        self.assertIn('preview cannot apply changes', err.getvalue())
+        self.assertEqual(captured[0][0][3:], [
+            'preview', '--deployment', str(deployment), '--runtimes', str(runtimes)])
 
     def test_missing_prerequisites_block_apply_without_activation(self):
         findings = ['ERROR: macOS is required by the documented installation.',

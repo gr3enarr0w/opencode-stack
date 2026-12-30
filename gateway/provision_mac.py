@@ -110,6 +110,76 @@ def _run_tool(gateway, script, args, home, env, label, timeout=120):
     return result
 
 
+def _update_journal_runtime(source, deployment, runtimes_path):
+    """Validate explicit journal inputs and local host identities before running."""
+    try:
+        import update_journal
+    except ImportError:
+        raise ProvisionError('The update journal tool is unavailable in the gateway source.') from None
+    try:
+        plan = update_journal.read_plan(deployment)
+        hosts = update_journal.load_cli_runtimes(runtimes_path, plan)
+    except update_journal.UpdateJournalError as exc:
+        raise ProvisionError(str(exc)) from None
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ProvisionError('Cannot validate update journal deployment and runtime identities.') from None
+    script = Path(source) / 'update_journal.py'
+    _require(script.is_file() and not script.is_symlink(),
+             'Gateway source is missing update_journal.py.')
+    return update_journal, script, plan, hosts
+
+
+def update_journal_command(source, deployment, runtimes_path, action, apply=False):
+    """Run only the fixed local update_journal preview or resume CLI."""
+    _require(action in ('preview', 'resume'), 'unknown update journal installer action')
+    _require(action == 'resume' or not apply, 'preview cannot apply changes')
+    source = Path(source)
+    deployment = Path(deployment)
+    runtimes_path = Path(runtimes_path)
+    _require(deployment.is_absolute() and '..' not in deployment.parts,
+             'Update deployment must be an absolute path without parent traversal.')
+    _require(runtimes_path.is_absolute() and '..' not in runtimes_path.parts,
+             'Update runtimes must be an absolute path without parent traversal.')
+    update_journal, script, plan, _ = _update_journal_runtime(
+        source, deployment, runtimes_path)
+    argv = [sys.executable, '-B', str(script), action,
+            '--deployment', str(deployment), '--runtimes', str(runtimes_path)]
+    if action == 'resume' and apply:
+        argv.append('--apply')
+    try:
+        result = subprocess.run(
+            argv, cwd=str(source), env=_safe_env(None), capture_output=True,
+            text=True, timeout=3600, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ProvisionError(
+            'The update journal could not run. Check the installed gateway and host.'
+        ) from None
+    if result.returncode != 0:
+        message = None
+        try:
+            error = json.loads(result.stderr)
+            if isinstance(error, dict) and isinstance(error.get('message'), str):
+                message = error['message']
+        except (TypeError, ValueError, RecursionError):
+            pass
+        raise ProvisionError(
+            message or 'The update journal refused or failed this action; nothing was bypassed.'
+        )
+    try:
+        report = json.loads(result.stdout)
+    except (TypeError, ValueError, RecursionError):
+        raise ProvisionError('The update journal returned an invalid response.') from None
+    _require(isinstance(report, dict), 'The update journal returned an invalid response.')
+    return {
+        'mode': action,
+        'apply': bool(action == 'resume' and apply),
+        'deployment': plan['deployment'],
+        'hosts': sorted(plan['hosts']),
+        'journal': report,
+    }
+
+
 def _gsd_core_target(home):
     return Path(home) / GSD_CORE_REL
 
@@ -1697,9 +1767,9 @@ def rollback(home, source, env=None, apply=False, *, launchctl_factory=None,
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--home', type=Path, default=Path.home(),
+    parser.add_argument('--home', type=Path, default=None,
                         help='Home to inspect or provision (default: current home)')
-    parser.add_argument('--gateway', type=Path, default=Path(__file__).resolve().parent,
+    parser.add_argument('--gateway', type=Path, default=None,
                         help='Clean gateway source directory')
     parser.add_argument('--profile', type=Path,
                         help='Private generated provider profile JSON (required for apply)')
@@ -1711,14 +1781,43 @@ def build_parser():
     parser.add_argument('--gsd-core', action='store_true',
                         help='Explicitly install or verify the isolated pinned GSD Core payload; '
                              'with --rollback, remove it')
+    parser.add_argument('--update-deployment',
+                        help='Existing update journal deployment directory (preview or resume only)')
+    parser.add_argument('--update-runtimes',
+                        help='Explicit validated per-host runtime JSON file for the update journal')
+    parser.add_argument('--update-resume', action='store_true',
+                        help='Preview an interrupted update journal; use --apply to resume it')
     return parser
 
 
 def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, sleep=time.sleep):
     parser = build_parser()
     args = parser.parse_args(argv)
+    update_requested = bool(args.update_deployment or args.update_runtimes or args.update_resume)
+    if args.home is None:
+        args.home = Path.home()
+    if args.gateway is None:
+        args.gateway = Path(__file__).resolve().parent
     try:
-        if args.rollback:
+        if update_requested:
+            if not (args.update_deployment and args.update_runtimes):
+                raise ProvisionError(
+                    'Update journal mode requires --update-deployment and --update-runtimes.'
+                )
+            if args.rollback or args.profile is not None or args.gsd_core:
+                raise ProvisionError(
+                    'Update journal mode cannot be combined with provisioning or rollback options.'
+                )
+            if (args.home != Path.home()
+                    or args.gateway != Path(__file__).resolve().parent):
+                raise ProvisionError(
+                    'Update journal mode uses explicit deployment and runtime files, not --home or --gateway.'
+                )
+            report = update_journal_command(
+                args.gateway, args.update_deployment, args.update_runtimes,
+                'resume' if args.update_resume else 'preview', args.apply,
+            )
+        elif args.rollback:
             report = rollback(args.home, args.gateway, env, args.apply,
                               launchctl_factory=launchctl_factory,
                               gsd_core=args.gsd_core)

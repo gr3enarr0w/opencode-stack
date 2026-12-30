@@ -1549,6 +1549,8 @@ def _local_launchctl(domain, host_name):
     match = re.fullmatch(r'gui/([0-9]{1,10})', domain)
     _require(match is not None,
              f'CLI managed_jobs runtime requires a local gui/<uid> domain on {host_name}')
+    _require(int(match.group(1)) == os.getuid(),
+             f'CLI managed_jobs host identity does not match the local user on {host_name}')
     return service_lifecycle.Launchctl(('launchctl',), int(match.group(1)))
 
 
@@ -1600,9 +1602,14 @@ def _cli_runtime_host(plan, hosts):
     return runtimes
 
 
-def _load_cli_runtimes(path, plan):
+def load_cli_runtimes(path, plan):
+    """Validate explicit runtime JSON and bind hosts to plan identities."""
     hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration')
     return _cli_runtime_host(plan, hosts)
+
+
+def _load_cli_runtimes(path, plan):
+    return load_cli_runtimes(path, plan)
 
 
 def _cli_parser():

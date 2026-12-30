@@ -1271,6 +1271,33 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('duplicate keys', stderr)
 
+    def test_cli_runtime_rejects_foreign_local_host_identity(self):
+        host = self.host1
+        runtimes_file = self.root / 'identity-runtimes.json'
+        runtimes_file.write_text(json.dumps({
+            'host-one': {'home': str(host.home), 'stage': str(self.root / 'stage')},
+        }), encoding='utf-8')
+        foreign = update_journal.build_plan('identity-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid() + 1}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'host identity'):
+            update_journal.load_cli_runtimes(runtimes_file, foreign)
+        local = update_journal.build_plan('identity-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        runtimes = update_journal.load_cli_runtimes(runtimes_file, local)
+        self.assertEqual(runtimes['host-one']['launchctl'].domain, f'gui/{os.getuid()}')
+
     def test_release_plan_revision_validation_and_immutable_storage(self):
         artifacts_v1 = {ARTIFACT_CONFIG: (b'{"generation":1}\n', 0o600)}
         artifacts_v2 = {ARTIFACT_CONFIG: (b'{"generation":2}\n', 0o700)}
