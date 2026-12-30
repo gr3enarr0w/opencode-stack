@@ -1378,6 +1378,89 @@ class UpgradeRollbackTests(unittest.TestCase):
             self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
             self.assert_registered(host)
 
+    def test_installer_health_cannot_skip_a_journaled_host(self):
+        fixture = self.prepare_upgrade("installer-health", domain_base=3000)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls)
+        for host in hosts:
+            runtimes[host.name]["installer_health"] = {
+                "status": "applied",
+                "steps": {"activation": "applied", "health": "verified"},
+                "health": "local roster verified",
+            }
+        runtimes["host-two"]["installer_health"] = {
+            "status": "failed",
+            "steps": {"activation": "skipped", "health": "failed"},
+            "health": "local roster verification failed",
+        }
+        result = upgrade_rollback.apply(
+            fixture["directory"], runtimes, health=controls)
+        self.assertEqual(result["status"], "rolled-back")
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["failure"]["operation"], "activate")
+        self.assertIn("host-two", result["failure"]["message"])
+        status = upgrade_rollback.status(fixture["directory"])
+        self.assertEqual(status["phase"], "rolled-back")
+        self.assertTrue(status["hosts"]["host-one"]["rolled_back"])
+        self.assertTrue(status["hosts"]["host-two"]["rolled_back"])
+        self.assertEqual(status["hosts"]["host-one"]["activated"], True)
+        self.assertEqual(status["hosts"]["host-two"]["activated"], True)
+        self.assert_stage_applied(
+            hosts[0], fixture["stage_v1"], fixture["artifacts_v1"])
+        self.assert_stage_applied(
+            hosts[1], fixture["stage_v1"], fixture["artifacts_v1"])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertTrue(any(
+            entry["host"] == "host-two" and entry["check"] == "installer"
+            and not entry["ok"] and entry["stage"].get("health") == "failed"
+            for entry in evidence))
+        self.assertTrue(any(
+            entry["host"] == "host-one" and entry["operation"] == "rollback"
+            and entry["check"] == "restore" and entry["ok"]
+            for entry in evidence))
+
+    def test_installer_stage_failure_preserves_evidence_without_host_changes(self):
+        fixture = self.prepare_upgrade("installer-stage", domain_base=3040)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls)
+        for host in hosts:
+            runtimes[host.name]["installer_health"] = {
+                "status": "failed",
+                "activated": False,
+                "steps": {
+                    "ownership": "applied",
+                    "stage": "failed: conflict",
+                    "activation": "skipped",
+                    "health": "not run",
+                },
+                "error": "Configuration staging failed",
+            }
+        before = [host.launchctl.mutations() for host in hosts]
+        result = upgrade_rollback.apply(
+            fixture["directory"], runtimes, health=controls)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["complete"])
+        self.assertEqual(upgrade_rollback.status(fixture["directory"])["phase"], "failed")
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v1"], fixture["artifacts_v1"])
+        self.assertEqual(before, [host.launchctl.mutations() for host in hosts])
+        evidence = upgrade_rollback.read_evidence(fixture["directory"])
+        self.assertFalse(any(
+            entry["operation"] == "rollback" for entry in evidence))
+        self.assertTrue(any(
+            entry["check"] == "stage:stage" and not entry["ok"]
+            and entry["stage"].get("stage") == "failed: conflict"
+            for entry in evidence))
+        with self.assertRaisesRegex(
+                upgrade_rollback.UpgradeRollbackError, "stage failed"):
+            upgrade_rollback.apply(
+                fixture["directory"], runtimes, health=controls)
+
     def test_tooling_changes_registers_upgrade_rollback_paths(self):
         self.assertTrue(tooling_changes.affects_cli("gateway/upgrade_rollback.py"))
         self.assertTrue(tooling_changes.affects_cli("gateway/test_upgrade_rollback.py"))

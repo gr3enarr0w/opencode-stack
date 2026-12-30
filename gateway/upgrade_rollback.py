@@ -719,6 +719,8 @@ def _new_state(plan):
                 "preserved_edits": [],
                 "health": {},
                 "pending_reason": None,
+                "activated": None,
+                "skipped": False,
             }
             for name in sorted(plan["journal_plan"]["hosts"])
         },
@@ -756,12 +758,16 @@ def _validate_state(state, plan):
             and set(entry) == {
                 "backup", "baseline", "post_apply", "desired_artifacts",
                 "rollback", "rolled_back", "preserved_edits", "health", "pending_reason",
+                "activated", "skipped",
             },
             f"invalid host state: {name}",
         )
         _require(entry["rollback"] in ("none", "pending", "complete"),
                  f"invalid host rollback state: {name}")
         _require(type(entry["rolled_back"]) is bool, f"invalid host rolled-back flag: {name}")
+        _require(entry["activated"] in (None, True, False),
+                 f"invalid host activated flag: {name}")
+        _require(type(entry["skipped"]) is bool, f"invalid host skipped flag: {name}")
         _require(isinstance(entry["preserved_edits"], list), f"invalid preserved edits: {name}")
         _require(isinstance(entry["health"], dict), f"invalid health evidence: {name}")
     _require(isinstance(state["evidence"], list) and len(state["evidence"]) <= EVIDENCE_LIMIT,
@@ -826,7 +832,8 @@ def _all_runtime_secrets(hosts):
     return values
 
 
-def _add_evidence(directory, plan, state, homes, host, operation, check, ok, detail=None, secrets=()):
+def _add_evidence(directory, plan, state, homes, host, operation, check, ok, detail=None,
+                  secrets=(), stage=None):
     entry = {
         "host": host,
         "operation": operation,
@@ -834,6 +841,8 @@ def _add_evidence(directory, plan, state, homes, host, operation, check, ok, det
         "ok": bool(ok),
         "error": None if ok else _redact(detail or "failed", homes=homes, secrets=secrets),
     }
+    if stage is not None:
+        entry["stage"] = stage
     state["evidence"].append(entry)
     if len(state["evidence"]) > EVIDENCE_LIMIT:
         del state["evidence"][:-EVIDENCE_LIMIT]
@@ -1234,6 +1243,18 @@ def _resolve_runtime_control(runtime, key):
     return value
 
 
+def _installer_results_requested(hosts, health):
+    if isinstance(health, dict):
+        if "installer_health" in health:
+            return True
+        if any(
+            isinstance(value, dict) and "installer_health" in value
+            for value in health.values()
+        ):
+            return True
+    return any("installer_health" in runtime for runtime in hosts.values())
+
+
 def _host_reachable(host_name, runtime):
     raw = runtime.get("reachable", runtime.get("probe", runtime.get("available", True)))
     if callable(raw):
@@ -1276,6 +1297,127 @@ def _health_failure_detail(result):
     if isinstance(result, (int, float)) and not isinstance(result, bool) and result == 0:
         return "health control returned false"
     return None
+
+
+def _installer_result(host_name, value):
+    """Validate an installer health report without trusting arbitrary fields."""
+    _require(isinstance(value, dict), f"installer health result for {host_name} must be an object")
+    steps = value.get("steps")
+    if steps is None:
+        steps = {}
+    _require(isinstance(steps, dict), f"installer steps for {host_name} must be an object")
+    clean_steps = {}
+    for key, item in sorted(steps.items()):
+        _require(isinstance(key, str) and len(key) <= 64, "invalid installer step name")
+        _require(isinstance(item, str) and len(item) <= 120, "invalid installer step result")
+        clean_steps[key] = item
+    status = value.get("status")
+    health = value.get("health")
+    conflicts = value.get("conflicts")
+    if "activated" in value:
+        _require(type(value.get("activated")) is bool, f"invalid installer activated flag for {host_name}")
+    verified = (
+        value.get("ok") is True
+        or (
+            status == "applied"
+            and clean_steps.get("health") == "verified"
+            and not value.get("error")
+            and conflicts in (None, [])
+        )
+    )
+    if status is not None and status != "applied":
+        verified = False
+    if conflicts not in (None, []) and conflicts:
+        verified = False
+    activation_known = "activated" in value or "activation" in clean_steps
+    activated = clean_steps.get("activation") == "applied" or value.get("activated") is True
+    failed_stage = None
+    for key in sorted(clean_steps):
+        if key in ("activation", "health"):
+            continue
+        result = clean_steps[key].lower()
+        if "failed" in result or "error" in result or "blocked" in result:
+            failed_stage = key
+            break
+    return {
+        "verified": bool(verified),
+        "activated": bool(activated),
+        "activation_known": activation_known,
+        "steps": clean_steps,
+        "failed_stage": failed_stage,
+        "error": value.get("error"),
+        "health": health if isinstance(health, str) else None,
+    }
+
+
+def _record_installer_result(directory, plan, state, host_name, report, hosts, operation):
+    """Attach validated installer health and stage evidence to host state/evidence."""
+    homes = [str(Path(runtime["home"])) for runtime in hosts.values()] + [str(directory)]
+    secrets = _all_runtime_secrets(hosts)
+    result = _installer_result(host_name, report)
+    entry = state["hosts"][host_name]
+    if result["activated"] and entry["activated"] is None:
+        entry["activated"] = True
+    entry["health"]["installer"] = "ok" if result["verified"] else "failed"
+    entry["health"]["installer_stage"] = (
+        result["failed_stage"] or ("verified" if result["verified"] else "health")
+    )
+    _save_state(directory, plan, state)
+    _add_evidence(
+        directory, plan, state, homes, host_name, operation, "installer",
+        result["verified"], result["error"] or "installer health did not verify",
+        secrets=secrets, stage=result["steps"],
+    )
+    if not result["verified"]:
+        stage = result["failed_stage"] or "health"
+        _add_evidence(
+            directory, plan, state, homes, host_name, operation, f"stage:{stage}", False,
+            "installer stage failed" if result["failed_stage"] else "installer health failed",
+            secrets=secrets, stage=result["steps"],
+        )
+        return result, False
+    return result, True
+
+
+def _apply_installer_health(directory, plan, state, hosts, health, operation):
+    """Require verified installer health for hosts already activated by the journal.
+
+    The installer report is supplied per host as a runtime ``installer_health``
+    mapping, a callable, or a top-level ``installer_health`` argument.  Missing
+    or malformed results fail closed and are retained as stage evidence.
+    """
+    homes = [str(Path(runtime["home"])) for runtime in hosts.values()] + [str(directory)]
+    secrets = _all_runtime_secrets(hosts)
+    for host_name in sorted(plan["journal_plan"]["hosts"]):
+        entry = state["hosts"][host_name]
+        runtime = hosts[host_name]
+        raw = runtime.get("installer_health")
+        if callable(raw):
+            try:
+                raw = raw(host=runtime["home"], host_name=host_name, phase=operation)
+            except Exception as exc:
+                raw = {"ok": False, "error": str(exc) or exc.__class__.__name__}
+        elif raw is None and isinstance(health, dict):
+            raw = health.get(host_name)
+        if isinstance(raw, dict) and "installer_health" in raw:
+            raw = raw["installer_health"]
+        try:
+            _require(isinstance(raw, dict), "installer health result is missing")
+            result, ok = _record_installer_result(
+                directory, plan, state, host_name, raw, hosts, operation
+            )
+        except Exception as exc:
+            entry["health"]["installer"] = "failed"
+            state["hosts"][host_name]["pending_reason"] = _redact(
+                str(exc) or exc.__class__.__name__, homes=homes, secrets=secrets)
+            _add_evidence(
+                directory, plan, state, homes, host_name, operation, "installer", False,
+                str(exc) or exc.__class__.__name__, secrets=secrets, stage="installer",
+            )
+            return host_name, False
+        if not ok:
+            return host_name, False
+    return None, True
 
 
 def _check_host_health(directory, plan, state, host_name, runtime, release, health, operation):
@@ -1777,6 +1919,8 @@ def _report(directory, plan, state, status, message, hosts=None, extra=None):
                 "rollback": entry["rollback"],
                 "rolled_back": entry["rolled_back"],
                 "preserved_edits": list(entry["preserved_edits"]),
+                "activated": entry["activated"],
+                "skipped": entry["skipped"],
             }
             for name, entry in sorted(state["hosts"].items())
         },
@@ -1784,24 +1928,32 @@ def _report(directory, plan, state, status, message, hosts=None, extra=None):
     }
     if status == "rollback-incomplete":
         result["pending_hosts"] = sorted(
-            name for name, entry in state["hosts"].items() if not entry["rolled_back"]
+            name for name, entry in state["hosts"].items()
+            if not entry["rolled_back"] and not entry["skipped"]
         )
     if extra:
         result.update(extra)
     return result
 
 
-def _finish_rollback(directory, plan, hosts, state, health, failure):
+def _finish_rollback(directory, plan, hosts, state, health, failure, *, only_hosts=None):
     state["failure"] = failure
+    # Journal errors may occur after mutation but before apply returns.
+    # No installer response can prove those targets were left untouched.
     state["phase"] = "rolling-back"
     _save_state(directory, plan, state)
     homes = [str(Path(runtime["home"])) for runtime in hosts.values()] + [str(directory)]
     secrets = _all_runtime_secrets(hosts)
     journal_hosts = plan["journal_plan"]["hosts"]
+    selected = set(journal_hosts) if only_hosts is None else set(only_hosts) & set(journal_hosts)
     reachable = {
         name: _host_reachable(name, hosts[name]) for name in sorted(journal_hosts)
     }
-    all_reachable = all(reachable.values())
+    all_reachable = all(reachable[name] for name in selected)
+    if selected != set(journal_hosts):
+        # A partial rollback must not let the journal restore hosts that were
+        # never activated in this attempt.
+        state["direct_rollback"] = True
     status = {}
     errors = []
     if (
@@ -1868,6 +2020,16 @@ def _finish_rollback(directory, plan, hosts, state, health, failure):
         entry = state["hosts"][host_name]
         if entry["rolled_back"]:
             continue
+        if host_name not in selected:
+            entry["skipped"] = True
+            entry["rolled_back"] = False
+            entry["rollback"] = "complete"
+            entry["pending_reason"] = None
+            _add_evidence(
+                directory, plan, state, homes, host_name, "rollback", "skip", True,
+                secrets=secrets,
+            )
+            continue
         runtime = hosts[host_name]
         if not reachable[host_name]:
             entry["pending_reason"] = "unreachable"
@@ -1916,7 +2078,10 @@ def _finish_rollback(directory, plan, hosts, state, health, failure):
             directory, plan, state, homes, host_name, "rollback", "restore", True,
             secrets=secrets,
         )
-    if errors or any(not entry["rolled_back"] for entry in state["hosts"].values()):
+    if errors or any(
+        not entry["rolled_back"] and not entry["skipped"]
+        for entry in state["hosts"].values()
+    ):
         state["phase"] = "rollback-incomplete"
         _save_state(directory, plan, state)
         return _report(
@@ -1968,6 +2133,9 @@ def apply(directory, hosts, *, health=None):
     if state["phase"] == "rollback-incomplete":
         raise UpgradeRollbackError(
             "rollback is incomplete; reconnect hosts and resume rollback before applying")
+    if state["phase"] == "failed":
+        raise UpgradeRollbackError(
+            "installer stage failed; preserve the reported stage evidence and plan a new release")
     if state["phase"] == "rolled-back":
         raise UpgradeRollbackError("release was rolled back; plan a new release before applying")
     _require_healthy_controls(plan, hosts, health, "apply")
@@ -1979,6 +2147,22 @@ def apply(directory, hosts, *, health=None):
         )
     # Run the journal preflight before creating backups or touching a host.
     update_journal.preview(directory, hosts)
+    # Check already reported staging failures before any host mutation.
+    if state["phase"] != "applying" and all(
+        entry["baseline"] is None for entry in state["hosts"].values()
+    ):
+        for name in sorted(plan["journal_plan"]["hosts"]):
+            raw = hosts[name].get("installer_health")
+            if not isinstance(raw, dict):
+                continue
+            validation = _installer_result(name, raw)
+            if validation["failed_stage"] and not validation["activated"]:
+                state["phase"] = "failed"
+                state["failure"] = {"operation": "stage", "host": name,
+                                    "message": "Installer staging failed"}
+                _record_installer_result(directory, plan, state, name, raw, hosts, "stage")
+                return _report(directory, plan, state, "failed",
+                               "Installer staging failed before activation.")
     missing_backups = [
         host_name for host_name in sorted(plan["journal_plan"]["hosts"])
         if state["hosts"][host_name]["backup"] is None
@@ -2011,17 +2195,33 @@ def apply(directory, hosts, *, health=None):
                 raise UpgradeRollbackError(reason or "migration apply failed")
             migrated.append(host_name)
         result = update_journal.apply(directory, hosts)
+        # A successful coordinated journal apply covers the whole release.
+        for name in plan["journal_plan"]["hosts"]:
+            state["hosts"][name]["activated"] = True
     except Exception as exc:
         failure = {
             "operation": "apply",
             "message": _redact(
                 str(exc) or exc.__class__.__name__, homes=homes, secrets=secrets),
         }
+        detail = getattr(exc, "failure", None)
+        stage = detail if isinstance(detail, dict) else None
         _add_evidence(
             directory, plan, state, homes, None, "apply", "journal", False, str(exc),
-            secrets=secrets,
+            secrets=secrets, stage=stage,
         )
         return _finish_rollback(directory, plan, hosts, state, health, failure)
+    if _installer_results_requested(hosts, health):
+        failed_host, ok = _apply_installer_health(
+            directory, plan, state, hosts, health, "activate",
+        )
+        if not ok:
+            failure = {
+                "operation": "activate",
+                "host": failed_host,
+                "message": f"installer health failed on {failed_host}",
+            }
+            return _finish_rollback(directory, plan, hosts, state, health, failure)
     state["phase"] = "activating"
     _save_state(directory, plan, state)
     try:
@@ -2195,6 +2395,8 @@ def status(directory):
                 "rollback": entry["rollback"],
                 "rolled_back": entry["rolled_back"],
                 "preserved_edits": list(entry["preserved_edits"]),
+                "activated": entry["activated"],
+                "skipped": entry["skipped"],
                 "health": dict(entry["health"]),
             }
             for name, entry in sorted(state["hosts"].items())
