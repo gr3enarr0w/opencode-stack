@@ -880,13 +880,13 @@ class SandboxExecContainmentTests(unittest.TestCase):
                 "try:\n"
                 "    sibling.write_text('denied', encoding='utf-8')\n"
                 "    sibling_result = 'allowed'\n"
-                "except OSError:\n"
+                "except PermissionError:\n"
                 "    sibling_result = 'denied'\n"
                 "try:\n"
                 "    connection = socket.create_connection(('127.0.0.1', port), timeout=1)\n"
                 "    connection.close()\n"
                 "    network_result = 'allowed'\n"
-                "except OSError:\n"
+                "except PermissionError:\n"
                 "    network_result = 'denied'\n"
                 "print(json.dumps({'role': role, 'allowed': 'written', 'sibling': sibling_result, 'network': network_result}))\n",
                 encoding="utf-8",
