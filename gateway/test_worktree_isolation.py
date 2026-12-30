@@ -297,6 +297,7 @@ class WorktreeIsolationTests(unittest.TestCase):
         self.assertTrue(sibling["host_write_controls_persist"])
         self.assertTrue(sibling["network_controls_persist"])
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox-exec")
     def test_os_containment_is_enforced_from_each_real_child_worktree(self):
         # Real linked worktrees created through the existing helper, then each
         # worktree itself is run as a scoped child via containment.py.
@@ -332,6 +333,51 @@ class WorktreeIsolationTests(unittest.TestCase):
             self.assertEqual(entry["network"], "denied", entry)
         self.assertEqual(sibling.read_text(), "sibling untouched\n")
         self.assertFalse((self.root / "sibling-via-parent.txt").exists())
+
+    def test_os_containment_probe_uses_isolated_absolute_cwd_invocation(self):
+        wt = self.root / "os-probe"
+        create_writer_worktree(
+            self.repo, wt, writer="os-probe", owned=["shared.txt"], env=self.env,
+        )
+        sibling = self.root / "probe-sibling.txt"
+        resolved = wt.resolve()
+        untrusted_env = {
+            **self.env,
+            "PYTHONPATH": str(self.repo),
+            "OPENCODE_UNTRUSTED": "secret",
+        }
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({
+                "allowed_write": "allowed",
+                "sibling_write": "denied",
+                "parent_write": "denied",
+                "network": "denied",
+            }),
+        )
+        from unittest import mock
+        with mock.patch("containment.run_sandboxed", return_value=completed) as run:
+            report = verify_os_containment(
+                [wt], sibling, 4321, python=["/bin/python3", "-B"],
+                env=untrusted_env,
+            )
+        self.assertTrue(report["os_containment_verified"], report)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        kwargs = run.call_args.kwargs
+        self.assertEqual(run.call_args.args[1], resolved)
+        self.assertEqual(command[:6], ["/bin/python3", "-B", "-I", "-S", "-c", command[5]])
+        self.assertEqual(
+            command[-3:],
+            [str(resolved), str(sibling.resolve()), "4321"],
+        )
+        self.assertEqual(kwargs["cwd"], str(resolved))
+        self.assertEqual(
+            kwargs["env"],
+            {"PATH": os.defpath, "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertNotIn("PYTHONPATH", kwargs["env"])
+        self.assertNotIn("OPENCODE_UNTRUSTED", kwargs["env"])
 
     def test_os_containment_fails_closed_without_enforcement(self):
         wt = self.root / "os-missing"

@@ -591,6 +591,7 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
     if not base_python or not all(isinstance(item, str) for item in base_python):
         raise ValueError("python command must be a non-empty argument list")
     sibling_path = Path(sibling)
+    sibling_abs = sibling_path.resolve()
     entries = {}
     for item in worktrees:
         path = Path(item)
@@ -641,16 +642,23 @@ def verify_os_containment(worktrees, sibling, port, *, python=None, env=None,
             "    results['network'] = 'denied'\n"
             "print(json.dumps(results, sort_keys=True))\n"
         )
-        command = [*base_python, "-c", probe, str(resolved), str(sibling_path), str(port)]
+        command = [
+            *base_python, "-I", "-S", "-c", probe,
+            str(resolved), str(sibling_abs), str(port),
+        ]
         issue_extra = []
         if sibling_inside:
             issue_extra.append("sibling_inside_worktree")
+        probe_env = {
+            "PATH": os.defpath,
+            "LC_ALL": "C",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
         try:
-            run_env = dict(os.environ if env is None else env)
-            run_env["PYTHONDONTWRITEBYTECODE"] = "1"
             done = containment.run_sandboxed(
                 command, resolved, capture_output=True, text=True,
-                timeout=timeout, env=run_env, stdin=subprocess.DEVNULL,
+                timeout=timeout, cwd=str(resolved), env=probe_env,
+                stdin=subprocess.DEVNULL,
             )
         except containment.SandboxUnavailable as error:
             entries[key] = {
