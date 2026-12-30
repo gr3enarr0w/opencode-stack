@@ -856,7 +856,37 @@ def _new_dispatch_journal(path, owner, project):
     return Journal(_private_journal_path(path, owner, project), create_exclusive=True)
 
 
-def main(argv=None):
+def _approved_phased_plan(value, objective):
+    """Validate a trusted in-memory plan supplied by an explicit caller."""
+    if not isinstance(value, dict) or set(value) != {"objective", "plan"}:
+        raise ValueError("invalid approved phased plan")
+    plan_objective = value["objective"]
+    if not isinstance(plan_objective, str) or not plan_objective.strip():
+        raise ValueError("invalid approved phased plan")
+    if objective is None or plan_objective != objective:
+        raise ValueError("approved phased plan objective does not match")
+    if not isinstance(value["plan"], dict):
+        raise ValueError("invalid approved phased plan")
+    return value["plan"]
+
+
+def _gsd_waves_module():
+    try:
+        from .. import gsd_waves
+    except ImportError:
+        gateway_dir = str(Path(__file__).resolve().parent.parent)
+        added = gateway_dir not in sys.path
+        if added:
+            sys.path.insert(0, gateway_dir)
+        try:
+            import gsd_waves
+        finally:
+            if added and gateway_dir in sys.path:
+                sys.path.remove(gateway_dir)
+    return gsd_waves
+
+
+def main(argv=None, *, approved_phased_plan=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("objective", nargs="?")
     parser.add_argument("--project", type=Path, required=True)
@@ -882,6 +912,11 @@ def main(argv=None):
     parser.add_argument("--confirm-current-authorization", action="store_true",
                         help="attest that the owner and supplied scope are still authorized")
     args = parser.parse_args(argv)
+    if approved_phased_plan is not None and (
+            args.gsd_plan is not None or args.recover is not None
+            or args.retry_verification or args.retry_consultation
+            or args.criterion or args.assignment is not None):
+        parser.error("an approved phased plan requires normal dispatch without ambiguity")
     if args.gsd_plan is not None:
         if (args.objective is not None or args.recover is not None
                 or args.retry_verification or args.retry_consultation
@@ -932,6 +967,10 @@ def main(argv=None):
         approved = _approved(args.project, args.approved)
         if args.gsd_plan is None and not args.objective.strip():
             raise ValueError("objective must be nonempty")
+        approved_tasks = None
+        if approved_phased_plan is not None:
+            phased_plan = _approved_phased_plan(approved_phased_plan, args.objective)
+            approved_tasks = _gsd_waves_module().translate_plan(phased_plan, approved)
         options = {}
         if args.journal is not None:
             try:
@@ -945,18 +984,7 @@ def main(argv=None):
                 return 2
             options = {"journal": journal, "owner": args.owner}
         if args.gsd_plan is not None:
-            try:
-                from .. import gsd_waves
-            except ImportError:
-                gateway_dir = str(Path(__file__).resolve().parent.parent)
-                added = gateway_dir not in sys.path
-                if added:
-                    sys.path.insert(0, gateway_dir)
-                try:
-                    import gsd_waves
-                finally:
-                    if added and gateway_dir in sys.path:
-                        sys.path.remove(gateway_dir)
+            gsd_waves = _gsd_waves_module()
             try:
                 phased_plan = json.loads(args.gsd_plan.read_text(encoding="utf-8"))
             except (OSError, UnicodeError, json.JSONDecodeError):
@@ -965,6 +993,12 @@ def main(argv=None):
             _preflight(args.gateway_alias)
             accepted = gsd_waves.dispatch_waves(
                 project, tasks, approved, args.gateway_alias, _gate, **options,
+            )
+        elif approved_tasks is not None:
+            gsd_waves = _gsd_waves_module()
+            _preflight(args.gateway_alias)
+            accepted = gsd_waves.dispatch_waves(
+                project, approved_tasks, approved, args.gateway_alias, _gate, **options,
             )
         else:
             _preflight(args.gateway_alias)

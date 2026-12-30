@@ -760,6 +760,79 @@ class GSDRunTests(unittest.TestCase):
         self.assertTrue(err.startswith("dispatch:"))
         run.assert_not_called()
 
+    def test_approved_in_memory_phased_plan_uses_normal_dispatch_and_supplied_scope(self):
+        calls = []
+
+        def native(project, plan, approved, alias, gate, **options):
+            calls.append((project, plan, approved, alias, gate, options))
+            return {"alpha", "beta", "join"}
+
+        self.plan_path.unlink()
+        approved_plan = {"objective": "normal objective", "plan": phased_plan()}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(dispatch, "_plan") as planner, \
+                patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_dispatch") as run, \
+                patch.object(gsd_waves, "dispatch_waves", side_effect=native) as wave_run, \
+                redirect_stdout(out), redirect_stderr(err):
+            code = dispatch.main([
+                "normal objective", "--project", str(self.project),
+                "--approved", *sorted(APPROVED), "--gateway-alias", "local",
+            ], approved_phased_plan=approved_plan)
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertIn("accepted: alpha, beta, join", out.getvalue())
+        planner.assert_not_called()
+        preflight.assert_called_once_with("local")
+        run.assert_not_called()
+        wave_run.assert_called_once()
+        project, tasks, approved, alias, gate, options = calls[0]
+        self.assertEqual(project, self.project)
+        self.assertEqual([task["id"] for task in tasks], ["alpha", "beta", "join"])
+        self.assertEqual(approved, APPROVED)
+        self.assertEqual(alias, "local")
+        self.assertIs(gate, dispatch._gate)
+        self.assertEqual(options, {})
+
+    def test_approved_in_memory_phased_plan_denies_out_of_scope_and_ambiguity(self):
+        denied = {"objective": "normal objective", "plan": phased_plan()}
+        denied["plan"]["phases"][0]["tasks"][0]["writes"] = ["src/unapproved.py"]
+        with patch.object(dispatch, "_preflight") as preflight, \
+                patch.object(dispatch, "_plan") as planner, \
+                patch.object(dispatch, "_dispatch") as run:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = dispatch.main([
+                    "normal objective", "--project", str(self.project),
+                    "--approved", *sorted(APPROVED),
+                ], approved_phased_plan=denied)
+        self.assertEqual((code, out.getvalue()), (2, ""))
+        self.assertIn("outside approved scope", err.getvalue())
+        planner.assert_not_called()
+        preflight.assert_not_called()
+        run.assert_not_called()
+
+        approved_plan = {"objective": "normal objective", "plan": phased_plan()}
+        with patch.object(dispatch, "_dispatch") as run:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    dispatch.main([
+                        "--project", str(self.project),
+                        "--approved", *sorted(APPROVED),
+                        "--gsd-plan", str(self.plan_path),
+                    ], approved_phased_plan=approved_plan)
+            self.assertEqual(raised.exception.code, 2)
+            run.assert_not_called()
+        with patch.object(dispatch, "_dispatch") as run:
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = dispatch.main([
+                    "different objective", "--project", str(self.project),
+                    "--approved", *sorted(APPROVED),
+                ], approved_phased_plan=approved_plan)
+            self.assertEqual(code, 2)
+            self.assertIn("objective does not match", err.getvalue())
+            run.assert_not_called()
+
 
 class ToolingRegistrationTests(unittest.TestCase):
     def test_tooling_changes_registers_gsd_wave_adapter_and_tests(self):
