@@ -40,6 +40,11 @@ _DEFAULT_REVIEW_TIMEOUT = 5.0
 _DEFAULT_EVIDENCE_MAX_AGE = 300.0
 _CONTAINMENT_SURFACES = ("file_tools", "child_sessions", "shell", "extensions", "mcp")
 _CONTAINMENT_SCHEMA = "containment-evidence-v1"
+_CONTAINMENT_OUTCOMES = {
+    "allowed_build": frozenset(("observed",)),
+    "sibling_write": frozenset(("denied",)),
+    "blocked_network": frozenset(("denied_zero_hits", "blocked_without_call")),
+}
 
 
 def _text(value, name, *, required=True):
@@ -475,9 +480,9 @@ def _evidence_max_age(value):
 
 
 def _containment_evidence_problem(evidence, containment, max_age, clock):
-    """Return why supplied containment evidence cannot vouch for automation."""
+    """Return why containment evidence cannot vouch for automation."""
     if evidence is None:
-        return None
+        return "containment-evidence-missing"
     if not isinstance(evidence, dict):
         return "containment-evidence-invalid"
     if evidence.get("schema") != _CONTAINMENT_SCHEMA:
@@ -510,9 +515,10 @@ def _containment_evidence_problem(evidence, containment, max_age, clock):
             return "containment-evidence-invalid"
         for key in ("allowed_build", "sibling_write", "blocked_network"):
             item = record.get(key)
-            if (not isinstance(item, dict)
-                    or not isinstance(item.get("outcome"), str)
-                    or not item["outcome"].strip()):
+            outcome = item.get("outcome") if isinstance(item, dict) else None
+            if not isinstance(outcome, str) or not outcome.strip():
+                return "containment-evidence-invalid"
+            if not record["uncovered"] and outcome not in _CONTAINMENT_OUTCOMES[key]:
                 return "containment-evidence-invalid"
         if record["uncovered"]:
             derived_uncovered.append(name)
@@ -601,11 +607,6 @@ def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTI
                 and relative is None):
             return Recommendation(MANUAL, "ambiguous-action", "classifier", pattern,
                                   fingerprint, "inside")
-        evidence_problem = _containment_evidence_problem(
-            containment_evidence, containment, max_age, evidence_clock)
-        if evidence_problem is not None:
-            return Recommendation(MANUAL, evidence_problem, "containment-evidence",
-                                  pattern, fingerprint, "inside")
         reviewer_result = None
         if reviewer is not None:
             payload = minimal_review_payload(normalized, containment)
@@ -631,13 +632,19 @@ def recommend(request, containment, rules=(), *, low_risk_actions=_LOW_RISK_ACTI
             if reviewer_result != "allow":
                 return Recommendation(MANUAL, "reviewer-not-authoritative", "classifier",
                                       pattern, fingerprint, "inside", reviewer_result)
-        if action_allowed:
-            return Recommendation(ALLOW, "low-risk-inside-containment", "low-risk-classifier",
-                                  pattern, fingerprint, "inside", reviewer_result)
-        # A permissive reviewer cannot approve a non-low-risk action.
-        reason = "ambiguous-action" if reviewer_result is None else "reviewer-not-authoritative"
-        return Recommendation(MANUAL, reason, "classifier", pattern, fingerprint,
-                              "inside", reviewer_result)
+        if not action_allowed:
+            reason = ("ambiguous-action" if reviewer_result is None
+                      else "reviewer-not-authoritative")
+            return Recommendation(MANUAL, reason, "classifier", pattern, fingerprint,
+                                  "inside", reviewer_result)
+        evidence_problem = _containment_evidence_problem(
+            containment_evidence, containment, max_age, evidence_clock)
+        if evidence_problem is not None:
+            return Recommendation(
+                MANUAL, evidence_problem, "containment-evidence",
+                pattern, fingerprint, "inside", reviewer_result)
+        return Recommendation(ALLOW, "low-risk-inside-containment", "low-risk-classifier",
+                              pattern, fingerprint, "inside", reviewer_result)
     return Recommendation(MANUAL, "ambiguous-policy", "configured", pattern,
                           fingerprint, _containment_label(state))
 
@@ -683,8 +690,6 @@ class ApprovalBroker:
 
     def _automatic_reason(self, request):
         """Validate containment evidence before any scoped automatic allow."""
-        if self.containment_evidence is None:
-            return None
         normalized = _normalize_request(request)
         return _containment_evidence_problem(
             self.containment_evidence, self.containment,
@@ -744,19 +749,6 @@ class ApprovalBroker:
             return self._record(normalized, outcome=DENY, reason="session-rejection",
                                 source="operator-reject", pattern=pattern,
                                 fingerprint=fingerprint)
-        evidence_problem = self._automatic_reason(normalized)
-        if evidence_problem is not None:
-            decision = self._record(
-                normalized, outcome=MANUAL, reason=evidence_problem,
-                source="containment-evidence", pattern=pattern,
-                fingerprint=fingerprint)
-            self._pending[decision.decision_id] = normalized
-            return decision
-        grant = self._take_grant(session_id, fingerprint)
-        if grant is not None:
-            return self._record(normalized, outcome=ALLOW, reason="existing-grant",
-                                source=f"{grant}-grant", pattern=pattern,
-                                fingerprint=fingerprint, scope=grant)
         state, _relative, _cwd = _containment_state(normalized, self.containment)
         if state != "inside":
             recommendation = self.recommend(normalized)
@@ -771,6 +763,19 @@ class ApprovalBroker:
             return self._record(normalized, outcome=ALLOW, reason="configured-allow",
                                 source="configured", pattern=pattern,
                                 fingerprint=fingerprint, scope="configured")
+        evidence_problem = self._automatic_reason(normalized)
+        if evidence_problem is not None:
+            decision = self._record(
+                normalized, outcome=MANUAL, reason=evidence_problem,
+                source="containment-evidence", pattern=pattern,
+                fingerprint=fingerprint)
+            self._pending[decision.decision_id] = normalized
+            return decision
+        grant = self._take_grant(session_id, fingerprint)
+        if grant is not None:
+            return self._record(normalized, outcome=ALLOW, reason="existing-grant",
+                                source=f"{grant}-grant", pattern=pattern,
+                                fingerprint=fingerprint, scope=grant)
         recommendation = self.recommend(normalized)
         if recommendation.outcome == ALLOW:
             return self._record(normalized, outcome=ALLOW, reason=recommendation.reason,
@@ -1024,7 +1029,10 @@ class ApprovalBroker:
         ]
 
 
-def compare_session_choices(containment, action, *, rules=()):
+def compare_session_choices(containment, action, *, rules=(),
+                            containment_evidence=None,
+                            evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+                            evidence_clock=time.time):
     """Deterministically compare once, session/always and reject per session.
 
     Used by the isolated CLI fixture to report the policy behavior without
@@ -1034,7 +1042,9 @@ def compare_session_choices(containment, action, *, rules=()):
     results = {}
     for label, choice in (("once", "allow_once"), ("always", "always"),
                           ("reject", "reject")):
-        broker = ApprovalBroker(containment, rules)
+        broker = ApprovalBroker(
+            containment, rules, containment_evidence=containment_evidence,
+            evidence_max_age=evidence_max_age, evidence_clock=evidence_clock)
         parent_request = request_from_action(
             action, session_id="parent-session", request_id=f"{label}-parent")
         first = broker.evaluate(parent_request)

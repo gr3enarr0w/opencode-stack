@@ -29,12 +29,13 @@ and does not itself enforce a permission: every `Decision` is marked
   automatically. Path traversal, outside paths, symlink escapes, missing or
   ambiguous destinations, reviewer failure, reviewer ambiguity and permissive
   reviewer recommendations for non-low-risk actions all route to `manual`.
-  When containment evidence is supplied, automatic low-risk decisions and
-  reuse of once/session grants also require fresh, internally consistent
-  evidence for the same resolved workspace, with `file_tools` contained and a
-  recent `captured_at` (`evidence_max_age`, default 300 seconds). Missing,
-  malformed, future-dated, stale, workspace-mismatched or uncovered evidence
-  fails closed to `manual`; configured allow/deny rules are unchanged.
+  Automatic low-risk decisions and reuse of scoped grants also require fresh,
+  internally consistent containment evidence for the same resolved workspace,
+  with `file_tools` contained and a recent `captured_at` (`evidence_max_age`,
+  default 300 seconds). Absent, malformed, future-dated, stale,
+  workspace-mismatched or uncovered evidence fails closed to `manual`.
+  Intentional configured allow/deny rules and explicit operator approval remain
+  unchanged.
 - **Reviewer minimization and timeout:** a reviewer callback receives only
   action, workspace-relative destination, relative working directory, command
   basename and an argument digest. Raw arguments, commands, secrets and outside

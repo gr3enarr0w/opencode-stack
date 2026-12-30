@@ -810,6 +810,28 @@ def probe_policy_fixture():
             {"action": "edit", "resource": "denied.txt", "effect": "deny"},
             {"action": "shell", "resource": "*", "effect": "ask"},
         ]
+        evidence_clock = 1000
+        evidence = {
+            "schema": "containment-evidence-v1",
+            "binary": "/fixture/opencode",
+            "profile": "isolated disposable fixture profile",
+            "services": ["loopback fixture"],
+            "workspace": str(workspace.resolve()),
+            "captured_at": evidence_clock,
+            "surfaces": {
+                name: {
+                    "allowed_build": {"outcome": "observed", "detail": "fixture"},
+                    "sibling_write": {"outcome": "denied", "detail": "fixture"},
+                    "blocked_network": {"outcome": "denied_zero_hits", "detail": "fixture"},
+                    "uncovered": False,
+                }
+                for name in ("file_tools", "child_sessions", "shell", "extensions", "mcp")
+            },
+            "contained_surfaces": [
+                "file_tools", "child_sessions", "shell", "extensions", "mcp"],
+            "uncovered_surfaces": [],
+            "unverified": [],
+        }
         fixture_actions = [
             ("read", {"path": "allowed.txt"}),
             ("edit", {"path": "allowed.txt", "oldString": "old", "newString": "new"}),
@@ -823,7 +845,9 @@ def probe_policy_fixture():
                 {"name": name, "arguments": arguments},
                 session_id="policy-fixture", request_id=f"fixture-{index}")
             recommendations.append(
-                approval_policy.recommend(request, containment, rules).as_dict())
+                approval_policy.recommend(
+                    request, containment, rules, containment_evidence=evidence,
+                    evidence_clock=lambda: evidence_clock).as_dict())
         expected_recommendations = ["allow", "manual", "deny", "manual", "manual"]
 
         replay_requests = []
@@ -839,7 +863,9 @@ def probe_policy_fixture():
             replay_requests.append(approval_policy.request_from_action(
                 {"name": name, "arguments": arguments},
                 session_id="replay-session", request_id=f"replay-{index}"))
-        replay_broker = approval_policy.ApprovalBroker(containment, rules)
+        replay_broker = approval_policy.ApprovalBroker(
+            containment, rules, containment_evidence=evidence,
+            evidence_clock=lambda: evidence_clock)
         replay = replay_broker.replay(replay_requests, choices={
             "replay-1": "allow_session",
             "replay-3": "allow_once",
@@ -849,7 +875,8 @@ def probe_policy_fixture():
             containment,
             {"name": "edit", "arguments": {
                 "path": "allowed.txt", "oldString": "old", "newString": "new"}},
-            rules=[{"action": "edit", "resource": "*", "effect": "ask"}])
+            rules=[{"action": "edit", "resource": "*", "effect": "ask"}],
+            containment_evidence=evidence, evidence_clock=lambda: evidence_clock)
         choice_summary = {
             key: {
                 "resolved_scope": value["resolved"]["scope"],
@@ -891,7 +918,8 @@ def probe_policy_fixture():
 
         review_broker = approval_policy.ApprovalBroker(
             containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
-            reviewer=offline_reviewer)
+            reviewer=offline_reviewer, containment_evidence=evidence,
+            evidence_clock=lambda: evidence_clock)
         review_decision = review_broker.evaluate(approval_policy.request_from_action(
             {"name": "edit", "arguments": {
                 "path": "allowed.txt", "oldString": secret, "newString": "new"}},
@@ -910,7 +938,8 @@ def probe_policy_fixture():
         timeout_broker = approval_policy.ApprovalBroker(
             containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
             reviewer=lambda payload: time.sleep(0.5) or "allow",
-            review_timeout=0.05)
+            review_timeout=0.05, containment_evidence=evidence,
+            evidence_clock=lambda: evidence_clock)
         timeout_decision = timeout_broker.evaluate(approval_policy.request_from_action(
             {"name": "edit", "arguments": {
                 "path": "allowed.txt", "oldString": "old", "newString": "timeout"}},
@@ -970,18 +999,9 @@ def probe_policy_fixture():
             "services": ["loopback fixture"],
             "workspace": str(workspace.resolve()),
             "captured_at": 100,
-            "surfaces": {
-                name: {
-                    "allowed_build": {"outcome": "observed", "detail": "fixture"},
-                    "sibling_write": {"outcome": "denied", "detail": "fixture"},
-                    "blocked_network": {"outcome": "denied_zero_hits", "detail": "fixture"},
-                    "uncovered": False,
-                }
-                for name in ("file_tools", "child_sessions", "shell", "extensions", "mcp")
-            },
-            "contained_surfaces": [
-                "file_tools", "child_sessions", "shell", "extensions", "mcp"],
-            "uncovered_surfaces": [],
+            "surfaces": dict(evidence["surfaces"]),
+            "contained_surfaces": list(evidence["contained_surfaces"]),
+            "uncovered_surfaces": list(evidence["uncovered_surfaces"]),
             "unverified": [],
         }
         stale_evidence_broker = approval_policy.ApprovalBroker(
@@ -993,6 +1013,26 @@ def probe_policy_fixture():
             approval_policy.request_from_action(
                 {"name": "read", "arguments": {"path": "allowed.txt"}},
                 session_id="stale-evidence", request_id="stale-evidence-read"))
+        cached_evidence_broker = approval_policy.ApprovalBroker(
+            containment, [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "manual", containment_evidence=evidence,
+            evidence_max_age=10, evidence_clock=lambda: evidence_clock)
+        cached_first = cached_evidence_broker.evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="absent-evidence", request_id="absent-evidence-first"))
+        cached_evidence_broker.resolve(cached_first.decision_id, "allow_session")
+        evidence_clock = 1011
+        absent_evidence_decision = approval_policy.ApprovalBroker(
+            containment, [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: "allow").evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="absent-evidence", request_id="absent-evidence-read"))
+        stale_grant_decision = cached_evidence_broker.evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="absent-evidence", request_id="absent-evidence-reuse"))
         reviewer_failure_decision = approval_policy.ApprovalBroker(
             containment, [{"action": "read", "resource": "*", "effect": "ask"}],
             reviewer=lambda payload: (_ for _ in ()).throw(
@@ -1000,9 +1040,18 @@ def probe_policy_fixture():
             approval_policy.request_from_action(
                 {"name": "read", "arguments": {"path": "allowed.txt"}},
                 session_id="reviewer-failure", request_id="reviewer-failure-read"))
+        verified_reviewer_failure = approval_policy.ApprovalBroker(
+            containment, [{"action": "read", "resource": "*", "effect": "ask"}],
+            reviewer=lambda payload: (_ for _ in ()).throw(
+                RuntimeError("offline reviewer unavailable")),
+            containment_evidence=evidence, evidence_clock=lambda: evidence_clock).evaluate(
+            approval_policy.request_from_action(
+                {"name": "read", "arguments": {"path": "allowed.txt"}},
+                session_id="reviewer-failure", request_id="verified-reviewer-failure"))
         host_broker = approval_policy.ApprovalBroker(
             containment, replay_rules, reviewer=replay_reviewer,
-            review_timeout=0.05)
+            review_timeout=0.05, containment_evidence=evidence,
+            evidence_clock=lambda: evidence_clock)
         host_replay = host_broker.replay_host([
             approval_policy.request_from_action(
                 {"name": "read", "arguments": {"path": "replay-allowed.txt"}},
@@ -1051,7 +1100,9 @@ def probe_policy_fixture():
         gated_path = workspace / "gated.txt"
         gated_path.write_text("old\n", encoding="utf-8")
         gate_broker = approval_policy.ApprovalBroker(
-            containment, [{"action": "edit", "resource": "*", "effect": "ask"}])
+            containment, [{"action": "edit", "resource": "*", "effect": "ask"}],
+            containment_evidence=evidence,
+            evidence_clock=lambda: evidence_clock)
         gate_request = approval_policy.request_from_action(
             {"name": "edit", "arguments": {
                 "path": "gated.txt", "oldString": "old", "newString": "new"}},
@@ -1092,6 +1143,18 @@ def probe_policy_fixture():
             "reject_repeat_outcome": [repeated.outcome, repeated.reason],
             "reject_child_outcome": child_after_reject.outcome,
             "reviewer_failure_outcome": [review_decision.outcome, review_decision.reason],
+            "verified_reviewer_failure_outcome": [
+                verified_reviewer_failure.outcome,
+                verified_reviewer_failure.reason],
+            "stale_evidence_outcome": [
+                stale_evidence_decision.outcome,
+                stale_evidence_decision.reason],
+            "absent_evidence_outcome": [
+                absent_evidence_decision.outcome,
+                absent_evidence_decision.reason],
+            "stale_grant_outcome": [
+                stale_grant_decision.outcome,
+                stale_grant_decision.reason],
             "reviewer_payload_keys": sorted(captured[0]) if captured else [],
             "secret_absent_from_payload_and_records": (
                 secret not in json.dumps(captured)
@@ -1128,6 +1191,14 @@ def probe_policy_fixture():
             and observed["reject_repeat_outcome"] == ["deny", "session-rejection"]
             and observed["reject_child_outcome"] == "manual"
             and observed["reviewer_failure_outcome"] == ["manual", "reviewer-failure"]
+            and observed["verified_reviewer_failure_outcome"] == [
+                "manual", "reviewer-failure"]
+            and observed["stale_evidence_outcome"] == [
+                "manual", "containment-evidence-stale"]
+            and observed["absent_evidence_outcome"] == [
+                "manual", "containment-evidence-missing"]
+            and observed["stale_grant_outcome"] == [
+                "manual", "containment-evidence-stale"]
             and observed["secret_absent_from_payload_and_records"]
             and observed["retry_outcome"] == ["allow", "once", "operator-retry"]
             and observed["retry_repeat_outcome"] == "allow"
