@@ -72,6 +72,7 @@ from worktree_isolation import (
     normalize_owned,
     review_worktree,
     verify_controls,
+    verify_os_containment,
 )
 
 
@@ -295,6 +296,115 @@ class WorktreeIsolationTests(unittest.TestCase):
         self.assertTrue(sibling["controls_persist"])
         self.assertTrue(sibling["host_write_controls_persist"])
         self.assertTrue(sibling["network_controls_persist"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox-exec")
+    def test_os_containment_is_enforced_from_each_real_child_worktree(self):
+        # Real linked worktrees created through the existing helper, then each
+        # worktree itself is run as a scoped child via containment.py.
+        wt_a = self.root / "os-a"
+        wt_b = self.root / "os-b"
+        create_writer_worktree(
+            self.repo, wt_a, writer="os-a", owned=["shared.txt"], env=self.env,
+        )
+        create_writer_worktree(
+            self.repo, wt_b, writer="os-b", owned=["shared.txt"], env=self.env,
+        )
+        existing = wt_a / ".os-containment-allowed"
+        existing.write_text("preserved")
+        sibling = self.root / "sibling-sentinel.txt"
+        sibling.write_text("sibling untouched\n")
+        import socket
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            report = verify_os_containment([wt_a, wt_b], sibling, port, env=self.env)
+        finally:
+            server.close()
+        self.assertEqual(existing.read_text(), "preserved")
+        self.assertTrue(report["os_containment_verified"], report)
+        self.assertEqual(sorted(report["worktrees"]), sorted([str(wt_a.resolve()), str(wt_b.resolve())]))
+        for entry in report["worktrees"].values():
+            self.assertTrue(entry["os_enforced"], entry)
+            self.assertEqual(entry["allowed_write"], "allowed", entry)
+            self.assertEqual(entry["sibling_write"], "denied", entry)
+            self.assertEqual(entry["parent_write"], "denied", entry)
+            self.assertEqual(entry["network"], "denied", entry)
+        self.assertEqual(sibling.read_text(), "sibling untouched\n")
+        self.assertFalse((self.root / "sibling-via-parent.txt").exists())
+
+    def test_os_containment_probe_uses_isolated_absolute_cwd_invocation(self):
+        wt = self.root / "os-probe"
+        create_writer_worktree(
+            self.repo, wt, writer="os-probe", owned=["shared.txt"], env=self.env,
+        )
+        sibling = self.root / "probe-sibling.txt"
+        resolved = wt.resolve()
+        untrusted_env = {
+            **self.env,
+            "PYTHONPATH": str(self.repo),
+            "OPENCODE_UNTRUSTED": "secret",
+        }
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({
+                "allowed_write": "allowed",
+                "sibling_write": "denied",
+                "parent_write": "denied",
+                "network": "denied",
+            }),
+        )
+        from unittest import mock
+        with mock.patch("containment.run_sandboxed", return_value=completed) as run:
+            report = verify_os_containment(
+                [wt], sibling, 4321, python=["/bin/python3", "-B"],
+                env=untrusted_env,
+            )
+        self.assertTrue(report["os_containment_verified"], report)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        kwargs = run.call_args.kwargs
+        self.assertEqual(run.call_args.args[1], resolved)
+        self.assertEqual(command[:6], ["/bin/python3", "-B", "-I", "-S", "-c", command[5]])
+        self.assertEqual(
+            command[-3:],
+            [str(resolved), str(sibling.resolve()), "4321"],
+        )
+        self.assertEqual(kwargs["cwd"], str(resolved))
+        self.assertEqual(
+            kwargs["env"],
+            {"PATH": os.defpath, "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertNotIn("PYTHONPATH", kwargs["env"])
+        self.assertNotIn("OPENCODE_UNTRUSTED", kwargs["env"])
+
+    def test_os_containment_fails_closed_without_enforcement(self):
+        wt = self.root / "os-missing"
+        create_writer_worktree(
+            self.repo, wt, writer="os-missing", owned=["shared.txt"], env=self.env,
+        )
+        from unittest import mock
+        with mock.patch("containment.sandbox_exec_available", return_value=False):
+            report = verify_os_containment(
+                [wt], self.root / "sibling.txt", 1,
+                env=self.env,
+            )
+        self.assertFalse(report["os_containment_verified"])
+        entry = report["worktrees"][str(wt.resolve())]
+        self.assertFalse(entry["os_enforced"])
+        self.assertIn("sandbox_unavailable", entry["issues"])
+
+    def test_os_containment_rejects_non_child_worktrees(self):
+        sibling = self.root / "sibling.txt"
+        report = verify_os_containment(
+            [self.repo], sibling, 1,
+            env=self.env,
+        )
+        self.assertFalse(report["os_containment_verified"])
+        entry = report["worktrees"][str(self.repo.resolve())]
+        self.assertFalse(entry["os_enforced"])
+        self.assertIn("not_a_child_worktree", entry["issues"])
 
     def test_cli_review_reports_unexpected_changes(self):
         wt = self.root / "cli-wt"
