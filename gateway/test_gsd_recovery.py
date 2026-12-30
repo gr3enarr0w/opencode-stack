@@ -1089,6 +1089,92 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.assertEqual(replay_calls, [])
         self.assertEqual(self.calls, [])
 
+    def test_adapter_resume_reconciles_published_result_idempotently_and_covers_stale_duplicates(self):
+        delivery_id = self.accepted_handoff()
+        interrupted_calls = []
+
+        def interrupt_after_create(payload):
+            interrupted_calls.append(payload)
+            raise RuntimeError("simulated interruption after publication")
+
+        with self.assertRaises(RuntimeError):
+            hosted_delivery_adapter.resume_reviewed_handoff(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                branch=BRANCH, head=HEAD, title="Reviewed handoff",
+                broker=self.broker(), session_id="reconcile-session",
+                request_id="reconcile-publish", forge=interrupt_after_create,
+                remote=REMOTE,
+            )
+        self.assertEqual(len(interrupted_calls), 1)
+        published_result = {
+            "number": 41,
+            "url": "https://github.com/acme/project/pull/41",
+        }
+        stale = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch="feature/other", head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="stale-session",
+            request_id="stale-reconcile", forge=self.publisher, remote=REMOTE,
+            published_result=published_result,
+        )
+        self.assertEqual(stale.status, "blocked")
+        self.assertEqual(stale.reason, "branch-stale")
+        self.assertEqual(
+            self.store.handoff_status(
+                delivery_id, owner=self.owner, authorized=True
+            )["publication_state"],
+            "publishing",
+        )
+        self.store = self.fixture.open("personal")
+        reconciled = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="reconcile-session",
+            request_id="reconcile-publish", forge=self.publisher, remote=REMOTE,
+            published_result=published_result,
+        )
+        self.assertEqual(reconciled.status, "already_published")
+        self.assertEqual(reconciled.reason, "recorded-publication")
+        self.assertEqual(reconciled.pr, published_result)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(interrupted_calls), 1)
+        self.store = self.fixture.open("personal")
+        duplicate = hosted_delivery_adapter.resume_reviewed_handoff(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, title="Reviewed handoff",
+            broker=self.broker(), session_id="duplicate-session",
+            request_id="duplicate-reconcile", forge=self.publisher,
+            remote=REMOTE, published_result=published_result,
+        )
+        self.assertEqual(duplicate.status, "already_published")
+        self.assertEqual(duplicate.pr, published_result)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(interrupted_calls), 1)
+        self.assertEqual(
+            self.store.counts(
+                delivery_id, owner=self.owner, authorized=True
+            ).duplicate_effects,
+            1,
+        )
+        with self.assertRaises(gsd_recovery.RecoveryConflict):
+            hosted_delivery_adapter.resume_reviewed_handoff(
+                self.store, delivery_id, owner=self.owner, authorized=True,
+                branch=BRANCH, head=HEAD, title="Reviewed handoff",
+                broker=self.broker(), session_id="conflict-session",
+                request_id="conflict-reconcile", forge=self.publisher,
+                remote=REMOTE,
+                published_result={
+                    "number": 42,
+                    "url": "https://github.com/acme/project/pull/42",
+                },
+            )
+        self.assertEqual(self.calls, [])
+        stored = self.store.get_delivery(
+            delivery_id, owner=self.owner, authorized=True
+        )
+        self.assertEqual(stored["publication"]["state"], "published")
+        self.assertEqual(stored["publication"]["pr"], published_result)
+
 
 class HandoffAndPublicationTests(unittest.TestCase):
     def setUp(self):

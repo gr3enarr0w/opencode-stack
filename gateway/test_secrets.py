@@ -466,8 +466,78 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertIn(b"empty local gateway key", result.stderr)
             self.assertNotIn(unrelated_value.encode(), result.stderr)
             del env["OPENCODE_GATEWAY_KEY"]
-            binary.write_text(f'#!/bin/sh\ntest "$UNRELATED_TOKEN" = "{unrelated_value}"\n')
+            binary.write_text(
+                "#!/bin/sh\n"
+                f'test "$OPENCODE_ORCHESTRATOR_KEY" = "{orchestrator_value}" || exit 2\n'
+                'test "$TERM" = xterm || exit 3\n'
+                'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 4\n'
+            )
             self.assertEqual(subprocess.run(command, cwd=tmp, env=env).returncode, 0)
+
+    def _load_stack_module(self):
+        stack_path = HERE / "opencode/opencode_stack.py"
+        spec = importlib.util.spec_from_file_location("gateway_opencode_stack_secrets", stack_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_gateway_environment_absent_key_filters_unrelated_credentials(self):
+        stack = self._load_stack_module()
+        unrelated = "fixture-unrelated-" + secrets.token_hex(4)
+        env = {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/fixture-home",
+            "TERM": "xterm",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+            "OPENAI_API_KEY": unrelated,
+            "AWS_SECRET_ACCESS_KEY": unrelated,
+            "UNRELATED_TOKEN": unrelated,
+        }
+        self.assertEqual(stack.gateway_environment(env), {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/fixture-home",
+            "TERM": "xterm",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        })
+
+    def test_gateway_environment_rejects_blank_gateway_key(self):
+        stack = self._load_stack_module()
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(blank=repr(blank)):
+                with self.assertRaisesRegex(ValueError, "empty local gateway key"):
+                    stack.gateway_environment({
+                        "OPENCODE_GATEWAY_KEY": blank,
+                        "TERM": "xterm",
+                        "UNRELATED_TOKEN": "fixture-unrelated",
+                    })
+
+    def test_gateway_environment_configured_key_then_removed_does_not_leak(self):
+        stack = self._load_stack_module()
+        gateway_value = "fixture-gateway-" + secrets.token_hex(4)
+        orchestrator_value = "fixture-orchestrator-" + secrets.token_hex(4)
+        unrelated = "fixture-unrelated-" + secrets.token_hex(4)
+        env = {
+            "PATH": "/usr/bin",
+            "TERM": "xterm",
+            "OPENCODE_GATEWAY_KEY": gateway_value,
+            "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
+            "OPENAI_API_KEY": unrelated,
+            "UNRELATED_TOKEN": unrelated,
+        }
+        configured = stack.gateway_environment(env)
+        self.assertEqual(configured, {
+            "PATH": "/usr/bin",
+            "TERM": "xterm",
+            "OPENCODE_GATEWAY_KEY": gateway_value,
+            "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
+        })
+        del env["OPENCODE_GATEWAY_KEY"]
+        removed = stack.gateway_environment(env)
+        self.assertEqual(removed, {
+            "PATH": "/usr/bin",
+            "TERM": "xterm",
+            "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
+        })
 
     def test_protect_config_denies_shell_without_mutating_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -480,6 +550,8 @@ class SecretsModuleTests(unittest.TestCase):
                 ],
                 "instructions": ["./intro.md"],
                 "plugins": [{"package": "./plugin"}, {"package": "remote-package"}],
+                "mcp": {"servers": {"docs": {"command": "fixture-mcp"}}},
+                "hooks": {"before": ["fixture-hook"]},
                 "agents": {
                     "sheller": {
                         "permissions": [
@@ -526,9 +598,12 @@ class SecretsModuleTests(unittest.TestCase):
             self.assertTrue(probe["credential_read_denies_complete"])
             self.assertEqual(probe["global_action_effects"]["shell"], "deny")
             self.assertEqual(protected["instructions"], [str((base / "intro.md").resolve())])
-            self.assertEqual(protected["plugins"][0]["package"],
-                             str((base / "plugin").resolve()))
-            self.assertEqual(protected["plugins"][1]["package"], "remote-package")
+            self.assertNotIn("plugins", protected)
+            self.assertNotIn("mcp", protected)
+            self.assertNotIn("hooks", protected)
+            self.assertIn("plugins", source)
+            self.assertIn("mcp", source)
+            self.assertIn("hooks", source)
             with self.assertRaises(ValueError):
                 diagnostic.protect_config({"permissions": "not-a-list"})
             with self.assertRaises(ValueError):
@@ -797,6 +872,68 @@ class SecretsModuleTests(unittest.TestCase):
         self.assertTrue(tooling_changes.affects_cli("gateway/test_secrets.py"))
         self.assertTrue(tooling_changes.affects_cli("gateway/opencode/test_secrets_integration.py"))
         self.assertFalse(tooling_changes.affects_cli("docs/secrets.md"))
+
+    def test_protected_safe_run_keeps_only_required_canary_and_drops_host_consumers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "opencode.json"
+            config.write_text(json.dumps({
+                "plugins": [{"package": "./plugin"}],
+                "instructions": ["./instructions.md"],
+                "mcp": {"docs": {"command": "fixture-mcp"}},
+                "hooks": {"before": ["fixture-hook"]},
+                "permissions": [{"action": "shell", "resource": "*", "effect": "allow"}],
+            }))
+            gateway_key = "fixture-protected-gateway-" + secrets.token_hex(8)
+            unrelated = "fixture-protected-unrelated-" + secrets.token_hex(8)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "OPENCODE_GATEWAY_KEY": gateway_key,
+                "SECRETS_FIXTURE_ENV_API_TOKEN": unrelated,
+                "OPENAI_API_KEY": unrelated,
+            }
+            canaries = {"gateway_key": gateway_key, "unrelated": unrelated}
+            plan = diagnostic.safe_execution_plan(
+                env,
+                config_path=config,
+                required=["OPENCODE_GATEWAY_KEY"],
+                allowed=[],
+            )
+            self.assertEqual(
+                diagnostic.audit_environment(
+                    plan["environment"],
+                    required=["OPENCODE_GATEWAY_KEY"],
+                    allowed=[],
+                    canaries=canaries,
+                )["canary_matches"],
+                ["gateway_key"],
+            )
+            child_code = (
+                "import json, os, subprocess;"
+                "values = " + repr(list(canaries.values())) + ";"
+                "print(json.dumps({"
+                "'env_matches': sorted(name for name, value in os.environ.items() if value in values),"
+                "'child_env_matches': sorted(name for name, value in "
+                "(line.split('=', 1) for line in subprocess.run(['env'], capture_output=True, "
+                "text=True).stdout.splitlines() if '=' in line) if value in values),"
+                "'config': json.load(open(os.environ['OPENCODE_CONFIG']))"
+                "}))"
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", str(MODULE_PATH), "safe-run",
+                 "--config", str(config), "--required-env", "OPENCODE_GATEWAY_KEY",
+                 "--protect-credentials", "--", sys.executable, "-c", child_code],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = json.loads(result.stdout)
+            self.assertEqual(output["env_matches"], ["OPENCODE_GATEWAY_KEY"], output)
+            self.assertEqual(output["child_env_matches"], ["OPENCODE_GATEWAY_KEY"], output)
+            for name in ("plugins", "mcp", "hooks"):
+                self.assertNotIn(name, output["config"])
+            self.assertNotIn(unrelated, result.stdout + result.stderr)
+            self.assertNotIn(gateway_key, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

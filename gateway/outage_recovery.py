@@ -231,7 +231,11 @@ class OutageRecovery:
                 raise ValueError("outage journal file must have private permissions")
         finally:
             os.close(fd)
-        self._db = sqlite3.connect(str(self.path), isolation_level=None)
+        import threading
+
+        self._active_streams = {}
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(str(self.path), isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(
@@ -266,7 +270,8 @@ class OutageRecovery:
         )
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     def __enter__(self):
         return self
@@ -276,14 +281,15 @@ class OutageRecovery:
 
     @contextmanager
     def _tx(self):
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._db
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
-        else:
-            self._db.execute("COMMIT")
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _load(conn, request_id: str):
@@ -313,7 +319,8 @@ class OutageRecovery:
         if state == "completed":
             work = "completed"
         elif state == "unsent":
-            work = "unsent"
+            # A write may already have happened between begin and completion.
+            work = "uncertain" if actions else "unsent"
         elif state == "awaiting_ack" or row["response_digest"]:
             work = "completed"
         elif state == "cancelled":
@@ -530,6 +537,11 @@ class OutageRecovery:
                 )
             raise PermissionError(f"requested route is not authorized: {model or body}")
         with self._tx() as conn:
+            current = self._load(conn, request_id)
+            if current["state"] in _TERMINAL:
+                return self._report(current, self._actions(conn, request_id))
+            if current["route_status"] == "denied" and current["updated_at"] != row["updated_at"]:
+                raise PermissionError("authorization changed during discovery")
             conn.execute(
                 "UPDATE work SET route_status='authenticated', reason=NULL, updated_at=? "
                 "WHERE id=?",
@@ -586,71 +598,96 @@ class OutageRecovery:
         self.reconnect(request_id, client, account=account, provider=provider)
         with self._tx() as conn:
             row = self._load(conn, request_id)
-            if row["state"] != "unsent":
+            actions = self._actions(conn, request_id)
+            if row["state"] == "cancelled":
+                return self._report(row, actions)
+            if row["state"] != "unsent" or actions:
                 raise OutageConflict("work changed before dispatch")
+            if row["route_status"] != "authenticated":
+                raise PermissionError("destination is no longer authenticated")
             conn.execute(
                 "UPDATE work SET state='dispatched', stage='during_stream', "
                 "attempts=attempts+1, dispatch_id=?, reason=NULL, updated_at=? WHERE id=?",
                 (uuid.uuid4().hex, _now(), request_id),
             )
-            body = json.loads(row["body"])
 
-        stream = body.get("stream") is True
         try:
-            if stream:
+            if body.get("stream") is True:
                 stream_obj = client.stream_chat(body)
-                events = []
-                for event in stream_obj:
-                    events.append(event)
-                    if on_event is not None:
-                        on_event(event)
-                error_event = getattr(stream_obj, "error_event", None)
-                if error_event is None:
-                    error_event = next(
-                        (event.get("error") for event in events
-                         if isinstance(event, dict) and isinstance(event.get("error"), dict)),
-                        None,
-                    )
-                if error_event is not None:
+                with self._lock:
+                    if self.report(request_id).state == "cancelled":
+                        cancel_now = True
+                    else:
+                        cancel_now = False
+                        self._active_streams[request_id] = stream_obj
+                try:
+                    if cancel_now:
+                        cancel = getattr(stream_obj, "cancel", None)
+                        if callable(cancel):
+                            cancel()
+                        return self.report(request_id)
+                    events = []
+                    iterator = iter(stream_obj)
+                    try:
+                        for event in iterator:
+                            if self.report(request_id).state == "cancelled":
+                                return self.report(request_id)
+                            events.append(event)
+                            if on_event is not None:
+                                try:
+                                    on_event(event)
+                                except Exception:
+                                    # A consumer failure is not an authorization rejection.
+                                    raise OutageConflict("stream callback failed") from None
+                    finally:
+                        close = getattr(iterator, "close", None)
+                        if callable(close):
+                            close()
+                finally:
+                    with self._lock:
+                        self._active_streams.pop(request_id, None)
+                if getattr(stream_obj, "error_event", None) is not None or any(
+                    isinstance(event, dict) and isinstance(event.get("error"), dict)
+                    for event in events
+                ):
                     raise OutageConflict("stream reported an error event")
                 digest = _value_digest(events)
             else:
-                payload = client.chat(body)
-                digest = _value_digest(payload)
+                if self.report(request_id).state == "cancelled":
+                    return self.report(request_id)
+                digest = _value_digest(client.chat(body))
         except Exception as exc:
             return self._fail_dispatch(request_id, exc)
-        with self._tx() as conn:
-            row = self._load(conn, request_id)
-            if row["state"] != "dispatched":
-                raise OutageConflict("dispatch state changed before response acknowledgement")
-            conn.execute(
-                "UPDATE work SET state='awaiting_ack', stage='before_acknowledgement', "
-                "response_digest=?, route_status='authenticated', reason=NULL, updated_at=? "
-                "WHERE id=?",
-                (digest, _now(), request_id),
-            )
-        if disconnect_after_response:
-            return self.disconnect(request_id, "before_acknowledgement")
-        if acknowledge:
-            return self.acknowledge(request_id)
-        return self.report(request_id)
+        with self._lock:
+            with self._tx() as conn:
+                row = self._load(conn, request_id)
+                if row["state"] != "dispatched":
+                    return self._report(row, self._actions(conn, request_id))
+                conn.execute(
+                    "UPDATE work SET state='awaiting_ack', stage='before_acknowledgement', "
+                    "response_digest=?, updated_at=? WHERE id=?",
+                    (digest, _now(), request_id),
+                )
+            if disconnect_after_response:
+                return self.disconnect(request_id, "before_acknowledgement")
+            if acknowledge:
+                return self.acknowledge(request_id)
+            return self.report(request_id)
 
     def _fail_dispatch(self, request_id: str, exc) -> RecoveryReport:
-        if isinstance(exc, OutageConflict):
-            # A stream error event after dispatch is still an uncertain response.
-            return self.disconnect(request_id, "during_stream", reason="stream_error")
-        reason = _public_error(exc)
-        if _is_auth_error(exc):
+        with self._lock:
             with self._tx() as conn:
+                row = self._load(conn, request_id)
+                if row["state"] != "dispatched":
+                    return self._report(row, self._actions(conn, request_id))
+                reason = "stream_error" if isinstance(exc, OutageConflict) else _public_error(exc)
                 conn.execute(
-                    "UPDATE work SET state='unsent', stage='before_dispatch', "
-                    "route_status='denied', reason=?, updated_at=? WHERE id=?",
-                    (reason, _now(), request_id),
+                    "UPDATE work SET state='uncertain', reason=?, "
+                    "route_status=CASE WHEN ? THEN 'denied' ELSE route_status END, "
+                    "updated_at=? WHERE id=?",
+                    (reason, _is_auth_error(exc), _now(), request_id),
                 )
-                return self._report(
-                    self._load(conn, request_id), self._actions(conn, request_id)
-                )
-        return self.disconnect(request_id, "during_stream", reason=reason)
+                return self._report(self._load(conn, request_id), self._actions(conn, request_id))
 
     def disconnect(
         self, request_id: str, stage: str, *, reason: str | None = None
@@ -731,10 +768,7 @@ class OutageRecovery:
                     raise OutageConflict("tool action already applied; do not replay it")
                 if existing["state"] == "uncertain":
                     raise OutageConflict("tool action is uncertain; reconcile before retry")
-                return ToolActionStatus(
-                    existing["id"], existing["request_id"], existing["kind"],
-                    existing["digest"], existing["state"],
-                )
+                raise OutageConflict("tool action already started; reconcile before retry")
             conn.execute(
                 "INSERT INTO tool_actions (id, request_id, kind, digest, state, "
                 "created_at, updated_at) VALUES (?, ?, ?, ?, 'unsent', ?, ?)",
@@ -824,21 +858,18 @@ class OutageRecovery:
             row = self._load(conn, request_id)
             if row["state"] == "cancelled":
                 return self._report(row, self._actions(conn, request_id))
-            if row["state"] == "completed" and row["stage"] == "acknowledged":
-                raise OutageConflict("acknowledged work cannot be cancelled")
-        if stream is not None:
-            cancel = getattr(stream, "cancel", None)
-            if callable(cancel):
-                cancel()
-        with self._tx() as conn:
-            row = self._load(conn, request_id)
-            if row["state"] == "completed" and row["stage"] == "acknowledged":
+            if row["state"] == "completed":
                 raise OutageConflict("acknowledged work cannot be cancelled")
             conn.execute(
                 "UPDATE work SET state='cancelled', stage='cancelled', reason='cancelled', "
                 "updated_at=? WHERE id=?",
                 (_now(), request_id),
             )
-            return self._report(
-                self._load(conn, request_id), self._actions(conn, request_id)
-            )
+            report = self._report(self._load(conn, request_id), self._actions(conn, request_id))
+            active = self._active_streams.get(request_id)
+        # Interrupt the real transport first; a controller hook can raise or block.
+        for target in (active, stream if stream is not active else None):
+            cancel = getattr(target, "cancel", None)
+            if callable(cancel):
+                cancel()
+        return report

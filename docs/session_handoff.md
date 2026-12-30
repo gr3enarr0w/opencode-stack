@@ -27,7 +27,13 @@ authorization. On reconnect the brief compares native pending-form digests and
 reports whether the exact approval is still actionable, was lost, or changed.
 Lost, changed, unverified or unrecorded missing pending authorization blocks retry
 guidance and requires an explicit fresh manual approval and review in OpenCode;
-no automatic retry or grant is performed. The same requirement applies to a
+no automatic retry or grant is performed. The reconnect brief's
+`lost_approval_recovery` view makes the lost/changed/unverified approval and any
+unavailable local jobs explicitly visible (`visible`, `recovered`,
+`requires_fresh_approval`, `next_steps`) while reporting `replay_allowed: false`,
+`resubmit_allowed: false`, `automatic_retry_allowed: false` and
+`automatic_grant_performed: false`, so recovery is shown without replaying the
+interrupted turn. The same requirement applies to a
 summary read again after a process restart; native `open_approvals` observations
 are preserved as-is and are never treated as approval to retry. Reports are private JSON files under
 `${XDG_STATE_HOME:-~/.local/state}/opencode/session-handoffs/<session>.json`.

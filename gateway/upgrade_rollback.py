@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 import install_inventory
+import linux_services
 import managed_jobs
 import service_lifecycle
 import setup_service
@@ -65,6 +66,8 @@ DEFAULT_OWNED_PATHS = (
     ".config/rex/gateway-private/.opencode-stack-setup-service.json",
     ".config/opencode/.opencode-stack-migration.json",
     ".config/opencode/opencode.json",
+    ".config/systemd/user/.opencode-stack-managed-units/manifest.json",
+    ".config/systemd/user/.opencode-stack-managed-units/state.json",
 )
 
 # Safe restoration order: stop/restore services and their metadata first, then
@@ -1474,8 +1477,59 @@ def _check_host_health(directory, plan, state, host_name, runtime, release, heal
         )
 
 
-def _observe_baseline(home, domain):
+def _host_kind(runtime):
+    return runtime.get("kind", "managed_jobs")
+
+
+def _linux_status(runtime):
+    manager = runtime.get("manager")
+    placement = runtime.get("placement")
+    _require(manager is not None and isinstance(placement, dict),
+             "Linux host runtime requires a service manager and placement")
+    credential_check = runtime.get("credential_check")
+    _require(credential_check is None or callable(credential_check),
+             "invalid Linux credential check")
+    check_local = runtime.get("check_local", True)
+    _require(type(check_local) is bool, "invalid Linux check_local flag")
+    return linux_services.status(
+        placement, Path(runtime["home"]), manager=manager,
+        credential_check=credential_check, check_local=check_local,
+    )
+
+
+def _observe_baseline(runtime, domain):
+    home = Path(runtime["home"])
+    if _host_kind(runtime) == "linux_services":
+        report = _linux_status(runtime)
+        units = {}
+        for unit in report.get("units") or []:
+            if isinstance(unit, dict) and isinstance(unit.get("name"), str):
+                units[unit["name"]] = {
+                    "manager_state": unit.get("manager_state"),
+                    "owned": bool(unit.get("owned")),
+                }
+        managed = report.get("managed")
+        if isinstance(managed, dict):
+            managed = {
+                "phase": managed.get("phase"),
+                "active": managed.get("active"),
+                "pending": managed.get("pending"),
+                "plan_digest": managed.get("plan_digest"),
+            }
+        return {
+            "kind": "linux_services",
+            "linux": {
+                "status": report.get("status"),
+                "blocked": bool(report.get("blocked")),
+                "active": bool(report.get("active")),
+                "healthy": bool(report.get("healthy")),
+                "managed": managed,
+                "units": units,
+            },
+            "inputs": setup_service.inspect_inputs(home),
+        }
     return {
+        "kind": "managed_jobs",
         "managed": managed_jobs.inspect_batch(home),
         "lifecycle": service_lifecycle.inspect_lifecycle(home, domain),
         "inputs": setup_service.inspect_inputs(home),
@@ -1483,6 +1537,8 @@ def _observe_baseline(home, domain):
 
 
 def _desired_artifact_snapshot(runtime):
+    if _host_kind(runtime) == "linux_services":
+        return {}
     stage = runtime.get("stage")
     if stage is None:
         return {}
@@ -1603,6 +1659,8 @@ def _remove_owned(home, relative):
 
 def _owned_restore_rank(relative):
     if relative.startswith("Library/LaunchAgents/"):
+        return 0
+    if relative.startswith(".config/systemd/user/"):
         return 0
     if relative.startswith(".config/rex/gateway-private/"):
         return 1
@@ -1749,6 +1807,23 @@ def _entry_matches(entry, expected):
     )
 
 
+def _is_foreign_service_metadata(runtime, relative):
+    kind = _host_kind(runtime)
+    if kind == "linux_services" and relative.startswith("Library/LaunchAgents/"):
+        return True
+    if kind == "managed_jobs" and relative.startswith(".config/systemd/user/"):
+        return True
+    return False
+
+
+def _is_retained_linux_metadata(runtime, relative):
+    return (
+        _host_kind(runtime) == "linux_services"
+        and relative.startswith(
+            ".config/systemd/user/" + linux_services.MANAGED_DIRECTORY + "/")
+    )
+
+
 def _restore_backups(directory, plan, state, hosts, host_name):
     try:
         manifest, objects = _load_backup(directory, plan, host_name)
@@ -1763,6 +1838,12 @@ def _restore_backups(directory, plan, state, hosts, host_name):
     for relative in _ordered_owned_paths(plan):
         original = manifest["paths"].get(relative)
         if original is None:
+            continue
+        # Host-specific ownership: service metadata for another backend is not
+        # mutated by the journal and must not be touched here either.
+        if _is_foreign_service_metadata(runtime, relative):
+            continue
+        if _is_retained_linux_metadata(runtime, relative):
             continue
         current = _inspect_owned(home, relative)
         current_public = _public_entry(current)
@@ -1854,14 +1935,111 @@ def _restore_migrations(plan, runtime, host_name, state):
 
 
 def _observe_previous_matches(baseline, current):
+    if baseline.get("kind") == "linux_services":
+        if current.get("kind") != "linux_services":
+            return False
+        if current.get("inputs") != baseline.get("inputs"):
+            return False
+        previous = baseline.get("linux") or {}
+        summary = current.get("linux") or {}
+        if summary.get("blocked"):
+            return False
+        if previous.get("managed") is None:
+            if (summary.get("status") not in ("absent", "rolled-back")
+                    or summary.get("active") or summary.get("healthy")):
+                return False
+            previous_units = previous.get("units") or {}
+            units = summary.get("units") or {}
+            if set(units) != set(previous_units):
+                return False
+            return all(
+                not unit.get("owned") and unit.get("manager_state") == "inactive"
+                for unit in units.values()
+            )
+        return summary == previous
     return (
-        current["managed"] == baseline["managed"]
-        and current["lifecycle"] == baseline["lifecycle"]
-        and current["inputs"] == baseline["inputs"]
+        current.get("managed") == baseline.get("managed")
+        and current.get("lifecycle") == baseline.get("lifecycle")
+        and current.get("inputs") == baseline.get("inputs")
     )
 
 
+def _linux_rollback_options(runtime):
+    return {
+        "manager": runtime["manager"],
+        "placement": runtime["placement"],
+        "credential_check": runtime.get("credential_check"),
+        "check_local": runtime.get("check_local", True),
+    }
+
+
+def _linux_call(operation, runtime, apply, host_name):
+    options = _linux_rollback_options(runtime)
+    home = Path(runtime["home"])
+    if operation == "recover":
+        return linux_services.recover(
+            options["placement"], home, manager=options["manager"],
+            credential_check=options["credential_check"],
+            check_local=options["check_local"], apply=apply,
+        )
+    if operation == "rollback":
+        return linux_services.rollback(
+            options["placement"], home, manager=options["manager"],
+            credential_check=options["credential_check"],
+            check_local=options["check_local"], apply=apply,
+        )
+    if operation == "uninstall":
+        return linux_services.uninstall(
+            options["placement"], home, manager=options["manager"],
+            credential_check=options["credential_check"],
+            check_local=options["check_local"], apply=apply,
+        )
+    raise UpgradeRollbackError(f"unknown Linux rollback operation on {host_name}")
+
+
+def _direct_restore_linux_host(host_name, runtime, domain, baseline):
+    report = _linux_status(runtime)
+    if report.get("blocked"):
+        conflicts = "; ".join(report.get("conflicts") or []) or "blocked"
+        raise UpgradeRollbackError(
+            f"stale or unverified Linux state on {host_name} during rollback: {conflicts}")
+    managed = report.get("managed")
+    phase = managed.get("phase") if isinstance(managed, dict) else None
+    if phase == "rollback":
+        # An earlier uninstall --apply was interrupted after writing the
+        # rollback journal. Finish removing only verified owned unit files.
+        finished = _linux_call("uninstall", runtime, True, host_name)
+        if finished.get("blocked"):
+            conflicts = "; ".join(finished.get("conflicts") or []) or "blocked"
+            raise UpgradeRollbackError(
+                f"Linux rollback blocked on {host_name}: {conflicts}")
+        report = _linux_status(runtime)
+        managed = report.get("managed")
+    if isinstance(managed, dict) and managed.get("pending"):
+        recovered = _linux_call("recover", runtime, True, host_name)
+        if recovered.get("blocked"):
+            conflicts = "; ".join(recovered.get("conflicts") or []) or "blocked"
+            raise UpgradeRollbackError(
+                f"Linux recovery blocked on {host_name}: {conflicts}")
+        report = _linux_status(runtime)
+    status = report.get("status")
+    if status == "drift":
+        raise UpgradeRollbackError(f"stale or unverified Linux state on {host_name} during rollback")
+    managed = report.get("managed")
+    if isinstance(managed, dict) and managed.get("phase") == "applied" and not managed.get("pending"):
+        rolled = _linux_call("rollback", runtime, True, host_name)
+        if rolled.get("blocked") and rolled.get("status") != "rolled-back":
+            conflicts = "; ".join(rolled.get("conflicts") or []) or "blocked"
+            raise UpgradeRollbackError(
+                f"Linux rollback blocked on {host_name}: {conflicts}")
+    current = _observe_baseline(runtime, domain)
+    if not _observe_previous_matches(baseline, current):
+        raise UpgradeRollbackError(f"host {host_name} did not return to its previous state")
+
+
 def _direct_restore_host(host_name, runtime, domain, baseline):
+    if baseline.get("kind") == "linux_services" or _host_kind(runtime) == "linux_services":
+        return _direct_restore_linux_host(host_name, runtime, domain, baseline)
     home = Path(runtime["home"])
     launchctl = runtime["launchctl"]
     lifecycle = service_lifecycle.inspect_lifecycle(home, domain)
@@ -1881,19 +2059,19 @@ def _direct_restore_host(host_name, runtime, domain, baseline):
         else:
             if preview.startswith("Would downgrade"):
                 service_lifecycle.manage(home, launchctl, "downgrade", apply=True)
-    current = _observe_baseline(home, domain)
+    current = _observe_baseline(runtime, domain)
     if not _observe_previous_matches(baseline, current):
         raise UpgradeRollbackError(f"host {host_name} did not return to its previous state")
 
 
 def _verify_previous_host(directory, plan, state, host_name, runtime):
     home = Path(runtime["home"])
-    domain = runtime["launchctl"].domain
+    domain = runtime["launchctl"].domain if _host_kind(runtime) != "linux_services" else "linux/1"
     baseline = state["hosts"][host_name]["baseline"]
     if baseline is None:
-        current = _observe_baseline(home, domain)
+        current = _observe_baseline(runtime, domain)
     else:
-        current = _observe_baseline(home, domain)
+        current = _observe_baseline(runtime, domain)
         _require(
             _observe_previous_matches(baseline, current),
             f"host {host_name} state differs from the previous release",
@@ -1902,6 +2080,13 @@ def _verify_previous_host(directory, plan, state, host_name, runtime):
     preserved = set(state["hosts"][host_name].get("preserved_edits") or [])
     for relative, original in manifest["paths"].items():
         if relative in preserved:
+            continue
+        if _is_foreign_service_metadata(runtime, relative):
+            continue
+        if _is_retained_linux_metadata(runtime, relative):
+            # The Linux uninstall/rollback path deliberately retains its
+            # private ownership backup and state record after restoring the
+            # previous absent state.
             continue
         current_entry = _public_entry(_inspect_owned(home, relative))
         _require(
@@ -2053,8 +2238,12 @@ def _finish_rollback(directory, plan, hosts, state, health, failure, *, only_hos
             if state["direct_rollback"] or status.get("phase") == "absent":
                 baseline = entry["baseline"]
                 _require(baseline is not None, f"host {host_name} has no recorded baseline")
-                _direct_restore_host(
-                    host_name, runtime, runtime["launchctl"].domain, baseline)
+                domain = (
+                    runtime["launchctl"].domain
+                    if _host_kind(runtime) != "linux_services"
+                    else plan["journal_plan"]["hosts"][host_name]["domain"]
+                )
+                _direct_restore_host(host_name, runtime, domain, baseline)
             ok, reason = _restore_backups(directory, plan, state, hosts, host_name)
             if not ok:
                 raise UpgradeRollbackError(reason or "owned restore failed")
@@ -2107,8 +2296,17 @@ def _validate_hosts(plan, hosts):
     _require(set(hosts) == set(plan["journal_plan"]["hosts"]),
              "host configuration differs from release plan")
     for name, spec in hosts.items():
-        _require(isinstance(spec, dict) and "home" in spec and "launchctl" in spec,
+        _require(isinstance(spec, dict) and "home" in spec,
                  f"invalid host runtime: {name}")
+        kind = _host_kind(spec)
+        _require(kind in ("managed_jobs", "linux_services"),
+                 f"invalid host runtime kind: {name}")
+        if kind == "linux_services":
+            _require("manager" in spec and spec.get("manager") is not None
+                     and isinstance(spec.get("placement"), dict),
+                     f"invalid host runtime: {name}")
+            continue
+        _require("launchctl" in spec, f"invalid host runtime: {name}")
         _require(getattr(spec["launchctl"], "domain", None)
                  == plan["journal_plan"]["hosts"][name]["domain"],
                  f"host {name} launchctl domain differs from release plan")
@@ -2181,8 +2379,13 @@ def apply(directory, hosts, *, health=None):
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         runtime = hosts[host_name]
         if state["hosts"][host_name]["baseline"] is None:
+            domain = (
+                runtime["launchctl"].domain
+                if _host_kind(runtime) != "linux_services"
+                else plan["journal_plan"]["hosts"][host_name]["domain"]
+            )
             state["hosts"][host_name]["baseline"] = _observe_baseline(
-                Path(runtime["home"]), runtime["launchctl"].domain)
+                runtime, domain)
         if state["hosts"][host_name]["desired_artifacts"] is None:
             state["hosts"][host_name]["desired_artifacts"] = _desired_artifact_snapshot(runtime)
         state["hosts"][host_name]["rollback"] = "pending"

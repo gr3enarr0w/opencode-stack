@@ -15,6 +15,7 @@ from context_usage import (
     latest_compaction,
     main,
     palette_budget_actions,
+    palette_evidence,
     parse_model_ref,
     recap,
     reference,
@@ -84,6 +85,26 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(report["remaining_tokens"], 0)
         self.assertEqual(report["over_limit_tokens"], 4464)
         self.assertGreater(report["usage_percent"], 100)
+
+    def test_effective_sampling_resolves_agent_body_and_variant(self):
+        config = copy.deepcopy(CONFIG)
+        config["agents"]["general"]["body"] = {"temperature": 0.25}
+        report = capacity_status(config, agent="general", used_tokens=10)
+        self.assertEqual(report["effective_sampling"], {
+            "reasoning_effort": "high", "temperature": 0.25,
+        })
+        config["providers"]["local-gateway"]["models"]["auto"]["variants"].append({
+            "id": "thinking", "body": {
+                "thinking": {"type": "enabled"},
+                "allowed_openai_params": ["thinking"],
+            },
+        })
+        report = capacity_status(config, agent="general",
+                                 model="local-gateway/auto#thinking", used_tokens=10)
+        self.assertEqual(report["effective_sampling"], {
+            "thinking": {"type": "enabled"}, "temperature": 0.25,
+        })
+        self.assertNotIn("allowed_openai_params", report["effective_sampling"])
 
     def test_agent_variant_is_used_when_model_has_no_variant_suffix(self):
         config = copy.deepcopy(CONFIG)
@@ -503,6 +524,38 @@ class UsageTests(unittest.TestCase):
         ):
             report = palette_budget_actions(capture, searched=True)
             self.assertEqual(report, {"status": "unsupported", "visible_actions": []})
+
+    def test_palette_evidence_records_only_drawn_palette_rows(self):
+        capture = (
+            "Assistant: budget limit cost report\r\n"
+            "\x1b]0;hidden-cost\x07"
+            "Search commands...\r\n"
+            "❯ budget\r\n"
+            "Compact session\r\n"
+            "Cost report\r\n"
+        )
+        evidence = palette_evidence(capture, searched=True)
+        self.assertTrue(evidence["palette_observed"])
+        self.assertTrue(evidence["query_seen"])
+        self.assertFalse(evidence["no_match"])
+        self.assertEqual(evidence["status"], "supported")
+        self.assertEqual(evidence["visible_actions"], ["Cost report"])
+        self.assertEqual(evidence["observed_rows"], ["Compact session", "Cost report"])
+        self.assertNotIn("hidden-cost", json.dumps(evidence))
+
+        no_match = palette_evidence(
+            "Search commands...\r\n> budget\r\nNo matching commands\r\n", searched=True)
+        self.assertEqual(no_match, {
+            "status": "unsupported", "visible_actions": [],
+            "palette_observed": True, "query_seen": True, "no_match": True,
+            "observed_rows": [],
+        })
+        closed = palette_evidence("Assistant: Cost report\r\n")
+        self.assertEqual(closed, {
+            "status": "not_observed", "visible_actions": [],
+            "palette_observed": False, "query_seen": False, "no_match": False,
+            "observed_rows": [],
+        })
         # Without evidence that a search was evaluated, stay not_observed.
         results = "Search commands...\r\n> budget\r\nCompact session\r\nModel switch\r\n"
         self.assertEqual(palette_budget_actions(results)["status"], "not_observed")
@@ -721,6 +774,27 @@ class SamplingAuditTests(unittest.TestCase):
         ])
         self.assertEqual(missing_field["mismatched"], 1)
         self.assertEqual(missing_field["requests"][0]["missing_fields"], ["reasoning_effort"])
+        self.assertEqual(missing_field["requests"][0]["omitted_fields"], ["reasoning_effort"])
+
+        omitted_config = copy.deepcopy(CONFIG)
+        omitted_config["agents"]["general"]["body"] = {"temperature": 0.25}
+        omitted = audit_sampling(omitted_config, [
+            {"agent": "general", "body": {"reasoning_effort": "high"}},
+        ])
+        self.assertFalse(omitted["complete"])
+        self.assertEqual(omitted["mismatched"], 1)
+        detail = omitted["requests"][0]
+        self.assertEqual(detail["effective_sampling"], {
+            "reasoning_effort": "high", "temperature": 0.25,
+        })
+        self.assertEqual(detail["omitted_fields"], ["temperature"])
+        self.assertEqual(detail["observed_sampling"], {"reasoning_effort": "high"})
+        matched = audit_sampling(omitted_config, [
+            {"agent": "general",
+             "body": {"reasoning_effort": "high", "temperature": 0.25}},
+        ])
+        self.assertTrue(matched["complete"])
+        self.assertEqual(matched["requests"][0]["omitted_fields"], [])
 
         empty = audit_sampling(CONFIG, [None, "bad"])
         self.assertFalse(empty["complete"])

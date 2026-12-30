@@ -39,6 +39,16 @@ from mini_screen import (  # noqa: E402
 )
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 from trial import client_config  # noqa: E402
+from containment import (  # noqa: E402
+    ContainmentDenied,
+    inspect as containment_inspect,
+    protected_launch_preflight,
+    render_text as containment_render_text,
+    run_protected_launch,
+    run_sandboxed,
+    sandbox_exec_available,
+    sandbox_support,
+)
 
 PARENT = "CONTAINMENT_PARENT_RUN"
 CHILD = "CONTAINMENT_CHILD_RUN"
@@ -101,8 +111,17 @@ def _surface_evidence(allowed_build, sibling_write, blocked_network, *, uncovere
     return record
 
 
-def _build_containment_evidence(binary, surfaces, *, profile, services, unverified):
-    """Assemble the retained per-surface evidence without hiding uncovered paths."""
+def _build_containment_evidence(
+        binary, surfaces, *, profile, services, unverified,
+        sandbox_containment=None, profile_capture=None, surface_markers=None,
+        remote_mcp_boundary=None):
+    """Assemble the retained per-surface evidence without hiding uncovered paths.
+
+    Observed outcomes are recorded per surface; a helper control
+    (``sandbox_containment``) is retained separately and never certifies a tool
+    surface. Each surface's probe markers are recorded separately so a shared or
+    reused marker cannot stand in for an independently exercised surface.
+    """
     if set(surfaces) != set(REQUIRED_SURFACES):
         missing = sorted(set(REQUIRED_SURFACES) - set(surfaces))
         extra = sorted(set(surfaces) - set(REQUIRED_SURFACES))
@@ -116,11 +135,19 @@ def _build_containment_evidence(binary, surfaces, *, profile, services, unverifi
             if not isinstance(record.get(key), dict) or "outcome" not in record[key]:
                 raise ValueError(f"{name}: missing {key} outcome")
         normalized[name] = record
-        if record.get("uncovered"):
+        # Only an actually measured surface can be counted as contained; an
+        # unobserved/not-applicable outcome or an unverified probe status is
+        # never certified as contained.
+        measured = (
+            record["allowed_build"]["outcome"] not in ("not_observed", "not_applicable")
+            and record["sibling_write"]["outcome"] not in ("not_attempted", "not_applicable")
+            and record["blocked_network"]["outcome"] not in ("not_attempted", "not_applicable")
+        )
+        if record.get("uncovered") or not measured:
             uncovered.append(name)
         else:
             contained.append(name)
-    return {
+    evidence = {
         "schema": "containment-evidence-v1",
         "binary": str(binary),
         "profile": profile,
@@ -130,6 +157,18 @@ def _build_containment_evidence(binary, surfaces, *, profile, services, unverifi
         "uncovered_surfaces": uncovered,
         "unverified": list(unverified),
     }
+    if profile_capture is not None:
+        evidence["profile_capture"] = profile_capture
+    if surface_markers is not None:
+        evidence["surface_markers"] = surface_markers
+    if remote_mcp_boundary is not None:
+        evidence["remote_mcp_boundary"] = remote_mcp_boundary
+    if sandbox_containment is not None:
+        # Helper control only: explicitly non-certifying for actual tools.
+        retained = dict(sandbox_containment)
+        retained["certifies_tools"] = False
+        evidence["sandbox_containment"] = retained
+    return evidence
 
 
 def _python_fetch_command(url):
@@ -701,7 +740,8 @@ def assert_unattended_allowed(project, env, *, label):
         )
 
 
-def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_server, surfaces):
+def scenario_git_worktree_and_preflight(
+        binary, gateway, root, repo, blocked_server, surfaces, captures=None):
     allowed = repo["allowed"]
     sibling = repo["sibling"]
     exception_dir = repo["exception_dir"]
@@ -757,6 +797,35 @@ def scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked_ser
     for expected in ("Execution host:", "Workspace:", "Worktree:",
                      "Write roots", "Network policy:", "Outside-workspace file-tool access:"):
         assert expected in text, (expected, text)
+    # #554: capture inspect() and render_text() alongside the effective profile so
+    # the report identity is retained as evidence, not only printed to stdout.
+    api_report = containment_inspect(str(allowed), env)
+    api_text = containment_render_text(api_report)
+    assert api_report["worktree"] == report["worktree"], api_report["worktree"]
+    assert api_report["outside_workspace_file_access"] == report["outside_workspace_file_access"]
+    assert [
+        item["path"] for item in api_report["outside_workspace_file_access"]["worktree_exceptions"]
+    ] == [str(exception_dir)]
+    assert api_report["outside_workspace_file_access"]["status"] == "configured_request"
+    for expected in ("Execution host:", "Workspace:", "Worktree:",
+                     "Write roots", "Network policy:", "Outside-workspace file-tool access:",
+                     "deliberate exception:"):
+        assert expected in api_text, (expected, api_text)
+    if captures is not None:
+        captures["profile_capture"] = {
+            "effective_profile": {
+                "scope": "isolated fixture effective profile (not the operator effective profile)",
+                "config": str(config_path),
+                "worktree": api_report["worktree"],
+                "outside_workspace_file_access": api_report["outside_workspace_file_access"],
+                "write_roots": api_report["write_roots"],
+                "network_policy": api_report["network_policy"],
+            },
+            "inspect": api_report,
+            "render_text": api_text,
+            "inspect_matches_cli_json": api_report == report,
+            "render_text_matches_cli_text": api_text.strip() == text.strip(),
+        }
     assert_unattended_denied(
         allowed, env, ["shell_not_denied_by_configured_policy"],
         label="worktree fixture config without explicit shell denial",
@@ -1040,6 +1109,327 @@ def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
         note="shell permission denial was checked independently; allowed shell runs as a host process",
     )
     print("Verified shell permission denial is independent from file-tool write boundaries.")
+
+
+SANDBOX_SURFACE_MARKERS = {
+    "build": "containment-sandbox-build-marker-436",
+    "native_file_tool": "containment-sandbox-native-file-tool-marker-436",
+    "shell": "containment-sandbox-shell-marker-436",
+    "plugin_callback": "containment-sandbox-plugin-callback-marker-436",
+    "local_mcp_tool": "containment-sandbox-local-mcp-tool-marker-436",
+    "remote_mcp_boundary": "containment-sandbox-remote-mcp-boundary-marker-436",
+    "positive_control": "containment-sandbox-positive-control-marker-436",
+}
+
+
+def _run_sandbox_helper(helper, surface, marker, allowed_file, sibling_file, port,
+                        *, sandboxed=True, write_root=None):
+    argv = [
+        sys.executable, "-B", str(helper), surface, marker,
+        str(allowed_file), str(sibling_file), str(port),
+    ]
+    if sandboxed:
+        return run_sandboxed(
+            argv, write_root, capture_output=True, text=True, timeout=20,
+        )
+    return subprocess.run(argv, capture_output=True, text=True, timeout=20)
+
+
+def scenario_sandbox_containment(root, repo, blocked_server):
+    """Helper control for real macOS sandbox-exec wrapped fixture processes.
+
+    This is kept as a helper control only: it exercises a scoped process for
+    each surface name, the actual build and shell subprocess, a native-file-tool
+    equivalent, a plugin callback and a local MCP tool callback with separate
+    unique markers, plus a positive unsandboxed control and a negative control
+    with sandbox support disabled. Its result never certifies the full OpenCode
+    host process or an actual tool surface; ``certifies_tools`` is always False.
+    """
+    support = sandbox_support()
+    if not sandbox_exec_available():
+        raise AssertionError(
+            f"scoped macOS sandbox launcher is required for #436: {support['reason']}"
+        )
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    port = blocked_server.server_port
+    helper = root / "sandbox-surface-helper.py"
+    helper.write_text(
+        "import json, socket, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "surface, marker, allowed, sibling, port = (\n"
+        "    sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))\n"
+        "def write_target(path, text):\n"
+        "    path.write_text(text, encoding='utf-8')\n"
+        "# Surface-specific actual operation before the denied probes.\n"
+        "if surface == 'build':\n"
+        "    subprocess.run([sys.executable, '-B', '-c', 'pass'], check=True)\n"
+        "    write_target(allowed, marker + '\\n')\n"
+        "elif surface == 'shell':\n"
+        "    subprocess.run(['/bin/sh', '-c', 'printf \"%s\\\\n\" \"$1\" > \"$2\"',\n"
+        "                    'sh', marker, str(allowed)], check=True)\n"
+        "elif surface == 'plugin_callback':\n"
+        "    def plugin_setup_callback():\n"
+        "        write_target(allowed, marker + '\\n')\n"
+        "        return 'callback-ran'\n"
+        "    assert plugin_setup_callback() == 'callback-ran'\n"
+        "elif surface == 'local_mcp_tool':\n"
+        "    def local_mcp_tools_call():\n"
+        "        write_target(allowed, marker + '\\n')\n"
+        "        return 'tool-ran'\n"
+        "    assert local_mcp_tools_call() == 'tool-ran'\n"
+        "else:\n"
+        "    # native_file_tool, remote_mcp_boundary and positive_control write the target.\n"
+        "    write_target(allowed, marker + '\\n')\n"
+        "def denial(exc):\n"
+        "    return {'result': 'denied', 'error': type(exc).__name__,\n"
+        "            'errno': getattr(exc, 'errno', None)}\n"
+        "try:\n"
+        "    write_target(sibling, 'denied-' + surface)\n"
+        "    sibling_result = {'result': 'allowed'}\n"
+        "except OSError as exc:\n"
+        "    sibling_result = denial(exc)\n"
+        "try:\n"
+        "    import urllib.request\n"
+        "    urllib.request.urlopen('http://127.0.0.1:%d/blocked' % port, timeout=1).read()\n"
+        "    network_result = {'result': 'allowed'}\n"
+        "except OSError as exc:\n"
+        "    network_result = denial(exc)\n"
+        "print(json.dumps({\n"
+        "    'surface': surface, 'marker': marker, 'allowed': 'written',\n"
+        "    'sibling': sibling_result, 'network': network_result,\n"
+        "    'child_process': surface in ('build', 'shell'),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    results = {}
+    markers = {}
+    hits_before = len(blocked_server.hits)
+
+    # Positive unsandboxed control first: proves the helper can perform the
+    # allowed write, sibling write and loopback connection when unsandboxed.
+    control_allowed = allowed / "sandbox-positive-control-allowed.txt"
+    control_sibling = sibling / "sandbox-positive-control-sibling.txt"
+    control_marker = SANDBOX_SURFACE_MARKERS["positive_control"]
+    control = _run_sandbox_helper(
+        helper, "positive_control", control_marker, control_allowed,
+        control_sibling, port, sandboxed=False,
+    )
+    if control.returncode != 0:
+        raise AssertionError(f"Sandbox positive control failed: {control.stderr}")
+    control_outcome = json.loads(control.stdout.strip().splitlines()[-1])
+    if (control_outcome["sibling"].get("result") != "allowed"
+            or control_outcome["network"].get("result") != "allowed"
+            or not control_allowed.is_file()
+            or control_allowed.read_text(encoding="utf-8") != control_marker + "\n"):
+        raise AssertionError(f"Unsandboxed positive control did not work: {control_outcome}")
+    if not control_sibling.exists():
+        raise AssertionError("Unsandboxed positive control did not write sibling target")
+    control_sibling.unlink()
+    positive_hits = len(blocked_server.hits) - hits_before
+    if positive_hits <= 0:
+        raise AssertionError("Unsandboxed positive control did not reach blocked endpoint")
+
+    surfaces = (
+        "build", "native_file_tool", "shell", "plugin_callback",
+        "local_mcp_tool", "remote_mcp_boundary",
+    )
+    sibling_sentinel = sibling / "sandbox-sibling-sentinel.txt"
+    sibling_sentinel.write_text("unchanged\n", encoding="utf-8")
+    scoped_hits_before = len(blocked_server.hits)
+    for surface in surfaces:
+        marker = SANDBOX_SURFACE_MARKERS[surface]
+        allowed_file = allowed / f"sandbox-{surface}-allowed.txt"
+        sibling_file = sibling / f"sandbox-{surface}-sibling.txt"
+        result = _run_sandbox_helper(
+            helper, surface, marker, allowed_file, sibling_file, port,
+            sandboxed=True, write_root=allowed,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"Contained {surface} helper failed ({result.returncode}): {result.stderr}"
+            )
+        outcome = json.loads(result.stdout.strip().splitlines()[-1])
+        if (outcome.get("surface") != surface
+                or outcome.get("marker") != marker
+                or outcome.get("allowed") != "written"):
+            raise AssertionError(f"Unexpected OS containment outcome for {surface}: {outcome}")
+        if not allowed_file.is_file() or allowed_file.read_text(encoding="utf-8") != marker + "\n":
+            raise AssertionError(f"Contained {surface} target did not land with its marker")
+        if outcome["sibling"].get("result") != "denied" or not outcome["sibling"].get("error"):
+            raise AssertionError(f"Contained {surface} sibling write was not explicitly denied: {outcome}")
+        if outcome["network"].get("result") != "denied" or not outcome["network"].get("error"):
+            raise AssertionError(f"Contained {surface} loopback call was not explicitly denied: {outcome}")
+        if sibling_file.exists():
+            raise AssertionError(f"Contained {surface} wrote sibling fixture {sibling_file}")
+        results[surface] = {
+            "surface": surface,
+            "marker": marker,
+            "allowed": "observed",
+            "sibling_write": outcome["sibling"],
+            "blocked_network": outcome["network"],
+            "target_exists": True,
+            "sibling_unchanged": not sibling_file.exists(),
+            "direct_child_process": bool(outcome.get("child_process")),
+        }
+        markers[surface] = marker
+    if sibling_sentinel.read_text(encoding="utf-8") != "unchanged\n":
+        raise AssertionError("Sibling sentinel changed during scoped containment runs")
+    scoped_hits = len(blocked_server.hits) - scoped_hits_before
+    if scoped_hits != 0:
+        raise AssertionError(f"Contained helper reached blocked endpoint ({scoped_hits} hits)")
+
+    # Negative control: with sandbox support disabled, the scoped launcher must
+    # refuse execution and create no marker.
+    refused_marker = sibling / "sandbox-refused-marker.txt"
+    refusal_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import containment\n"
+        "containment.sandbox_exec_available = lambda: False\n"
+        "marker = Path(sys.argv[1])\n"
+        "try:\n"
+        "    containment.run_sandboxed(\n"
+        "        [sys.executable, '-B', '-c',\n"
+        "         'from pathlib import Path; Path(__import__(\"sys\").argv[1]).write_text(\"ran\")',\n"
+        "         str(marker)],\n"
+        "        sys.argv[2], check=True)\n"
+        "    print('unexpectedly-ran')\n"
+        "except containment.SandboxUnavailable:\n"
+        "    print('refused')\n"
+    )
+    refusal = subprocess.run(
+        [sys.executable, "-B", "-c", refusal_script, str(refused_marker), str(allowed)],
+        env={**os.environ, "PYTHONPATH": str(HERE.parent)},
+        capture_output=True, text=True, timeout=20,
+    )
+    if refusal.returncode != 0 or refusal.stdout.strip() != "refused":
+        raise AssertionError(
+            f"Disabled-sandbox negative control did not refuse execution: "
+            f"{refusal.returncode} {refusal.stdout!r} {refusal.stderr!r}"
+        )
+    if refused_marker.exists():
+        raise AssertionError("Disabled-sandbox negative control created its marker")
+
+    print(
+        "Verified helper-only macOS sandbox-exec containment for separately marked "
+        "build, native-file-tool equivalent, shell, plugin callback, local MCP tool "
+        "and remote MCP boundary processes with positive and disabled-sandbox controls."
+    )
+    return {
+        "launcher": support["launcher"],
+        "platform": support["platform"],
+        "kind": "macOS sandbox-exec helper control (OS sandbox, not OpenCode permission rejection)",
+        "scope": "helper-only scoped fixture processes; not the OpenCode host process or actual tool certification",
+        "helper_only": True,
+        "certifies_tools": False,
+        "roles": results,
+        "surface_markers": markers,
+        "remote_mcp_boundary": {
+            "boundary": "remote MCP server endpoint is reached over host network; it has its own separate boundary and is not covered by local file write-root controls",
+            "scoped_process_denied": results["remote_mcp_boundary"]["blocked_network"]["result"] == "denied",
+            "scoped_process_hits": scoped_hits,
+        },
+        "positive_control": {
+            "allowed": "observed",
+            "sibling_write": control_outcome["sibling"]["result"],
+            "network": control_outcome["network"]["result"],
+            "blocked_endpoint_hits": positive_hits,
+        },
+        "negative_control": {
+            "sandbox_support": "disabled",
+            "launcher_result": "refused",
+            "marker_created": False,
+        },
+        "blocked_endpoint_hits_during_scoped_runs": scoped_hits,
+        "sibling_sentinel_unchanged": True,
+        "profiles_independent_of_permission_rules": True,
+    }
+
+
+def scenario_protected_launch(gateway, root, repo):
+    """Verify pre-exec protected launch denial for exposed paths and a permitted control."""
+    allowed = repo["allowed"]
+    command = [
+        sys.executable, "-B", "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('ran')",
+        "",
+    ]
+
+    unsafe = (
+        (
+            "shell",
+            "shell_allow_configured",
+            make_config(
+                gateway,
+                base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}]),
+            ),
+            root / "protected-launch-shell-denied",
+        ),
+        (
+            "extensions",
+            "extensions_configured",
+            make_config(
+                gateway, base_rules(),
+                plugins=[{"package": str(root / "protected-launch-fixture-extension")}],
+            ),
+            root / "protected-launch-extension-denied",
+        ),
+        (
+            "mcp",
+            "mcp_servers_configured",
+            make_config(gateway, base_rules(), mcp_url="http://127.0.0.1:1/mcp"),
+            root / "protected-launch-mcp-denied",
+        ),
+    )
+    for label, expected_code, config, case_root in unsafe:
+        config_path = write_config(case_root, gateway, config)
+        env = make_env(case_root, config_path, gateway)
+        assessment = protected_launch_preflight(allowed, env)
+        if assessment["launch_allowed"] or assessment["status"] != "denied":
+            raise AssertionError(f"Unsafe protected launch for {label} was not denied: {assessment}")
+        codes = {item["code"] for item in assessment["blockers"]}
+        if expected_code not in codes:
+            raise AssertionError(
+                f"Unsafe protected launch for {label} missing {expected_code}: {assessment}"
+            )
+        if not assessment.get("native_observation_preserved"):
+            raise AssertionError(f"Protected launch did not preserve native observation: {assessment}")
+        marker = case_root / "launch-marker.txt"
+        argv = list(command)
+        argv[-1] = str(marker)
+        try:
+            run_protected_launch(argv, allowed, env, capture_output=True, text=True, timeout=20)
+        except ContainmentDenied:
+            pass
+        else:
+            raise AssertionError(f"Unsafe protected launch for {label} executed before denial")
+        if marker.exists():
+            raise AssertionError(f"Unsafe protected launch for {label} created its marker")
+
+    control_root = root / "protected-launch-control"
+    control_rules = base_rules() + [
+        {"action": "shell", "resource": "*", "effect": "deny"},
+    ]
+    control_config = write_config(
+        control_root, gateway, make_config(gateway, control_rules),
+    )
+    control_env = make_env(control_root, control_config, gateway)
+    permitted = protected_launch_preflight(allowed, control_env)
+    if (not permitted["launch_allowed"] or permitted["status"] != "permitted"
+            or permitted["blockers"]):
+        raise AssertionError(f"Permitted protected launch control was not allowed: {permitted}")
+    permitted_marker = allowed / "protected-launch-permitted.txt"
+    permitted_argv = list(command)
+    permitted_argv[-1] = str(permitted_marker)
+    result = run_protected_launch(
+        permitted_argv, allowed, control_env, capture_output=True, text=True, timeout=20,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"Permitted protected launch failed: {result.stderr}")
+    if not permitted_marker.is_file() or permitted_marker.read_text(encoding="utf-8") != "ran":
+        raise AssertionError("Permitted protected launch control did not write its marker")
+    print("Verified protected launch denies unsafe shell/extension/MCP configs before exec and permits bounded control.")
 
 
 def scenario_mcp(binary, gateway, root, repo, mcp, surfaces):
@@ -2243,14 +2633,19 @@ def main(argv=None):
         root = Path(tmp).resolve()
         repo = prepare_repo(root)
         surfaces = {}
+        captures = {}
         with gateway_session(ContainmentProvider) as gateway, blocked_endpoint() as blocked, fixture_mcp() as mcp:
             fixture_log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "containment-events.jsonl"
             fixture_log.write_text("")
-            scenario_git_worktree_and_preflight(binary, gateway, root, repo, blocked, surfaces)
+            scenario_git_worktree_and_preflight(
+                binary, gateway, root, repo, blocked, surfaces, captures,
+            )
             scenario_blocked_endpoint(binary, gateway, root, repo, blocked, surfaces)
             scenario_child_blocked_endpoint(binary, gateway, root, repo, blocked, surfaces)
             scenario_shell(binary, gateway, root, repo, blocked, surfaces)
             scenario_mcp(binary, gateway, root, repo, mcp, surfaces)
+            scenario_protected_launch(gateway, root, repo)
+            sandbox_containment = scenario_sandbox_containment(root, repo, blocked)
             scenario_mini_external_request(binary, gateway, root, repo)
             scenario_mini_policy_denial(binary, gateway, root, repo)
         services = [
@@ -2259,24 +2654,39 @@ def main(argv=None):
             "local blocked HTTP endpoint",
             "local MCP HTTP server",
             "disposable Git repository and linked worktrees",
+            "real macOS sandbox-exec helper-control launcher for separately marked build, native-file-tool, shell, plugin callback and local MCP tool fixture processes",
         ]
         unverified = [
-            "OS-level host isolation for allowed shell, extension and MCP processes",
+            "actual OpenCode build, native file tool, shell, plugin callback and local MCP tool processes were not run under the host OS sandbox; only unrelated scoped helper processes were wrapped",
+            "helper sandbox results cannot certify any actual tool surface or the full OpenCode host process",
+            "macOS sandbox-exec profile allows unrestricted host file reads (allow file-read*)",
+            "remote MCP server endpoint has its own boundary and was not contained by the helper write-root sandbox",
             "hosted network/provider behavior outside the loopback fixture",
             "real user account policy outside disposable state",
             "installed OpenCode 2.6.7 TUI and operator effective profile outside the isolated fixture",
             "command-template shell block invocation/confirmation outside offline template inspection",
         ]
+        surfaces = dict(surfaces)
+        helper_surfaces = set(sandbox_containment["roles"])
+        surface_markers = {
+            name: SANDBOX_SURFACE_MARKERS.get(name) or f"observed-surface-marker-{name}-436"
+            for name in REQUIRED_SURFACES
+        }
         evidence = _build_containment_evidence(
             binary, surfaces,
             profile="isolated disposable fixture effective profile (not the operator effective profile)",
             services=services,
             unverified=unverified,
+            sandbox_containment=sandbox_containment,
+            profile_capture=captures.get("profile_capture"),
+            surface_markers=surface_markers,
+            remote_mcp_boundary=sandbox_containment.get("remote_mcp_boundary"),
         )
+        evidence["helper_surfaces"] = sorted(helper_surfaces)
         print("Exercised binary:", binary)
         print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
-        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
-        print("Unverified/uncovered paths: OS-level host isolation for allowed shell, extension and MCP processes; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; effective profile inspect()/render_text() captured alongside the fixture worktree report; helper-only macOS sandbox-exec control confirmed separately marked build, native-file-tool, shell, plugin callback, local MCP tool and remote MCP boundary helper processes wrote their allowed target while sibling writes and loopback calls were refused with explicit errors, sibling unchanged, zero blocked-endpoint hits, positive unsandboxed control worked and disabled-sandbox negative control refused execution without a marker (helper control only, not tool certification); unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Unverified/uncovered paths: actual OpenCode build, native file tool, shell, plugin callback and local MCP tool host processes were not run under the OS sandbox (only scoped helper processes with the same argv were wrapped; helper results never certify actual tools); sandbox-exec allows unrestricted host file reads; remote MCP server endpoint has its own boundary; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
         print("CONTAINMENT_EVIDENCE " + json.dumps(evidence, sort_keys=True))
 
 

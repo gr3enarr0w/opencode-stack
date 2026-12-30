@@ -1578,6 +1578,38 @@ def _local_launchctl(domain, host_name):
     return service_lifecycle.Launchctl(('launchctl',), int(match.group(1)))
 
 
+class _ManagerFactoryBinding:
+    """Opaque Python-API binding of one factory to one plan host."""
+
+    __slots__ = ('_identity', '_host_name', '_host_spec', '_factory')
+
+    def __init__(self, plan, host_name, factory):
+        self._identity = (plan.get('deployment'), plan.get('revision'))
+        self._host_name = host_name
+        self._host_spec = plan['hosts'][host_name]
+        self._factory = factory
+
+    def _manager(self, plan, host_name):
+        _require(
+            self._identity == (plan.get('deployment'), plan.get('revision'))
+            and self._host_name == host_name
+            and self._host_spec == plan['hosts'][host_name]
+            and callable(self._factory),
+            'manager factory is bound to another host')
+        manager = self._factory(host_name)
+        _require(manager is not None, f'invalid manager factory result: {host_name}')
+        return manager
+
+
+def bind_manager_factory(plan, host_name, factory):
+    """Explicitly bind a Python manager factory to one validated plan host."""
+    _require(isinstance(plan, dict) and isinstance(plan.get('hosts'), dict)
+             and host_name in plan['hosts'],
+             'manager factory host is not in the release plan')
+    _require(callable(factory), 'manager factory must be callable')
+    return _ManagerFactoryBinding(plan, host_name, factory)
+
+
 def _cli_runtime_host(plan, hosts):
     """Build existing local managed runtimes from explicit validated JSON."""
     _require(isinstance(hosts, dict), 'runtime configuration must be a JSON object')
@@ -1630,6 +1662,24 @@ def load_cli_runtimes(path, plan):
     """Validate explicit runtime JSON and bind hosts to plan identities."""
     hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration')
     return _cli_runtime_host(plan, hosts)
+
+
+def load_installer_runtimes(path, plan, factory_binding):
+    """Validate installer JSON; Linux managers come only from a bound factory."""
+    hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration')
+    runtimes = _cli_runtime_host(plan, hosts)
+    linux_hosts = [
+        host_name for host_name in sorted(runtimes)
+        if runtimes[host_name].get('kind') == 'linux_services'
+    ]
+    for host_name in linux_hosts:
+        binding = factory_binding
+        if isinstance(factory_binding, dict):
+            binding = factory_binding.get(host_name)
+        _require(isinstance(binding, _ManagerFactoryBinding),
+                 'installer requires an explicitly bound manager factory')
+        runtimes[host_name]['manager'] = binding._manager(plan, host_name)
+    return runtimes
 
 
 def _load_cli_runtimes(path, plan):

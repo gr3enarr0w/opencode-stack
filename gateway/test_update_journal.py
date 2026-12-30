@@ -39,6 +39,68 @@ ARTIFACT_CONFIG = '.config/rex/gateway/runtime/config.json'
 ARTIFACT_EXTRA = '.local/state/opencode/extension-state.json'
 
 
+class InstallerManagerBindingTests(unittest.TestCase):
+    """The installer may inject only an explicitly host-bound manager factory."""
+
+    def _runtime_file(self, root):
+        path = root / 'runtimes.json'
+        path.write_text(json.dumps({
+            'mac': {'home': str(root / 'mac-home'), 'stage': str(root / 'mac-stage')},
+            'linux': {
+                'kind': 'linux_services',
+                'home': str(root / 'linux-home'),
+                'stage': str(root / 'linux-stage'),
+                'placement': {},
+            },
+        }), encoding='utf-8')
+        return path
+
+    def test_mixed_runtime_refuses_absent_or_wrong_factory_binding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plan = {'hosts': {
+                'mac': {'domain': 'gui/501'},
+                'linux': {'domain': 'linux-host'},
+            }}
+            path = self._runtime_file(root)
+
+            with self.assertRaisesRegex(
+                    update_journal.UpdateJournalError,
+                    'installer requires an explicitly bound manager factory'):
+                update_journal.load_installer_runtimes(path, plan, None)
+
+            wrong = update_journal.bind_manager_factory(plan, 'mac', lambda host: object())
+            with self.assertRaisesRegex(
+                    update_journal.UpdateJournalError,
+                    'manager factory is bound to another host'):
+                update_journal.load_installer_runtimes(path, plan, wrong)
+
+    def test_mixed_runtime_uses_bound_factory_only_for_linux_manager(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plan = {'hosts': {
+                'mac': {'domain': 'gui/501'},
+                'linux': {'domain': 'linux-host'},
+            }}
+            path = self._runtime_file(root)
+            linux = LinuxFakeManager()
+            seen = []
+
+            def make_manager(host_name):
+                seen.append(host_name)
+                return linux
+
+            factory = update_journal.bind_manager_factory(plan, 'linux', make_manager)
+            runtimes = update_journal.load_installer_runtimes(path, plan, factory)
+            self.assertEqual(seen, ['linux'])
+            self.assertIs(runtimes['linux']['manager'], linux)
+            self.assertEqual(runtimes['linux']['kind'], 'linux_services')
+            self.assertNotIn('manager', json.loads(path.read_text(encoding='utf-8'))['linux'])
+            mac = runtimes['mac']
+            self.assertNotIn('manager', mac)
+            self.assertEqual(mac['launchctl'].domain, 'gui/501')
+
+
 class FakeLaunchctl:
     """In-memory launchctl double isolated to one synthetic host."""
 

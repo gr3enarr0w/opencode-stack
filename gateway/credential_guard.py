@@ -899,6 +899,28 @@ def build_minimal_environment(environ, *, required=(), allowed=(), runtime=MINIM
     return selected
 
 
+def child_environment(environ, *, allowed=(), runtime=MINIMAL_RUNTIME_ENV):
+    """Return a minimal environment for an untrusted child with credentials removed.
+
+    Only baseline runtime variables and explicitly allowed non-credential
+    variables are carried over.  This is the launch boundary for child
+    processes that must not inherit an intended process's credentials.
+    """
+    allowed_names = _validated_env_names(allowed, "allowed environment names")
+    for name in allowed_names:
+        if _CREDENTIAL_ENV.search(name):
+            raise ValueError(
+                f"credential environment names cannot be passed to a child: {name}"
+            )
+    selected = build_minimal_environment(
+        environ, required=(), allowed=allowed_names, runtime=runtime,
+    )
+    return {
+        name: value for name, value in selected.items()
+        if not _CREDENTIAL_ENV.search(name)
+    }
+
+
 def _resolve_config_reference(value, base):
     if not isinstance(value, str) or not value:
         return value
@@ -953,6 +975,11 @@ def protect_config(config, *, source_dir=None):
     protected = copy.deepcopy(config)
     if source_dir is not None:
         _absolutize_config_paths(protected, Path(source_dir))
+    # Configured plugins/MCP servers are host-executed consumers that can spawn
+    # hooks or children inheriting the protected process environment.  The
+    # protected copy does not authorize them to receive credentials.
+    for host_consumer in ("plugins", "mcp", "hooks"):
+        protected.pop(host_consumer, None)
     _append_protected_permissions(protected, "global")
     agents = protected.get("agents")
     if agents is not None:
@@ -1265,6 +1292,15 @@ def main(argv=None):
     )
     safe_parser.add_argument("--required-env", action="append", default=[])
     safe_parser.add_argument("--allow-env", action="append", default=[])
+    safe_parser.add_argument(
+        "--child-allow-env",
+        action="append",
+        default=[],
+        help=(
+            "non-credential child environment names forwarded to the launched "
+            "process; required/allowed credentials are withheld unless listed here"
+        ),
+    )
     safe_parser.add_argument(
         "--protect-credentials",
         action="store_true",

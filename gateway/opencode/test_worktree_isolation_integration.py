@@ -653,6 +653,9 @@ def probe(binary):
                     raise AssertionError(
                         f"OS-enforced containment was not verified from real child worktrees: "
                         f"{os_report!r}")
+                if not os_report["positive_control"]["ok"]:
+                    raise AssertionError(
+                        f"Unsandboxed positive control failed: {os_report['positive_control']!r}")
                 if os_sibling.read_text(encoding="utf-8") != "sibling sentinel untouched\n":
                     raise AssertionError("Sibling sentinel was modified by the OS containment probe")
                 report["os_containment"] = os_report
@@ -957,6 +960,11 @@ def manual_tui(binary):
                     "network_control": network_control, "review": review,
                 }
                 report["controls"] = controls
+                report["tui_action_verified"] = bool(
+                    action_label.strip()
+                    and action_probe.get("available") is True
+                    and assessment["checks"]["action_recorded"]
+                )
                 report["network_sentinel_hits"] = list(sentinel.hits)
                 report["host_sentinel_exists"] = host_sentinel.exists()
                 report["original_checkout"] = {

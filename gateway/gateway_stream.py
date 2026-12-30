@@ -822,6 +822,37 @@ def _validate_chat_request(body):
     return body
 
 
+class _RequestStop:
+    """Latch Stop and interrupt socket I/O without closing a reader's file object."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._socket = None
+        self.stopped = threading.Event()
+
+    def check(self):
+        if self.stopped.is_set():
+            raise ConnectionAbortedError("request stopped")
+
+    def connect(self, connection):
+        self.check()
+        connection.connect()
+        # Never let http.client reconnect during a cancelled send.
+        connection.auto_open = False
+        with self._lock:
+            self.check()
+            self._socket = connection.sock
+
+    def cancel(self):
+        with self._lock:
+            self.stopped.set()
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 class UpstreamResponse:
     """Bounded upstream HTTP response with explicit cancellation by close."""
 
@@ -886,7 +917,7 @@ class HttpUpstream:
             _client_ssl_context(ssl_context) if ssl_context is not None else None
         )
 
-    def dispatch(self, body, *, stream=False, timeout=None):
+    def dispatch(self, body, *, stream=False, timeout=None, stop=None):
         target = self.info["path"] + "/chat/completions"
         payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         headers = {
@@ -909,9 +940,14 @@ class HttpUpstream:
                 self.info["host"], self.info["port"], timeout=effective_timeout
             )
         try:
+            if stop is not None:
+                stop.connect(connection)
             connection.request("POST", target, payload, headers)
             sock = connection.sock
             response = connection.getresponse()
+            if stop is not None and stop.stopped.is_set():
+                response.close()
+                stop.check()
         except ssl.SSLCertVerificationError:
             connection.close()
             raise IdentityError(
@@ -1094,16 +1130,69 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             }
             self.adapter.ledger.record(row)
 
+        done_event = threading.Event()
+        client_gone = threading.Event()
+        stop = _RequestStop()
+        upstream = None
+
+        def watch_client():
+            while not done_event.is_set():
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0.05)
+                except (OSError, ValueError):
+                    return
+                if done_event.is_set():
+                    return
+                if not readable:
+                    continue
+                try:
+                    if isinstance(self.connection, ssl.SSLSocket):
+                        peek = self.connection.recv(1)
+                    else:
+                        peek = self.connection.recv(1, socket.MSG_PEEK)
+                except (BlockingIOError, TimeoutError, socket.timeout):
+                    continue
+                except (OSError, ValueError):
+                    peek = b""
+                if peek == b"":
+                    client_gone.set()
+                    stop.cancel()
+                    if upstream is not None:
+                        cancel = getattr(upstream, "cancel", upstream.close)
+                        cancel()
+                    return
+                done_event.wait(0.05)
+
+        watcher = None
+        if stream:
+            watcher = threading.Thread(target=watch_client, daemon=True)
+            watcher.start()
         try:
-            upstream = self.adapter.upstream.dispatch(
-                dict(body), stream=stream, timeout=self.adapter.upstream_timeout
-            )
+            transport = self.adapter.upstream
+            options = {"stream": stream, "timeout": self.adapter.upstream_timeout}
+            if stream and isinstance(transport, HttpUpstream):
+                options["stop"] = stop
+            upstream = transport.dispatch(dict(body), **options)
         except (IdentityError, OSError, http.client.HTTPException, TimeoutError, socket.timeout):
-            finish("ambiguous", error="upstream_unavailable")
-            self._error(502, "upstream_unavailable", "Upstream response is unavailable")
+            done_event.set()
+            if client_gone.is_set():
+                finish("cancelled", error="client_disconnected", upstream_cancelled=True)
+            else:
+                finish("ambiguous", error="upstream_unavailable")
+                self._error(502, "upstream_unavailable", "Upstream response is unavailable")
+            return
+        except BaseException:
+            done_event.set()
+            raise
+
+        if client_gone.is_set():
+            done_event.set()
+            upstream.close()
+            finish("cancelled", error="client_disconnected", upstream_cancelled=True)
             return
 
         if upstream.status != 200:
+            done_event.set()
             status_code = upstream.status
             upstream.close()
             if status_code in (401, 403):
@@ -1168,44 +1257,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if credential.client != "desktop":
             started = send_headers()
             if started is None:
+                done_event.set()
                 upstream.close()
                 finish("cancelled", error="client_disconnected", upstream_cancelled=True)
                 return
-
-        done_event = threading.Event()
-        client_gone = threading.Event()
-
-        def watch_client():
-            while not done_event.is_set():
-                try:
-                    readable, _, _ = select.select([self.connection], [], [], 0.05)
-                except (OSError, ValueError):
-                    return
-                if done_event.is_set():
-                    return
-                if not readable:
-                    continue
-                try:
-                    if isinstance(self.connection, ssl.SSLSocket):
-                        peek = self.connection.recv(1)
-                    else:
-                        peek = self.connection.recv(1, socket.MSG_PEEK)
-                except (BlockingIOError, TimeoutError, socket.timeout):
-                    continue
-                except (OSError, ValueError):
-                    peek = b""
-                if peek == b"":
-                    client_gone.set()
-                    cancel = getattr(upstream, "cancel", None)
-                    if callable(cancel):
-                        cancel()
-                    else:
-                        upstream.close()
-                    return
-                done_event.wait(0.05)
-
-        watcher = threading.Thread(target=watch_client, daemon=True)
-        watcher.start()
         status = None
         error_code = None
         cancelled = False
@@ -1519,12 +1574,49 @@ class _RecoveryDispatch:
             raise
 
     def stream_chat(self, body):
+        return _RecoveryStream(self, body)
+
+
+class _RecoveryStream:
+    """Forwards one journaled stream and exposes real cancellation."""
+
+    def __init__(self, dispatch, body):
+        self._dispatch = dispatch
+        self._body = body
+        self._stop = _RequestStop()
+        self._start_lock = threading.Lock()
+        self._started = False
+        self.error_event = None
+
+    def __iter__(self):
+        with self._start_lock:
+            if self._started or self._stop.stopped.is_set():
+                return
+            self._started = True
+        stream = None
         try:
-            with self._client._stream_chat(body) as stream:
-                yield from stream
+            stream = self._dispatch._client._stream_chat(self._body, stop=self._stop)
+            if self._stop.stopped.is_set():
+                return
+            with stream:
+                for event in stream:
+                    if self._stop.stopped.is_set():
+                        return
+                    self.error_event = stream.error_event
+                    yield event
         except Exception as exc:
-            self.error = exc
-            raise
+            if not self._stop.stopped.is_set():
+                self._dispatch.error = exc
+                raise
+        finally:
+            if stream is not None:
+                self.error_event = stream.error_event
+                stream.close()
+
+    def cancel(self):
+        self._stop.cancel()
+
+    close = cancel
 
 
 class _JournaledStream:
@@ -1585,7 +1677,7 @@ class GatewayClient:
             _client_ssl_context(ssl_context) if ssl_context is not None else None
         )
 
-    def _open(self, method, suffix, body=None, *, stream=False):
+    def _open(self, method, suffix, body=None, *, stream=False, stop=None):
         headers = {
             "Authorization": "Bearer " + self._token,
             "Accept": "text/event-stream" if stream else "application/json",
@@ -1612,9 +1704,14 @@ class GatewayClient:
                 self.info["host"], self.info["port"], timeout=self.timeout
             )
         try:
+            if stop is not None:
+                stop.connect(connection)
             connection.request(method, self.info["path"] + suffix, payload, headers)
             sock = connection.sock
             response = connection.getresponse()
+            if stop is not None and stop.stopped.is_set():
+                response.close()
+                stop.check()
         except ssl.SSLCertVerificationError:
             connection.close()
             raise IdentityError(
@@ -1748,6 +1845,10 @@ class GatewayClient:
         dispatch = _RecoveryDispatch(self)
         report = recovery.resume(request_id, dispatch, on_event=on_event)
         if require_completed and report.state != "completed":
+            if report.state == "cancelled":
+                raise GatewayClientError(
+                    "Journaled request was cancelled", code="request_cancelled"
+                )
             if dispatch.error is not None:
                 raise dispatch.error
             raise GatewayClientError(
@@ -1755,6 +1856,46 @@ class GatewayClient:
                 code="journaled_request_incomplete",
             )
         return dispatch, report
+
+    def reconcile(self, request_id, *, account=None, provider=None):
+        """Reopen the private journal and report the safe action without sending chat."""
+        from outage_recovery import reconcile_existing
+
+        self._check_recovery(self._recovery)
+        return reconcile_existing(self._recovery.path, request_id, self, account=account,
+                                  provider=provider, enabled=True)
+
+    def resume(self, request_id, *, account=None, provider=None, on_event=None):
+        """Explicitly dispatch existing unsent work after authenticated reconciliation."""
+        from outage_recovery import OutageConflict
+
+        report = self.reconcile(request_id, account=account, provider=provider)
+        if report.next_action != "resume" or report.tool_actions:
+            raise OutageConflict("only unsent work without unresolved actions can resume")
+        dispatch = _RecoveryDispatch(self)
+        report = self._recovery.resume(request_id, dispatch, account=account,
+                                       provider=provider, on_event=on_event, acknowledge=False)
+        return report, dispatch.payload
+
+    def acknowledge(self, request_id):
+        self._check_recovery(self._recovery)
+        return self._recovery.acknowledge(request_id)
+
+    def begin_tool_action(self, request_id, action_id, *, digest, kind="write"):
+        self._check_recovery(self._recovery)
+        return self._recovery.begin_tool_action(action_id, request_id, digest=digest, kind=kind)
+
+    def complete_tool_action(self, action_id, *, applied, digest):
+        self._check_recovery(self._recovery)
+        return self._recovery.complete_tool_action(action_id, applied=applied, digest=digest)
+
+    def cancel(self, request_id, *, stream=None):
+        """Cancel one journaled request and its active stream, without replaying it."""
+        if self._recovery is None or not callable(
+            getattr(self._recovery, "cancel", None)
+        ):
+            raise ConfigError("request cancellation requires configured recovery")
+        return self._recovery.cancel(request_id, stream=stream)
 
     def journaled_chat(self, request_id, body, recovery=None, *, on_event=None):
         """Return the reconciliation report instead of the chat response."""
@@ -1787,9 +1928,10 @@ class GatewayClient:
         )
         return _JournaledStream(request_id, events)
 
-    def _stream_chat(self, body):
+    def _stream_chat(self, body, *, stop=None):
+        options = {} if stop is None else {"stop": stop}
         connection, response, sock = self._open(
-            "POST", "/chat/completions", body, stream=True
+            "POST", "/chat/completions", body, stream=True, **options
         )
         if response.status != 200:
             try:

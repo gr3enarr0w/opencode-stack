@@ -193,6 +193,23 @@ def _variant_bodies(model_cfg):
     return result
 
 
+def _effective_sampling(agent_cfg, entry, variant, variant_supported):
+    """Resolve configured sampling fields without inventing unconfigured ones."""
+    merged = {}
+    agent_body = _mapping(agent_cfg.get("body"))
+    if agent_body:
+        merged.update(agent_body)
+    if entry is not None and variant is not None and variant_supported:
+        body = _variant_bodies(entry).get(variant)
+        if isinstance(body, Mapping):
+            merged.update(body)
+    result = {
+        key: value for key, value in merged.items()
+        if key not in CONFIG_ONLY_VARIANT_FIELDS
+    }
+    return result or None
+
+
 def compaction_config(config):
     comp = _mapping(_mapping(config).get("compaction"))
     keep = comp.get("keep")
@@ -281,6 +298,8 @@ def capacity_status(config, *, agent=None, model=None, used_tokens=None):
         "variant": variant,
         "variant_supported": variant_supported,
         "variant_body": variant_body,
+        "effective_sampling": _effective_sampling(
+            agent_cfg, entry, variant, variant_supported),
         "limits": limits,
         "used_tokens": used,
         "remaining_tokens": remaining,
@@ -932,16 +951,18 @@ def _visible_screen(text):
     )
 
 
-def palette_budget_actions(capture, *, searched=False):
-    """Detect visible budget/cost palette actions in drawn palette output.
+def palette_evidence(capture, *, searched=False):
+    """Return drawn palette evidence and any visible budget/cost actions.
 
     Only drawn text after a visible command-palette/search prompt is considered;
-    OSC/CSI controls, hidden titles, raw session content before the palette and
-    known non-budget actions are excluded. A blank or slow PTY, a missing
-    palette or an empty/unrelated palette search stays ``not_observed`` rather
-    than inferring that native controls are unsupported. Once a real search was
-    performed and the palette drew actual result rows (or an explicit no-match
-    state), an absent budget action is reported as ``unsupported``.
+    OSC/CSI controls, hidden titles, raw session content before the palette,
+    echoed search queries and frame hints are excluded. ``observed_rows`` keeps
+    the actual drawn palette result rows (including non-budget ones) so a
+    missing control can be distinguished from an unobserved palette. A blank or
+    slow PTY, a missing palette or an empty/unrelated search stays
+    ``not_observed`` rather than inferring that native controls are unsupported.
+    Once a real search was performed and the palette drew actual result rows (or
+    an explicit no-match state), an absent budget action is ``unsupported``.
     """
     lines = []
     for line in _visible_screen(capture).splitlines():
@@ -953,7 +974,14 @@ def palette_budget_actions(capture, *, searched=False):
         if _PALETTE_EVIDENCE.search(item):
             palette_at = index
     if palette_at is None:
-        return {"status": "not_observed", "visible_actions": []}
+        return {
+            "status": "not_observed",
+            "visible_actions": [],
+            "palette_observed": False,
+            "query_seen": False,
+            "no_match": False,
+            "observed_rows": [],
+        }
     visible = []
     result_rows = []
     no_match = False
@@ -988,6 +1016,19 @@ def palette_budget_actions(capture, *, searched=False):
     return {
         "status": status,
         "visible_actions": unique,
+        "palette_observed": True,
+        "query_seen": query_seen,
+        "no_match": no_match,
+        "observed_rows": result_rows,
+    }
+
+
+def palette_budget_actions(capture, *, searched=False):
+    """Detect visible budget/cost palette actions in drawn palette output."""
+    evidence = palette_evidence(capture, searched=searched)
+    return {
+        "status": evidence["status"],
+        "visible_actions": evidence["visible_actions"],
     }
 
 
@@ -1505,6 +1546,8 @@ def audit_sampling(config, requests):
             "expected_body": expected_body,
             "expected_wire_body": expected_wire,
             "observed_sampling": observed_sampling,
+            "effective_sampling": dict(expected_wire),
+            "omitted_fields": list(missing_fields),
             "implicit_output_cap": implicit_output_cap,
             "unexpected_sampling_fields": unexpected,
             "missing_fields": missing_fields,

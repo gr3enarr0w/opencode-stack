@@ -1211,6 +1211,66 @@ class AuthenticationAndBoundaryTests(GatewayStreamTestCase):
 
 
 class StreamingAndToolTests(GatewayStreamTestCase):
+    def test_recovery_stream_cancel_before_iteration_never_opens_transport(self):
+        upstream, adapter = self.make_stack()
+        for surface in gs.CLIENT_SURFACES:
+            with self.subTest(surface=surface):
+                client = self.client(adapter, adapter.issue("lead", surface))
+                stream = gs._RecoveryDispatch(client).stream_chat({
+                    "model": "auto", "stream": True,
+                    "messages": [{"role": "user", "content": "never send"}],
+                })
+                controller = threading.Thread(target=stream.cancel)
+                controller.start()
+                controller.join(timeout=2)
+                self.assertFalse(controller.is_alive())
+                self.assertEqual(list(stream), [])
+        self.assertEqual(upstream.requests, [])
+        self.assertEqual(adapter.ledger.rows(), [])
+
+    def test_controller_cancels_while_gateway_headers_are_pending(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from outage_recovery import OutageRecovery, reconcile_existing
+
+        for surface in gs.CLIENT_SURFACES:
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as tmp:
+                entered, release = threading.Event(), threading.Event()
+
+                def script(handler, _record):
+                    entered.set()
+                    if release.wait(5):
+                        send_stream(handler, [sse(TOOL_EVENTS[0])])
+
+                upstream, adapter = self.make_stack(script, timeout=6)
+                issued = adapter.issue("lead", surface)
+                path = Path(tmp) / "journal.sqlite"
+                body = {"model": "auto", "stream": True, "messages": []}
+                body["messages"].append({"role": "user", "content": "hold headers"})
+                seen = []
+                with OutageRecovery(path, enabled=True) as recovery:
+                    client = gs.GatewayClient(
+                        adapter.endpoint, issued.token, expected_identity=IDENTITY,
+                        surface=surface, recovery=recovery, timeout=6,
+                    )
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        pending = worker.submit(client.stream_chat, body,
+                                                request_id="headers", on_event=seen.append)
+                        try:
+                            self.assertTrue(entered.wait(2))
+                            self.assertEqual(client.cancel("headers").state, "cancelled")
+                            with self.assertRaises(gs.GatewayClientError) as cancelled:
+                                pending.result(timeout=2)
+                            self.assertEqual(cancelled.exception.code, "request_cancelled")
+                        finally:
+                            release.set()
+                    report = reconcile_existing(path, "headers", client, enabled=True)
+                    self.assertEqual((report.state, report.work, report.attempts),
+                                     ("cancelled", "uncertain", 1))
+                self.assertEqual(seen, [])
+                self.assertEqual(len(upstream.requests), 1)
+                self.assertTrue(wait_until(lambda: bool(adapter.ledger.rows())))
+                self.assertEqual(adapter.ledger.rows()[0]["status"], "cancelled")
+
     def test_journaled_chat_is_opt_in_and_duplicate_replay_cannot_resend(self):
         import outage_recovery
 
@@ -1290,6 +1350,93 @@ class StreamingAndToolTests(GatewayStreamTestCase):
                         with self.assertRaises(outage_recovery.OutageConflict):
                             client.stream_chat(dict(body, stream=True), request_id=stream_id)
                         self.assertEqual(len(upstream.requests), before + 2)
+
+    def test_configured_recovery_cancels_inflight_stream_for_both_clients(self):
+        import outage_recovery
+
+        upstream, adapter = self.make_stack()
+        body = {
+            "model": "auto",
+            "stream": True,
+            "messages": [{"role": "user", "content": "slow-cancel"}],
+        }
+        expected_rows = 0
+        for surface in gs.CLIENT_SURFACES:
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as tmp:
+                issued = adapter.issue("lead", surface)
+                with outage_recovery.OutageRecovery(
+                    Path(tmp) / "journal.sqlite", enabled=True
+                ) as recovery:
+                    client = gs.GatewayClient(
+                        adapter.endpoint, issued.token, expected_identity=IDENTITY,
+                        surface=surface, recovery=recovery,
+                    )
+                    request_id = "cancel-" + surface
+                    seen = []
+
+                    def on_event(event):
+                        seen.append(event)
+                        if len(seen) == 1:
+                            client.cancel(request_id)
+
+                    before = len(upstream.requests)
+                    with self.assertRaises(gs.GatewayClientError) as cancelled:
+                        client.stream_chat(
+                            body, request_id=request_id, on_event=on_event,
+                        )
+                    self.assertEqual(cancelled.exception.code, "request_cancelled")
+                    self.assertEqual(len(seen), 1)
+                    report = recovery.report(request_id)
+                    self.assertEqual(
+                        (report.state, report.work, report.acknowledgement),
+                        ("cancelled", "uncertain", "cancelled"),
+                    )
+                    with self.assertRaises(outage_recovery.OutageConflict):
+                        client.stream_chat(body, request_id=request_id)
+                    self.assertEqual(len(upstream.requests), before + 1)
+                    expected_rows += 1
+                    self.assertTrue(wait_until(
+                        lambda: len(adapter.ledger.rows()) == expected_rows
+                    ))
+                    row = adapter.ledger.rows()[-1]
+                    self.assertEqual(row["status"], "cancelled")
+                    self.assertTrue(row["terminal"])
+                    self.assertTrue(row["upstream_cancelled"])
+                    self.assertEqual(row["dispatch_attempts"], 1)
+                    self.assertTrue(client.cancel(request_id).state == "cancelled")
+                    self.assertEqual(len(upstream.requests), before + 1)
+
+    def test_configured_recovery_reconnect_denies_revoked_authorization_without_dispatch(self):
+        import outage_recovery
+
+        upstream, adapter = self.make_stack()
+        body = {"model": "auto", "messages": [{"role": "user", "content": "ok"}]}
+        for surface in gs.CLIENT_SURFACES:
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as tmp:
+                issued = adapter.issue("lead", surface)
+                with outage_recovery.OutageRecovery(
+                    Path(tmp) / "journal.sqlite", enabled=True
+                ) as recovery:
+                    client = gs.GatewayClient(
+                        adapter.endpoint, issued.token, expected_identity=IDENTITY,
+                        surface=surface, recovery=recovery,
+                    )
+                    request_id = "revoked-" + surface
+                    recovery.prepare(request_id, client=client, body=body)
+                    recovery.disconnect(request_id, "before_dispatch")
+                    adapter.store.revoke(issued.id)
+                    before = len(upstream.requests)
+                    with self.assertRaises(PermissionError):
+                        recovery.reconnect(request_id, client)
+                    denied = recovery.report(request_id)
+                    self.assertEqual(
+                        (denied.work, denied.route_status, denied.next_action, denied.reason),
+                        ("unsent", "denied", "cancel", "revoked_credentials"),
+                    )
+                    with self.assertRaises(PermissionError):
+                        client.chat(body, request_id=request_id)
+                    self.assertEqual(len(upstream.requests), before)
+                    self.assertEqual(recovery.report(request_id).route_status, "denied")
 
     def test_configured_recovery_does_not_replay_uncertain_requests(self):
         import outage_recovery

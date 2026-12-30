@@ -19,7 +19,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -725,6 +727,54 @@ def export_json(source, destination=None, *, sanitize=False, force=False, confir
     )
 
 
+def export_to_editor(
+    source,
+    destination=None,
+    *,
+    editor=None,
+    directory=None,
+    format="markdown",
+    sanitize=True,
+    force=False,
+    confirm=False,
+    env=None,
+):
+    """Write a sanitized local export and open it in the configured editor.
+
+    The editor is launched directly with the private export path as its only
+    argument.  No clipboard command is consulted or invoked, and an existing
+    destination still requires explicit ``force``/``confirm`` confirmation.
+    """
+    data = load_transcript(source)
+    fmt = _normalize_format(format)
+    text = render(data, format=fmt, sanitize=sanitize)
+    editor_command = editor or os.environ.get("EDITOR") or os.environ.get("VISUAL")
+    if not editor_command or not str(editor_command).strip():
+        raise TranscriptExportError(
+            "no editor configured; pass --editor or set EDITOR"
+        )
+    if destination is None or str(destination) == "-":
+        base = Path(directory or tempfile.gettempdir()).expanduser()
+        suffix = ".json" if fmt == "json" else ".md"
+        destination = base / ("transcript-export" + suffix)
+    path = write_export(
+        destination, text, force=force, confirm=confirm,
+    )
+    run_env = dict(os.environ if env is None else env)
+    try:
+        command = shlex.split(str(editor_command)) + [path]
+        completed = subprocess.run(command, env=run_env, check=False)
+    except OSError as error:
+        raise TranscriptExportError(
+            "could not launch editor: " + (error.strerror or str(error))
+        ) from error
+    if completed.returncode != 0:
+        raise TranscriptExportError(
+            "editor exited with status " + str(completed.returncode)
+        )
+    return path
+
+
 export = export_transcript
 render_transcript = render
 
@@ -761,24 +811,40 @@ def main(argv=None):
         "--confirm", action="store_true",
         help="Explicit confirmation to replace an existing destination file",
     )
+    parser.add_argument(
+        "--editor", action="store_true",
+        help="Open the sanitized local export in $EDITOR (no clipboard access)",
+    )
     args = parser.parse_args(arguments)
     destination = args.output_option or args.destination
     try:
-        text = export_transcript(
-            args.source,
-            destination,
-            format=args.format,
-            sanitize=not args.unsafe_raw,
-            force=args.force,
-            confirm=args.confirm,
-        )
+        if args.editor:
+            text = export_to_editor(
+                args.source,
+                destination,
+                format=args.format,
+                sanitize=not args.unsafe_raw,
+                force=args.force,
+                confirm=args.confirm,
+            )
+        else:
+            text = export_transcript(
+                args.source,
+                destination,
+                format=args.format,
+                sanitize=not args.unsafe_raw,
+                force=args.force,
+                confirm=args.confirm,
+            )
     except OverwriteBlocked as error:
         print("transcript-export: " + str(error), file=sys.stderr)
         return 3
     except (TranscriptExportError, OSError, ValueError) as error:
         print("transcript-export: " + str(error), file=sys.stderr)
         return 2
-    if destination is None or str(destination) == "-":
+    if args.editor:
+        print(str(text))
+    elif destination is None or str(destination) == "-":
         sys.stdout.write(text)
     else:
         print(str(destination))

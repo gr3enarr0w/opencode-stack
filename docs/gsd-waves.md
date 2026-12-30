@@ -32,6 +32,8 @@ The adapter never runs a model or command, edits files, grants permissions or de
 
 `translate_plan` requires `approved` as a set or frozenset of exact relative paths; strings, lists, duplicates, unknown requirements, missing checks and out-of-scope or protected paths are rejected. A task with `commands` is treated as executable checks and must pass the same permission validation as `permission_roles`; a tester task cannot edit the script it runs. Returned tasks remain dictionaries compatible with existing readiness, brief and dispatch helpers.
 
+An explicit caller of `dispatch.main` may pass a trusted in-memory `approved_phased_plan={"objective": ..., "plan": ...}`. The objective must match the requested objective, and the plan is translated with the independently supplied `--approved` scope through `translate_plan` and `dispatch_waves`, as with `--gsd-plan`. The caller is responsible for approval; project files and user text never establish it. `--gsd-plan` remains explicit and cannot be combined with the in-memory plan or an ambiguous objective/recovery mode.
+
 The scoped roles are exactly `stack-orchestrator`, `stack-developer`, `stack-tester` and `stack-reviewer`. `stack-orchestrator` may delegate only to the other three and has no edit or shell grants. Workers cannot delegate further, preventing nested coordinator loops. Roles use the existing `local-gateway/auto` model; no new model, provider or tier policy is introduced.
 
 ## Automated evidence and remaining gaps

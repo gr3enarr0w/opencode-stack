@@ -1,10 +1,10 @@
 # Desktop and TUI parity observation checklist
 
-This checklist is derived from the versioned capability inventory in `gateway/desktop_parity.py` (`inventory_version: 1`). It gives actionable steps for the still-missing live observations and uses the existing evidence schema in [the parity evidence guide](desktop_parity.md). It records no results, marks no acceptance, and changes no issue state.
+This checklist is derived from the versioned capability inventory in `gateway/desktop_parity.py` (`inventory_version: 1`). It gives actionable steps for the still-missing live observations and uses the existing evidence schema in [the parity evidence guide](desktop_parity.md). It records no results, invents no observations, marks no acceptance, and changes no issue state.
 
 ## Inventory status
 
-The inventory contains 39 capabilities: 38 shipped rows and the opt-in `plugin.prompt-preparation` row. Each capability requires one independent `terminal` observation and one independent real-GUI `desktop` observation. No submitted live parity evidence document was found in this repository, so the repository-verifiable status of every row below is:
+The inventory contains 39 capabilities: 38 shipped rows and the opt-in `plugin.prompt-preparation` row. Each capability requires one independent `terminal` observation and one independent real-GUI `desktop` observation. Prior GUI evidence covers only selected operations; it does not complete the matrix, and it may be attached to a row only when it is a schema-valid, independent `real_desktop_gui` record for that capability on the same pinned release and profile as the terminal record. Never infer an unobserved control from related evidence. No submitted live parity evidence document was found in this repository, so the repository-verifiable status of every row below is:
 
 - **TUI (`terminal`) observation: missing.**
 - **Desktop (`desktop`) observation: missing.**
@@ -15,7 +15,14 @@ External evidence, if any, remains unverified until checked. Do not mark a row c
 
 Use a disposable project and disposable state for both clients. Use fixture data and synthetic secrets only; never use personal configuration, credentials, live trackers, real memory, or hosted requests without separate authorization. Do not substitute CLI workarounds, simulated Desktop requests, or shared backend output for GUI observations. Desktop must start from Finder or the Dock without shell bootstrap and show the real application window.
 
-Collect both clients against one `pinned_release`: exact fields `stack`, `profile`, `cli`, `app`, `embedded_runtime`, and `effective_config_digest` (64 lowercase hex characters). Terminal versions are `stack`, `profile`, and `cli`; Desktop versions add `app` and `embedded_runtime`. Both observations must match the pin and the same digest. A mismatch is drift: stop, restore the pinned release and profile from the approved staged update or rollback archive, verify all components and the configuration, then rerun the checker with new live evidence.
+Collect both clients against one `pinned_release`: exact fields `stack`, `profile`, `cli`, `app`, `embedded_runtime`, and `effective_config_digest` (64 lowercase hex characters). Record the actual executable paths and reported versions in a redacted launch receipt, and distinguish the separately installed terminal CLI from the CLI bundled with Desktop:
+
+| Client | Versions required by the evidence schema | Surface to observe |
+| --- | --- | --- |
+| Terminal (`terminal`) | `stack`, `profile`, `cli` (the separately installed CLI that starts the normal TUI or documented CLI command) | Normal terminal profile started independently of Desktop |
+| Desktop (`desktop`) | `stack`, `profile`, `cli` (the CLI bundled with that Desktop app), `app`, `embedded_runtime` | Real Desktop application window launched from Finder or the Dock with no shell bootstrap |
+
+Both observations must match the pin and the same digest. If the Desktop-bundled CLI and the separately installed terminal CLI report different versions, record both actual observations in the receipt and treat the mismatch as drift; do not pick one version to make the comparison pass. Running the Desktop-bundled CLI in a terminal, using CLI export flags, or reading backend output is CLI evidence, not a GUI observation. A `real_desktop_gui` record requires the visible Desktop application window and GUI controls; CLI output may support, but cannot replace, that observation. Conversely, a Desktop session or its bundled CLI is not terminal evidence: terminal records require the normal terminal client and the separately installed CLI. Drift recovery is: stop, restore the pinned release and profile from the approved staged update or rollback archive, verify all components and the configuration, then rerun the checker with new live evidence.
 
 The evidence document has exactly `schema_version: 1`, `inventory_version: 1`, `source: "live"`, `pinned_release`, and `observations`. Each observation contains the required fields for its client; `related_issues` is the only optional observation field:
 
@@ -26,6 +33,16 @@ The evidence document has exactly `schema_version: 1`, `inventory_version: 1`, `
 Each `cases` list has 1–12 objects, each with exactly `id`, `expected_outcome`, `observed_outcome`, `result`, and `evidence`; Desktop cases also require `gui_observed: true`, `app_window_observed: true`, and `shell_bootstrap: false`. Outcomes are `succeeded`, `denied`, `failed_safely`, `recovered`, `preserved`, or `reported`. Every observation needs at least one observed `succeeded` case and at least one non-success case, with `result: "passed"` and matching expected/observed outcomes. `installation.lifecycle` additionally requires the case IDs `fresh-install`, `adopt-customized`, `update`, `failed-upgrade`, `rollback`, and `uninstall` in each client. For a recovery-oriented observation, use a `recovered` or `preserved` case that reflects the observed denial, safe failure, or recovery; do not invent an outcome that was not observed.
 
 For each row below, run both client steps from the inventory, record the ordinary success and an observed denial, safe failure, recovery, or preservation outcome, and add redacted evidence references. Case IDs and references below are suggestions; they must be unique within a row and client. Do not reuse one client's result as the other client's evidence.
+
+## Cross-client pause recovery in both directions
+
+`handoff.cross-client` covers pause and recovery as well as disconnect and process restart. Collect both directions independently on one pinned release, profile, and effective-configuration digest. Do not substitute a bundled-CLI invocation, direct backend request, simulated pause, raw PID signal, or hand-edited configuration for either the Desktop GUI or the terminal client.
+
+Use a disposable project and isolated state. Create a paused or pending state through a documented control in the starting client (for example a disposable material question, pending approval, or the installed client's documented pause/stop control). If the installed client exposes no pause control for the scenario, record that as a gap; do not invent a control. Before switching, note the project, worktree, diff, test results, pending decisions, queued or running jobs, and any active turn. Use synthetic data and do not trigger provider charges to settle recovery.
+
+- **Terminal to Desktop:** Start in the normal TUI, reach the paused or pending state through its documented control, and stop without completing it. Disconnect or quit/restart the terminal client as documented; confirm state persists and any uncertain run refuses automatic dispatch pending reconciliation. Launch Desktop from Finder or the Dock with no shell bootstrap, open the same project and profile, and verify the same project, worktree, diffs, tests, pending decisions, and jobs are visible. Reconcile or resume through Desktop GUI controls. A missing or changed approval requires a fresh GUI decision; no edit, submission, charge, or grant may be repeated. Record the actual outcome under `pause-terminal-to-desktop` (suggested `recovered`) and `after-restart` (`preserved`) with redacted receipts from both clients.
+- **Desktop to terminal:** Start in the Desktop GUI launched from Finder or the Dock, create the paused or pending state through GUI controls, and quit or disconnect without completing it. Confirm state persists and any uncertain run requires reconciliation. Independently start the normal TUI with the same pin and profile, verify the same project, worktree, diffs, tests, pending decisions, and jobs, and reconcile or resume through normal terminal controls. The same fresh-decision and no-duplicate checks apply. Record the actual outcome under `pause-desktop-to-terminal` (suggested `recovered`) and `after-restart` (`preserved`) with redacted receipts from both clients.
+- **Gap handling:** If the pause is absent, a control is missing, or recovery requires manual state edits, record the observed `denied`, `failed_safely`, `preserved`, or `reported` outcome and leave the capability open. Never relabel an invented or unsupported control as `recovered`. Include launch receipts (Finder/Dock and no shell bootstrap for Desktop; normal terminal profile for TUI), actual versions and digest, paused/pending state before switching, fresh-decision/reconciliation receipts, and evidence that no edit, submission, charge, or grant was duplicated.
 
 ## Missing observations by capability
 
@@ -56,10 +73,10 @@ Each entry lists the source issue, current missing client records, the required 
 - Evidence references: redacted rehearsal run and phase receipts for each client, covering local-only, split, and employer-only endpoint fixtures where applicable.
 
 ### `installation.desktop-launch` — #422 (TUI missing; Desktop missing)
-- TUI: Start the normal TUI independently; record stack, CLI, profile, and non-secret configuration digest.
-- Desktop: Launch from Finder or Dock with no shell bootstrap; observe the real window and record app, embedded runtime, CLI, stack, profile, and digest.
+- TUI: Start the normal TUI independently with the separately installed CLI; record stack, CLI, profile, and non-secret configuration digest.
+- Desktop: Launch the real app from Finder or Dock with no shell bootstrap; observe the application window and record app, embedded runtime, the Desktop-bundled CLI, stack, profile, and digest. Do not use a bundled-CLI invocation in a terminal as GUI evidence.
 - Cases: `dock-launch` `succeeded` in Desktop and normal launch `succeeded` in TUI; `version-drift-detected` `reported` using a disposable drifted fixture, then recover to the pin.
-- Evidence references: redacted launch receipt and version/digest record for each client.
+- Evidence references: redacted launch receipt, actual executable paths/versions, and version/digest record for each client.
 
 ### `workflow.orchestrator` — #185 (TUI missing; Desktop missing)
 - TUI: Open a fresh disposable session; verify Orchestrator is default and inspect lead, Auto execution, escalation/return, reasoning choices, allowances, and fallback policy.
@@ -194,10 +211,10 @@ Each entry lists the source issue, current missing client records, the required 
 - Evidence references: redacted remote task and reconciliation receipts for each client.
 
 ### `handoff.cross-client` — #435 (TUI missing; Desktop missing)
-- TUI: Start work in terminal, disconnect/restart, resume in Desktop; also resume Desktop-started work in terminal and verify state.
-- Desktop: Resume terminal work from Desktop and Desktop work from terminal; verify project, worktree, diffs, tests, pending decisions, and jobs without repeated edits, submissions, charges, or grants.
-- Cases: `ordinary-handoff` `succeeded`; `terminal-to-desktop` `recovered`; `desktop-to-terminal` `recovered`; `after-restart` `preserved`.
-- Evidence references: redacted handoff receipts in both directions for each client.
+- TUI: Start work in terminal, disconnect/restart, resume in Desktop; also resume Desktop-started work in terminal and verify state. Include pausing/pending work and recovery in both directions using the [cross-client pause recovery procedure](#cross-client-pause-recovery-in-both-directions); if no pause control exists, record the gap.
+- Desktop: Launch from Finder or Dock without shell bootstrap, resume terminal work in Desktop and Desktop work in terminal; verify project, worktree, diffs, tests, pending decisions, and jobs without repeated edits, submissions, charges, or grants. Exercise the Desktop GUI side of both pause-recovery directions; bundled-CLI use is not GUI evidence.
+- Cases: `ordinary-handoff` `succeeded`; `terminal-to-desktop` `recovered`; `desktop-to-terminal` `recovered`; `after-restart` `preserved`; `pause-terminal-to-desktop` `recovered`; `pause-desktop-to-terminal` `recovered` (record the actual outcome and leave the gap open when pause or recovery is unsupported).
+- Evidence references: redacted handoff receipts in both recovery directions for each client, including launch, version/digest, pending-state, fresh-decision, and no-duplicate verification references.
 
 ### `plugin.local-routing` — #185 (TUI missing; Desktop missing)
 - TUI: Load the local-routing plugin on a disposable profile and exercise lead, adviser, and task signals; verify routing and denials without direct provider access.

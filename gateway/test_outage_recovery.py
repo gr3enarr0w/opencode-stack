@@ -14,6 +14,8 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 import uuid
 
@@ -1116,6 +1118,47 @@ class _ManualTransport:
 
 
 class OutageRecoveryTests(unittest.TestCase):
+    def test_controller_commits_cancel_before_raising_callback_and_late_completion(self):
+        entered, release = Event(), Event()
+        client = _FakeClient()
+        original_chat = client.chat
+
+        def delayed_chat(body):
+            entered.set()
+            if not release.wait(4):
+                raise AssertionError("fixture completion was never released")
+            return original_chat(body)
+
+        client.chat = delayed_chat
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "journal.sqlite"
+            with OutageRecovery(path, enabled=True) as recovery:
+                recovery.prepare("late", client=client, body={"model": "auto"})
+
+                class RaisingCallback:
+                    def cancel(callback_self):
+                        with OutageRecovery(path, enabled=True) as reopened:
+                            self.assertEqual(reopened.report("late").state, "cancelled")
+                        release.set()
+                        raise RuntimeError("controller callback failed")
+
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    pending = worker.submit(recovery.resume, "late", client)
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        with self.assertRaisesRegex(RuntimeError, "controller callback failed"):
+                            recovery.cancel("late", stream=RaisingCallback())
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result(timeout=2).state, "cancelled")
+            with OutageRecovery(path, enabled=True) as reopened:
+                report = reopened.report("late")
+                self.assertEqual((report.state, report.work, report.attempts),
+                                 ("cancelled", "uncertain", 1))
+                with self.assertRaises(OutageConflict):
+                    reopened.resume("late", client)
+            self.assertEqual(client.chat_calls, 1)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

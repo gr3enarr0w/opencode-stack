@@ -14,6 +14,7 @@ from approvals import (
     MANUAL,
     ApprovalBroker,
     Containment,
+    LocalExecutionHost,
     compare_session_choices,
     minimal_review_payload,
     recommend,
@@ -61,6 +62,28 @@ class ApprovalPolicyTests(unittest.TestCase):
         if cwd is not None:
             fields["working_directory"] = cwd
         return request("edit", request_id=request_id, session_id=session_id, **fields)
+
+    def test_host_stale_and_ambiguous_edit_rejected(self):
+        target = self.workspace / "file.txt"
+        for initial,changed in (("old\n","old changed\n"), ("old old\n",None),
+                                ("old\n","old\n"), ("other\n", None)):
+            with self.subTest(initial=initial,changed=changed):
+                target.write_text(initial)
+                host = LocalExecutionHost(self.containment,
+                    [{"action":"edit","resource":"*","effect":"ask"}],
+                    reviewer=lambda payload:"allow", containment_evidence=self.containment_evidence(),
+                    evidence_clock=lambda:self.now)
+                req = self.edit()
+                decision,_ = host.execute(req)
+                host.grant_retry(decision.decision_id,operator_approved=True)
+                if changed is not None:
+                    replacement = self.workspace / "replacement"
+                    replacement.write_text(changed)
+                    replacement.replace(target)
+                decision,value = host.execute(req)
+                self.assertNotEqual(decision.outcome, ALLOW)
+                self.assertIsNone(value)
+                self.assertEqual(target.read_text(), changed or initial)
 
     def test_explicit_denial_wins_over_allow_and_skips_reviewer(self):
         calls = []
@@ -981,6 +1004,67 @@ class ApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(
             broker.evaluate(self.edit("file.txt", session_id="same-server-a")).outcome,
             MANUAL)
+
+    def test_local_execution_host_wires_reviewer_retry_and_parent_child(self):
+        calls = []
+
+        def reviewer(payload):
+            calls.append(payload)
+            return "allow"
+
+        host = LocalExecutionHost(
+            self.containment,
+            [
+                {"action": "read", "resource": "*", "effect": "ask"},
+                {"action": "edit", "resource": "*", "effect": "ask"},
+                {"action": "edit", "resource": "denied.txt", "effect": "deny"},
+            ],
+            reviewer=reviewer,
+            containment_evidence=self.containment_evidence(),
+            evidence_clock=lambda: self.now)
+        read_request = request(
+            "read", request_id="local-read", session_id="parent",
+            resource="file.txt", arguments={"path": "file.txt"})
+        decision, value = host.execute(read_request)
+        self.assertEqual((decision.outcome, decision.source), (ALLOW, "low-risk-classifier"))
+        self.assertEqual(value, "old\n")
+
+        (self.workspace / "denied.txt").write_text("old\n", encoding="utf-8")
+        denied = request(
+            "edit", request_id="local-denied", session_id="parent",
+            resource="denied.txt",
+            arguments={"path": "denied.txt", "oldString": "old", "newString": "new"})
+        decision, value = host.execute(denied)
+        self.assertEqual((decision.outcome, decision.reason), (DENY, "explicit-denial"))
+        self.assertIsNone(value)
+        self.assertEqual((self.workspace / "denied.txt").read_text(), "old\n")
+
+        # A permissive reviewer cannot authorize a non-low-risk edit; the manual
+        # decision can only be followed by an explicit scoped retry.
+        edit_request = self.edit("file.txt", request_id="local-edit", session_id="child")
+        edit_request["delegated_from"] = "parent"
+        decision, value = host.execute(edit_request)
+        self.assertEqual((decision.outcome, decision.reason), (MANUAL, "reviewer-not-authoritative"))
+        self.assertIsNone(value)
+        self.assertEqual((self.workspace / "file.txt").read_text(), "old\n")
+
+        retry = host.grant_retry(decision.decision_id, operator_approved=True)
+        self.assertEqual((retry.outcome, retry.scope), (ALLOW, "once"))
+        decision, value = host.execute(edit_request)
+        self.assertEqual(decision.outcome, ALLOW)
+        self.assertEqual(value, "new\n")
+        self.assertEqual((self.workspace / "file.txt").read_text(), "new\n")
+
+        # A changed request needs fresh review even in the same session.
+        changed = self.edit("file.txt", request_id="local-changed", session_id="child", new="changed")
+        decision, value = host.execute(changed)
+        self.assertEqual((decision.outcome, decision.reason), (MANUAL, "reviewer-not-authoritative"))
+        self.assertIsNone(value)
+        self.assertEqual((self.workspace / "file.txt").read_text(), "new\n")
+
+        self.assertTrue(all(set(item) == {
+            "action", "destination", "working_directory", "command_name",
+            "arguments_digest"} for item in calls))
 
     def test_fixture_action_recommendations_start_advisory(self):
         actions = [

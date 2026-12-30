@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
+import { createConnection } from "node:net"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
@@ -176,6 +177,34 @@ async function saveSprintCheckpoint(path: string, summary: string) {
 export default Plugin.define({
   id: "local-routing",
   async setup(ctx) {
+    const pauseSocket = process.env.OPENCODE_RUN_PAUSE_SOCKET
+    if (pauseSocket) {
+      await ctx.session.hook("prompt", async (event) => {
+        // Handle exact operator controls before routing or submitting a model request.
+        const parts = (event as unknown as { parts?: { type: string; text?: string }[] }).parts
+        const text = parts?.length === 1 && parts[0].type === "text" ? parts[0].text : undefined
+        const match = text?.trim().match(/^\/owned-run (status|pause(?: (run-\d+))?|resume (run-\d+) (\d+))$/)
+        if (!match) return
+        const action = match[1].split(" ")[0]
+        const request = { action, project: ctx.location.directory, run_id: match[2] ?? match[3],
+          revision: match[4] === undefined ? undefined : Number(match[4]) }
+        const result = await new Promise<string>((accept, reject) => {
+          const socket = createConnection(pauseSocket)
+          let data = ""
+          socket.setEncoding("utf8")
+          socket.setTimeout(5000, () => socket.destroy(new Error("Run supervisor timed out")))
+          socket.on("error", reject)
+          socket.on("connect", () => socket.write(JSON.stringify(request) + "\n"))
+          socket.on("data", (chunk) => {
+            data += chunk
+            if (data.length > 1024 * 1024) socket.destroy(new Error("Run summary is too large"))
+          })
+          socket.on("end", () => accept(data.trim()))
+        })
+        // No model/tool interpretation of a control response.
+        throw new Error(`Owned run control: ${result}`)
+      })
+    }
     const consecutiveFailures = new Map<string, number>()
     const deniedWrites = new Map<string, string>()
     const deniedWriteKey = (sessionID: string, agent: string) => `${sessionID}\u0000${agent}`

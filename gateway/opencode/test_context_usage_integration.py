@@ -265,8 +265,10 @@ def probe_command_palette(binary, root, env):
                 drain(1.2)
                 opened = screen_text()
                 palette_open = _looks_like_palette(opened, before)
+                opened_evidence = context_usage.palette_evidence(opened)
                 attempt = {
-                    "opened": context_usage.palette_budget_actions(opened),
+                    "opened": opened_evidence,
+                    "observed_rows": opened_evidence["observed_rows"][:10],
                     "palette_open": palette_open,
                 }
                 if palette_open:
@@ -277,7 +279,7 @@ def probe_command_palette(binary, root, env):
                     drain(1.2)
                     searched = screen_text()
                     changed = searched != before_search
-                    attempt["searched_budget"] = context_usage.palette_budget_actions(
+                    attempt["searched_budget"] = context_usage.palette_evidence(
                         searched, searched=changed)
                     # Toggle the palette closed, falling back to Escape only
                     # while the palette is still visibly open.
@@ -592,7 +594,16 @@ def main():
         assert observed_agent["observed_sampling"]["reasoning_effort"] == "high"
         assert "temperature" not in observed_agent["observed_sampling"], observed_agent
         assert observed_agent["missing_fields"] == ["temperature"], observed_agent
+        assert observed_agent["omitted_fields"] == ["temperature"], observed_agent
+        assert observed_agent["effective_sampling"] == {
+            "reasoning_effort": "high", "temperature": 0.25,
+        }, observed_agent
+        assert observed_agent["observed_sampling"].get("temperature") is None, observed_agent
         assert observed_agent["mismatches"] == [], observed_agent
+        configured_agent_capacity = context_usage.capacity_status(config, agent="general")
+        assert configured_agent_capacity["effective_sampling"] == {
+            "reasoning_effort": "high", "temperature": 0.25,
+        }, configured_agent_capacity
         assert observed_agent["configured_output_limit"] == 8192, observed_agent
         assert observed_agent["expected_wire_body"] == {
             "reasoning_effort": "high", "temperature": 0.25,
@@ -623,6 +634,7 @@ def main():
             expected_sampling[agent_cap] = 8192
         assert synthetic_detail["observed_sampling"] == expected_sampling, synthetic_detail
         assert synthetic_detail["missing_fields"] == [], synthetic_detail
+        assert synthetic_detail["omitted_fields"] == [], synthetic_detail
         assert synthetic_detail["mismatches"] == [], synthetic_detail
         assert synthetic_detail["expected_wire_body"] == {
             "reasoning_effort": "high", "temperature": 0.25,
@@ -679,12 +691,17 @@ def main():
         # Native disposable PTY command-palette probe for budget/cost controls.
         palette = probe_command_palette(binary, root, env)
         palette_attempts = palette["attempts"]
+        for label, attempt in palette_attempts.items():
+            assert isinstance(attempt["observed_rows"], list), (label, attempt)
+            assert isinstance(attempt["opened"]["palette_observed"], bool), (label, attempt)
+            assert isinstance(attempt["opened"]["query_seen"], bool), (label, attempt)
+            assert isinstance(attempt["opened"]["no_match"], bool), (label, attempt)
         assert set(palette_attempts) == {"ctrl+p", "ctrl+k"}, palette
         for label, attempt in palette_attempts.items():
             assert "searched_budget" not in attempt or attempt["palette_open"], (
                 label, attempt)
             for stage, report in attempt.items():
-                if stage == "palette_open":
+                if stage in ("palette_open", "observed_rows"):
                     continue
                 assert report["status"] in ("supported", "not_observed", "unsupported"), (
                     label, stage, report)
@@ -819,9 +836,11 @@ def main():
         print(f"OpenCode {version or 'unknown'} context usage fixture passed: null limits, "
               "supported/unsupported variants, agent body, model switch status, CLI/API "
               "tokens, native palette budget/cost controls "
-              f"(ctrl+p opened {ctrl_p['opened']['status']}, budget search "
+              f"(ctrl+p opened {ctrl_p['opened']['status']} with "
+              f"{len(ctrl_p['observed_rows'])} drawn rows, budget search "
               f"{searched_budget['status']} with {len(searched_budget['visible_actions'])} "
-              f"visible actions, ctrl+k {ctrl_k['status']} with "
+              f"visible actions and {len(searched_budget.get('observed_rows', []))} rows, "
+              f"ctrl+k {ctrl_k['status']} with "
               f"{len(ctrl_k['visible_actions'])} visible actions), latest compaction, "
               "advisory stop and local recap without compaction.")
 

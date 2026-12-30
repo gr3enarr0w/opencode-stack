@@ -104,6 +104,8 @@ def run(binary, *, live=False, workers=None, signoff=False):
             args.append("--fixture-services")
         if name in ("auto_cache_recovery", "attention", "worktree_isolation", "index_comparison", "approvals", "lsp", "compaction", "gsd_install", "gsd_intake", "gateway_stream", "team_dispatch", "remote_tasks", "gsd_waves", "gateway_accounts", "prompt_preparation"):
             args.extend(["--binary", binary])
+        if name == "run_pause":
+            args.extend(["--binary", binary])
         scenario(args, 300 if name == "prompt_preparation" else 240)
     for interruption in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):
         scenario([sys.executable, "-B", HERE / "test_development_agents_integration.py",

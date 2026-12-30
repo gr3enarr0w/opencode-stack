@@ -39,7 +39,10 @@ All commands print JSON. `status --stop-on-limit` and `aggregate
   agent model override, model limits and latest compaction config. Missing
   limits, missing models, missing usage and missing variant bodies are
   serialized as `null` and listed in `missing`; they are never guessed as
-  zero. Unknown capacity is therefore explicit.
+  zero. Unknown capacity is therefore explicit. `effective_sampling` reports
+  only configured agent-body and supported variant sampling fields (so an
+  omitted configured temperature is visible as expected), never invented
+  provider defaults.
 - **Compaction**: `latest_compaction` reads redacted summary/compaction request
   receipts and matching responses. It reports the latest request and count; it
   cannot trigger or undo compaction.
@@ -74,7 +77,10 @@ All commands print JSON. `status --stop-on-limit` and `aggregate
   such as `allowed_openai_params` are excluded from expected wire fields and
   flagged if they appear on the wire. Unexpected sampling fields, missing
   fields, unsupported variants and model-config gaps make the result a
-  mismatch without retaining prompts or tool payloads.
+  mismatch without retaining prompts or tool payloads. Each request also
+  reports `effective_sampling` (the expected configured wire fields) and
+  `omitted_fields` (configured fields absent from the body, such as an omitted
+  temperature), so explicit omissions stay visible.
 
 ## Native OpenCode controls and evidence
 
@@ -104,7 +110,10 @@ request and matching response, parent/child aggregation can produce an
 advisory stop, a disposable PTY command-palette probe inspects only output drawn after
 `Ctrl+P`/`Ctrl+K`, requires a visible palette search prompt and reports only visible
 budget/cost controls (otherwise `not_observed`, not `unsupported`, for blank,
-slow, empty-search or unrelated output), and recap makes no provider
+slow, empty-search or unrelated output). The palette evidence also records
+whether the palette was observed, whether a query was seen, whether the search
+had no match and the actual drawn result rows, without inventing native
+spending controls; and recap makes no provider
 request and leaves compaction receipts unchanged. For an agent-level request body, OpenCode 2.6.7 forwards
 the variant `reasoning_effort` and implicit output cap but omits a configured
 agent-body `temperature`; the audit reports that missing configured field as a

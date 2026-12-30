@@ -436,6 +436,31 @@ def duplicate_alert_observed(*, duplicate_replay, alert_words_visible):
     return bool(duplicate_replay and alert_words_visible)
 
 
+def failed_test_timing(dispatch_ms, raw_output, report):
+    """Measure failed-test discovery from the visible failure report, not raw output.
+
+    `raw_output` and `report` are marker observations with `visible` and
+    `visible_ms` fields. Raw shell output remains a separate observation because
+    the installed TUI may collapse or omit it while still showing the model's
+    failure report.
+    """
+    raw = raw_output if isinstance(raw_output, dict) else {}
+    reported = report if isinstance(report, dict) else {}
+    raw_visible = bool(raw.get("visible"))
+    report_visible = bool(reported.get("visible"))
+    raw_elapsed = visible_elapsed_ms(dispatch_ms, raw_visible, raw.get("visible_ms"))
+    report_elapsed = visible_elapsed_ms(
+        dispatch_ms, report_visible, reported.get("visible_ms"))
+    return {
+        "failed_test_output_visible": raw_visible,
+        "failed_test_output_elapsed_ms": raw_elapsed,
+        "failed_test_report_visible": report_visible,
+        "failed_test_elapsed_ms": report_elapsed,
+        "failed_test_detection_source": (
+            "report" if report_elapsed is not None else None),
+    }
+
+
 class PtySession:
     def __init__(self, binary, project, env, extra_args=None):
         self.raw = bytearray()
@@ -515,28 +540,40 @@ class PtySession:
             self.pump(min(0.15, max(0.0, deadline - time.monotonic())))
 
     def monitor_marker(self, marker, timeout, *, settle=0.0, alert_words=()):
-        """Watch complete frames for marker visibility and any visible alert wording."""
+        """Watch complete frames for one marker and keep the legacy result shape."""
+        return self.monitor_markers((marker,), timeout, settle=settle,
+                                    alert_words=alert_words)
+
+    def monitor_markers(self, markers, timeout, *, settle=0.0, alert_words=(),
+                        done=()):
+        """Watch complete frames for several markers, stopping on `done` markers."""
+        markers = tuple(markers)
+        done_markers = set(done) if done else set(markers)
         deadline = time.monotonic() + timeout
-        seen = False
-        seen_ms = None
+        first_ms = {}
+        max_occurrences = {marker: 0 for marker in markers}
         settle_deadline = None
-        max_occurrences = 0
+        seen_done = False
         words = tuple(alert_words)
         seen_words = set()
         while time.monotonic() < deadline:
             self.pump(min(0.2, max(0.0, deadline - time.monotonic())))
             if self.screen.ready:
-                occurrences = self.occurrences(marker)
-                max_occurrences = max(max_occurrences, occurrences)
-                if occurrences and not seen:
-                    seen = True
-                    seen_ms = time.time() * 1000
-                    settle_deadline = time.monotonic() + settle
+                now_ms = time.time() * 1000
+                for marker in markers:
+                    occurrences = self.occurrences(marker)
+                    if occurrences > max_occurrences[marker]:
+                        max_occurrences[marker] = occurrences
+                    if occurrences and marker not in first_ms:
+                        first_ms[marker] = now_ms
                 text = self.screen_text().lower()
                 seen_words.update(word for word in words if word in text)
-                if (seen and settle <= 0) or (
-                        seen and settle_deadline is not None
-                        and time.monotonic() >= settle_deadline):
+                if not seen_done and any(m in first_ms for m in done_markers):
+                    seen_done = True
+                    settle_deadline = time.monotonic() + settle
+                if seen_done and (
+                        settle <= 0 or (settle_deadline is not None
+                                        and time.monotonic() >= settle_deadline)):
                     break
             if self.proc.poll() is not None:
                 try:
@@ -544,10 +581,23 @@ class PtySession:
                         break
                 except (OSError, ValueError):
                     break
+        markers_visible = {marker: marker in first_ms for marker in markers}
+        if len(markers) == 1:
+            visible = markers_visible[markers[0]]
+            visible_ms = first_ms.get(markers[0])
+            occurrences = max_occurrences[markers[0]]
+        else:
+            first_done = next((marker for marker in markers
+                               if marker in done_markers and marker in first_ms), None)
+            visible = first_done is not None
+            visible_ms = first_ms.get(first_done) if first_done else None
+            occurrences = sum(max_occurrences.values())
         return {
-            "visible": seen,
-            "visible_ms": seen_ms,
-            "max_occurrences": max_occurrences,
+            "visible": visible,
+            "visible_ms": visible_ms,
+            "markers_visible": markers_visible,
+            "first_visible_ms": dict(first_ms),
+            "max_occurrences": occurrences,
             "alert_words": seen_words,
         }
 
@@ -1075,22 +1125,31 @@ def scenario_failed_job(gateway):
                 return obs
             select_orchestrator(session, obs)
             session.submit(TEST_PROMPT, "submit-failed-test")
-            failed = session.monitor_marker(TEST_FAIL, 35)
-            visible = failed["visible"]
-            detected_ms = failed["visible_ms"]
+            # Capture raw shell failure output and the model's visible failure
+            # report separately; the report may appear after collapsed output.
+            observed = session.monitor_markers(
+                (TEST_FAIL, TEST_REPLY), 35, done=(TEST_REPLY,))
+            raw_output = {
+                "visible": observed["markers_visible"][TEST_FAIL],
+                "visible_ms": observed["first_visible_ms"].get(TEST_FAIL),
+            }
+            failure_report = {
+                "visible": observed["markers_visible"][TEST_REPLY],
+                "visible_ms": observed["first_visible_ms"].get(TEST_REPLY),
+            }
             dispatch_ms = last_event_ms(fixture, "failed_job", "test-command-dispatched")
-            obs["failed_test_output_visible"] = bool(visible)
+            timing = failed_test_timing(dispatch_ms, raw_output, failure_report)
+            obs.update(timing)
             obs["failed_test_elapsed_basis"] = (
                 "provider dispatched fixture shell test to first observed complete "
-                "screen frame containing the failure marker")
-            obs["failed_test_elapsed_ms"] = visible_elapsed_ms(
-                dispatch_ms, visible, detected_ms)
+                "screen frame containing the model's visible failure report; raw "
+                "shell output visibility is measured separately")
+            visible = timing["failed_test_output_visible"]
+            report_visible = timing["failed_test_report_visible"]
             obs["failure_status_visible"] = (
                 any(token in session.screen_text().lower()
                     for token in ("exit code 1", "failed", "error"))
-                if visible else None)
-            reported, _ = session.wait_for(lambda s: s.contains(TEST_REPLY), 25)
-            obs["failed_test_report_visible"] = bool(reported)
+                if visible or report_visible else None)
             confirmed_ms = last_event_ms(
                 fixture, "failed_job", "test-failure-result-observed")
             missing_ms = last_event_ms(
@@ -1103,12 +1162,21 @@ def scenario_failed_job(gateway):
                 "session": TEST_PROMPT,
                 "worktree": str(project),
                 "description": "fixture failing test",
-                "preview": TEST_FAIL,
-            }] if confirmed_ms is not None else [])
+                "preview": TEST_REPLY,
+            }] if report_visible and confirmed_ms is not None else [])
             obs["fallback_failed_test_indicator"] = failed_report["indicator"]
             obs["fallback_failed_test_located"] = bool(failed_report["items"])
+            if not report_visible:
+                obs["unverified"].append(
+                    "Failed fixture test report was not visible on screen")
             if not visible:
-                obs["unverified"].append("Failed fixture test output was not visible on screen")
+                obs["unverified"].append(
+                    "Raw failed fixture test output was not visible on screen; "
+                    "detection timing is measured from the visible failure report")
+            if report_visible and not visible:
+                obs["native_failed_test_visibility_gap"] = (
+                    "raw failed-test output was not visible; the model failure "
+                    "report was used for failed-test detection timing")
             session.submit(JOB_START, "submit-completed-job")
             completed = session.monitor_marker(JOB_COMPLETE, 40)
             done = completed["visible"]

@@ -50,25 +50,27 @@ APPROVAL_INSTRUCTIONS = {
     ),
     "lost": (
         "The previously pending approval is missing after reconnect and requires fresh "
-        "review. Do not retry the gated action. Request a fresh manual approval in native "
-        "OpenCode and review it before retrying; no automatic retry or grant is performed."
+        "review. Do not retry the gated action and do not replay the interrupted turn. "
+        "Request a fresh manual approval in native OpenCode and review it before retrying; "
+        "no automatic retry or grant is performed."
     ),
     "changed": (
         "The pending approval changed after reconnect and no longer matches the recorded "
-        "exact approval; it requires fresh review. Do not retry the gated action. Review "
-        "native OpenCode and obtain a fresh manual approval before retrying; no automatic "
-        "retry or grant is performed."
+        "exact approval; it requires fresh review. Do not retry the gated action and do "
+        "not replay the interrupted turn. Review native OpenCode and obtain a fresh manual "
+        "approval before retrying; no automatic retry or grant is performed."
     ),
     "unverified": (
         "The recorded pending approval could not be matched to an exact actionable native "
-        "form and requires fresh review. Do not retry the gated action. Inspect native "
-        "OpenCode and obtain a fresh manual approval before retrying; no automatic retry "
-        "or grant is performed."
+        "form and requires fresh review. Do not retry the gated action and do not replay "
+        "the interrupted turn. Inspect native OpenCode and obtain a fresh manual approval "
+        "before retrying; no automatic retry or grant is performed."
     ),
     "not_recorded": (
         "No pending approval digest was recorded for this session. Missing pending "
-        "authorization requires fresh review in native OpenCode. Request a fresh manual "
-        "approval and review it before retrying; no automatic retry or grant is performed."
+        "authorization requires fresh review in native OpenCode. Do not retry the gated "
+        "action and do not replay the interrupted turn. Request a fresh manual approval "
+        "and review it before retrying; no automatic retry or grant is performed."
     ),
 }
 BEFORE_RETRY_FIELDS = ("worktree", "changed_files", "test_results", "open_approvals")
@@ -927,6 +929,93 @@ def _approval_recovery(lost, native, session):
     }
 
 
+LOST_APPROVAL_KEYS = {
+    "status", "recorded_present", "recorded_digest_count", "native_observed",
+    "native_present", "matched_digest_count", "visible", "recovered",
+    "requires_fresh_approval", "requires_fresh_review", "replay_allowed",
+    "resubmit_allowed", "automatic_retry_allowed", "automatic_grant_performed",
+    "lost_job_visible", "lost_job_count", "next_steps", "instruction",
+}
+
+
+def _reconcile_lost_approval(approval, unavailable_jobs=()):
+    """Derive a visible, replay-free recovery plan for a non-actionable approval."""
+    lost_jobs = [
+        row for row in unavailable_jobs
+        if row.get("state") == "unavailable"
+    ]
+    requires_fresh = bool(approval.get("manual_fresh_approval_required"))
+    lost_approval = approval.get("status") == "lost"
+    steps = []
+    if approval.get("status") == "exact_pending":
+        steps.append(
+            "Approval is still actionable natively; re-open the session and review it "
+            "before any further action."
+        )
+    elif lost_approval:
+        steps.append(
+            "The pending approval was lost after restart. Record it as needing fresh "
+            "approval; do not replay the interrupted turn."
+        )
+    elif approval.get("status") == "changed":
+        steps.append(
+            "The pending approval changed after restart; treat the stale approval as "
+            "requiring fresh review."
+        )
+    elif approval.get("status") == "unverified":
+        steps.append(
+            "The pending approval could not be verified against native state; require "
+            "fresh manual review."
+        )
+    else:
+        steps.append(
+            "No pending approval was recorded; treat any missing authorization as "
+            "requiring fresh manual review."
+        )
+    if requires_fresh:
+        steps.append(
+            "In native OpenCode, request and review a fresh manual approval before "
+            "retrying the gated action; never resubmit the original prompt automatically."
+        )
+    if lost_jobs:
+        steps.append(
+            f"Inspect {len(lost_jobs)} unavailable local job(s) via their recovery "
+            "commands before retrying."
+        )
+    return {
+        "status": approval.get("status"),
+        "recorded_present": approval.get("recorded_present"),
+        "recorded_digest_count": approval.get("recorded_digest_count"),
+        "native_observed": approval.get("native_observed"),
+        "native_present": approval.get("native_pending"),
+        "matched_digest_count": approval.get("matched_digest_count"),
+        "visible": True,
+        "recovered": bool(lost_approval and requires_fresh),
+        "requires_fresh_approval": requires_fresh,
+        "requires_fresh_review": bool(approval.get("fresh_review_required")),
+        "replay_allowed": False,
+        "resubmit_allowed": False,
+        "automatic_retry_allowed": False,
+        "automatic_grant_performed": False,
+        "lost_job_visible": bool(lost_jobs),
+        "lost_job_count": len(lost_jobs),
+        "next_steps": steps,
+        "instruction": approval.get("instruction"),
+    }
+
+
+def reconcile_lost_approval(session, native, *, summary=None, state_dir=None, path=None):
+    """Return only a lost-or-changed approval recovery plan without replay.
+
+    This is a focused view over :func:`reconnect_brief`: it never grants or
+    retries an approval, and it surfaces unavailable local jobs alongside the
+    approval so recovery stays visible after an isolated server restart.
+    """
+    brief = reconnect_brief(session, native, summary=summary, state_dir=state_dir, path=path)
+    return _reconcile_lost_approval(
+        brief["approval_recovery"], brief["unavailable_jobs"])
+
+
 def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None):
     """Identify native state and lost local state together before any retry."""
     session = _validate_session(session)
@@ -975,6 +1064,8 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
             "state": approval["status"],
             "instruction": approval["instruction"],
         })
+    lost_approval_recovery = _reconcile_lost_approval(
+        approval, lost["background_jobs"]["unavailable_jobs"])
     active = any(row.get("active") is True for row in jobs)
     if approval["manual_fresh_approval_required"]:
         retry_guidance = (
@@ -1000,6 +1091,7 @@ def reconnect_brief(session, native, *, summary=None, state_dir=None, path=None)
         "inspection_complete": not missing,
         "active_jobs": active,
         "approval_recovery": approval,
+        "lost_approval_recovery": lost_approval_recovery,
         "recovery_paths": recovery,
         "recovery_instructions": [
             entry["instruction"] for entry in recovery if entry.get("instruction")

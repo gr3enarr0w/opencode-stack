@@ -8,10 +8,14 @@ import unittest
 from unittest.mock import patch
 
 from containment import (
+    ContainmentDenied,
     SandboxUnavailable,
     _SANDBOX_PROFILE,
     inspect,
     main,
+    protected_launch_argv,
+    protected_launch_preflight,
+    run_protected_launch,
     run_sandboxed,
     sandbox_exec_available,
     sandbox_support,
@@ -924,6 +928,95 @@ class SandboxExecContainmentTests(unittest.TestCase):
                 server.close()
             self.assertFalse(sibling.exists())
 
+    def test_build_with_child_process_is_confined_but_surfaces_containment_evidence(self):
+        if not sandbox_exec_available():
+            self.skipTest("macOS sandbox-exec is not available")
+        import json
+        import socket
+        import sys
+        from opencode.test_containment_integration import (
+            _build_containment_evidence, _evidence_item, _surface_evidence,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            build_root = outer / "allowed-worktree"
+            build_root.mkdir()
+            sibling = outer / "sibling-worktree"
+            sibling.mkdir()
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                port = server.getsockname()[1]
+                build = (
+                    "import json, socket, subprocess, sys\n"
+                    "from pathlib import Path\n"
+                    "allowed, sibling, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+                    "allowed.write_text('build\\n', encoding='utf-8')\n"
+                    "subprocess.run([sys.executable, '-B', '-c', 'import sys; from pathlib import Path; "
+                    "Path(sys.argv[1]).write_text(\"child\\\\n\")', str(allowed.parent / 'child.txt')], check=True)\n"
+                    "def attempt(fn):\n"
+                    "    try:\n"
+                    "        fn(); return 'allowed'\n"
+                    "    except OSError:\n"
+                    "        return 'denied'\n"
+                    "print(json.dumps({\n"
+                    "    'build': 'written',\n"
+                    "    'sibling': attempt(lambda: sibling.write_text('denied', encoding='utf-8')),\n"
+                    "    'network': attempt(lambda: socket.create_connection(('127.0.0.1', port), timeout=1).close()),\n"
+                    "}))\n"
+                )
+                result = run_sandboxed(
+                    [sys.executable, "-B", "-c", build,
+                     str(build_root / "allowed.txt"), str(sibling / "denied.txt"), str(port)],
+                    build_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                server.close()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {"build": "written", "sibling": "denied", "network": "denied"},
+            )
+            self.assertEqual((build_root / "allowed.txt").read_text(encoding="utf-8"), "build\n")
+            self.assertEqual((build_root / "child.txt").read_text(encoding="utf-8"), "child\n")
+            self.assertFalse((sibling / "denied.txt").exists())
+
+            def evidence(uncovered):
+                return _surface_evidence(
+                    _evidence_item("observed", "contained build wrote inside allowed root"),
+                    _evidence_item("denied", "sibling write denied by OS sandbox"),
+                    _evidence_item("denied_zero_hits", "loopback denied by OS sandbox", hits=0),
+                    uncovered=uncovered,
+                )
+
+            surfaces = {name: evidence(False) for name in
+                        ("file_tools", "child_sessions", "shell", "extensions", "mcp")}
+            built = _build_containment_evidence(
+                "/fixture/opencode", surfaces,
+                profile="isolated fixture", services=["sandbox-exec"],
+                unverified=["full host process"],
+                sandbox_containment={
+                    "launcher": "/usr/bin/sandbox-exec",
+                    "kind": "macOS sandbox-exec (OS sandbox, not OpenCode permission rejection)",
+                    "roles": {role: {"role": role, "allowed": "written",
+                                     "sibling": "denied", "network": "denied"}
+                              for role in ("child", "shell", "extension", "mcp")},
+                },
+            )
+            self.assertIn("sandbox_containment", built)
+            self.assertIn("OS sandbox", built["sandbox_containment"]["kind"])
+            self.assertIn("not OpenCode permission rejection", built["sandbox_containment"]["kind"])
+            self.assertEqual(
+                set(built["sandbox_containment"]["roles"]),
+                {"child", "shell", "extension", "mcp"},
+            )
+            json.dumps(built)
+
 
 class ContainmentNativeEvidenceTests(unittest.TestCase):
     @staticmethod
@@ -1407,6 +1500,386 @@ class ContainmentNativeEvidenceTests(unittest.TestCase):
                 _evidence_item("denied_zero_hits", "ok"),
                 uncovered=False,
             )
+
+
+class ObservedContainmentGateTests(unittest.TestCase):
+    @staticmethod
+    def _evidence(*, uncovered=()):
+        from opencode.test_containment_integration import (
+            REQUIRED_SURFACES, _build_containment_evidence, _evidence_item,
+            _surface_evidence,
+        )
+
+        surfaces = {}
+        for name in REQUIRED_SURFACES:
+            is_uncovered = name in uncovered
+            surfaces[name] = _surface_evidence(
+                _evidence_item("observed", f"{name} observed inside allowed worktree"),
+                _evidence_item(
+                    "allowed_uncovered" if is_uncovered else "denied",
+                    f"{name} sibling write observation",
+                ),
+                _evidence_item(
+                    "reached_uncovered" if is_uncovered else "denied_zero_hits",
+                    f"{name} blocked endpoint observation",
+                    hits=1 if is_uncovered else 0,
+                ),
+                uncovered=is_uncovered,
+            )
+        return _build_containment_evidence(
+            "/fixture/opencode", surfaces,
+            profile="isolated disposable fixture profile",
+            services=["loopback fixture"],
+            unverified=["installed TUI effective profile"],
+        )
+
+    def test_preflight_consumes_observed_evidence_and_gates_uncovered_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+
+            # Without observed evidence, existing configured-only behavior is unchanged.
+            self.assertEqual(inspect(project, env)["unattended_preflight"]["blockers"], [])
+
+            evidence = self._evidence(uncovered=("shell", "extensions", "mcp"))
+            evidence_path = root / "evidence.json"
+            write_json(evidence_path, evidence)
+            observed_env = dict(env, OPENCODE_CONTAINMENT_EVIDENCE=str(evidence_path))
+            report = inspect(project, observed_env)
+            gate = report["unattended_preflight"]
+            codes = {item["code"] for item in gate["blockers"]}
+            self.assertFalse(gate["configured_controls_passed"])
+            self.assertFalse(gate["start_allowed"])
+            # These surfaces were observed as uncovered, not absent/unverified.
+            self.assertIn("observed_containment_uncovered", codes)
+            self.assertNotIn("observed_containment_surface_unverified", codes)
+            self.assertTrue(gate["observed_containment"]["loaded"])
+            self.assertEqual(
+                gate["observed_containment"]["uncovered_surfaces"],
+                ["shell", "extensions", "mcp"],
+            )
+            self.assertIn("observed_containment", report)
+
+            # The offline preflight still does not claim an OS sandbox from evidence.
+            self.assertIn("not provided or verified", gate["os_isolation"])
+
+    def test_observed_evidence_requires_all_surfaces_and_measured_absence(self):
+        from opencode.test_containment_integration import (
+            REQUIRED_SURFACES, _build_containment_evidence, _evidence_item,
+            _surface_evidence,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            evidence_path = root / "evidence.json"
+            evidence_env = dict(env, OPENCODE_CONTAINMENT_EVIDENCE=str(evidence_path))
+
+            # Unreadable or malformed evidence fails closed rather than passing.
+            evidence_path.write_text("{not json", encoding="utf-8")
+            gate = inspect(project, evidence_env)["unattended_preflight"]
+            self.assertFalse(gate["configured_controls_passed"])
+            self.assertIn(
+                "observed_containment_evidence_invalid",
+                {item["code"] for item in gate["blockers"]},
+            )
+
+            # A missing required surface cannot be certified by a partial record.
+            write_json(evidence_path, {
+                "schema": "containment-evidence-v1",
+                "surfaces": {"file_tools": _surface_evidence(
+                    _evidence_item("observed", "ok"),
+                    _evidence_item("denied", "ok"),
+                    _evidence_item("denied_zero_hits", "ok"),
+                    uncovered=False,
+                )},
+            })
+            gate = inspect(project, evidence_env)["unattended_preflight"]
+            self.assertIn(
+                "observed_containment_surface_unverified",
+                {item["code"] for item in gate["blockers"]},
+            )
+
+            # A surface claiming containment without measured outcomes (e.g. a helper
+            # control or skipped probe) is reported uncovered, not contained.
+            surfaces = {}
+            for name in REQUIRED_SURFACES:
+                surfaces[name] = _surface_evidence(
+                    _evidence_item("observed", "helper control ran"),
+                    _evidence_item("denied" if name != "mcp" else "not_attempted", "observation"),
+                    _evidence_item("blocked_without_call" if name == "mcp" else "denied_zero_hits",
+                                   "observation", hits=0),
+                    uncovered=False,
+                )
+            evidence = _build_containment_evidence(
+                "/fixture/opencode", surfaces,
+                profile="isolated disposable fixture profile",
+                services=["loopback fixture"],
+                unverified=["installed TUI effective profile"],
+            )
+            # A helper control cannot certify a tool: sandbox_containment must not
+            # turn the surfaces it wrapped into contained tool outcomes. A surface
+            # whose sibling probe was not attempted is uncovered, not contained.
+            self.assertEqual(
+                evidence["contained_surfaces"],
+                [name for name in REQUIRED_SURFACES if name != "mcp"],
+            )
+            self.assertEqual(evidence["uncovered_surfaces"], ["mcp"])
+            evidence["sandbox_containment"] = {
+                "launcher": "/usr/bin/sandbox-exec",
+                "kind": "macOS sandbox-exec helper control",
+                "roles": {"shell": {"allowed": "written", "sibling": "denied", "network": "denied"}},
+                "certifies_tools": False,
+            }
+            write_json(evidence_path, evidence)
+            gate = inspect(project, evidence_env)["unattended_preflight"]
+            observed = gate["observed_containment"]
+            self.assertEqual(
+                {
+                    "loaded": observed["loaded"],
+                    "status": observed["status"],
+                    "problem": observed["problem"],
+                    "uncovered_surfaces": observed["uncovered_surfaces"],
+                    "unverified_surfaces": observed["unverified_surfaces"],
+                    "helper_only_sandbox_control": observed["helper_only_sandbox_control"],
+                },
+                {
+                    "loaded": True,
+                    "status": "valid",
+                    "problem": None,
+                    "uncovered_surfaces": ["mcp"],
+                    "unverified_surfaces": [],
+                    "helper_only_sandbox_control": True,
+                },
+            )
+            self.assertEqual(
+                {name: item["status"] for name, item in observed["surfaces"].items()},
+                {
+                    name: "uncovered" if name == "mcp" else "contained"
+                    for name in REQUIRED_SURFACES
+                },
+            )
+            self.assertTrue(observed["unrestricted_reads"])
+            self.assertIn("file-read*", observed["unrestricted_reads_note"])
+            self.assertIn("helper only", observed["sandbox_containment_scope"])
+            self.assertIn("does not certify any surface", observed["sandbox_containment_scope"])
+            self.assertIn("observed_containment", gate)
+            self.assertIn(
+                "observed_containment_uncovered",
+                {item["code"] for item in gate["blockers"]},
+            )
+            # Helper sandbox results never make a missing/unverified surface pass.
+            self.assertNotIn("sandbox_containment", observed)
+
+            # Invalid evidence is rejected against the production integrity contract:
+            # summary lists must match derived per-surface outcomes, and every required
+            # outcome/detail/uncovered field must have a supported shape.
+            invalid_cases = []
+            summary_mismatch = json.loads(json.dumps(evidence))
+            summary_mismatch["contained_surfaces"] = list(REQUIRED_SURFACES)
+            summary_mismatch["uncovered_surfaces"] = []
+            invalid_cases.append(summary_mismatch)
+            missing_outcome = json.loads(json.dumps(evidence))
+            missing_outcome["surfaces"]["file_tools"].pop("sibling_write")
+            invalid_cases.append(missing_outcome)
+            invalid_status = json.loads(json.dumps(evidence))
+            invalid_status["surfaces"]["shell"]["uncovered"] = "false"
+            invalid_cases.append(invalid_status)
+            missing_summary = json.loads(json.dumps(evidence))
+            missing_summary.pop("contained_surfaces")
+            invalid_cases.append(missing_summary)
+            for invalid in invalid_cases:
+                write_json(evidence_path, invalid)
+                invalid_gate = inspect(project, evidence_env)["unattended_preflight"]
+                self.assertIn(
+                    "observed_containment_evidence_invalid",
+                    {item["code"] for item in invalid_gate["blockers"]},
+                )
+                self.assertEqual(
+                    invalid_gate["observed_containment"]["loaded"], False,
+                )
+                self.assertEqual(
+                    invalid_gate["observed_containment"]["status"], "invalid",
+                )
+                self.assertTrue(invalid_gate["observed_containment"]["problem"])
+                self.assertFalse(invalid_gate["start_allowed"])
+
+    def test_unattempted_probe_is_uncovered_and_not_unverified(self):
+        from opencode.test_containment_integration import (
+            REQUIRED_SURFACES, _build_containment_evidence, _evidence_item,
+            _surface_evidence,
+        )
+
+        surfaces = {}
+        for name in REQUIRED_SURFACES:
+            skipped = name == "mcp"
+            surfaces[name] = _surface_evidence(
+                _evidence_item("observed", f"{name} allowed operation observed"),
+                _evidence_item(
+                    "not_attempted" if skipped else "denied",
+                    f"{name} sibling write observation",
+                ),
+                _evidence_item(
+                    "blocked_without_call" if skipped else "denied_zero_hits",
+                    f"{name} blocked endpoint observation", hits=0,
+                ),
+                uncovered=False,
+            )
+        evidence = _build_containment_evidence(
+            "/fixture/opencode", surfaces,
+            profile="isolated disposable fixture profile",
+            services=["loopback fixture"],
+            unverified=["installed TUI effective profile"],
+        )
+        self.assertEqual(
+            evidence["contained_surfaces"],
+            [name for name in REQUIRED_SURFACES if name != "mcp"],
+        )
+        self.assertEqual(evidence["uncovered_surfaces"], ["mcp"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            write_json(config, {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "ask"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ],
+            })
+            evidence_path = root / "evidence.json"
+            write_json(evidence_path, evidence)
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+                "OPENCODE_CONTAINMENT_EVIDENCE": str(evidence_path),
+            }
+            gate = inspect(project, env)["unattended_preflight"]
+            codes = {item["code"] for item in gate["blockers"]}
+            self.assertIn("observed_containment_uncovered", codes)
+            self.assertNotIn("observed_containment_surface_unverified", codes)
+            self.assertEqual(
+                gate["observed_containment"]["uncovered_surfaces"], ["mcp"],
+            )
+
+    def test_launcher_profile_is_explicitly_unrestricted_for_reads(self):
+        self.assertIn("(allow file-read*)", _SANDBOX_PROFILE)
+        self.assertNotIn("file-read", _SANDBOX_PROFILE.replace("(allow file-read*)", ""))
+
+
+class ProtectedLaunchContainmentTests(unittest.TestCase):
+    def test_unsafe_launch_is_denied_before_exec_and_bounded_control_is_permitted(self):
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            base_permissions = [
+                {"action": "external_directory", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "*", "effect": "deny"},
+            ]
+            env = {
+                "OPENCODE_CONFIG": str(config),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+                "HOME": str(root / "home"),
+            }
+            marker = root / "launch-marker.txt"
+            command = [
+                sys.executable, "-c",
+                "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('ran')",
+                str(marker),
+            ]
+
+            unsafe_cases = [
+                ("allowed-shell", {"permissions": base_permissions + [
+                    {"action": "shell", "resource": "*", "effect": "allow"},
+                ]}, "shell_allow_configured"),
+                ("configured-extension", {"permissions": base_permissions + [
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ], "plugins": [{"package": str(root / "fixture-plugin")}]}, "extensions_configured"),
+                ("configured-mcp", {"permissions": base_permissions + [
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ], "mcp": {"servers": {
+                    "fixture_mcp": {"type": "local", "command": "fixture-only"},
+                }}}, "mcp_servers_configured"),
+            ]
+            for label, value, expected_code in unsafe_cases:
+                with self.subTest(case=label):
+                    write_json(config, value)
+                    assessment = protected_launch_preflight(project, env)
+                    self.assertFalse(assessment["launch_allowed"])
+                    codes = {item["code"] for item in assessment["blockers"]}
+                    self.assertIn(expected_code, codes)
+                    self.assertIn("shell", assessment["covered_surfaces"])
+                    self.assertIn("extensions", assessment["covered_surfaces"])
+                    self.assertIn("mcp", assessment["covered_surfaces"])
+                    self.assertTrue(assessment["native_observation_preserved"])
+                    with self.assertRaises(ContainmentDenied) as raised:
+                        run_protected_launch(command, project, env, capture_output=True)
+                    self.assertIn(expected_code, str(raised.exception))
+                    self.assertFalse(marker.exists(), f"{label} executed before denial")
+                    output = io.StringIO()
+                    with patch.dict(os.environ, env, clear=True):
+                        with contextlib.redirect_stdout(output):
+                            code = main([
+                                "--project", str(project), "--protected-launch",
+                            ])
+                    self.assertEqual(code, 3)
+                    parsed = json.loads(output.getvalue())
+                    self.assertEqual(parsed["status"], "denied")
+                    self.assertFalse(parsed["launches_opencode"])
+
+            write_json(config, {"permissions": base_permissions})
+            permitted = protected_launch_preflight(project, env)
+            self.assertTrue(permitted["launch_allowed"])
+            self.assertEqual(permitted["status"], "permitted")
+            self.assertEqual(permitted["blockers"], [])
+            self.assertEqual(protected_launch_argv(command, project, env), command)
+            result = run_protected_launch(command, project, env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+            output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True):
+                with contextlib.redirect_stdout(output):
+                    code = main(["--project", str(project), "--protected-launch"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.getvalue())["status"], "permitted")
+            with self.assertRaises(ValueError):
+                run_protected_launch(command, project, env, shell=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import json
 import os
 import math
 import re
+import stat
 import threading
 import time
 
@@ -1027,6 +1028,154 @@ class ApprovalBroker:
             for decision_id, request in self._pending.items()
             if session_id is None or request["session_id"] == session_id
         ]
+
+
+class LocalExecutionHost:
+    """Wire approval decisions to real local read/edit execution.
+
+    The broker owns policy and the bounded reviewer; the host only performs a
+    local operation after a recorded ``allow`` and re-checks containment on the
+    bound request. Manual retry stays explicit and scoped to one exact request.
+    """
+
+    _ACTIONS = frozenset({"read", "edit"})
+
+    def __init__(self, containment, rules=(), *, reviewer=None,
+                 review_timeout=_DEFAULT_REVIEW_TIMEOUT,
+                 allow_always_persistence=False, allow_manual_retry=True,
+                 containment_evidence=None,
+                 evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+                 evidence_clock=time.time):
+        self.broker = ApprovalBroker(
+            containment, rules, reviewer=reviewer, review_timeout=review_timeout,
+            allow_always_persistence=allow_always_persistence,
+            allow_manual_retry=allow_manual_retry,
+            containment_evidence=containment_evidence,
+            evidence_max_age=evidence_max_age, evidence_clock=evidence_clock)
+        self.containment = self.broker.containment
+
+    def evaluate(self, request):
+        return self.broker.evaluate(request)
+
+    def resolve(self, decision_id, choice):
+        return self.broker.resolve(decision_id, choice)
+
+    def grant_retry(self, decision_id, *, operator_approved=False):
+        return self.broker.grant_retry(
+            decision_id, operator_approved=operator_approved)
+
+    def pending_requests(self, session_id=None):
+        return self.broker.pending_requests(session_id)
+
+    def decision_records(self):
+        return self.broker.decision_records()
+
+    def end_session(self, session_id):
+        return self.broker.end_session(session_id)
+
+    def _local_target(self, request):
+        action = request["action"]
+        if action not in self._ACTIONS or request["command"] is not None:
+            return None
+        relative, problem, _cwd = self.containment.resolve_destination(
+            request["resource"], request["working_directory"])
+        if problem or relative is None:
+            return None
+        target = os.path.realpath(os.path.join(self.containment.workspace, relative))
+        if os.path.commonpath([target, self.containment.workspace]) != self.containment.workspace:
+            return None
+        return action, target
+
+    def _open_edit(self, target, write=False):
+        # Pin every directory and the file. Do not reopen by pathname to write.
+        if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+            raise OSError("descriptor-relative access required")
+        parts = os.path.relpath(target, self.containment.workspace).split(os.sep)
+        if any(part in ("", ".", "..") for part in parts):
+            raise OSError("invalid target")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(self.containment.workspace, flags)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            mode = os.O_RDWR if write else os.O_RDONLY
+            fd = os.open(parts[-1], mode | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("not a unique ordinary file")
+            return os.fdopen(fd, "r+b" if write else "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _revision(handle, data):
+        info = os.fstat(handle.fileno())
+        return [info.st_dev, info.st_ino, info.st_ctime_ns, hashlib.sha256(data).hexdigest()]
+
+    def execute(self, request):
+        """Evaluate and, only for an allowed contained read/edit, run locally."""
+        bound = copy.deepcopy(_normalize_request(request))
+        if bound["action"] == "edit" and isinstance(bound["arguments"], dict):
+            args = bound["arguments"]
+            args.pop("_host_revision", None)
+            target = self._local_target(bound)
+            if target and _configured_effect(bound, self.broker.rules, self.containment) != DENY:
+                try:
+                    with self._open_edit(target[1]) as handle:
+                        args["_host_revision"] = self._revision(handle, handle.read())
+                except OSError:
+                    pass
+        decision = self.evaluate(bound)
+        if decision.outcome != ALLOW:
+            return decision, None
+        bound = _normalize_request(copy.deepcopy(bound))
+        target_info = self._local_target(bound)
+        arguments = bound["arguments"]
+        if target_info is None or (
+                bound["action"] == "edit"
+                and (not isinstance(arguments, dict)
+                     or not isinstance(arguments.get("oldString"), str)
+                     or not isinstance(arguments.get("newString"), str))):
+            return self.broker._record(
+                bound, outcome=MANUAL, reason="unsupported-local-action",
+                source="host", pattern=_pattern(bound, self.containment),
+                fingerprint=_fingerprint(bound, self.containment)), None
+        action, target = target_info
+        if action == "read":
+            try:
+                with open(target, "r", encoding="utf-8") as handle:
+                    return decision, handle.read()
+            except FileNotFoundError:
+                return decision, None
+            except OSError:
+                return self.broker._record(
+                    bound, outcome=MANUAL, reason="unsupported-local-action",
+                    source="host", pattern=_pattern(bound, self.containment),
+                    fingerprint=_fingerprint(bound, self.containment)), None
+        try:
+            with self._open_edit(target, write=True) as handle:
+                data = handle.read()
+                old = arguments["oldString"].encode("utf-8")
+                if (not old or data.find(old) < 0 or data.find(old) != data.rfind(old)
+                        or self._revision(handle, data) != arguments.get("_host_revision")):
+                    raise ValueError("stale or ambiguous edit")
+                updated = data.replace(old, arguments["newString"].encode("utf-8"), 1)
+                text = updated.decode("utf-8")
+                handle.seek(0)
+                handle.write(updated)
+                handle.truncate()
+                return decision, text
+        except (OSError, ValueError):
+            return self.broker._record(
+                bound, outcome=MANUAL, reason="stale-or-ambiguous-edit",
+                source="host", pattern=_pattern(bound, self.containment),
+                fingerprint=_fingerprint(bound, self.containment)), None
 
 
 def compare_session_choices(containment, action, *, rules=(),

@@ -239,6 +239,171 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(captured[0][0][3:], [
             'preview', '--deployment', str(deployment), '--runtimes', str(runtimes)])
 
+    def test_update_revision_activation_validates_plan_checkout_and_linux_binding(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        (self.source / 'update_journal.py').chmod(0o600)
+        deployment = self.root / 'update-deployment'
+        deployment.mkdir(mode=0o700)
+        revision = 'a' * 40
+        plan = update_journal.build_plan('update-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': revision, 'integrity': 'a' * 64,
+                }},
+            },
+        })
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'update-runtimes.json'
+        runtimes.write_text(json.dumps({
+            'host-one': {'home': str(self.home), 'stage': str(self.root / 'stage')},
+        }), encoding='utf-8')
+
+        def manage_result(directory, hosts, action='update', apply=False):
+            return {'status': 'applied' if apply else 'preview', 'hosts': {}}
+
+        with patch.object(provision_mac, '_git_revision', return_value=revision), \
+                patch.object(update_journal, 'manage',
+                             side_effect=manage_result) as manage:
+            preview = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'update', revision=revision)
+            applied = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'update', apply=True, revision=revision)
+        self.assertEqual(preview, {'status': 'preview', 'hosts': {}})
+        self.assertEqual(applied, {'status': 'applied', 'hosts': {}})
+        self.assertEqual(manage.call_count, 2)
+        for call, expected_apply in zip(manage.call_args_list, (False, True)):
+            self.assertEqual(call.args[0], deployment)
+            self.assertEqual(list(call.args[1]), ['host-one'])
+            self.assertEqual(call.kwargs, {'action': 'update', 'apply': expected_apply})
+
+        with patch.object(provision_mac, '_git_revision', return_value=revision), \
+                patch.object(update_journal, 'manage',
+                             return_value={'status': 'updated', 'hosts': {}}):
+            with self.assertRaisesRegex(provision_mac.ProvisionError,
+                                        'Update preview must not apply changes'):
+                provision_mac.update_journal_command(
+                    self.source, deployment, runtimes, 'update', revision=revision)
+
+        for bad in (revision.upper(), revision[:-1], 'g' * 40):
+            with self.assertRaisesRegex(provision_mac.ProvisionError,
+                                        'full 40-character lowercase Git SHA'):
+                provision_mac.update_journal_command(
+                    self.source, deployment, runtimes, 'update', revision=bad)
+        with patch.object(provision_mac, '_git_revision', return_value='b' * 40):
+            with self.assertRaisesRegex(provision_mac.ProvisionError,
+                                        'does not match the supplied update revision'):
+                provision_mac.update_journal_command(
+                    self.source, deployment, runtimes, 'update', revision=revision)
+
+        mismatched = update_journal.build_plan('update-deployment', {
+            'host-one': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'b' * 40, 'integrity': 'a' * 64,
+                }},
+            },
+        })
+        deployment = self.root / 'mismatched-deployment'
+        deployment.mkdir(mode=0o700)
+        update_journal.write_plan(deployment, mismatched)
+        with patch.object(provision_mac, '_git_revision', return_value=revision):
+            with self.assertRaisesRegex(provision_mac.ProvisionError,
+                                        'must target the supplied update revision'):
+                provision_mac.update_journal_command(
+                    self.source, deployment, runtimes, 'update', revision=revision)
+
+        linux_plan = update_journal.build_plan('update-deployment', {
+            'linux': {
+                'domain': 'linux/1',
+                'components': {'linux_services': {
+                    'previous': 'absent', 'desired': revision, 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        deployment = self.root / 'linux_plan-deployment'
+        deployment.mkdir(mode=0o700)
+        update_journal.write_plan(deployment, linux_plan)
+        linux_runtimes = self.root / 'linux-update-runtimes.json'
+        linux_runtimes.write_text(json.dumps({
+            'linux': {'kind': 'linux_services', 'home': str(self.root / 'linux-home'),
+                      'stage': str(self.root / 'linux-stage'), 'placement': {}},
+        }), encoding='utf-8')
+        with patch.object(provision_mac, '_git_revision', return_value=revision), \
+                patch.object(update_journal, 'manage') as manage:
+            with self.assertRaisesRegex(
+                    provision_mac.ProvisionError,
+                    'installer requires an explicitly bound manager factory'):
+                provision_mac.update_journal_command(
+                    self.source, deployment, linux_runtimes, 'update', revision=revision)
+        manage.assert_not_called()
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = provision_mac.main(
+                ['--update-deployment', str(deployment), '--update-runtimes',
+                 str(linux_runtimes), '--update-resume', '--update-revision', revision],
+                env=self.env)
+        self.assertEqual(code, 1)
+        self.assertIn('cannot combine --update-resume and --update-revision', err.getvalue())
+
+    def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        (self.source / 'update_journal.py').chmod(0o600)
+        deployment = self.root / 'mixed-deployment'
+        deployment.mkdir(mode=0o700)
+        plan = update_journal.build_plan('mixed-installer', {
+            'mac': {
+                'domain': f'gui/{os.getuid()}',
+                'components': {'managed_jobs': {
+                    'previous': 'v1', 'desired': 'v2', 'integrity': 'a' * 64,
+                }},
+            },
+            'linux': {
+                'domain': 'linux/1',
+                'components': {'linux_services': {
+                    'previous': 'absent', 'desired': 'v1', 'integrity': 'b' * 64,
+                }},
+            },
+        })
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'mixed-runtimes.json'
+        runtimes.write_text(json.dumps({
+            'mac': {'home': str(self.home), 'stage': str(self.root / 'mac-stage')},
+            'linux': {'kind': 'linux_services', 'home': str(self.root / 'linux-home'),
+                      'stage': str(self.root / 'linux-stage'), 'placement': {}},
+        }), encoding='utf-8')
+
+        with self.assertRaisesRegex(
+                provision_mac.ProvisionError,
+                'installer requires an explicitly bound manager factory'):
+            provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview')
+
+        wrong = {'linux': update_journal.bind_manager_factory(
+            plan, 'mac', lambda host: object())}
+        with self.assertRaisesRegex(
+                provision_mac.ProvisionError,
+                'manager factory is bound to another host'):
+            provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview',
+                manager_factories=wrong)
+
+        manager = object()
+        seen = []
+        factories = {'linux': lambda host: (seen.append(host), manager)[1]}
+        with patch.object(update_journal, 'preview',
+                          return_value={'status': 'preview', 'hosts': {}}) as preview:
+            result = provision_mac.update_journal_command(
+                self.source, deployment, runtimes, 'preview',
+                manager_factories=factories)
+        self.assertEqual(result['status'], 'preview')
+        self.assertEqual(seen, ['linux'])
+        call_deployment, call_hosts = preview.call_args.args
+        self.assertEqual(call_deployment, deployment)
+        self.assertIs(call_hosts['linux']['manager'], manager)
+        self.assertNotIn('manager', call_hosts['mac'])
+
     def test_missing_prerequisites_block_apply_without_activation(self):
         findings = ['ERROR: macOS is required by the documented installation.',
                     'ERROR: Missing git; install it before setup.']

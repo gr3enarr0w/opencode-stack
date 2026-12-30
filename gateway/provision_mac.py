@@ -110,7 +110,7 @@ def _run_tool(gateway, script, args, home, env, label, timeout=120):
     return result
 
 
-def _update_journal_runtime(source, deployment, runtimes_path):
+def _update_journal_runtime(source, deployment, runtimes_path, manager_factories=None):
     """Validate explicit journal inputs and local host identities before running."""
     try:
         import update_journal
@@ -118,7 +118,18 @@ def _update_journal_runtime(source, deployment, runtimes_path):
         raise ProvisionError('The update journal tool is unavailable in the gateway source.') from None
     try:
         plan = update_journal.read_plan(deployment)
-        hosts = update_journal.load_cli_runtimes(runtimes_path, plan)
+        if manager_factories is None:
+            hosts = update_journal.load_installer_runtimes(runtimes_path, plan, None)
+        else:
+            _require(isinstance(manager_factories, dict),
+                     'manager factory bindings must be an explicit host mapping')
+            bindings = {}
+            for host_name, factory in manager_factories.items():
+                bindings[host_name] = (
+                    update_journal.bind_manager_factory(plan, host_name, factory)
+                    if callable(factory) else factory
+                )
+            hosts = update_journal.load_installer_runtimes(runtimes_path, plan, bindings)
     except update_journal.UpdateJournalError as exc:
         raise ProvisionError(str(exc)) from None
     except (OSError, ValueError, TypeError, RecursionError):
@@ -129,10 +140,36 @@ def _update_journal_runtime(source, deployment, runtimes_path):
     return update_journal, script, plan, hosts
 
 
-def update_journal_command(source, deployment, runtimes_path, action, apply=False):
-    """Run only the fixed local update_journal preview or resume CLI."""
-    _require(action in ('preview', 'resume'), 'unknown update journal installer action')
-    _require(action == 'resume' or not apply, 'preview cannot apply changes')
+def _is_full_git_revision(value):
+    return (isinstance(value, str) and len(value) == 40
+            and all(char in '0123456789abcdef' for char in value))
+
+
+def _git_revision(source):
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=str(source), env=_safe_env(None),
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ProvisionError('Cannot verify the current gateway Git revision.') from None
+    revision = result.stdout.strip() if isinstance(result.stdout, str) else ''
+    if result.returncode != 0 or not _is_full_git_revision(revision):
+        raise ProvisionError('Cannot verify the current gateway Git revision.')
+    return revision
+
+
+def update_journal_command(source, deployment, runtimes_path, action, apply=False,
+                           manager_factories=None, revision=None):
+    """Run only the fixed local update_journal preview, resume or update route."""
+    _require(action in ('preview', 'resume', 'update'),
+             'unknown update journal installer action')
+    if action == 'update':
+        _require(_is_full_git_revision(revision),
+                 'Update revision must be a full 40-character lowercase Git SHA.')
+    else:
+        _require(revision is None, 'Update revision is only valid for update activation.')
+    _require(action in ('resume', 'update') or not apply, 'preview cannot apply changes')
     source = Path(source)
     deployment = Path(deployment)
     runtimes_path = Path(runtimes_path)
@@ -140,8 +177,49 @@ def update_journal_command(source, deployment, runtimes_path, action, apply=Fals
              'Update deployment must be an absolute path without parent traversal.')
     _require(runtimes_path.is_absolute() and '..' not in runtimes_path.parts,
              'Update runtimes must be an absolute path without parent traversal.')
-    update_journal, script, plan, _ = _update_journal_runtime(
-        source, deployment, runtimes_path)
+    update_journal, script, plan, hosts = _update_journal_runtime(
+        source, deployment, runtimes_path, manager_factories)
+    if action == 'update':
+        plan_hosts = plan.get('hosts')
+        _require(isinstance(plan_hosts, dict) and hosts
+                 and set(hosts) <= set(plan_hosts),
+                 'Update deployment plan is missing selected host entries.')
+        for host_name in sorted(hosts):
+            host_plan = plan_hosts[host_name]
+            components = host_plan.get('components') if isinstance(host_plan, dict) else None
+            _require(isinstance(components, dict),
+                     'Update deployment plan is missing selected host components.')
+            for component in components.values():
+                _require(isinstance(component, dict)
+                         and component.get('desired') == revision,
+                         'Every selected plan component must target the supplied update revision.')
+        _require(_git_revision(source) == revision,
+                 'Gateway checkout revision does not match the supplied update revision.')
+        try:
+            report = update_journal.manage(
+                deployment, hosts, action='update', apply=apply)
+        except update_journal.UpdateJournalError as exc:
+            raise ProvisionError(str(exc)) from None
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise ProvisionError(
+                'The update journal refused or failed this action; nothing was bypassed.'
+            ) from None
+        if not apply:
+            status = report.get('status') if isinstance(report, dict) else None
+            _require(status in ('preview', 'noop'),
+                     'Update preview must not apply changes.')
+        return report
+    if any(runtime.get('kind') == 'linux_services' for runtime in hosts.values()):
+        try:
+            if action == 'preview':
+                return update_journal.preview(deployment, hosts)
+            return update_journal.resume(deployment, hosts, apply=apply)
+        except update_journal.UpdateJournalError as exc:
+            raise ProvisionError(str(exc)) from None
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise ProvisionError(
+                'The update journal refused or failed this action; nothing was bypassed.'
+            ) from None
     argv = [sys.executable, '-B', str(script), action,
             '--deployment', str(deployment), '--runtimes', str(runtimes_path)]
     if action == 'resume' and apply:
@@ -1787,13 +1865,16 @@ def build_parser():
                         help='Explicit validated per-host runtime JSON file for the update journal')
     parser.add_argument('--update-resume', action='store_true',
                         help='Preview an interrupted update journal; use --apply to resume it')
+    parser.add_argument('--update-revision',
+                        help='Activate an update plan targeting one full lowercase 40-char Git SHA')
     return parser
 
 
 def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, sleep=time.sleep):
     parser = build_parser()
     args = parser.parse_args(argv)
-    update_requested = bool(args.update_deployment or args.update_runtimes or args.update_resume)
+    update_requested = bool(args.update_deployment or args.update_runtimes
+                            or args.update_resume or args.update_revision)
     if args.home is None:
         args.home = Path.home()
     if args.gateway is None:
@@ -1808,14 +1889,22 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
                 raise ProvisionError(
                     'Update journal mode cannot be combined with provisioning or rollback options.'
                 )
+            if args.update_resume and args.update_revision:
+                raise ProvisionError(
+                    'Update journal mode cannot combine --update-resume and --update-revision.'
+                )
             if (args.home != Path.home()
                     or args.gateway != Path(__file__).resolve().parent):
                 raise ProvisionError(
                     'Update journal mode uses explicit deployment and runtime files, not --home or --gateway.'
                 )
+            if args.update_revision:
+                action, revision = 'update', args.update_revision
+            else:
+                action, revision = ('resume' if args.update_resume else 'preview'), None
             report = update_journal_command(
                 args.gateway, args.update_deployment, args.update_runtimes,
-                'resume' if args.update_resume else 'preview', args.apply,
+                action, args.apply, revision=revision,
             )
         elif args.rollback:
             report = rollback(args.home, args.gateway, env, args.apply,

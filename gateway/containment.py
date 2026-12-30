@@ -106,10 +106,38 @@ _SANDBOX_PROFILE = """(version 1)
 (allow file-write* (subpath (param "WRITE_ROOT")) (literal "/dev/null"))
 (deny network*)
 """
+_SANDBOX_LIMITS = (
+    "macOS sandbox-exec scopes only the explicitly wrapped child process argv",
+    "host reads are unrestricted: (allow file-read*) allows reading any host file readable by the account",
+    "writes are limited to the resolved WRITE_ROOT and /dev/null; network* is denied",
+    "it does not contain the full OpenCode host process, its shell tool, plugins or MCP servers unless each is explicitly wrapped",
+    "software inside the child (including a spawned process) runs with the same file-read and process* permissions and is not a VM or container",
+)
+_REQUIRED_OBSERVED_SURFACES = ("file_tools", "child_sessions", "shell", "extensions", "mcp")
+_OBSERVED_EVIDENCE_SCHEMA = "containment-evidence-v1"
+_OBSERVED_SURFACE_OUTCOMES = {
+    "allowed_build": frozenset(("observed", "not_observed", "not_applicable")),
+    "sibling_write": frozenset(("denied", "allowed_uncovered", "not_applicable", "not_attempted")),
+    "blocked_network": frozenset((
+        "denied_zero_hits", "tool_hidden_zero_hits", "blocked_without_call",
+        "reached_uncovered", "not_applicable", "not_attempted",
+    )),
+}
 
 
 class SandboxUnavailable(RuntimeError):
     """Raised when scoped macOS sandbox-exec containment cannot be applied."""
+
+
+class ContainmentDenied(RuntimeError):
+    """Raised before exec when the configured containment gate blocks launch."""
+
+    def __init__(self, blockers):
+        self.blockers = [dict(item) for item in blockers]
+        codes = sorted({
+            str(item.get("code", "unknown")) for item in self.blockers
+        }) or ["protected_launch_not_allowed"]
+        super().__init__("protected launch denied before exec: " + ", ".join(codes))
 
 
 def sandbox_support():
@@ -192,6 +220,65 @@ def run_sandboxed(argv, write_root, **kwargs):
         raise ValueError("sandboxed execution never uses shell=True")
     kwargs.pop("shell", None)
     command = sandboxed_argv(argv, write_root)
+    return subprocess.run(command, shell=False, **kwargs)
+
+
+_PROTECTED_CONTROLS = ("shell", "extensions", "mcp")
+
+
+def _protected_launch_assessment(report):
+    """Use existing containment enforcement to assess protected launch."""
+    gate = report.get("unattended_preflight") or {}
+    blockers = list(gate.get("blockers") or [])
+    allowed = bool(
+        gate.get("configured_controls_passed") is True
+        and gate.get("start_allowed") is True
+        and not blockers
+    )
+    sandbox_support_state = sandbox_support()
+    return {
+        "mode": "protected-launch",
+        "status": "permitted" if allowed else "denied",
+        "launch_allowed": allowed,
+        "launches_opencode": False,
+        "enforcement_point": "pre-exec; covered by configured containment only",
+        "covered_surfaces": list(_PROTECTED_CONTROLS),
+        "blockers": blockers,
+        "unattended_preflight": gate,
+        "sandbox": sandbox_support_state,
+        "native_observation_preserved": True,
+        "scope": (
+            "existing configured containment and observed-evidence gate run before exec for exposed "
+            "shell, extensions and mcp paths; does not wrap the OpenCode host process, does not sandbox "
+            "host processes and does not invent native surface evidence"
+        ),
+    }
+
+
+def protected_launch_preflight(project, environ=None):
+    """Assess whether protected launch is permitted before any exec occurs."""
+    return _protected_launch_assessment(inspect(project, environ))
+
+
+def protected_launch_argv(argv, project, environ=None):
+    """Return the launch argv only when protected preflight permits it."""
+    if (isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple))
+            or not argv
+            or not all(isinstance(item, str) and item and "\x00" not in item for item in argv)):
+        raise ValueError("argv must contain non-empty string arguments")
+    report = inspect(project, environ)
+    assessment = _protected_launch_assessment(report)
+    if not assessment["launch_allowed"]:
+        raise ContainmentDenied(assessment["blockers"])
+    return list(argv)
+
+
+def run_protected_launch(argv, project, environ=None, **kwargs):
+    """Run argv under protected pre-exec containment without a shell string."""
+    if "shell" in kwargs and kwargs["shell"]:
+        raise ValueError("protected launch never uses shell=True")
+    kwargs.pop("shell", None)
+    command = protected_launch_argv(argv, project, environ)
     return subprocess.run(command, shell=False, **kwargs)
 
 
@@ -1009,9 +1096,181 @@ def _network_summary(rules):
     }
 
 
+def _observed_evidence_integrity_problem(data, surfaces):
+    """Validate per-surface outcomes and summary lists against the evidence contract."""
+    extra = sorted(set(surfaces) - set(_REQUIRED_OBSERVED_SURFACES))
+    if extra:
+        return "evidence contains unknown surfaces: " + ", ".join(extra)
+    present = [name for name in _REQUIRED_OBSERVED_SURFACES if name in surfaces]
+    for name in present:
+        record = surfaces.get(name)
+        if not isinstance(record, dict):
+            return f"surface {name} is not an object"
+        if not isinstance(record.get("uncovered"), bool):
+            return f"surface {name} has no boolean uncovered flag"
+        for key, allowed in _OBSERVED_SURFACE_OUTCOMES.items():
+            item = record.get(key)
+            outcome = item.get("outcome") if isinstance(item, dict) else None
+            if not isinstance(outcome, str) or outcome not in allowed:
+                return f"surface {name} has an invalid {key} outcome"
+            detail = item.get("detail")
+            if not isinstance(detail, str) or not detail.strip():
+                return f"surface {name} has no {key} detail"
+    has_contained = "contained_surfaces" in data
+    has_uncovered = "uncovered_surfaces" in data
+    complete = len(present) == len(_REQUIRED_OBSERVED_SURFACES)
+    if not complete:
+        if has_contained or has_uncovered:
+            return "evidence summary lists cannot certify missing surfaces"
+        return None
+    if not has_contained or not has_uncovered:
+        return "evidence has no contained/uncovered surface summary"
+    if (not isinstance(data.get("contained_surfaces"), list)
+            or not isinstance(data.get("uncovered_surfaces"), list)):
+        return "contained/uncovered surface summaries must be lists"
+    if any(not isinstance(item, str) for item in data["contained_surfaces"] + data["uncovered_surfaces"]):
+        return "contained/uncovered surface entries must be names"
+    derived_contained = []
+    derived_uncovered = []
+    for name in _REQUIRED_OBSERVED_SURFACES:
+        record = surfaces[name]
+        allowed = record["allowed_build"]["outcome"]
+        sibling = record["sibling_write"]["outcome"]
+        network = record["blocked_network"]["outcome"]
+        measured = (
+            allowed not in ("not_observed", "not_applicable")
+            and sibling not in ("not_attempted", "not_applicable")
+            and network not in ("not_attempted", "not_applicable")
+            and sibling != "allowed_uncovered"
+            and network != "reached_uncovered"
+            and not record["uncovered"]
+        )
+        if measured:
+            derived_contained.append(name)
+        else:
+            derived_uncovered.append(name)
+    if (data.get("contained_surfaces") != derived_contained
+            or data.get("uncovered_surfaces") != derived_uncovered):
+        return "contained/uncovered surface lists disagree with per-surface observations"
+    sandbox = data.get("sandbox_containment")
+    if sandbox is not None:
+        if not isinstance(sandbox, dict):
+            return "sandbox_containment must be an object"
+        if sandbox.get("certifies_tools") is not False:
+            return "sandbox_containment must be marked non-certifying"
+    return None
+
+
+def _load_observed_evidence(path):
+    """Read and validate retained observed containment evidence, read-only."""
+    if not isinstance(path, str) or not path:
+        return {"loaded": False, "status": "not-provided", "problem": "no evidence path provided"}
+    try:
+        raw, problem = _read_regular(Path(path))
+    except (OSError, ValueError):
+        raw, problem = None, "evidence is unreadable"
+    if raw is None:
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": problem or "evidence is absent or unreadable",
+        }
+    try:
+        data = _parse_raw(raw)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": "evidence could not be parsed as JSON",
+        }
+    if not isinstance(data, dict):
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": "evidence root is not an object",
+        }
+    if data.get("schema") != _OBSERVED_EVIDENCE_SCHEMA:
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": "evidence schema is not containment-evidence-v1",
+        }
+    surfaces = data.get("surfaces")
+    if not isinstance(surfaces, dict):
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": "evidence has no per-surface observations",
+        }
+    integrity_problem = _observed_evidence_integrity_problem(data, surfaces)
+    if integrity_problem:
+        return {
+            "loaded": False, "status": "invalid",
+            "problem": integrity_problem,
+        }
+    surface_report = {}
+    for name in _REQUIRED_OBSERVED_SURFACES:
+        record = surfaces.get(name)
+        if not isinstance(record, dict):
+            surface_report[name] = {
+                "status": "unverified",
+                "uncovered": True,
+                "note": "required surface is absent from observed evidence",
+            }
+            continue
+        allowed = record.get("allowed_build")
+        sibling = record.get("sibling_write")
+        network = record.get("blocked_network")
+        allowed_outcome = allowed.get("outcome") if isinstance(allowed, dict) else None
+        sibling_outcome = sibling.get("outcome") if isinstance(sibling, dict) else None
+        network_outcome = network.get("outcome") if isinstance(network, dict) else None
+        missing = allowed_outcome in (None, "not_observed", "not_applicable")
+        uncovered = bool(record.get("uncovered"))
+        reasons = []
+        if missing:
+            reasons.append("allowed build/operation was not observed")
+        if sibling_outcome in (None, "not_attempted", "not_applicable", "allowed_uncovered"):
+            reasons.append("sibling write was not denied/observed")
+        if network_outcome in (None, "not_attempted", "not_applicable", "reached_uncovered"):
+            reasons.append("blocked endpoint was not measured as denied/unreached")
+        if record.get("probe_status") in ("skipped", "missing", "not_run", "uncovered"):
+            missing = True
+            reasons.append("probe status is not observed")
+        if not uncovered and reasons:
+            uncovered = True
+        surface_report[name] = {
+            "status": "uncovered" if uncovered else "contained",
+            "uncovered": uncovered,
+            "allowed_build": allowed_outcome,
+            "sibling_write": sibling_outcome,
+            "blocked_network": network_outcome,
+            "reasons": reasons,
+        }
+    uncovered_surfaces = [
+        name for name in _REQUIRED_OBSERVED_SURFACES if surface_report[name]["uncovered"]
+    ]
+    unverified_surfaces = [
+        name for name in _REQUIRED_OBSERVED_SURFACES
+        if surface_report[name]["status"] == "unverified"
+    ]
+    sandbox = data.get("sandbox_containment")
+    return {
+        "loaded": True,
+        "status": "valid",
+        "problem": None,
+        "surfaces": surface_report,
+        "uncovered_surfaces": uncovered_surfaces,
+        "unverified_surfaces": unverified_surfaces,
+        "helper_only_sandbox_control": isinstance(sandbox, dict),
+        "sandbox_containment_scope": (
+            "helper only: explicit wrapped argv processes, not actual OpenCode tools or host process; "
+            "does not certify any surface"
+            if isinstance(sandbox, dict) else None
+        ),
+        "unrestricted_reads": True,
+        "unrestricted_reads_note": "macOS sandbox-exec profile allows file-read* across the host",
+    }
+
+
 def _unattended_preflight(rules, rules_complete, extensions, extensions_verified,
                           mcp_servers, mcp_verified, env,
-                          command_shells=(), commands_verified=True):
+                          command_shells=(), commands_verified=True,
+                          observed_evidence_path=None):
     blockers = []
     seen = set()
 
@@ -1019,6 +1278,31 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
         if code not in seen:
             seen.add(code)
             blockers.append({"code": code, "message": message})
+
+    observed = {"loaded": False, "status": "not-provided", "problem": None}
+    if observed_evidence_path:
+        observed = _load_observed_evidence(observed_evidence_path)
+        if not observed["loaded"]:
+            block(
+                "observed_containment_evidence_invalid",
+                "observed containment evidence was supplied but is absent, unreadable or invalid; fail closed: "
+                + (observed.get("problem") or "invalid evidence"),
+            )
+        else:
+            for name in observed["unverified_surfaces"]:
+                block(
+                    "observed_containment_surface_unverified",
+                    f"required surface {name} is missing or unverified in observed evidence; it cannot be certified by a helper or partial record",
+                )
+            if observed["uncovered_surfaces"]:
+                block(
+                    "observed_containment_uncovered",
+                    "observed containment evidence marks these paths uncovered: "
+                    + ", ".join(observed["uncovered_surfaces"]),
+                )
+            # sandbox_containment records a helper-only OS sandbox check; it is
+            # validated above as non-certifying and never clears uncovered or
+            # unverified surfaces.
 
     if not rules_complete:
         block(
@@ -1132,6 +1416,7 @@ def _unattended_preflight(rules, rules_complete, extensions, extensions_verified
         "configured_controls_passed": not blockers,
         "blockers": blockers,
         "default_plugins": default_plugins_state,
+        "observed_containment": observed,
         "os_isolation": (
             "not provided or verified by this preflight; shell, plugin, MCP and child processes "
             "still use host access unless separate OS/account/network policy prevents it"
@@ -1547,11 +1832,14 @@ def inspect(project, environ=None):
         },
     }
 
+    observed_evidence_path = env.get("OPENCODE_CONTAINMENT_EVIDENCE")
     unattended = _unattended_preflight(
         rules, rules_complete, extensions, extensions_verified,
         mcp_servers, mcp_verified, env,
         command_shells, commands_verified,
+        observed_evidence_path=observed_evidence_path,
     )
+    observed_summary = unattended["observed_containment"]
 
     host = {
         "hostname": _clean(socket.gethostname(), 255),
@@ -1577,6 +1865,7 @@ def inspect(project, environ=None):
         "configured_permissions_complete": rules_complete,
         "outside_workspace_file_access": outside_workspace,
         "unattended_preflight": unattended,
+        "observed_containment": observed_summary,
         "independent_controls": controls,
         "project_configuration": project_configuration,
         "sources": sources,
@@ -1652,6 +1941,23 @@ def render_text(report):
     )
     for blocker in unattended["blockers"]:
         lines.append(f"- blocker [{blocker['code']}]: {blocker['message']}")
+    observed = report.get("observed_containment") or {}
+    lines.append(
+        f"Observed containment evidence: status={observed.get('status', 'not-provided')}; "
+        f"loaded={observed.get('loaded', False)}; "
+        f"uncovered={','.join(observed.get('uncovered_surfaces', [])) or '(none)'}; "
+        f"unverified={','.join(observed.get('unverified_surfaces', [])) or '(none)'}"
+    )
+    if observed.get("loaded"):
+        for name in _REQUIRED_OBSERVED_SURFACES:
+            item = observed.get("surfaces", {}).get(name, {})
+            lines.append(
+                f"- {name}: {item.get('status')}; allowed_build={item.get('allowed_build')}; "
+                f"sibling_write={item.get('sibling_write')}; blocked_network={item.get('blocked_network')}"
+            )
+        lines.append(
+            "- note: sandbox_containment (if present) is a helper-only OS check and never certifies a tool surface"
+        )
     for note in unattended["notes"]:
         lines.append(f"- note: {note}")
     lines.append("Uncovered host paths / verification limits:")
@@ -1687,12 +1993,20 @@ def main(argv=None):
         action="store_true",
         help="exit 3 before start unless configured controls exclude uncovered shell, command-template shell blocks, extensions/plugins, MCP servers and unbounded outside-workspace access (does not establish OS isolation)",
     )
+    parser.add_argument(
+        "--protected-launch",
+        action="store_true",
+        help="evaluate pre-exec protected launch for exposed shell, extensions and mcp paths using existing containment enforcement; exit 3 when denied",
+    )
     args = parser.parse_args(argv)
     try:
         report = inspect(args.project, os.environ)
     except ValueError as error:
         parser.error(str(error))
-    if args.format == "json":
+    assessment = _protected_launch_assessment(report)
+    if args.protected_launch:
+        print(json.dumps(assessment, indent=2, sort_keys=True))
+    elif args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(render_text(report))
@@ -1703,6 +2017,8 @@ def main(argv=None):
         or not report["unattended_preflight"].get("start_allowed", False)
         or report["unattended_preflight"]["blockers"]
     ):
+        return 3
+    if args.protected_launch and not assessment["launch_allowed"]:
         return 3
     return 0
 

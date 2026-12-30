@@ -10,16 +10,20 @@ state and recent output are kept in a private state directory.
 
 import argparse
 from contextlib import contextmanager
+import errno
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 JOB_ID_PATTERN = re.compile(r"job_[0-9a-f]{16}")
@@ -27,6 +31,7 @@ TERMINAL_STATES = ("completed", "failed", "cancelled", "lost")
 DEFAULT_TAIL = 8192
 MAX_TAIL = 65536
 DEFAULT_GRACE = 2.0
+PTY_DRAIN_TIMEOUT = 1.0
 
 
 class BackgroundJobError(Exception):
@@ -309,6 +314,9 @@ def _summary(meta, job_dir=None):
         "error": meta.get("error"),
         "output_available": (Path(job_dir) / "output.log").is_file()
         if job_dir is not None else False,
+        "pty": _pty_summary(meta, job_dir) if job_dir is not None else {
+            "pane": meta.get("pane"), "supported": meta.get("pty") is True,
+            "input_available": False, "replay_available": False},
     }
 
 
@@ -333,7 +341,7 @@ def _refresh_job(state, owner, job_id):
         return _summary(meta, job_dir)
 
 
-def start_job(state, owner, command, *, label=None, timeout=None, cwd=None):
+def start_job(state, owner, command, *, label=None, timeout=None, cwd=None, pty_mode=False):
     owner = _require_owner(owner)
     command = _require_command(command)
     label = _require_label(label)
@@ -363,6 +371,9 @@ def start_job(state, owner, command, *, label=None, timeout=None, cwd=None):
         "pid": None,
         "pgid": None,
         "identity": None,
+        "pty": bool(pty_mode),
+        "pane": None,
+        "replay_pane": None,
         "exit_code": None,
         "error": None,
     }
@@ -510,12 +521,243 @@ def cancel_job(state, owner, job_id, *, grace=DEFAULT_GRACE):
                 meta["error"] = "job process group did not stop after cancellation"
                 _write_json_atomic(_meta_path(job_dir), meta)
                 raise BackgroundJobError(meta["error"])
+        ended = _now()
+        if meta.get("pty_input_tracking") and not escalated:
+            # The relay publishes its drain receipt without the metadata lock.
+            # Keep final output recoverable before reporting normal cancellation.
+            deadline = time.monotonic() + PTY_DRAIN_TIMEOUT + .25
+            while (_pty_drain_result(job_dir) is None and _lock_held(job_dir / "alive.lock")
+                   and time.monotonic() < deadline):
+                time.sleep(.025)
         meta["state"] = "cancelled"
-        meta["ended_at"] = _now()
+        meta["ended_at"] = ended
         meta["exit_code"] = None
         _write_json_atomic(_meta_path(job_dir), meta)
         return {"outcome": "cancelled", "signalled": True, "escalated": escalated,
                 "restarted": False, "job": _summary(meta, job_dir)}
+
+
+def _require_pane(pane):
+    if (not isinstance(pane, str) or not pane or len(pane) > 64
+            or pane != pane.strip() or any(not ch.isprintable() for ch in pane)):
+        raise ValueError("pane must be a printable identifier without surrounding space")
+    return pane
+
+
+def _require_input_text(text):
+    if (not isinstance(text, str) or not text or len(text.encode("utf-8")) > 4096
+            or any(ch in text for ch in ("\x00", "\n", "\r"))
+            or any(not ch.isprintable() and ch != "\t" for ch in text)):
+        raise ValueError("input must be one printable line of at most 4096 bytes")
+    return text
+
+
+def _pty_summary(meta, job_dir):
+    supported = meta.get("pty") is True
+    pane = meta.get("pane")
+    controls = {
+        "pane": pane,
+        "supported": supported,
+        "input_available": bool(supported and pane and meta.get("pty_input_tracking")
+                                and meta.get("state") == "running"
+                                and _lock_held(job_dir / "alive.lock")),
+        "replay_available": bool(supported and (job_dir / "output.log").is_file()),
+    }
+    if supported:
+        progress = _pty_input_progress(job_dir)
+        controls.update(progress)
+        drain = _pty_drain_result(job_dir)
+        if progress["input_error"] or drain is not None:
+            controls["input_available"] = False
+        controls.update(drain or {
+            "replay_complete": False,
+            "replay_error": ("supervisor did not confirm PTY drain"
+                             if meta.get("state") in TERMINAL_STATES else None),
+        })
+    return controls
+
+
+def _pty_drain_result(job_dir):
+    try:
+        return _read_json(job_dir / "pty.drain")
+    except FileNotFoundError:
+        return None
+
+
+def _pty_input_progress(job_dir):
+    try:
+        return _read_json(job_dir / "pty.input.progress")
+    except FileNotFoundError:
+        return {"input_written_bytes": 0, "input_error": None}
+
+
+def _load_pty_meta_unlocked(job_dir, owner, pane):
+    meta = _load_owned_meta_unlocked(job_dir, owner)
+    if meta.get("pty") is not True:
+        raise BackgroundJobError("job has no terminal pane; PTY control unsupported")
+    pane = _require_pane(pane)
+    bound = meta.get("pane")
+    if bound is None or bound != pane:
+        raise JobDenied("pane does not match this job's terminal pane")
+    return meta
+
+
+def _load_replay_meta_unlocked(job_dir, owner, pane):
+    meta = _load_owned_meta_unlocked(job_dir, owner)
+    if meta.get("pty") is not True:
+        raise BackgroundJobError("job has no terminal pane; PTY control unsupported")
+    pane = _require_pane(pane)
+    input_pane = meta.get("pane")
+    replay_pane = meta.get("replay_pane")
+    if input_pane is not None and input_pane != pane:
+        raise JobDenied("pane does not match this job's terminal pane")
+    if replay_pane is not None and replay_pane != pane:
+        raise JobDenied("pane does not match this job's terminal pane")
+    if input_pane is None and replay_pane is None:
+        # Replay is read-only, so an owner may recover output before attaching
+        # a live input pane. Remember the requested pane to keep later
+        # replay/attach requests scoped to the same local terminal identity.
+        meta["replay_pane"] = pane
+        _write_json_atomic(_meta_path(job_dir), meta)
+    return meta
+
+
+def pty_attach(state, owner, job_id, *, pane):
+    """Bind one local terminal pane identity to an owned job started with --pty."""
+    owner = _require_owner(owner)
+    _require_job_id(job_id)
+    pane = _require_pane(pane)
+    job_dir = _job_dir(state, job_id)
+    if not job_dir.is_dir():
+        raise JobNotFound("job does not exist")
+    with _meta_lock(job_dir):
+        meta = _load_owned_meta_unlocked(job_dir, owner)
+        if meta.get("pty") is not True:
+            raise BackgroundJobError("job has no terminal pane; PTY control unsupported")
+        if meta.get("pane") is not None and meta.get("pane") != pane:
+            raise JobDenied("job already has a different terminal pane")
+        if meta.get("replay_pane") is not None and meta.get("replay_pane") != pane:
+            raise JobDenied("job already has a different terminal pane")
+        if meta.get("pane") is None:
+            meta["pane"] = pane
+        _write_json_atomic(_meta_path(job_dir), meta)
+        return {"owner": owner, "job": job_id, "pane": pane,
+                "pty": _pty_summary(meta, job_dir)}
+
+
+def pty_input(state, owner, job_id, *, pane, text):
+    """Queue one explicit line and report only relay-confirmed PTY writes."""
+    owner = _require_owner(owner)
+    _require_job_id(job_id)
+    text = _require_input_text(text)
+    job_dir = _job_dir(state, job_id)
+    if not job_dir.is_dir():
+        raise JobNotFound("job does not exist")
+    with _meta_lock(job_dir):
+        meta = _load_pty_meta_unlocked(job_dir, owner, pane)
+        if not _pty_summary(meta, job_dir)["input_available"]:
+            raise BackgroundJobError("terminal input unavailable")
+        fd = os.open(job_dir / "pty.input", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            # The relay must not read a partial append before it is rolled back.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            payload = (text + "\n").encode("utf-8")
+            start = os.fstat(fd).st_size
+            if os.write(fd, payload) != len(payload):
+                os.ftruncate(fd, start)
+                raise BackgroundJobError("terminal input could not be fully queued")
+        finally:
+            os.close(fd)
+    end = start + len(payload)
+    progress = _pty_input_progress(job_dir)
+    delivered = progress["input_written_bytes"] >= end
+    return {"owner": owner, "job": job_id, "pane": pane, "input": text,
+            "input_end_offset": end, **progress,
+            "outcome": "delivered" if delivered else "queued", "delivered": delivered,
+            "input_replayed": False}
+
+
+def pty_replay(state, owner, job_id, *, pane, tail=DEFAULT_TAIL):
+    """Recover recent terminal output for an owned job; never sends input."""
+    if isinstance(tail, bool) or not isinstance(tail, int) or tail <= 0 or tail > MAX_TAIL:
+        raise ValueError(f"tail must be between 1 and {MAX_TAIL} bytes")
+    owner = _require_owner(owner)
+    _require_job_id(job_id)
+    job_dir = _job_dir(state, job_id)
+    if not job_dir.is_dir():
+        raise JobNotFound("job does not exist")
+    # Validate the binding before refreshing status or opening the output log.
+    with _meta_lock(job_dir):
+        _load_replay_meta_unlocked(job_dir, owner, pane)
+    summary = _refresh_job(state, owner, job_id)
+    controls = summary["pty"]
+    log = read_output(state, owner, job_id, tail=tail)
+    return {
+        "owner": owner, "job": job_id, "pane": pane,
+        "output": log["output"], "truncated": log["truncated"],
+        "total_bytes": log["total_bytes"], "tail_bytes": tail,
+        "active": summary["active"], "state": summary["state"],
+        "input_replayed": False,
+        "input_available": controls["input_available"],
+        "input_written_bytes": controls["input_written_bytes"],
+        "input_error": controls["input_error"],
+        "replay_complete": controls["replay_complete"],
+        "replay_error": controls["replay_error"],
+    }
+
+
+def _relay_pty_output(master_fd, out_fd, job_dir, draining):
+    """Copy output through EOF and acknowledge only bytes accepted by the PTY."""
+    offset = 0
+    input_error = None
+    os.set_blocking(master_fd, False)
+    while True:
+        # Check for hangup before writing: a queued line is not a PTY write.
+        if select.select([master_fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(master_fd, 65536)
+            except BlockingIOError:
+                chunk = None
+            except OSError as exc:
+                if exc.errno == errno.EIO:  # Linux PTY EOF
+                    return
+                raise
+            if chunk == b"":
+                return
+            if chunk:
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(out_fd, view)
+                    if written <= 0:
+                        raise OSError("PTY log write made no progress")
+                    view = view[written:]
+        if draining.is_set() or input_error is not None:
+            continue
+        try:
+            fd = os.open(job_dir / "pty.input", os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                os.lseek(fd, offset, os.SEEK_SET)
+                pending = os.read(fd, 4096)
+            finally:
+                os.close(fd)
+            if not pending or draining.is_set():
+                continue
+            # Some PTYs accept master writes after the last worker exits.
+            # Leave those bytes queued rather than acknowledging an orphaned line.
+            if not _group_has_workers(os.getpid()) or draining.is_set():
+                continue
+            written = os.write(master_fd, pending)
+            if written <= 0:
+                raise OSError("PTY input write made no progress")
+            offset += written
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            input_error = str(exc)
+        _write_json_atomic(job_dir / "pty.input.progress", {
+            "input_written_bytes": offset, "input_error": input_error,
+        })
 
 
 def _supervise(state_str, job_id):
@@ -535,6 +777,7 @@ def _supervise(state_str, job_id):
         started = _now()
         pid = os.getpid()
         out_fd = None
+        master_fd = None
         target = None
         try:
             out_fd = os.open(job_dir / "output.log",
@@ -544,10 +787,23 @@ def _supervise(state_str, job_id):
             # and anchor a verified escalation. Exec resets this caught signal
             # to the default disposition in the command.
             signal.signal(signal.SIGTERM, lambda *_: None)
-            target = subprocess.Popen(
-                command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out_fd,
-                stderr=subprocess.STDOUT, close_fds=True,
-            )
+            if meta.get("pty") is True:
+                # A PTY fallback is local-only: the supervisor owns the master and
+                # input/replay is routed through it by owner, job and pane ID.
+                (job_dir / "pty.input").touch(mode=0o600, exist_ok=True)
+                master_fd, slave_fd = pty.openpty()
+                try:
+                    target = subprocess.Popen(
+                        command, cwd=cwd, stdin=slave_fd, stdout=slave_fd,
+                        stderr=slave_fd, close_fds=True,
+                    )
+                finally:
+                    os.close(slave_fd)
+            else:
+                target = subprocess.Popen(
+                    command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out_fd,
+                    stderr=subprocess.STDOUT, close_fds=True,
+                )
 
             def mark_running(current):
                 current.update(
@@ -555,16 +811,46 @@ def _supervise(state_str, job_id):
                     deadline=started + timeout if timeout is not None else None,
                     state="running", pid=pid, pgid=pid,
                     identity=_process_identity(pid), target_pid=target.pid,
+                    pty_input_tracking=master_fd is not None,
                 )
 
             _update_meta(job_dir, mark_running)
             ready_fd = os.open(job_dir / "ready", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             os.close(ready_fd)
+            relay = None
+            if master_fd is not None:
+                draining = threading.Event()
+                relay_errors = []
+
+                def run_relay(master, log):
+                    try:
+                        _relay_pty_output(master, log, job_dir, draining)
+                    except Exception as exc:
+                        relay_errors.append(str(exc) or type(exc).__name__)
+                    finally:
+                        try:
+                            os.close(master)
+                        finally:
+                            os.close(log)
+
+                relay = threading.Thread(target=run_relay, args=(master_fd, out_fd), daemon=True)
+                relay.start()
+                # The relay owns both descriptors, even if a stuck I/O call
+                # outlives the bounded join. Never close them under that thread.
+                master_fd = out_fd = None
             returncode = target.wait()
             # The command can exit while its children still run and write to
             # the log. Do not publish completion or allow retry until they stop.
             while _group_has_workers(pid):
                 time.sleep(.05)
+            if relay is not None:
+                draining.set()
+                relay.join(PTY_DRAIN_TIMEOUT)
+                error = ("PTY relay drain timed out" if relay.is_alive()
+                         else next(iter(relay_errors), None))
+                _write_json_atomic(job_dir / "pty.drain", {
+                    "replay_complete": error is None, "replay_error": error,
+                })
             ended = _now()
 
             def mark_finished(current):
@@ -598,6 +884,11 @@ def _supervise(state_str, job_id):
             except OSError:
                 pass
         finally:
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
             if out_fd is not None:
                 try:
                     os.close(out_fd)
@@ -609,6 +900,20 @@ def _supervise(state_str, job_id):
             fcntl.flock(alive_fd, fcntl.LOCK_UN)
         finally:
             os.close(alive_fd)
+
+
+def missing_controls(job, native):
+    """Select fallback actions for an owner-checked local job, not native jobs.
+
+    False must mean a confirmed gap, not an unknown or unadvertised capability.
+    No local approval control exists and this function grants no permissions.
+    """
+    if job is None:
+        return ()
+    available = {"owner": True, "state": True, "recent_output": job["output_available"],
+                 "cancel": job["active"]}
+    return tuple(control for control, supported in available.items()
+                 if supported and native.get(control) is False)
 
 
 def _print(value):
@@ -626,6 +931,8 @@ def main(argv=None):
     start.add_argument("--label", help="Optional operator label")
     start.add_argument("--timeout", type=float, help="Record a timeout deadline; does not auto-kill or retry")
     start.add_argument("--cwd", type=Path, help="Working directory for the command")
+    start.add_argument("--pty", action="store_true",
+                       help="Opt in to local terminal fallback input/replay for this job")
     start.add_argument("command", nargs=argparse.REMAINDER)
 
     listing = commands.add_parser("list", help="List jobs owned by exactly one owner")
@@ -634,6 +941,9 @@ def main(argv=None):
     status = commands.add_parser("status", help="Show one owner-scoped job status")
     status.add_argument("--owner", required=True)
     status.add_argument("--job", required=True)
+    status.add_argument("--native-missing", action="append",
+                        choices=("owner", "state", "recent_output", "approval", "cancel"),
+                        help="Offer fallback only for this confirmed native gap (repeatable)")
 
     output = commands.add_parser("output", help="Read bounded recent output for one owned job")
     output.add_argument("--owner", required=True)
@@ -645,6 +955,24 @@ def main(argv=None):
     cancel.add_argument("--job", required=True)
     cancel.add_argument("--grace", type=float, default=DEFAULT_GRACE)
 
+    pty_parser = commands.add_parser(
+        "pty", help="Owner-scoped terminal fallback: attach, input or replay")
+    pty_commands = pty_parser.add_subparsers(dest="pty_action", required=True)
+    attach = pty_commands.add_parser("attach", help="Bind a pane identity to the owned PTY job")
+    attach.add_argument("--owner", required=True)
+    attach.add_argument("--job", required=True)
+    attach.add_argument("--pane", required=True)
+    send = pty_commands.add_parser("input", help="Send one explicit line to the bound live pane")
+    send.add_argument("--owner", required=True)
+    send.add_argument("--job", required=True)
+    send.add_argument("--pane", required=True)
+    send.add_argument("--text", required=True)
+    replay = pty_commands.add_parser("replay", help="Recover recent PTY output after reconnect")
+    replay.add_argument("--owner", required=True)
+    replay.add_argument("--job", required=True)
+    replay.add_argument("--pane", required=True)
+    replay.add_argument("--tail", type=int, default=DEFAULT_TAIL)
+
     args = parser.parse_args(argv)
     try:
         if args.action == "start":
@@ -654,15 +982,27 @@ def main(argv=None):
             if not command:
                 parser.error("start requires a command after --")
             _print(start_job(args.state_dir, args.owner, command, label=args.label,
-                             timeout=args.timeout, cwd=args.cwd))
+                             timeout=args.timeout, cwd=args.cwd, pty_mode=args.pty))
         elif args.action == "list":
             _print({"owner": _require_owner(args.owner), "jobs": list_jobs(args.state_dir, args.owner)})
         elif args.action == "status":
-            _print(_refresh_job(args.state_dir, args.owner, args.job))
+            row = _refresh_job(args.state_dir, args.owner, args.job)
+            if args.native_missing is not None:
+                row = {"fallback_controls": missing_controls(row, dict.fromkeys(args.native_missing, False))}
+            _print(row)
         elif args.action == "output":
             _print(read_output(args.state_dir, args.owner, args.job, tail=args.tail))
         elif args.action == "cancel":
             _print(cancel_job(args.state_dir, args.owner, args.job, grace=args.grace))
+        elif args.action == "pty":
+            if args.pty_action == "attach":
+                _print(pty_attach(args.state_dir, args.owner, args.job, pane=args.pane))
+            elif args.pty_action == "input":
+                _print(pty_input(args.state_dir, args.owner, args.job, pane=args.pane,
+                                 text=args.text))
+            else:
+                _print(pty_replay(args.state_dir, args.owner, args.job, pane=args.pane,
+                                  tail=args.tail))
     except JobDenied as exc:
         print(f"denied: {exc}", file=sys.stderr)
         return 3
