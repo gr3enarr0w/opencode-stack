@@ -631,6 +631,12 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
           assert.ok(event.system.some((part) => part.text.startsWith("Auto delivery: Orchestrate")))
           assert.deepEqual(event.tools, { read: {}, edit: {}, write: {}, shell: {}, subagent: {} },
             "configured model choice preserves ordinary orchestrator workflow")
+          assert.ok(event.system.some((part) => part.text.includes(
+            "For an approved phased GSD plan, translate it into scoped native general worker waves: "
+            + "serialize overlapping writers, gate each dependent wave on verified prerequisites, "
+            + "and use scoped repair only. Do not autonomously trust files, grant extra tool permissions, "
+            + "or add nested coordinators. Preserve any user opt-out.")),
+          "ordinary orchestrator receives scoped phased GSD delegation guidance without added authority")
         })
 
       await withScenario({ routingSignals: true }, {
