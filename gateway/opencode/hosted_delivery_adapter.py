@@ -209,7 +209,7 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
                             branch=None, head=None, changes=None, risks=None,
                             links=None, broker=None, session_id=None,
                             request_id=None, forge=None, remote=None,
-                            base_branch="main"):
+                            base_branch="main", published_result=None):
     """Resume a durable reviewed handoff using explicit recovery inputs.
 
     Status is read first so stale work and missing publication inputs fail
@@ -241,6 +241,19 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
     if not status["accepted"]:
         return RecoveryAction(
             "blocked", "delivery-not-accepted", gaps=tuple(status["gaps"]),
+        )
+    if published_result is not None:
+        if status["publication_state"] not in ("publishing", "published"):
+            return RecoveryAction(
+                "blocked", "published-result-unexpected",
+                gaps=tuple(status["gaps"]),
+            )
+        # Reconcile only at the existing durable effect boundary, keyed to the
+        # externally verified PR result. Identical replays are idempotent and
+        # conflicting results or stale branch/head state fail closed above.
+        store.reconcile_effect(
+            delivery_id, "handoff:publish", published_result,
+            owner=owner, authorized=authorized,
         )
     if (
         broker is None or session_id is None or request_id is None

@@ -1532,6 +1532,7 @@ class RecoveryStore:
                 raise KeyError(key)
             if row["state"] == "completed":
                 if row["result"] and _digest(json.loads(row["result"])) == result_digest:
+                    self._counter(conn, delivery_id, "duplicate_effects")
                     return EffectClaim(key, None, "completed", True, normalized)
                 raise RecoveryConflict("effect was already completed with another result")
             conn.execute(
