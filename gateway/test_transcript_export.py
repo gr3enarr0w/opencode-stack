@@ -888,6 +888,13 @@ class CommandTests(unittest.TestCase):
             }],
         }), encoding="utf-8")
         destination = self.root / "local-protected.md"
+        code, _, _ = self.run_cli(
+            str(self.source), str(destination),
+            "--local-child", str(child), "--local-child", str(child),
+            "--parent-id", "ses_parent", "--child-id", "ses_wrong",
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(destination.exists())
         code, stdout, stderr = self.run_cli(
             str(self.source), str(destination),
             "--local-child", str(child),

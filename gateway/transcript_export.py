@@ -828,18 +828,20 @@ def export_local_transcript(
             explicit_sources.append(children)
         else:
             explicit_sources.extend(children)
+    if child_id is not None and len(explicit_sources) != 1:
+        raise TranscriptExportError("a child ID requires exactly one child transcript")
     if explicit_sources:
         roots, _ = _session_list(data)
         root_parent_id = _session_identifier(roots[0]) if len(roots) == 1 else None
         if parent_id is None:
             parent_id = root_parent_id
-        for index, source in enumerate(explicit_sources):
+        for source in explicit_sources:
             child_data = load_transcript(source)
             data = bind_child_transcript(
                 data,
                 child_data,
                 parent_id=parent_id,
-                child_id=child_id if len(explicit_sources) == 1 else None,
+                child_id=child_id,
             )
     fmt = _normalize_format(format)
     text = render(data, format=fmt, sanitize=sanitize)
@@ -978,7 +980,7 @@ def main(argv=None):
                 destination=destination,
                 children=args.local_child,
                 parent_id=args.parent_id,
-                child_id=args.child_id if len(args.local_child) == 1 else None,
+                child_id=args.child_id,
                 format=args.format,
                 sanitize=not args.unsafe_raw,
                 force=args.force,
