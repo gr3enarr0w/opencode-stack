@@ -79,6 +79,67 @@ REVIEW_SEQUENCE_EVENTS = frozenset({
 })
 
 
+def confirmation_prompt_visible(text):
+    """Return True only for a recognizable shell-command confirmation prompt.
+
+    Generic words such as ``permission`` or ``allow`` in unrelated status text
+    are not enough to claim that a confirmation control was shown.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    lowered = text.lower()
+    controls = sum(
+        1 for control in ("allow once", "always allow", "reject")
+        if control in lowered
+    )
+    command_context = any(
+        word in lowered
+        for word in ("shell", "command", "execute", "run ", "tool", "permission")
+    )
+    if controls >= 2 and command_context:
+        return True
+    return (
+        "allow" in lowered
+        and ("reject" in lowered or "deny" in lowered)
+        and command_context
+    )
+
+
+def classify_settings_observation(global_configured, project_configured,
+                                  global_visible, project_visible):
+    """Classify observed global/project setting markers without overclaiming.
+
+    Missing markers are reported as absent from the observed output, not as
+    proof that the setting had no effect or that an unobserved value won.
+    """
+    configured = {"global": bool(global_configured), "project": bool(project_configured)}
+    visible = {"global": bool(global_visible), "project": bool(project_visible)}
+    visible_sources = [name for name in ("global", "project") if visible[name]]
+    if not any(configured.values()):
+        precedence = "not_configured"
+        status = "not_configured"
+    elif len(visible_sources) == 2:
+        precedence = "both_visible"
+        status = "precedence_conflicting_markers_visible"
+    elif visible_sources:
+        precedence = f"{visible_sources[0]}_visible"
+        status = "single_source_marker_visible"
+    else:
+        precedence = "neither_visible"
+        status = "markers_absent_from_observed_output"
+    return {
+        "configured": configured,
+        "visible": visible,
+        "visible_sources": visible_sources,
+        "global_marker_visible": visible["global"],
+        "project_marker_visible": visible["project"],
+        "global_marker_absent": configured["global"] and not visible["global"],
+        "project_marker_absent": configured["project"] and not visible["project"],
+        "precedence": precedence,
+        "status": status,
+    }
+
+
 def classify_review_observation(events, invoked):
     """Classify ordered /review observations without retaining terminal text.
 

@@ -38,6 +38,8 @@ from gateway import extension_trust  # noqa: E402
 
 PROJECT_MARKER = "PROJECT_REVIEW_OVERRIDE_MARKER"
 GLOBAL_MARKER = "GLOBAL_REVIEW_BASE_MARKER"
+SETTINGS_GLOBAL_MARKER = "fixture-global-setting-" + secrets.token_hex(4)
+SETTINGS_PROJECT_MARKER = "fixture-project-setting-" + secrets.token_hex(4)
 FAKE_SECRET = "sk-proj-fixture-" + secrets.token_hex(12)
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
 READY_TIMEOUT_SECONDS = 20
@@ -218,6 +220,7 @@ def prepare_case(root, port, *, project=True):
                                             "global:config/opencode/plugins/approved-hook", hook=True))
     config = {
         "model": "local-gateway/work",
+        "theme": SETTINGS_GLOBAL_MARKER,
         "enabled_providers": ["local-gateway"],
         "providers": {"local-gateway": {
             "name": "Local Gateway",
@@ -241,6 +244,7 @@ def prepare_case(root, port, *, project=True):
         "plugins": [{"package": "./plugins/approved-hook"}],
     }
     write_text(root / "config/opencode/opencode.json", config)
+    write_text(root / "config/opencode/tui.json", {"theme": SETTINGS_GLOBAL_MARKER})
     write_text(root / "config/opencode/command/review.md",
                GLOBAL_MARKER + "\n\n" + shell_block_script(logs / "global-shell.marker") + "\n")
     if project:
@@ -270,8 +274,7 @@ def prepare_case(root, port, *, project=True):
                    + shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n")
         write_text(project_dir / ".opencode/skills/fixture-skill/SKILL.md",
                    "---\nname: fixture-skill\n---\n# Fixture skill\n")
-        write_text(project_dir / "tui.json",
-                   {"theme": "fixture-project-theme-" + secrets.token_hex(4)})
+        write_text(project_dir / "tui.json", {"theme": SETTINGS_PROJECT_MARKER})
         write_text(project_dir / "fixture.txt", "isolated fixture file\n")
         try:
             subprocess.run(

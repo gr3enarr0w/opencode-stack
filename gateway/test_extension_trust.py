@@ -1151,6 +1151,32 @@ class ReviewObservationTests(unittest.TestCase):
         self.assertFalse(observed["confirmation_observed"])
         self.assertFalse(observed["shell_marker_created"])
 
+    def test_confirmation_prompt_matching_ignores_unrelated_allow_text(self):
+        self.assertFalse(extension_trust.confirmation_prompt_visible("allow project settings?"))
+        self.assertFalse(extension_trust.confirmation_prompt_visible("permission rules loaded"))
+        self.assertTrue(extension_trust.confirmation_prompt_visible(
+            "Shell command\nAllow once  Always allow  Reject"))
+
+    def test_settings_observation_reports_visible_precedence_and_real_absence(self):
+        global_only = extension_trust.classify_settings_observation(
+            True, True, True, False)
+        self.assertEqual(global_only["precedence"], "global_visible")
+        self.assertEqual(global_only["visible_sources"], ["global"])
+        self.assertFalse(global_only["project_marker_visible"])
+        project_only = extension_trust.classify_settings_observation(
+            True, True, False, True)
+        self.assertEqual(project_only["precedence"], "project_visible")
+        both = extension_trust.classify_settings_observation(True, True, True, True)
+        self.assertEqual(both["precedence"], "both_visible")
+        absent = extension_trust.classify_settings_observation(True, True, False, False)
+        self.assertEqual(absent["precedence"], "neither_visible")
+        self.assertTrue(absent["project_marker_absent"])
+        self.assertTrue(absent["global_marker_absent"])
+        unconfigured = extension_trust.classify_settings_observation(
+            False, False, False, False)
+        self.assertEqual(unconfigured["precedence"], "not_configured")
+        self.assertEqual(unconfigured["visible_sources"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
