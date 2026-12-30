@@ -112,10 +112,43 @@ class SandboxUnavailable(RuntimeError):
     """Raised when scoped macOS sandbox-exec containment cannot be applied."""
 
 
+def sandbox_support():
+    """Report whether the scoped macOS sandbox launcher can be used here."""
+    system = platform.system() or "unknown"
+    if system != "Darwin":
+        return {
+            "supported": False,
+            "platform": system,
+            "launcher": _SANDBOX_EXEC,
+            "reason": (
+                f"unsupported platform {system}: macOS sandbox-exec containment "
+                "is only available on Darwin"
+            ),
+        }
+    if not os.path.isfile(_SANDBOX_EXEC):
+        return {
+            "supported": False,
+            "platform": system,
+            "launcher": _SANDBOX_EXEC,
+            "reason": f"macOS sandbox-exec is unavailable at {_SANDBOX_EXEC}",
+        }
+    if not os.access(_SANDBOX_EXEC, os.X_OK):
+        return {
+            "supported": False,
+            "platform": system,
+            "launcher": _SANDBOX_EXEC,
+            "reason": f"macOS sandbox-exec is not executable at {_SANDBOX_EXEC}",
+        }
+    return {
+        "supported": True,
+        "platform": system,
+        "launcher": _SANDBOX_EXEC,
+        "reason": None,
+    }
+
+
 def sandbox_exec_available():
-    if platform.system() != "Darwin":
-        return False
-    return os.path.isfile(_SANDBOX_EXEC) and os.access(_SANDBOX_EXEC, os.X_OK)
+    return sandbox_support()["supported"]
 
 
 def _resolved_write_root(root):
@@ -135,8 +168,9 @@ def _resolved_write_root(root):
 
 def sandboxed_argv(argv, write_root):
     """Return a sandbox-exec argv list for a child limited to one write root."""
-    if not sandbox_exec_available():
-        raise SandboxUnavailable("macOS sandbox-exec is unavailable")
+    support = sandbox_support()
+    if not support["supported"] or not sandbox_exec_available():
+        raise SandboxUnavailable(support["reason"])
     if isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple)):
         raise ValueError("argv must be a sequence of arguments, not a shell string")
     args = list(argv)
