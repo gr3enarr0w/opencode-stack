@@ -123,6 +123,43 @@ class OwnedProcessIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 restored.summary("owner", "project")["runs"][0]["state"], PAUSED)
 
+    def test_remote_pause_and_resume_require_explicit_acknowledgment(self):
+        clock = Clock()
+        calls = []
+
+        def send(action, pid, start, owner):
+            calls.append((action, pid, start, owner))
+            return action == "pause"
+
+        proc, _ = self.spawn()
+        remote = OwnedProcess(
+            proc.pid, proc.pid, owner_id="owner", remote_send=send)
+        supervisor = RunSupervisor(clock, lambda _: False)
+        run_id = supervisor.add(
+            "owner", "project", RunBudget(100, clock, 500), (), remote=True)
+        supervisor.bind_process("owner", "project", run_id, remote)
+        self.assertEqual(
+            supervisor.pause("owner", "project"), {run_id: PAUSED})
+        self.assertEqual(
+            supervisor.pause("owner", "project"), {run_id: PAUSED})
+        self.assertEqual(
+            calls, [("pause", proc.pid, remote.expected_start, "owner")])
+        self.assertEqual(
+            supervisor.summary("owner", "project")["runs"][0]["state"], PAUSED)
+        rev = supervisor.revision("owner", "project", run_id)
+        # Pause was acknowledged, but resume is not: never send it twice and
+        # treat the run as uncertain until reconciliation.
+        self.assertFalse(supervisor.resume(
+            "owner", "project", run_id, rev, (), 1, 600))
+        self.assertEqual(
+            calls[1:], [("resume", proc.pid, remote.expected_start, "owner")])
+        self.assertEqual(
+            supervisor.summary("owner", "project")["runs"][0]["state"], UNCERTAIN)
+        self.assertFalse(supervisor.resume(
+            "owner", "project", run_id,
+            supervisor.revision("owner", "project", run_id), (), 2, 700))
+        self.assertEqual(len(calls), 2)
+
     def test_missing_remote_acknowledgment_is_uncertain_without_replay(self):
         calls = []
 

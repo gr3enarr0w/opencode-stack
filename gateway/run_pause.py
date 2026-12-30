@@ -701,7 +701,20 @@ class RunSupervisor:
             if before == ACTIVE:
                 run.budget.request_pause()
                 if run.remote:
-                    run.budget.mark_in_flight()
+                    # Send at most one ownership-bound pause request. Only an
+                    # exact acknowledgment confirms the stop; anything else
+                    # leaves an uncertain in-flight operation for reconciliation.
+                    process = self._processes.get((owner, project, run.run_id))
+                    try:
+                        ack = process is not None and process.send_remote(
+                            "pause", run.owner
+                        ) is True
+                    except Exception:
+                        ack = False
+                    if ack:
+                        run.budget.stop_ack()
+                    else:
+                        run.budget.mark_in_flight()
                 else:
                     run.stop_issued = True
                     process = self._processes.get((owner, project, run.run_id))
