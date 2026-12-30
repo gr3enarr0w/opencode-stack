@@ -76,8 +76,8 @@ WRITER_RESULT_A = "team-writer-result-alpha-" + secrets.token_hex(6)
 WRITER_RESULT_B = "team-writer-result-beta-" + secrets.token_hex(6)
 WRITERS_FINAL = "team-writers-final-" + secrets.token_hex(6)
 
-TUI_PROMPT = "team-tui-effective-profile-" + secrets.token_hex(6)
-TUI_REPLY = "team-tui-reply-" + secrets.token_hex(6)
+TUI_PROMPT = "probe-tui-effective-profile-" + secrets.token_hex(6)
+TUI_REPLY = "probe-tui-reply-" + secrets.token_hex(6)
 
 SCRIPTED_INPUT_TOKENS = 100
 SCRIPTED_OUTPUT_TOKENS = 10
@@ -950,9 +950,9 @@ def exercise_parallel_writers(gateway, summary):
 
 
 def exercise_tui_effective_profile(gateway, summary):
-    config = generated_orchestrator_config(gateway, "team-tui-routing")
+    config = generated_orchestrator_config(gateway, "probe-tui-routing")
     reset_records(gateway)
-    with tempfile.TemporaryDirectory(prefix="opencode-team-tui-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="opencode-probe-tui-") as tmp:
         root = Path(tmp)
         project, env = prepare_cli_session(gateway, config, root, env_key=False)
         env.update({
@@ -965,31 +965,21 @@ def exercise_tui_effective_profile(gateway, summary):
             root,
             env,
             Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests",
-            turns=[(TUI_PROMPT, TUI_REPLY)],
+            turns=[(TUI_PROMPT, TUI_REPLY)], capture_screen=True,
         )
         assert project.is_dir()
-    if isinstance(rendered_screen, bytes):
-        rendered_screen = rendered_screen.decode("utf-8", errors="replace")
-    if not isinstance(rendered_screen, str):
-        rendered_screen = ""
+    assert rendered_screen and TUI_REPLY in rendered_screen, "Missing reply in rendered TUI capture"
     records = scenario_records(gateway, "tui_effective_profile")
     assert records, "TUI did not reach the scripted provider"
     lead = records[-1]
     assert lead["role"] == "lead" and lead["tools"], lead
-    observed_children = []
-    for block in ("small_fix", "parallel_investigation", "id_followup", "parallel_writers"):
-        for child_id in summary.get(block, {}).get("child_session_ids", []):
-            if child_id not in observed_children:
-                observed_children.append(child_id)
+    # Child IDs from other scenarios cannot establish navigation in this session.
     navigation = team_dispatch.summarize_tui_navigation(
-        rendered_screen,
-        parent_session_ids=[],
-        child_session_ids=observed_children,
+        rendered_screen, parent_session_ids=[], child_session_ids=[],
     )
-    if not rendered_screen:
-        navigation["observation_source"] = "unavailable_terminal_capture"
+    navigation.pop("excerpt", None)
     navigation["observation_source"] = "installed_tui_capture"
-    navigation["known_child_session_ids"] = observed_children
+    navigation["known_child_session_ids"] = []
     summary["tui_effective_profile"] = {
         "rendered_reply": True,
         "provider_model": lead["model"],
