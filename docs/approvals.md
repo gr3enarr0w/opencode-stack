@@ -55,11 +55,18 @@ and does not itself enforce a permission: every `Decision` is marked
   invalid recommendation cannot produce an automatic allow, including for a
   verified low-risk action. `execute` and `replay_host` call the host operation
   only after a recorded `allow`, so failed review never reaches the operation.
-- **Execution-host enforcement:** the helper never executes a tool or mutates
-  the workspace. An isolated simulated-host regression gates real fixture file
-  mutations on the recorded decision outcome: manual, denied and forged
-  routing/delegation-claim requests do not execute, and only a resolved allow
-  applies the action once. Native denial and reject probes separately observe
+- **Execution-host enforcement:** `LocalExecutionHost` wires the broker's
+  bounded reviewer and explicit scoped retry to real local `read` and `edit`
+  operations in the contained workspace. It evaluates first and only touches
+  files after a recorded `allow`, then re-checks the bound destination. Ordinary
+  `edit` review stays manual because only low-risk read/list actions are
+  automatic; `grant_retry(..., operator_approved=True)` grants one exact
+  unchanged request, a changed request needs fresh review, and a delegated
+  child session cannot consume the parent grant. Denied, failed-review,
+  malformed and unsupported actions never touch the filesystem. The broker's
+  helper never executes a tool by itself; the isolated simulated-host and
+  integration fixture regressions gate real temporary file mutations on the
+  recorded decision outcome. Native denial and reject probes separately observe
   file effects and `permission.rejected` on the OpenCode host.
 - **Once, session and reject scopes:** `allow_once` resolves only the current
   pending request; an identical repeat needs fresh review. Unlike `allow_once`,
@@ -177,9 +184,12 @@ behaviors without touching a personal profile:
   containment are automatic; ambiguity, reviewer failure, reviewer timeout,
   boundary crossing and non-low-risk actions route to `manual`.
 - **Execution-host enforcement:** decisions are advisory records with
-  `enforced_by: "host"`; an isolated simulated-host regression gates real
-  temporary file writes and verifies manual, denied and forged
-  routing/delegation-claim actions do not execute, while a resolved allow does.
+  `enforced_by: "host"`; the local execution adapter wires decisions to real
+  temporary file reads and edits, runs only after a recorded `allow`, and
+  re-checks containment. Regression coverage gates real temporary files through
+  manual, denied, changed and forged routing/delegation-claim actions without
+  executing them, then verifies reviewer/retry behavior on parent and child
+  session requests.
 - **Records, minimization and scoped retry:** host-owned decision records and
   minimized reviewer payloads; scoped retry only for a pending manual decision,
   one exact unchanged request, session-bound and refused for denials.
@@ -228,7 +238,9 @@ from that deterministic fixture evidence:
   observed by the probes; native automatic decisions remain unverified.
 - **Host-side recording in a live server:** the fixture helper records
   decisions in memory only; live server persistence, operator UI for scoped
-  retry and remote reviewer isolation remain unverified.
+  retry and remote reviewer isolation remain unverified. `LocalExecutionHost`
+  is exercised only by the deterministic fixture regressions; it is not loaded
+  into the installed OpenCode server or TUI.
 - **Native prompt/decision replay:** native prompt counts and the delegated
   child follow-up are observed; concurrent real sessions and replay against a
   live server remain open.
@@ -241,10 +253,11 @@ from that deterministic fixture evidence:
   working-directory argument is not assumed unless the installed tool schema
   exposes and allows it; the policy fixture covers that argument separately.
 - **Timeout and scoped retry on a live host:** OpenCode 2.6.7 exposes no
-  bounded classifier/reviewer or scoped-retry control, and this repository does
-  not wire `approvals.py` into an installed plugin, server or TUI. Reviewer
-  timeout to manual and scoped retry are established only by the isolated
-  helper regressions and policy probe; live host wiring remains unverified.
+  bounded classifier/reviewer or scoped-retry control, and `LocalExecutionHost`
+  is not wired into an installed plugin, server or TUI. Reviewer timeout to
+  manual, scoped retry and the real local read/edit adapter are established
+  only by the isolated helper regressions and policy probe; live OpenCode host
+  wiring remains unverified.
 
 ### Remaining manual-only verification
 

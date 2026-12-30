@@ -1029,6 +1029,107 @@ class ApprovalBroker:
         ]
 
 
+class LocalExecutionHost:
+    """Wire approval decisions to real local read/edit execution.
+
+    The broker owns policy and the bounded reviewer; the host only performs a
+    local operation after a recorded ``allow`` and re-checks containment on the
+    bound request. Manual retry stays explicit and scoped to one exact request.
+    """
+
+    _ACTIONS = frozenset({"read", "edit"})
+
+    def __init__(self, containment, rules=(), *, reviewer=None,
+                 review_timeout=_DEFAULT_REVIEW_TIMEOUT,
+                 allow_always_persistence=False, allow_manual_retry=True,
+                 containment_evidence=None,
+                 evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
+                 evidence_clock=time.time):
+        self.broker = ApprovalBroker(
+            containment, rules, reviewer=reviewer, review_timeout=review_timeout,
+            allow_always_persistence=allow_always_persistence,
+            allow_manual_retry=allow_manual_retry,
+            containment_evidence=containment_evidence,
+            evidence_max_age=evidence_max_age, evidence_clock=evidence_clock)
+        self.containment = self.broker.containment
+
+    def evaluate(self, request):
+        return self.broker.evaluate(request)
+
+    def resolve(self, decision_id, choice):
+        return self.broker.resolve(decision_id, choice)
+
+    def grant_retry(self, decision_id, *, operator_approved=False):
+        return self.broker.grant_retry(
+            decision_id, operator_approved=operator_approved)
+
+    def pending_requests(self, session_id=None):
+        return self.broker.pending_requests(session_id)
+
+    def decision_records(self):
+        return self.broker.decision_records()
+
+    def end_session(self, session_id):
+        return self.broker.end_session(session_id)
+
+    def _local_target(self, request):
+        action = request["action"]
+        if action not in self._ACTIONS or request["command"] is not None:
+            return None
+        relative, problem, _cwd = self.containment.resolve_destination(
+            request["resource"], request["working_directory"])
+        if problem or relative is None:
+            return None
+        target = os.path.realpath(os.path.join(self.containment.workspace, relative))
+        if os.path.commonpath([target, self.containment.workspace]) != self.containment.workspace:
+            return None
+        return action, target
+
+    def execute(self, request):
+        """Evaluate and, only for an allowed contained read/edit, run locally."""
+        bound = copy.deepcopy(_normalize_request(request))
+        decision = self.evaluate(bound)
+        if decision.outcome != ALLOW:
+            return decision, None
+        bound = _normalize_request(copy.deepcopy(bound))
+        target_info = self._local_target(bound)
+        arguments = bound["arguments"]
+        if target_info is None or (
+                bound["action"] == "edit"
+                and (not isinstance(arguments, dict)
+                     or not isinstance(arguments.get("oldString"), str)
+                     or not isinstance(arguments.get("newString"), str))):
+            return self.broker._record(
+                bound, outcome=MANUAL, reason="unsupported-local-action",
+                source="host", pattern=_pattern(bound, self.containment),
+                fingerprint=_fingerprint(bound, self.containment)), None
+        action, target = target_info
+        if action == "read":
+            try:
+                with open(target, "r", encoding="utf-8") as handle:
+                    return decision, handle.read()
+            except FileNotFoundError:
+                return decision, None
+            except OSError:
+                return self.broker._record(
+                    bound, outcome=MANUAL, reason="unsupported-local-action",
+                    source="host", pattern=_pattern(bound, self.containment),
+                    fingerprint=_fingerprint(bound, self.containment)), None
+        try:
+            with open(target, "r", encoding="utf-8") as handle:
+                current = handle.read()
+        except OSError:
+            return self.broker._record(
+                bound, outcome=MANUAL, reason="unsupported-local-action",
+                source="host", pattern=_pattern(bound, self.containment),
+                fingerprint=_fingerprint(bound, self.containment)), None
+        updated = current.replace(
+            arguments["oldString"], arguments["newString"], 1)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        return decision, updated
+
+
 def compare_session_choices(containment, action, *, rules=(),
                             containment_evidence=None,
                             evidence_max_age=_DEFAULT_EVIDENCE_MAX_AGE,
