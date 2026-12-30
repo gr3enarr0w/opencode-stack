@@ -1,12 +1,23 @@
 import os
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 from gateway.run_pause import (
     ACTIVE, CANCELLED, COMPLETED, PAUSED, PAUSE_REQUESTED, TIMED_OUT, UNCERTAIN,
-    RunBudget, RunSupervisor,
+    RunBudget, RunSupervisor, OwnedProcess,
 )
+
+
+def bind_remote_fixture(supervisor, run_id):
+    from unittest.mock import patch
+    with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+        process = OwnedProcess(4321, 4321, expected_start="recorded", owner_id="alice",
+                               remote_send=lambda action, *_: action == "resume")
+    supervisor.bind_process("alice", "p", run_id, process)
 
 
 class Clock:
@@ -318,7 +329,12 @@ class RunSupervisorTests(unittest.TestCase):
         )
 
     def test_remote_resume_never_replays_local_resume_callback(self):
-        resumed = []
+        from unittest.mock import patch
+        resumed, sent = [], []
+        with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+            process = OwnedProcess(
+                4321, 4321, expected_start="recorded", owner_id="alice",
+                remote_send=lambda *args: sent.append(args) or True)
         supervisor = RunSupervisor(
             self.clock, lambda run_id: True,
             local_resume=lambda run_id: resumed.append(run_id) or True,
@@ -327,13 +343,72 @@ class RunSupervisorTests(unittest.TestCase):
             "alice", "p", RunBudget(100, self.clock, lease_expires=500),
             ("read",), remote=True,
         )
+        supervisor.bind_process("alice", "p", run_id, process)
         supervisor.pause("alice", "p")
         supervisor.reconcile("alice", "p", run_id)
         rev = supervisor.revision("alice", "p", run_id)
         self.assertTrue(supervisor.resume(
             "alice", "p", run_id, rev, ("read",), 1, 600
         ))
+        self.assertEqual(sent, [("resume", 4321, "recorded", "alice")])
         self.assertEqual(resumed, [])
+
+    def test_remote_resume_requires_bound_ack_without_speculation_or_retry(self):
+        from unittest.mock import patch
+        for reply in (False, None, "yes", RuntimeError("boom")):
+            with self.subTest(reply=reply):
+                sent = []
+
+                def send(*args):
+                    sent.append(args)
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+
+                with patch.object(OwnedProcess, "_identity", return_value="recorded"):
+                    process = OwnedProcess(
+                        4321, 4321, expected_start="recorded", owner_id="alice",
+                        remote_send=send)
+                supervisor = RunSupervisor(
+                    self.clock, lambda run_id: True,
+                    local_resume=lambda run_id: True,
+                )
+                run_id = supervisor.add(
+                    "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+                    ("read",), remote=True,
+                )
+                supervisor.bind_process("alice", "p", run_id, process)
+                supervisor.pause("alice", "p")
+                supervisor.reconcile("alice", "p", run_id)
+                rev = supervisor.revision("alice", "p", run_id)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, rev, ("read",), 1, 600
+                ))
+                self.assertEqual(sent, [("resume", 4321, "recorded", "alice")])
+                new_rev = supervisor.revision("alice", "p", run_id)
+                self.assertNotEqual(new_rev, rev)
+                self.assertFalse(supervisor.resume(
+                    "alice", "p", run_id, new_rev, ("read",), 2, 700
+                ))
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(
+                    supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN)
+
+        unsent = []
+        supervisor = RunSupervisor(self.clock, lambda run_id: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, lease_expires=500),
+            ("read",), remote=True,
+        )
+        supervisor.pause("alice", "p")
+        supervisor.reconcile("alice", "p", run_id)
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        self.assertEqual(unsent, [])
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], PAUSED)
 
     def test_unacked_local_stop_stays_pause_requested(self):
         self.ack = False
@@ -359,6 +434,10 @@ class RunSupervisorTests(unittest.TestCase):
         ))
         self.assertTrue(self.supervisor.reconcile("alice", "p", run_id))
         rev = self.supervisor.revision("alice", "p", run_id)
+        self.assertFalse(self.supervisor.resume(
+            "alice", "p", run_id, rev, ("read",), 1, 600
+        ))
+        bind_remote_fixture(self.supervisor, run_id)
         self.assertTrue(self.supervisor.resume(
             "alice", "p", run_id, rev, ("read",), 1, 600
         ))
@@ -619,6 +698,10 @@ class RunCheckpointTests(unittest.TestCase):
             False,
         )
         rev = restored.revision("alice", "p", run_id)
+        self.assertFalse(restored.resume(
+            "alice", "p", run_id, rev, ("read", "write"), 1, 600
+        ))
+        bind_remote_fixture(restored, run_id)
         self.assertTrue(restored.resume(
             "alice", "p", run_id, rev, ("read", "write"), 1, 600
         ))
@@ -726,6 +809,184 @@ class RunCheckpointTests(unittest.TestCase):
             self.assertNotIn(forbidden, text.lower())
         leftovers = [name for name in os.listdir(self.tmp.name) if name.startswith(".")]
         self.assertEqual(leftovers, [])
+
+
+class OwnedProcessTests(unittest.TestCase):
+    def setUp(self):
+        from gateway.run_pause import OwnedProcess
+        self.OwnedProcess = OwnedProcess
+        self.clock = Clock()
+
+    def test_requires_verified_group_and_acknowledges_descendant_state(self):
+        code = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(os.getpid(), child.pid, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        try:
+            leader, descendant = map(int, process.stdout.readline().split())
+            owned = self.OwnedProcess(leader, leader)
+            self.assertTrue(owned.stop())
+            self.assertEqual(
+                self.OwnedProcess._state(leader, leader), "stopped")
+            self.assertEqual(
+                self.OwnedProcess._state(descendant, leader), "stopped")
+            self.assertTrue(owned.resume())
+            self.assertEqual(
+                self.OwnedProcess._state(descendant, leader), "running")
+        finally:
+            # This fixture starts a new session, so its PID is the isolated
+            # process-group ID. Kill the whole group before reaping its leader.
+            import os
+            import signal
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+            process.stdout.close()
+        self.assertFalse(owned.stop())
+        with self.assertRaises(ValueError):
+            self.OwnedProcess(leader + 1, leader)
+        with self.assertRaises(ValueError):
+            self.OwnedProcess(1, 1)
+        for pid, pgid in ((True, 1), ("1", 1), (2, True)):
+            with self.assertRaises(ValueError):
+                self.OwnedProcess(pid, pgid)
+
+    def test_restart_refuses_stale_identity_and_never_signals_unowned_group(self):
+        import signal
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            supervisor = RunSupervisor(self.clock, lambda _: True)
+            run_id = supervisor.add(
+                "alice", "p", RunBudget(100, self.clock, 500), remote=True)
+            supervisor.save_checkpoint(root, "alice", "p")
+            restored = RunSupervisor(self.clock, lambda _: True, local_resume=lambda _: True)
+            restored.load_checkpoint(root, "alice", "p")
+            self.assertFalse(restored.pause("alice", "p") == {run_id: PAUSED})
+            with patch("gateway.run_pause.os.killpg") as killpg:
+                self.assertFalse(restored.resume(
+                    "alice", "p", run_id, restored.revision("alice", "p", run_id),
+                    (), 1, 600))
+                killpg.assert_not_called()
+        rows = {4321: (4321, "S", 4242)}
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"), \
+                patch.object(self.OwnedProcess, "_rows", return_value=rows), \
+                patch("gateway.run_pause.os.geteuid", return_value=4242), \
+                patch("gateway.run_pause.os.killpg", side_effect=PermissionError) as killpg:
+            self.assertFalse(self.OwnedProcess(4321, 4321).stop())
+            killpg.assert_called_once_with(4321, signal.SIGSTOP)
+
+    def test_missing_remote_ack_is_uncertain_without_replay(self):
+        from unittest.mock import patch
+        sent = []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            remote = self.OwnedProcess(
+                10, 10, owner_id="alice",
+                remote_send=lambda *args: sent.append(args) and False)
+        supervisor = RunSupervisor(self.clock, lambda _: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, 500), (), remote=True)
+        self.assertEqual(remote.send_remote("pause", "alice"), False)
+        self.assertEqual(sent, [("pause", 10, "recorded", "alice")])
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: UNCERTAIN})
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, supervisor.revision("alice", "p", run_id),
+            (), 1, 600))
+        self.assertEqual(remote.send_remote("pause", "bob"), False)
+        self.assertEqual(len(sent), 1)
+
+    def test_start_process_binds_child_requires_ack_and_closes_group(self):
+        from unittest.mock import patch
+        stopped, resumed = [], []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            owned = self.OwnedProcess(4321, 4321, expected_start="recorded")
+        owned.stop = lambda: stopped.append(True) or True
+        owned.resume = lambda: resumed.append(True) or True
+        supervisor = RunSupervisor(self.clock, lambda _: False)
+        run_id = supervisor.add("alice", "p", RunBudget(100, self.clock, 500))
+        closed = []
+        class Handle:
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                closed.append(timeout)
+        with patch.object(
+            self.OwnedProcess, "start_group",
+            return_value=(Handle(), owned),
+        ) as start:
+            handle = supervisor.start_process("alice", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.start_process("alice", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.start_process("bob", "p", run_id, ["fixture"])
+            with self.assertRaises(ValueError):
+                supervisor.bind_process("bob", "p", run_id, owned)
+            start.assert_called_once_with(
+                ["fixture"], remote_send=None, owner_id=None, cwd=None,
+                env=None, stdin=None, stdout=None, stderr=None,
+            )
+            self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+            rev = supervisor.revision("alice", "p", run_id)
+            self.assertTrue(supervisor.resume(
+                "alice", "p", run_id, rev, (), 1, 600))
+            self.assertEqual(stopped, [True])
+            self.assertEqual(resumed, [True])
+            self.assertFalse(supervisor.close_process("alice", "q", run_id))
+            self.assertTrue(supervisor.close_process("alice", "p", run_id))
+            self.assertFalse(supervisor.close_process("alice", "p", run_id))
+            self.assertIsNotNone(handle)
+            self.assertEqual(closed, [])
+        with self.assertRaises(ValueError):
+            self.OwnedProcess.start_group(["fixture"], stdout=subprocess.PIPE)
+
+    def test_start_process_rejects_arbitrary_pid_inputs_and_remote_owner(self):
+        from unittest.mock import patch
+        supervisor = RunSupervisor(self.clock, lambda _: True)
+        run_id = supervisor.add(
+            "alice", "p", RunBudget(100, self.clock, 500), (), remote=True)
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            wrong_owner = self.OwnedProcess(4321, 4321, owner_id="bob")
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("alice", "p", run_id, wrong_owner)
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("alice", "q", run_id, wrong_owner)
+        self.assertFalse(supervisor.close_process("alice", "p", run_id))
+        for command in (None, [], ["fixture", ""], ["fixture", 1], "fixture"):
+            with self.assertRaises(ValueError):
+                self.OwnedProcess.start_group(command)
+
+    def test_bound_owned_process_requires_ack_and_resume_handler(self):
+        from unittest.mock import patch
+        stopped, resumed = [], []
+        with patch.object(self.OwnedProcess, "_identity", return_value="recorded"):
+            process = self.OwnedProcess(
+                4321, 4321, expected_start="recorded", remote_send=None)
+        process.stop = lambda: stopped.append(True) or True
+        process.resume = lambda: resumed.append(True) or False
+        supervisor = RunSupervisor(
+            self.clock, lambda _: False,
+            local_resume=lambda _: True,
+        )
+        run_id = supervisor.add("alice", "p", RunBudget(100, self.clock, 500))
+        with self.assertRaises(ValueError):
+            supervisor.bind_process("bob", "p", run_id, process)
+        supervisor.bind_process("alice", "p", run_id, process)
+        self.assertEqual(supervisor.pause("alice", "p"), {run_id: PAUSED})
+        rev = supervisor.revision("alice", "p", run_id)
+        self.assertFalse(supervisor.resume(
+            "alice", "p", run_id, rev, (), 1, 600))
+        self.assertEqual(stopped, [True])
+        self.assertEqual(resumed, [True])
+        self.assertEqual(
+            supervisor.summary("alice", "p")["runs"][0]["state"], UNCERTAIN)
 
 
 class RunPauseCliTests(unittest.TestCase):
