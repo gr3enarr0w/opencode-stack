@@ -19,6 +19,7 @@ for _path in (_OPENCODE, _GATEWAY):
 import development_agents
 import dispatch
 import dispatch_planning
+import gsd_recovery
 import gsd_waves
 from plan_readiness import ready_assignments
 from planning_decisions import ActionKind, EventKind
@@ -926,6 +927,59 @@ class GSDRunTests(unittest.TestCase):
             preflight.assert_not_called()
             run.assert_not_called()
             waves.assert_not_called()
+
+    def test_orchestrator_recovery_rejects_claim_race_after_preflight(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6", requires_review=False,
+        )
+        delivery_id = delivery["delivery_id"]
+        store.claim_task(delivery_id, "alpha", owner="operator", authorized=True)
+        token = dispatch._GSD_RECOVERY.set(dict(
+            store=store, owner="operator", delivery_id=delivery_id,
+            branch="feature/gsd", head="a1b2c3d4e5f6", profile="work"))
+        self.addCleanup(dispatch._GSD_RECOVERY.reset, token)
+        plan = gsd_waves.translate_plan(phased_plan(), APPROVED)
+        # The initial scan finished before another worker claimed alpha.
+        with patch.object(dispatch, "_dispatch_recovery_state", return_value=set()), \
+                patch.object(dispatch, "_startup_preflight"), \
+                patch.object(dispatch, "_execute", side_effect=AssertionError("duplicate dispatch")):
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "already active"):
+                dispatch._dispatch(self.project, plan, APPROVED, "local", dispatch._gate)
+        saved = store.get_delivery(delivery_id, owner="operator", authorized=True)
+        self.assertEqual(next(t["attempt"] for t in saved["tasks"] if t["id"]=="alpha"), 1)
+
+    def test_orchestrator_recovery_refuses_saved_active_task_without_reconciliation(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6", requires_review=False,
+        )
+        delivery_id = delivery["delivery_id"]
+        store.claim_task(delivery_id, "alpha", owner="operator", authorized=True)
+        with patch.object(dispatch, "_preflight"), \
+                patch.object(dispatch, "_deliver") as deliver, \
+                patch.object(dispatch, "_accept") as accept:
+            with self.assertRaisesRegex(
+                gsd_recovery.RecoveryConflict,
+                "active task requires explicit reconciliation before resume: alpha",
+            ):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", set(APPROVED), phased_plan(),
+                    project=self.project, state_dir=state, owner="operator",
+                    branch="feature/gsd", head="a1b2c3d4e5f6", authorized=True,
+                )
+        deliver.assert_not_called()
+        accept.assert_not_called()
+        saved = store.get_delivery(delivery_id, owner="operator", authorized=True)
+        alpha = next(row for row in saved["tasks"] if row["id"] == "alpha")
+        self.assertEqual((alpha["status"], alpha["attempt"]), ("active", 1))
+        self.assertEqual(saved["counts"].duplicate_attempts, 0)
 
 
 class ToolingRegistrationTests(unittest.TestCase):

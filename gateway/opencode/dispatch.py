@@ -747,6 +747,10 @@ def _dispatch_recovery_state(context, approved, plan):
     accepted = set()
     for row in delivery["tasks"]:
         status = row["status"]
+        if status == "active":
+            raise gsd_recovery.RecoveryConflict(
+                f"active task requires explicit reconciliation before resume: {row['id']}"
+            )
         if status == "accepted":
             accepted.add(row["id"])
         elif status == "completed":
@@ -813,14 +817,11 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
         if recovery is not None:
             store = recovery["store"]
             delivery_id = recovery["delivery_id"]
-            current = store.get_delivery(
-                delivery_id, owner=recovery["owner"], authorized=True
-            )
-            statuses = {row["id"]: row["status"] for row in current["tasks"]}
+            # A concurrent claim after preflight must never imply recovery authority.
             for item in wave:
                 recovery_tokens[item["id"]] = store.claim_task(
                     delivery_id, item["id"], owner=recovery["owner"], authorized=True,
-                    recovering=statuses.get(item["id"]) == "active",
+                    recovering=False,
                     branch=recovery["branch"], head=recovery["head"],
                 )
 
