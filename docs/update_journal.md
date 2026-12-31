@@ -195,11 +195,15 @@ the launcher. No live activation is established by the fixture tests.
 
 ## Remaining gaps and verification limits
 
-- **Remote installer activation is incomplete.** The explicit installer SSH
-  binding requires `remote_linux_runtime.make_lifecycle`, which is not present
-  in this checkout. The simulated installer test injects lifecycle adapters
-  through the Python API and does not exercise that missing implementation or
-  establish that the SSH installer command can activate a remote host.
+- **Installer transport and lifecycle plans have different scopes.** An SSH
+  binding can specify `transport_placement` (the split plan with a declared
+  remote host) and `transport_home` (an existing, owned absolute directory on
+  the machine invoking the installer). The selected Linux runtime's
+  `placement` remains a separate local plan. The lifecycle uses that local
+  plan and the actual remote account home. This lets the Linux renderer
+  manage a loopback unit while the SSH staging command checks the remote
+  address against the split plan. The two transport fields must be supplied
+  together.
 - **No live multi-host transport.** Hosts are represented by local disposable
   homes and supplied `launchctl`/systemd manager doubles. The SSH tests use a
   simulated transport that executes the remote helper locally against
@@ -282,8 +286,12 @@ Failure and live drift are reported without mutating host state and exit 1.
   includes `linux_services`, the Python installer route requires an explicit
   per-host `manager_factories` mapping of callables bound to that plan host
   through `update_journal.bind_manager_factory`; it refuses a missing or wrongly
-  bound factory. Explicit SSH binding is not usable until the missing remote
-  lifecycle implementation is provided and verified.
+  bound factory. The CLI builds the bound factory from
+  `--update-ssh-binding /absolute/path/to/ssh.json`. The binding names the
+  selected release `host`, its remote `placement_host` if different,
+  `destination` in `user@host` form, `expected_hostname`, an explicit
+  `known_hosts` file and an absolute `remote_root`. Use the separate
+  transport fields above when the Linux runtime has a host-local plan.
 - **Hosted/paid behavior.** No provider credits, hosted calls or user-memory
   writes are exercised by these tests.
 

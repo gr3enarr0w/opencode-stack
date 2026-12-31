@@ -1,9 +1,12 @@
 """Explicit, host-bound SSH configuration for the installer journal route."""
 
+from contextlib import ExitStack
 from pathlib import Path
 import re
 import stat
 
+import install_plan
+import managed_jobs
 import ssh_stage
 
 
@@ -24,9 +27,10 @@ def bind(path, plan, journal, runner_factory=ssh_stage.SSHRunner):
     path = Path(path)
     if not path.is_absolute() or '..' in path.parts:
         raise BindingError('SSH binding must be an absolute path without parent traversal.')
-    config = journal._load_cli_json(path, journal.JOURNAL_LIMIT, 'SSH binding')
+    config = journal._load_cli_json(path, journal.JOURNAL_LIMIT, 'SSH binding', trusted=True)
     if not isinstance(config, dict) or set(config) - {
-            'host', 'placement_host', 'destination', 'port', 'known_hosts', 'remote_root', 'expected_hostname'}:
+            'host', 'placement_host', 'destination', 'port', 'known_hosts', 'remote_root',
+            'expected_hostname', 'transport_placement', 'transport_home'}:
         raise BindingError('Invalid SSH binding fields.')
     host = config.get('host')
     if not isinstance(host, str) or host not in plan.get('hosts', {}):
@@ -47,12 +51,38 @@ def bind(path, plan, journal, runner_factory=ssh_stage.SSHRunner):
     return host, config, runner
 
 
+def _transport_plan(runtime, config):
+    """Keep the SSH source plan separate from the Forge-local service plan."""
+    explicit = {'transport_home', 'transport_placement'} & config.keys()
+    if not explicit:
+        placement = runtime['placement']
+        return placement, placement.get('hosts', []), None
+    if explicit != {'transport_home', 'transport_placement'}:
+        raise BindingError('SSH transport placement and local home are required together.')
+    home = config['transport_home']
+    placement = config['transport_placement']
+    if not isinstance(home, str) or not Path(home).is_absolute() or '..' in Path(home).parts:
+        raise BindingError('SSH transport requires an absolute local home.')
+    try:
+        with ExitStack() as stack:
+            managed_jobs.absolute_directory(stack, Path(home), allow_system_parent=True)
+        lifecycle = install_plan.preview(runtime['placement'], runtime['home'], check_local=False)
+        transport = install_plan.preview(placement, home)
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise BindingError('SSH installer placements could not be verified.') from None
+    if lifecycle['blocked'] or lifecycle['profile'] not in ('local', 'local-employer-models'):
+        raise BindingError('SSH lifecycle requires a valid Forge-local placement.')
+    if transport['blocked'] or transport['profile'] != 'split':
+        raise BindingError('SSH transport requires a valid split placement.')
+    return placement, transport['hosts'], home
+
+
 def attach(hosts, host, config, runner):
     runtime = hosts.get(host)
     if not isinstance(runtime, dict) or runtime.get('kind') != 'linux_services':
         raise BindingError('SSH binding must select a Linux runtime.')
     placement_host = config.get('placement_host', host)
-    placement_hosts = runtime['placement'].get('hosts', [])
+    transport, placement_hosts, transport_home = _transport_plan(runtime, config)
     matches = [item for item in placement_hosts if isinstance(item, dict)
                and item.get('id') == placement_host and item.get('kind') == 'remote']
     address = runner.destination.rsplit('@', 1)[-1].strip('[]').lower().rstrip('.')
@@ -60,11 +90,13 @@ def attach(hosts, host, config, runner):
             or matches[0]['address'].lower().rstrip('.') != address):
         raise BindingError('SSH destination does not match the selected placement host.')
     runtime['ssh'] = {
-        'plan': runtime['placement'], 'destination': runner.destination,
+        'plan': transport, 'destination': runner.destination,
         'remote_root': config['remote_root'], 'host': placement_host,
         'port': runner.port, 'known_hosts': config['known_hosts'],
         'expected_hostname': config['expected_hostname'], 'runner': runner,
     }
+    if transport_home is not None:
+        runtime['ssh']['home'] = transport_home
     try:
         import remote_linux_runtime
     except ImportError:
