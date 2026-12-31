@@ -89,7 +89,9 @@ rex run --wait --shell=none -- /usr/bin/env -i HOME=/path/to/disposable-home PAT
 
 The check requires an actual shell-tool build from both the ordinary headless command and an attached TUI. It verifies sibling-write, blocked-endpoint and protected-read denials, absence of gateway credentials in the shell environment, and unchanged synthetic protected data. A pre-existing hard link must cause refusal before the provider is called. It uses the selected Git worktree directly.
 
-The managed launcher starts a private OpenCode server and a loopback relay with per-provider session credentials. The relay keeps the real gateway credentials in the launcher process and restricts dispatch to the models in the selected local profile. Its OpenCode state is session-scoped and removed when the launcher exits. The protected profile can load the bundled local-routing package and managed skill catalog. It refuses other extensions and MCP configuration. That refusal keeps those unverified paths outside protected unattended use. The fixture uses only local synthetic services.
+The managed launcher starts a private OpenCode server and a loopback relay with per-provider session credentials. The relay keeps the real gateway credentials in the launcher process and restricts dispatch to the models in the selected local profile. Temporary configuration and server credentials are removed when the launcher exits. Protected session data lives in a private per-worktree store, so `--continue` and `--session` can resume sessions created by the protected launcher in that worktree. The protected profile can load the bundled local-routing package and managed skill catalog. It refuses other extensions and MCP configuration. The fixture uses only local synthetic services.
+
+The managed worktree may contain relative links that resolve to regular, single-link files inside the same worktree. Paths outside the worktree, dangling links, directory links, and absolute links are refused during preflight. Credential path and hard-link checks still apply to the worktree.
 
 ## Runnable fixture probe
 
