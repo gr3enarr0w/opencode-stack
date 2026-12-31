@@ -2109,16 +2109,30 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
     def test_prepare_ssh_lifecycle_rejects_dirty_or_unknown_commit_without_output(self):
         stage = self.make_linux_stage(self.host1)
         source, revision = make_git_bundle_source(self.root)
-        unit = source / "linux_services.py"
-        unit.write_bytes(unit.read_bytes() + b"\n# uncommitted tamper\n")
-        with self.assertRaisesRegex(update_journal.UpdateJournalError, "differs from requested commit"):
-            update_journal.prepare_ssh_lifecycle(stage, source, revision)
-        self.assertFalse((stage.parent / "lifecycle").exists())
-        subprocess.run(["git", "-C", str(source), "checkout", "--", unit.name],
-                       check=True, capture_output=True)
+        for name in ("linux_services.py", "run-service.sh"):
+            unit = source / name
+            unit.write_bytes(unit.read_bytes() + b"\n# uncommitted tamper\n")
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    update_journal.UpdateJournalError, "differs from requested commit"):
+                update_journal.prepare_ssh_lifecycle(stage, source, revision)
+            self.assertFalse((stage.parent / "lifecycle").exists())
+            subprocess.run(["git", "-C", str(source), "checkout", "--", unit.name],
+                           check=True, capture_output=True)
         with self.assertRaisesRegex(update_journal.UpdateJournalError, "cannot verify"):
             update_journal.prepare_ssh_lifecycle(stage, source, "a" * 40)
         self.assertFalse((stage.parent / "lifecycle").exists())
+
+    def test_pinned_unit_port_and_launcher_are_derived_from_stage_bytes(self):
+        stage = self.make_linux_stage(self.host1)
+        self.make_fixture_ssh_lifecycle(stage)
+        snapshot, _ = update_journal._stage_snapshot(stage)
+        pinned = update_journal._with_ssh_lifecycle(stage, snapshot)
+        unit = "opencode-stack-litellm.service"
+        self.assertEqual(pinned["unit_ports"][unit], 4412)
+        self.assertEqual(Path(pinned["unit_launchers"][unit]).name, "run-service.sh")
+        before = update_journal.stage_integrity(stage, "v1", ssh_lifecycle=True)
+        changed = dict(pinned, unit_ports={**pinned["unit_ports"], unit: 54412})
+        self.assertNotEqual(before, update_journal._stage_bound_integrity(changed, "v1"))
 
     def test_ssh_lifecycle_module_set_and_payload_digests_are_exact(self):
         stage = self.make_linux_stage(self.host1)
@@ -2159,7 +2173,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         runtime['ssh'] = {}
         runtime['remote_lifecycle'] = remote_lifecycle
         verified = update_journal._verify_stages(plan, {host.name: runtime})
-        self.assertEqual(len(verified[host.name]['lifecycle_files']), 6)
+        self.assertEqual(len(verified[host.name]['lifecycle_files']), 7)
         (bundle / 'linux_services.py').write_text('# changed after approval\n', encoding='utf-8')
         with self.assertRaisesRegex(update_journal.UpdateJournalError, 'do not bind to pinned revision'):
             update_journal._verify_stages(plan, {host.name: runtime})

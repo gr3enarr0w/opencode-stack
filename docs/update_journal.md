@@ -175,6 +175,24 @@ as shown above. Run
 `./test.sh --changed origin/main` and `./test.sh --cli` for affected client
 checks as described in [verification](reference/verification.md).
 
+## LiteLLM loopback port
+
+For a managed LiteLLM unit, the placement endpoint port is passed as a
+constrained numeric launcher argument; without a nondefault port the existing
+4412 unit and launcher behavior remain unchanged. The journal pins the unit
+bytes, their derived actual listen ports and the approved Git-commit bytes of
+the lifecycle bundle including `run-service.sh`. Before checking ports or
+activating, the remote helper refuses missing or changed launcher bytes at the
+exact unit path, unsupported unit directives and observed systemd drop-ins.
+Storage and classification still use 4414 and 4413 respectively; their
+placement endpoints do not configure those listeners. An occupied port,
+including one belonging to an existing managed generation, is conservatively
+refused. This check cannot reserve the port until service startup.
+
+Bundle preparation and installation of the approved launcher at the exact
+remote path are separate operator actions. Preview does not install or replace
+the launcher. No live activation is established by the fixture tests.
+
 ## Remaining gaps and verification limits
 
 - **Remote installer activation is incomplete.** The explicit installer SSH

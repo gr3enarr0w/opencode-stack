@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -401,6 +402,44 @@ def _safe_relative_path(value):
     )
 
 
+def _unit_command(data):
+    """Parse a fixed launcher command without shell or systemd expansions."""
+    try:
+        lines = bytes(data).decode("utf-8").splitlines()
+        commands = [line[len("ExecStart="):] for line in lines if line.startswith("ExecStart=")]
+        require(len(commands) == 1, "invalid managed unit command")
+        parts = shlex.split(commands[0])
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("invalid managed unit command") from None
+    require(len(parts) in (3, 4) and parts[0] == "/bin/sh"
+            and parts[2] in ("postgres", "litellm", "laya")
+            and (len(parts) == 3 or (parts[2] == "litellm"
+                 and re.fullmatch(r"[1-9][0-9]{0,4}", parts[3]) is not None
+                 and int(parts[3]) <= 65535))
+            and Path(parts[1]).is_absolute() and ".." not in Path(parts[1]).parts
+            and Path(parts[1]).name == "run-service.sh"
+            and not any(ch in parts[1] for ch in '\r\n"\\%$')
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in parts[1])
+            and os.path.normpath(parts[1]) == parts[1],
+            "invalid managed launcher path")
+    return parts
+
+
+def unit_launcher_path(data):
+    return _unit_command(data)[1]
+
+
+def unit_listen_port(name, data):
+    """Read the fixed loopback port from the pinned launcher command."""
+    defaults = {"opencode-stack-storage.service": 4414,
+                "opencode-stack-litellm.service": 4412,
+                "opencode-stack-classification.service": 4413}
+    require(name in defaults, "invalid managed unit")
+    parts = _unit_command(data)
+    require(parts[2] == UNIT_BY_NAME[name]["mode"], "invalid managed unit mode")
+    return int(parts[3]) if len(parts) == 4 else defaults[name]
+
+
 def validate_unit(name, data, plan_digest):
     require(name in UNIT_BY_NAME, 'unknown managed unit name')
     require(isinstance(data, (bytes, bytearray)) and len(data) <= UNIT_LIMIT,
@@ -414,13 +453,19 @@ def validate_unit(name, data, plan_digest):
             f'invalid managed unit text: {name}')
     lines = text.splitlines()
     info = UNIT_BY_NAME[name]
+    unit_listen_port(name, data)
+    unit_launcher_path(data)
+    require(not any(line.startswith(("Environment=", "EnvironmentFile=", "PassEnvironment=", "UnsetEnvironment=",
+                                      "ExecStartPre=", "ExecStartPost=", "ExecCondition=",
+                                      "ExecStop=", "ExecStopPost=")) for line in lines),
+            'unsupported unit environment or command directive')
     require(f'# plan-digest: {plan_digest}' in lines, f'unit plan digest mismatch: {name}')
     require(f'# component: {info["component"]}' in lines, f'unit component mismatch: {name}')
     require('Description=' in text and '[Unit]' in lines and '[Service]' in lines
             and '[Install]' in lines, f'invalid unit sections: {name}')
     exec_lines = [line for line in lines if line.startswith('ExecStart=')]
     require(len(exec_lines) == 1 and '/run-service.sh' in exec_lines[0]
-            and exec_lines[0].endswith(' ' + info['mode']),
+            and _unit_command(data)[2] == info['mode'],
             f'invalid unit ExecStart: {name}')
     require('UMask=0077' in lines and 'NoNewPrivileges=yes' in lines,
             f'invalid unit hardening: {name}')
@@ -433,6 +478,24 @@ def validate_unit(name, data, plan_digest):
                 f'invalid unit dependency: {name}')
     require(not any('__OPENCODE_STACK_GATEWAY__' in line for line in lines),
             f'unrendered unit marker: {name}')
+    expected = [
+        '# managed-by: opencode-stack linux_services.py',
+        f'# plan-digest: {plan_digest}',
+        f'# component: {info["component"]}',
+        '[Unit]', f'Description=OpenCode Stack {info["component"]} managed user unit',
+        'After=network.target',
+    ]
+    if info["component"] == "litellm":
+        if 'Requires=opencode-stack-storage.service' in lines:
+            expected.extend(['After=opencode-stack-storage.service',
+                             'Requires=opencode-stack-storage.service'])
+        else:
+            expected.append('# external-dependency: storage')
+    expected.extend(['[Service]', 'Type=simple', exec_lines[0],
+                     'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=15',
+                     'UMask=0077', 'NoNewPrivileges=yes', '[Install]',
+                     'WantedBy=default.target'])
+    require(lines == expected, f'unsupported managed unit directive: {name}')
     return True
 
 
@@ -471,6 +534,12 @@ def _render_units(specs, plan_digest, gateway):
             '[Install]',
             'WantedBy=default.target',
         ])
+        if spec['component'] == 'litellm':
+            port = spec['ports'][0]['port'] if spec['ports'] else 4412
+            require(type(port) is int and 1 <= port <= 65535, 'invalid LiteLLM port')
+            if port != 4412:
+                index = next(i for i, line in enumerate(lines) if line.startswith('ExecStart='))
+                lines[index] += ' ' + str(port)
         data = ('\n'.join(lines) + '\n').encode('utf-8')
         validate_unit(spec['name'], data, plan_digest)
         rendered[spec['name']] = data
@@ -1219,6 +1288,11 @@ def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=No
                     and {name: sha256(data).hexdigest() for name, data in payloads.items()}
                     == expected_stage_units,
                     'stage differs from pinned unit snapshot')
+        for spec in specs:
+            if spec['component'] == 'litellm' and spec['name'] in payloads:
+                expected_port = spec['ports'][0]['port'] if spec['ports'] else 4412
+                require(unit_listen_port(spec['name'], payloads[spec['name']]) == expected_port,
+                        'staged LiteLLM port differs from approved plan')
         expected_names = {spec['name'] for spec in specs}
         require(set(payloads) == expected_names, 'stage does not match planned managed units')
         if record and same_plan:

@@ -60,7 +60,7 @@ def make_lifecycle(runtime):
         if isinstance(snapshot, dict) and "lifecycle_files" in snapshot:
             metadata = snapshot.get("lifecycle_files")
             files = snapshot.get("ssh_stage_files")
-            expected = {"lifecycle/" + name + ".py" for name in BUNDLE_MODULES}
+            expected = {"lifecycle/" + name for name in BUNDLE_FILES}
             if (not isinstance(metadata, dict) or set(metadata) != expected
                     or not isinstance(files, dict)
                     or any(files.get(path) != value for path, value in metadata.items())):
@@ -100,12 +100,13 @@ def make_lifecycle(runtime):
             request["read_only_operation"] = "check_ports"
             ports = runner.call("observe_installed", request,
                                 json.dumps(encoded, sort_keys=True).encode("ascii"))
-            if (not isinstance(ports, dict) or not isinstance(ports.get("ports"), list)
+            expected_ports = sorted(set(pinned_snapshot["unit_ports"].values()))
+            if (not isinstance(ports, dict) or ports.get("ports") != expected_ports
                     or ports.get("status") not in ("available", "blocked")):
                 raise ValueError("remote port preflight failed")
             if ports["status"] == "blocked":
                 port = ports.get("unavailable")
-                if type(port) is not int or port not in (4412, 4413, 4414):
+                if type(port) is not int or port not in pinned_snapshot["unit_ports"].values():
                     raise ValueError("remote port preflight failed")
                 raise ValueError(f"Forge loopback port {port} is occupied or unavailable")
             return {"status": "not-staged", "blocked": False, "applied": False,
@@ -163,6 +164,7 @@ def make_lifecycle(runtime):
 # The independently pinned digest covers exactly this fixed dependency closure.
 BUNDLE_MODULES = ("install_inventory", "managed_jobs", "service_lifecycle",
                   "preview_install", "install_plan", "linux_services")
+BUNDLE_FILES = tuple(name + ".py" for name in BUNDLE_MODULES) + ("run-service.sh",)
 
 
 def build_bundle(gateway_dir):
@@ -173,7 +175,7 @@ def build_bundle(gateway_dir):
     root = Path(gateway_dir)
     if not root.is_absolute():
         raise ValueError("bundle source must be absolute")
-    names = [name + ".py" for name in BUNDLE_MODULES]
+    names = list(BUNDLE_FILES)
     payload = ssh_stage._build_payload(root, names)
     files = {name: bytes(payload["data"][name]) for name in names}
     hashes = {name: hashlib.sha256(files[name]).hexdigest() for name in names}
@@ -187,7 +189,7 @@ def verify_bundle(files, expected_digest):
     import hashlib
     import hmac
     import json
-    names = {name + ".py" for name in BUNDLE_MODULES}
+    names = set(BUNDLE_FILES)
     if (not isinstance(files, dict) or set(files) != names
             or not isinstance(expected_digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
@@ -248,12 +250,18 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
         manager = manager if manager is not None else linux.Systemctl(command=("/usr/bin/systemctl",))
         def check_ports():
             fixed = {"opencode-stack-storage.service": 4414,
-                     "opencode-stack-litellm.service": 4412,
+                     "opencode-stack-litellm.service": None,
                      "opencode-stack-classification.service": 4413}
             units = snapshot.get("linux_units") if isinstance(snapshot, dict) else None
-            if not isinstance(units, dict) or not units or not set(units) <= set(fixed):
-                raise ValueError("invalid pinned unit set for port preflight")
-            ports = sorted({fixed[name] for name in units})
+            actual = snapshot.get("unit_ports") if isinstance(snapshot, dict) else None
+            if (not isinstance(units, dict) or not units or not set(units) <= set(fixed)
+                    or not isinstance(actual, dict) or set(actual) != set(units)
+                    or len(set(actual.values())) != len(actual)
+                    or any(type(port) is not int or not 1 <= port <= 65535
+                           or (fixed[name] is not None and fixed[name] != port)
+                           for name, port in actual.items())):
+                raise ValueError("invalid pinned unit ports for preflight")
+            ports = sorted(set(actual.values()))
             for port in ports:
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -276,6 +284,9 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
                     or {name: hashlib.sha256(data).hexdigest()
                         for name, data in payloads.items()} != snapshot["linux_units"]):
                 raise ValueError("staged lifecycle snapshot changed")
+            if ({name: linux.unit_listen_port(name, data) for name, data in payloads.items()} != snapshot["unit_ports"]
+                    or {name: linux.unit_launcher_path(data) for name, data in payloads.items()} != snapshot["unit_launchers"]):
+                raise ValueError("staged unit launch settings differ from pinned snapshot")
             ports = check_ports()
             if ports["status"] == "blocked":
                 raise ValueError(f"required shipped loopback port is unavailable: {ports['unavailable']}")

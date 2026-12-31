@@ -39,6 +39,18 @@ case "$1" in
         python=$(resolve_python)
         ;;
     litellm)
+        if [ "$#" -gt 2 ]; then
+            printf '%s\n' 'Unexpected LiteLLM launcher arguments.' >&2
+            exit 1
+        fi
+        listen_port=${2:-4412}
+        case "$listen_port" in
+            ''|*[!0-9]*) printf '%s\n' 'Invalid LiteLLM listen port.' >&2; exit 1 ;;
+        esac
+        if [ "${#listen_port}" -gt 5 ] || [ "$listen_port" -lt 1 ] || [ "$listen_port" -gt 65535 ]; then
+            printf '%s\n' 'Invalid LiteLLM listen port.' >&2
+            exit 1
+        fi
         case "${OPENCODE_STACK_PROFILE+x}:${OPENCODE_STACK_LEGACY+x}" in
             x:x)
                 printf '%s\n' 'Set only one of OPENCODE_STACK_PROFILE and OPENCODE_STACK_LEGACY.' >&2
@@ -141,7 +153,7 @@ case "$1" in
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
         export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
         exec "$runtime/litellm-venv/bin/litellm" --config "$config" \
-            --host 127.0.0.1 --port 4412
+            --host 127.0.0.1 --port "$listen_port"
         ;;
     broker)
         exec "$python" -B \

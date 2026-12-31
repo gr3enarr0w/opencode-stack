@@ -290,7 +290,7 @@ def _stage_snapshot(stage):
 LINUX_LIFECYCLE_FILES = frozenset(f'{name}.py' for name in (
     'install_inventory', 'managed_jobs', 'service_lifecycle', 'preview_install',
     'install_plan', 'linux_services',
-))
+)) | {'run-service.sh'}
 
 
 def _with_ssh_lifecycle(stage, snapshot):
@@ -314,14 +314,20 @@ def _with_ssh_lifecycle(stage, snapshot):
             'sha256': snapshot['manifest_sha256'],
             'mode': 0o600, 'size': snapshot['manifest_size'],
         }}
+        unit_ports = {}
+        unit_launchers = {}
         for name, digest in sorted(snapshot['linux_units'].items()):
             data = managed_jobs.private_file(units, name, linux_services.UNIT_LIMIT)
             _require(sha256(data).hexdigest() == digest,
                      f'staged unit changed while preparing SSH lifecycle: {name}')
+            unit_ports[name] = linux_services.unit_listen_port(name, data)
+            unit_launchers[name] = linux_services.unit_launcher_path(data)
             staged[stage.name + '/' + name] = {
                 'sha256': digest, 'mode': 0o600, 'size': len(data),
             }
-    return {**snapshot, 'lifecycle_files': files, 'ssh_stage_files': {**staged, **files}}
+    _require(len(set(unit_ports.values())) == len(unit_ports),
+             'staged managed units share a loopback port')
+    return {**snapshot, 'unit_ports': unit_ports, 'unit_launchers': unit_launchers, 'lifecycle_files': files, 'ssh_stage_files': {**staged, **files}}
 
 
 def stage_integrity(stage, revision=None, *, ssh_lifecycle=False):
