@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import pwd
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -97,8 +99,17 @@ class RemoteLinuxRuntimeTests(unittest.TestCase):
 
 class LifecycleBundleTests(unittest.TestCase):
     def test_verified_bundle_preview_activate_observe_restore_and_refusals(self):
+        # Bundle execution intentionally rejects processes with other live threads.
+        # Earlier integration tests may have listener threads winding down.
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "LifecycleBundleTests._test_verified_bundle_preview_activate_observe_restore_and_refusals"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _test_verified_bundle_preview_activate_observe_restore_and_refusals(self):
         import sys
         import types
+        import socket
         import update_journal
         import test_linux_services
         fixture = test_linux_services.LinuxServicesTests()
@@ -116,9 +127,20 @@ class LifecycleBundleTests(unittest.TestCase):
         def run(operation, **kwargs):
             return remote_linux_runtime.execute_verified_bundle(
                 operation=operation, **args, **kwargs)
+        original_socket = socket.socket
+        class FreePortProbe:
+            def __init__(self, *args, **kwargs):
+                self.sock = original_socket(*args, **kwargs)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                self.sock.close()
+            def bind(self, address):
+                self.sock.bind(("127.0.0.1", 0))
         with patch.object(sys, "platform", "linux"), \
              patch("socket.gethostname", return_value="fixture-host"), \
-             patch("pwd.getpwuid", return_value=identity):
+             patch("pwd.getpwuid", return_value=identity), \
+             patch("socket.socket", side_effect=FreePortProbe):
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 run("arbitrary")
             with self.assertRaisesRegex(ValueError, "identity"):
@@ -152,6 +174,59 @@ class LifecycleBundleTests(unittest.TestCase):
 
 
 class SSHLifecycleWireTests(unittest.TestCase):
+    def test_occupied_shipped_port_blocks_before_manager_mutation(self):
+        # Bundle execution intentionally rejects processes with other live threads.
+        # Earlier integration tests may have listener threads winding down.
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "SSHLifecycleWireTests._test_occupied_shipped_port_blocks_before_manager_mutation"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _test_occupied_shipped_port_blocks_before_manager_mutation(self):
+        import socket
+        import sys
+        import types
+        import update_journal
+        import test_linux_services
+        fixture = test_linux_services.LinuxServicesTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.stage_plan()
+        snapshot, _ = update_journal._linux_stage_snapshot(fixture.stage)
+        bundle = remote_linux_runtime.build_bundle(Path(__file__).parent.resolve())
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        identity = types.SimpleNamespace(pw_name=user, pw_dir=str(fixture.home))
+        args = dict(files=bundle["files"], expected_digest=bundle["digest"],
+                    expected_hostname="fixture-host", expected_user=user,
+                    home=str(fixture.home), plan=test_linux_services.local_plan(),
+                    manager=fixture.manager, credential_check=fixture.credentials,
+                    snapshot=snapshot)
+        original_socket = socket.socket
+        with original_socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            occupied = held.getsockname()[1]
+            class FixtureProbe:
+                def __init__(self, *args, **kwargs):
+                    self.sock = original_socket(*args, **kwargs)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    self.sock.close()
+                def bind(self, address):
+                    self.sock.bind(("127.0.0.1", occupied if address[1] == 4412 else 0))
+            with patch.object(sys, "platform", "linux"), \
+                 patch("socket.gethostname", return_value="fixture-host"), \
+                 patch("pwd.getpwuid", return_value=identity), \
+                 patch("socket.socket", side_effect=FixtureProbe):
+                blocked = remote_linux_runtime.execute_verified_bundle(operation="check_ports", **args)
+                self.assertEqual(blocked["status"], "blocked")
+                self.assertEqual(blocked["unavailable"], 4412)
+                with self.assertRaisesRegex(ValueError, "4412"):
+                    remote_linux_runtime.execute_verified_bundle(
+                        operation="activate", stage=str(fixture.stage), **args)
+            self.assertEqual(fixture.manager.calls, [])
+
     def test_pinned_bundle_over_fake_ssh_without_live_services(self):
         import json
         import shlex
@@ -165,9 +240,10 @@ class SSHLifecycleWireTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.stage_plan()
-        revision = "a" * 40
+        import test_update_journal
+        bundle_source, revision = test_update_journal.make_git_bundle_source(fixture.root)
         update_journal.prepare_ssh_lifecycle(
-            fixture.stage, Path(__file__).parent.resolve(), revision)
+            fixture.stage, bundle_source, revision)
         snapshot, _ = update_journal._linux_stage_snapshot(fixture.stage)
         snapshot = update_journal._with_ssh_lifecycle(fixture.stage, snapshot)
         snapshot["release_revision"] = revision
@@ -216,6 +292,7 @@ class SSHLifecycleWireTests(unittest.TestCase):
                 command[4] = (command[4]
                     .replace('sys.platform != "linux"', 'False')
                     .replace('str(Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve())', repr(home))
+                    .replace('probe.bind(("127.0.0.1", port))', 'probe.bind(("127.0.0.1", 0))')
                     .replace('credential_check=credential_check', 'credential_check=(lambda reference: True)')
                     .replace('linux.Systemctl(command=("/usr/bin/systemctl",))',
                              'linux.Systemctl(command=(' + repr(str(fake)) + ',))'))

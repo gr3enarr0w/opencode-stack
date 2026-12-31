@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import stat
+import subprocess
 import sys
 
 import install_plan
@@ -333,6 +334,41 @@ def stage_integrity(stage, revision=None, *, ssh_lifecycle=False):
     return _stage_bound_integrity(snapshot, revision)
 
 
+def _verify_bundle_commit(gateway, revision, files):
+    """Bind descriptor-read bundle bytes to blobs in the requested Git commit."""
+    source = Path(gateway)
+    _require(source.is_absolute() and '..' not in source.parts and not source.is_symlink(),
+             'lifecycle source must be an absolute checkout gateway')
+    try:
+        source = source.resolve(strict=True)
+    except OSError:
+        raise UpdateJournalError('lifecycle source is unavailable') from None
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith('GIT_')}
+    environment['GIT_NO_REPLACE_OBJECTS'] = '1'
+
+    def git(*args):
+        try:
+            result = subprocess.run(['git', '-C', str(source), '--no-replace-objects', *args],
+                                    env=environment, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            raise UpdateJournalError('cannot verify lifecycle release commit') from None
+        _require(result.returncode == 0, 'cannot verify lifecycle release commit')
+        return result.stdout
+
+    try:
+        root = Path(os.fsdecode(git('rev-parse', '--show-toplevel')).strip()).resolve(strict=True)
+    except (OSError, ValueError):
+        raise UpdateJournalError('cannot verify lifecycle checkout root') from None
+    _require(source == root / 'gateway', 'lifecycle source must be the checkout gateway')
+    actual = git('rev-parse', '--verify', revision + '^{commit}').decode('ascii').strip()
+    _require(actual == revision, 'lifecycle release is not the requested commit')
+    for name, content in sorted(files.items()):
+        blob = git('cat-file', 'blob', revision + ':gateway/' + name)
+        _require(blob == content, f'lifecycle source differs from requested commit: {name}')
+
+
 def prepare_ssh_lifecycle(stage, gateway, revision):
     """Create a private, immutable-input bundle before release approval."""
     from remote_linux_runtime import build_bundle
@@ -347,6 +383,7 @@ def prepare_ssh_lifecycle(stage, gateway, revision):
     bundle = build_bundle(gateway)
     files = bundle['files']
     _require(set(files) == LINUX_LIFECYCLE_FILES, 'invalid SSH lifecycle module set')
+    _verify_bundle_commit(gateway, revision, files)
     with ExitStack() as stack:
         parent = managed_jobs.absolute_directory(stack, stage.parent)
         destination = managed_jobs.make_directory(stack, parent, 'lifecycle')

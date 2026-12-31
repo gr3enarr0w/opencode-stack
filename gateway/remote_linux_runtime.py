@@ -93,12 +93,21 @@ def make_lifecycle(runtime):
                 return result
             if result["linux"].get("blocked") or (upgrade and not result["linux"].get("healthy")):
                 raise ValueError("remote installed baseline is not healthy")
+            request["read_only_operation"] = "check_ports"
+            ports = runner.call("observe_installed", request,
+                                json.dumps(encoded, sort_keys=True).encode("ascii"))
+            if (not isinstance(ports, dict) or not isinstance(ports.get("ports"), list)
+                    or ports.get("status") not in ("available", "blocked")):
+                raise ValueError("remote port preflight failed")
+            if ports["status"] == "blocked":
+                port = ports.get("unavailable")
+                if type(port) is not int or port not in (4412, 4413, 4414):
+                    raise ValueError("remote port preflight failed")
+                raise ValueError(f"Forge loopback port {port} is occupied or unavailable")
             return {"status": "not-staged", "blocked": False, "applied": False,
                     "message": "Remote activation requires verified staging."}
         if operation == "preview":
-            lifecycle("observe", snapshot=snapshot, file_paths=file_paths)
-            return {"status": "not-staged", "blocked": False, "applied": False,
-                    "message": "Remote activation requires verified staging."}
+            raise ValueError("preview requires a pinned lifecycle snapshot")
         if pinned_snapshot is not None:
             metadata = pinned_snapshot["lifecycle_files"]
             hashes = {path.removeprefix("lifecycle/"): spec["sha256"]
@@ -206,7 +215,7 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
     from contextlib import ExitStack
     from pathlib import Path
 
-    if operation not in {"observe", "preview", "activate", "recover", "restore"}:
+    if operation not in {"observe", "check_ports", "preview", "activate", "recover", "restore"}:
         raise ValueError("unsupported lifecycle operation")
     if (sys.platform != "linux" or os.getuid() != os.geteuid()
             or socket.gethostname() != expected_hostname
@@ -229,6 +238,23 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
         linux = modules["linux_services"]
         managed = modules["managed_jobs"]
         manager = manager if manager is not None else linux.Systemctl(command=("/usr/bin/systemctl",))
+        def check_ports():
+            fixed = {"opencode-stack-storage.service": 4414,
+                     "opencode-stack-litellm.service": 4412,
+                     "opencode-stack-classification.service": 4413}
+            units = snapshot.get("linux_units") if isinstance(snapshot, dict) else None
+            if not isinstance(units, dict) or not units or not set(units) <= set(fixed):
+                raise ValueError("invalid pinned unit set for port preflight")
+            ports = sorted({fixed[name] for name in units})
+            for port in ports:
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(("127.0.0.1", port))
+                except OSError:
+                    return {"status": "blocked", "ports": ports, "unavailable": port}
+            return {"status": "available", "ports": ports}
+        if operation == "check_ports":
+            return check_ports()
         if operation in {"preview", "activate"}:
             if not isinstance(snapshot, dict) or not isinstance(stage, str):
                 raise ValueError("verified stage snapshot required")
@@ -242,6 +268,9 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
                     or {name: hashlib.sha256(data).hexdigest()
                         for name, data in payloads.items()} != snapshot["linux_units"]):
                 raise ValueError("staged lifecycle snapshot changed")
+            ports = check_ports()
+            if ports["status"] == "blocked":
+                raise ValueError(f"required shipped loopback port is unavailable: {ports['unavailable']}")
             return linux.activate(plan, home, Path(stage), manager=manager,
                                   credential_check=credential_check,
                                   apply=operation == "activate", upgrade=upgrade,

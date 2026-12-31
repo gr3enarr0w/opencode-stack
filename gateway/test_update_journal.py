@@ -13,6 +13,7 @@ import io
 import json
 import os
 import socket
+import shutil
 from pathlib import Path
 import plistlib
 import stat
@@ -409,6 +410,23 @@ def split_placement():
         'credential_ref': 'env:EMPLOYER_KEY',
     }]
     return plan
+
+
+def make_git_bundle_source(root):
+    repository = Path(root) / "bundle-repository"
+    source = repository / "gateway"
+    source.mkdir(parents=True, mode=0o700)
+    for name in update_journal.LINUX_LIFECYCLE_FILES:
+        shutil.copyfile(Path(update_journal.__file__).resolve().parent / name, source / name)
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repository), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+    git("add", "gateway")
+    git("commit", "-m", "approved fixture")
+    return source, git("rev-parse", "HEAD")
 
 
 class UpdateJournalAcceptanceTests(unittest.TestCase):
@@ -2074,8 +2092,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
 
     def test_prepare_ssh_lifecycle_pins_fixed_module_bytes_and_refuses_overwrite(self):
         stage = self.make_linux_stage(self.host1)
-        revision = 'a' * 40
-        source = Path(update_journal.__file__).resolve().parent
+        source, revision = make_git_bundle_source(self.root)
         result = update_journal.prepare_ssh_lifecycle(stage, source, revision)
         self.assertEqual(result['integrity'],
                          update_journal.stage_integrity(stage, revision, ssh_lifecycle=True))
@@ -2088,6 +2105,20 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
             update_journal.prepare_ssh_lifecycle(stage, source, revision)
         self.assertEqual(result['integrity'],
                          update_journal.stage_integrity(stage, revision, ssh_lifecycle=True))
+
+    def test_prepare_ssh_lifecycle_rejects_dirty_or_unknown_commit_without_output(self):
+        stage = self.make_linux_stage(self.host1)
+        source, revision = make_git_bundle_source(self.root)
+        unit = source / "linux_services.py"
+        unit.write_bytes(unit.read_bytes() + b"\n# uncommitted tamper\n")
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, "differs from requested commit"):
+            update_journal.prepare_ssh_lifecycle(stage, source, revision)
+        self.assertFalse((stage.parent / "lifecycle").exists())
+        subprocess.run(["git", "-C", str(source), "checkout", "--", unit.name],
+                       check=True, capture_output=True)
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, "cannot verify"):
+            update_journal.prepare_ssh_lifecycle(stage, source, "a" * 40)
+        self.assertFalse((stage.parent / "lifecycle").exists())
 
     def test_ssh_lifecycle_module_set_and_payload_digests_are_exact(self):
         stage = self.make_linux_stage(self.host1)
