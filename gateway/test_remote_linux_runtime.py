@@ -278,7 +278,7 @@ class SSHLifecycleWireTests(unittest.TestCase):
                 self.port = 22
                 self.corrupt_observation = False
             def call(self, operation, arguments, input_bytes=b""):
-                if operation not in ("linux_lifecycle", "observe_installed"):
+                if operation not in ("linux_lifecycle", "observe_installed", "owned_lifecycle"):
                     return super().call(operation, arguments, input_bytes)
                 self.calls.append((operation, json.loads(json.dumps(arguments)), len(input_bytes)))
                 if operation == "observe_installed" and self.corrupt_observation:
@@ -314,6 +314,62 @@ class SSHLifecycleWireTests(unittest.TestCase):
             before = lifecycle("preview", snapshot=snapshot)
             self.assertFalse(before["blocked"])
             self.assertFalse(remote.exists())
+
+            # The pinned backup channel works before staging and does not
+            # send any owned file contents back over the SSH wire.
+            config = fixture.home / ".config/opencode/opencode.json"
+            marker = fixture.home / ".config/opencode/.opencode-stack-migration.json"
+            config.parent.mkdir(parents=True, mode=0o700)
+            config.write_bytes(b"synthetic prior config")
+            marker.write_bytes(b"synthetic prior marker")
+            config.chmod(0o600)
+            marker.chmod(0o600)
+            paths = sorted(str(path.relative_to(fixture.home)) for path in (config, marker))
+            request = {"backup": "a" * 64, "paths": paths}
+            saved = lifecycle("backup_owned", snapshot=snapshot, owned=request)
+            self.assertNotIn("synthetic prior", json.dumps(saved))
+            self.assertEqual(set(saved["paths"]), set(paths))
+            private = fixture.home / ".opencode-stack-upgrade-rollback-backups" / request["backup"]
+            self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((private / "manifest.json").stat().st_mode & 0o777, 0o600)
+            self.assertFalse(remote.exists())
+            self.assertEqual(lifecycle("backup_owned", snapshot=snapshot, owned=request), saved)
+            config.write_bytes(b"installed replacement")
+            marker.write_bytes(b"installed marker")
+            applied_owned = lifecycle("observe_owned", snapshot=snapshot, owned=request)
+            with self.assertRaises(ssh_stage.StageError):
+                lifecycle("backup_owned", snapshot=snapshot, owned=request)
+            marker.write_bytes(b"later operator edit")
+            rollback_request = {**request, "receipt": saved["receipt"]}
+            fresh_rollback = remote_linux_runtime.make_lifecycle(runtime)
+            with self.assertRaises(ssh_stage.StageError):
+                fresh_rollback("restore_owned", snapshot=snapshot,
+                               owned={**rollback_request, "receipt": "0" * 64,
+                                      "expected": applied_owned["paths"]})
+            self.assertEqual(config.read_bytes(), b"installed replacement")
+            restored_owned = fresh_rollback("restore_owned", snapshot=snapshot,
+                                            owned={**rollback_request,
+                                                   "expected": applied_owned["paths"]})
+            self.assertEqual(restored_owned["preserved"], [paths[0]])
+            self.assertEqual(config.read_bytes(), b"synthetic prior config")
+            self.assertEqual(marker.read_bytes(), b"later operator edit")
+            with self.assertRaises(ssh_stage.StageError):
+                fresh_rollback("verify_owned", snapshot=snapshot, owned=rollback_request)
+            self.assertEqual(fresh_rollback("verify_owned", snapshot=snapshot,
+                                           owned={**rollback_request, **restored_owned}),
+                             {"verified": True})
+            with self.assertRaises(ssh_stage.StageError):
+                fresh_rollback("backup_owned", snapshot=snapshot,
+                               owned={"backup": "b" * 64, "paths": [".ssh/authorized_keys"]})
+            (config.parent / "copy").hardlink_to(config)
+            with self.assertRaises(ssh_stage.StageError):
+                fresh_rollback("backup_owned", snapshot=snapshot,
+                               owned={**request, "backup": "b" * 64})
+            (config.parent / "copy").unlink()
+            config.unlink()
+            marker.unlink()
+            config.parent.rmdir()
+
             files = sorted(snapshot["ssh_stage_files"])
             preview = ssh_stage.preview(test_ssh_stage.split_plan(), fixture.home,
                 destination=runner.destination, source=fixture.root, approved_files=files,

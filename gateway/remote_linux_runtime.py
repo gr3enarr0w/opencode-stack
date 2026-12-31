@@ -7,6 +7,7 @@ import os
 import re
 
 import ssh_stage
+from managed_jobs import OWNED_OPERATIONS
 
 
 def make_lifecycle(runtime):
@@ -50,11 +51,11 @@ def make_lifecycle(runtime):
     ssh_stage._validate_remote_root(remote_root)
 
     def lifecycle(operation, *, snapshot=None, file_paths=(), upgrade=False,
-                  release_revision=None, allow_plan_change=False):
+                  release_revision=None, allow_plan_change=False, owned=None):
         import hashlib
         import json
         nonlocal pinned_snapshot
-        if operation not in {"observe", "preview", "activate", "recover", "restore"}:
+        if operation not in {"observe", "preview", "activate", "recover", "restore", *OWNED_OPERATIONS}:
             raise ValueError("unsupported remote lifecycle operation")
         if isinstance(snapshot, dict) and "lifecycle_files" in snapshot:
             metadata = snapshot.get("lifecycle_files")
@@ -67,7 +68,7 @@ def make_lifecycle(runtime):
             pinned_snapshot = json.loads(json.dumps(snapshot))
         paths = ([".config/systemd/user/" + name for name in sorted(snapshot["linux_units"])]
                  if isinstance(snapshot, dict) and "linux_units" in snapshot else sorted(file_paths))
-        if operation in ("observe", "preview") and pinned_snapshot is not None:
+        if operation in ("observe", "preview", *OWNED_OPERATIONS) and pinned_snapshot is not None:
             import base64
             metadata = pinned_snapshot["lifecycle_files"]
             names = sorted(metadata)
@@ -83,8 +84,11 @@ def make_lifecycle(runtime):
             request = {"expected_hostname": expected_hostname, "expected_user": expected_user,
                        "home": home, "stage_snapshot": pinned_snapshot, "bundle_digest": pin,
                        "file_paths": paths, "plan": plan}
-            result = runner.call("observe_installed", request,
-                                 json.dumps(encoded, sort_keys=True).encode("ascii"))
+            input_bytes = json.dumps(encoded, sort_keys=True).encode("ascii")
+            if operation in OWNED_OPERATIONS:
+                request.update(owned_operation=operation, owned=owned)
+                return runner.call("owned_lifecycle", request, input_bytes)
+            result = runner.call("observe_installed", request, input_bytes)
             if (not isinstance(result, dict) or set(result) != {"linux", "files"}
                     or not isinstance(result["linux"], dict)
                     or not isinstance(result["files"], dict) or set(result["files"]) != set(paths)):
@@ -106,8 +110,8 @@ def make_lifecycle(runtime):
                 raise ValueError(f"Forge loopback port {port} is occupied or unavailable")
             return {"status": "not-staged", "blocked": False, "applied": False,
                     "message": "Remote activation requires verified staging."}
-        if operation == "preview":
-            raise ValueError("preview requires a pinned lifecycle snapshot")
+        if operation in ("preview", *OWNED_OPERATIONS):
+            raise ValueError("operation requires a pinned lifecycle snapshot")
         if pinned_snapshot is not None:
             metadata = pinned_snapshot["lifecycle_files"]
             hashes = {path.removeprefix("lifecycle/"): spec["sha256"]
@@ -153,6 +157,7 @@ def make_lifecycle(runtime):
     lifecycle.ssh_runner = runner
     lifecycle.expected_hostname = expected_hostname
     lifecycle.requires_bundle = True
+    lifecycle.supports_owned_rollback = True
     return lifecycle
 
 # The independently pinned digest covers exactly this fixed dependency closure.
@@ -203,7 +208,7 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
                             home, operation, plan, stage=None, snapshot=None,
                             file_paths=(), upgrade=False, release_revision=None,
                             allow_plan_change=False, manager=None,
-                            credential_check=None):
+                            credential_check=None, owned=None):
     """Run fixed lifecycle operations in a dedicated verified remote process."""
     import hashlib
     import pwd
@@ -215,7 +220,8 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
     from contextlib import ExitStack
     from pathlib import Path
 
-    if operation not in {"observe", "check_ports", "preview", "activate", "recover", "restore"}:
+    if operation not in {"observe", "check_ports", "preview", "activate", "recover", "restore",
+                         *OWNED_OPERATIONS}:
         raise ValueError("unsupported lifecycle operation")
     if (sys.platform != "linux" or os.getuid() != os.geteuid()
             or socket.gethostname() != expected_hostname
@@ -237,6 +243,8 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
             modules[name] = module
         linux = modules["linux_services"]
         managed = modules["managed_jobs"]
+        if operation in OWNED_OPERATIONS:
+            return managed.linux_owned_rollback(home, operation, owned)
         manager = manager if manager is not None else linux.Systemctl(command=("/usr/bin/systemctl",))
         def check_ports():
             fixed = {"opencode-stack-storage.service": 4414,

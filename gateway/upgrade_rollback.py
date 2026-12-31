@@ -1284,8 +1284,15 @@ def _host_reachable(host_name, runtime):
             )
         except Exception:
             return False
-        return bool(value)
-    return bool(raw)
+        raw = value
+    if not raw:
+        return False
+    if runtime.get("ssh") is not None:
+        try:
+            _remote_lifecycle(runtime, "observe")
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return True
 
 
 def _require_healthy_controls(plan, hosts, health, operation):
@@ -1496,6 +1503,14 @@ def _host_kind(runtime):
 
 
 def _linux_status(runtime):
+    if runtime.get("ssh") is not None:
+        observation = _remote_lifecycle(runtime, "observe")
+        _require(isinstance(observation, dict) and isinstance(observation.get("linux"), dict)
+                 and isinstance(observation["linux"].get("units"), dict),
+                 "invalid remote service observation")
+        report = observation["linux"]
+        return {**report, "units": [{"name": name, **details}
+                                    for name, details in report["units"].items()]}
     manager = runtime.get("manager")
     placement = runtime.get("placement")
     _require(manager is not None and isinstance(placement, dict),
@@ -1511,17 +1526,96 @@ def _linux_status(runtime):
     )
 
 
-def _require_local_owned_backup(hosts):
-    # The release backup store currently reads and restores local paths. The
-    # remote lifecycle validates service operations but does not supply a
-    # complete authenticated owned-file backup/restore contract.
-    _require(not any(isinstance(runtime, dict) and runtime.get("ssh") is not None
-                     for runtime in hosts.values()),
-             "remote release owned-file backup and restore are not verified")
+def _remote_owned_paths(plan, runtime):
+    paths = sorted(path for path in plan["owned_paths"]
+                   if not _is_foreign_service_metadata(runtime, path)
+                   and not _is_retained_linux_metadata(runtime, path))
+    _require(set(paths) <= managed_jobs.LINUX_ROLLBACK_PATHS,
+             "remote plan contains paths outside Linux installer ownership")
+    return paths
+
+
+def _bind_remote_backups(plan, hosts):
+    remotes = {name for name, runtime in hosts.items() if runtime.get("ssh") is not None}
+    if not remotes:
+        return hosts
+    for name in sorted(remotes):
+        runtime = hosts[name]
+        _require(getattr(runtime.get("remote_lifecycle"), "supports_owned_rollback", None) is True,
+                 f"remote release owned-file backup and restore are not verified on {name}")
+        _remote_owned_paths(plan, runtime)
+        _require(not _plan_migrations(plan)
+                 and not any(runtime.get(key) is not None for key in (
+                     "apply_migration", "migrate", "restore_migration", "revert_migration")),
+                 f"remote migrations are not bound to a verified migration runner on {name}")
+    runtimes = update_journal._validate_runtimes(plan["journal_plan"], hosts, require_stage=True)
+    snapshots = update_journal._verify_stages(plan["journal_plan"], runtimes)
+    return {
+        name: (dict(runtime, _remote_stage=snapshots[name]) if name in remotes else runtime)
+        for name, runtime in hosts.items()
+    }
+
+
+def _remote_lifecycle(runtime, operation, **kwargs):
+    _require(isinstance(runtime.get("_remote_stage"), dict),
+             "remote rollback requires the pinned release stage")
+    if operation == "restore":
+        # A new controller may resume without a previously primed SSH closure.
+        runtime["remote_lifecycle"]("observe", snapshot=runtime["_remote_stage"])
+        return runtime["remote_lifecycle"](operation, **kwargs)
+    return runtime["remote_lifecycle"](operation, snapshot=runtime["_remote_stage"], **kwargs)
+
+
+def _remote_owned(plan, runtime, host_name, operation, **kwargs):
+    paths = _remote_owned_paths(plan, runtime)
+    request = {
+        "backup": _digest({"plan": plan_id(plan), "host": host_name}),
+        "paths": paths,
+        **kwargs,
+    }
+    result = _remote_lifecycle(runtime, operation, owned=request)
+    _require(isinstance(result, dict), "invalid remote owned operation result")
+    if operation == "backup_owned":
+        _require(set(result) == {"paths", "receipt"}
+                 and isinstance(result["receipt"], str) and DIGEST.fullmatch(result["receipt"]),
+                 "invalid remote owned backup receipt")
+    elif operation == "observe_owned":
+        _require(set(result) == {"paths"}, "invalid remote owned observation")
+    elif operation == "restore_owned":
+        preserved = result.get("preserved")
+        _require(set(result) == {"preserved"} and isinstance(preserved, list)
+                 and all(path in paths for path in preserved), "invalid remote owned restore")
+    else:
+        _require(result == {"verified": True}, "remote owned backup did not verify")
+    if "paths" in result:
+        managed_jobs._validate_linux_owned_entries(result["paths"], paths)
+        _require(set(result["paths"]) == set(paths), "remote owned paths differ from release plan")
+    return result
+
+
+def _owned_receipt(state, host_name):
+    backup = state["hosts"][host_name].get("backup")
+    receipt = backup.get("receipt") if isinstance(backup, dict) else None
+    _require(isinstance(receipt, str) and DIGEST.fullmatch(receipt),
+             f"missing remote owned snapshot receipt on {host_name}")
+    return receipt
+
+
+def _confirm_remote_receipts(plan, hosts, state):
+    for name, runtime in sorted(hosts.items()):
+        if runtime.get("ssh") is None or state["hosts"][name]["rolled_back"]:
+            continue
+        _remote_owned(plan, runtime, name, "check_owned", receipt=_owned_receipt(state, name))
+
+
+def _host_owned_state(plan, runtime, host_name):
+    if runtime.get("ssh") is not None:
+        return _remote_owned(plan, runtime, host_name, "observe_owned")["paths"]
+    return {path: _public_entry(_inspect_owned(Path(runtime["home"]), path))
+            for path in plan["owned_paths"]}
 
 
 def _observe_baseline(runtime, domain):
-    _require_local_owned_backup({"host": runtime})
     home = Path(runtime["home"])
     if _host_kind(runtime) == "linux_services":
         report = _linux_status(runtime)
@@ -1550,7 +1644,8 @@ def _observe_baseline(runtime, domain):
                 "managed": managed,
                 "units": units,
             },
-            "inputs": setup_service.inspect_inputs(home),
+            # Forge inputs are checked against the host-owned snapshot.
+            "inputs": None if runtime.get("ssh") is not None else setup_service.inspect_inputs(home),
         }
     return {
         "kind": "managed_jobs",
@@ -1707,11 +1802,13 @@ def _ordered_owned_paths(plan):
 
 
 def _create_backup(directory, plan, hosts, host_names=None):
-    _require_local_owned_backup(hosts)
     manifests = {}
     selected = sorted(plan["journal_plan"]["hosts"] if host_names is None else host_names)
     for host_name in selected:
         runtime = hosts[host_name]
+        if runtime.get("ssh") is not None:
+            manifests[host_name] = _remote_owned(plan, runtime, host_name, "backup_owned")
+            continue
         home = Path(runtime["home"])
         entries = {}
         objects = {}
@@ -1850,12 +1947,18 @@ def _is_retained_linux_metadata(runtime, relative):
 
 
 def _restore_backups(directory, plan, state, hosts, host_name):
-    _require_local_owned_backup(hosts)
+    runtime = hosts[host_name]
+    if runtime.get("ssh") is not None:
+        host_state = state["hosts"][host_name]
+        expected = host_state.get("post_apply") or {}
+        result = _remote_owned(plan, runtime, host_name, "restore_owned",
+                               receipt=_owned_receipt(state, host_name), expected=expected)
+        host_state["preserved_edits"] = result["preserved"]
+        return True, None
     try:
         manifest, objects = _load_backup(directory, plan, host_name)
     except (OSError, ValueError):
         return False, "owned backup unavailable"
-    runtime = hosts[host_name]
     home = Path(runtime["home"])
     host_state = state["hosts"][host_name]
     post_apply = host_state.get("post_apply") or {}
@@ -2024,6 +2127,23 @@ def _linux_call(operation, runtime, apply, host_name):
 
 
 def _direct_restore_linux_host(host_name, runtime, domain, baseline):
+    if runtime.get("ssh") is not None:
+        current = _observe_baseline(runtime, domain)
+        if _observe_previous_matches(baseline, current):
+            return
+        _require(not current["linux"]["blocked"], f"remote Linux state is blocked on {host_name}")
+        manager = current["linux"].get("managed") or {}
+        if manager.get("pending"):
+            recovered = _remote_lifecycle(runtime, "recover", allow_plan_change=True)
+            _require(not recovered.get("blocked"), f"remote Linux recovery blocked on {host_name}")
+            current = _observe_baseline(runtime, domain)
+            if _observe_previous_matches(baseline, current):
+                return
+        restored = _remote_lifecycle(runtime, "restore", snapshot=baseline)
+        _require(not restored.get("blocked"), f"remote Linux restore blocked on {host_name}")
+        _require(_observe_previous_matches(baseline, _observe_baseline(runtime, domain)),
+                 f"host {host_name} did not return to its previous state")
+        return
     report = _linux_status(runtime)
     if report.get("blocked"):
         conflicts = "; ".join(report.get("conflicts") or []) or "blocked"
@@ -2102,8 +2222,12 @@ def _verify_previous_host(directory, plan, state, host_name, runtime):
             _observe_previous_matches(baseline, current),
             f"host {host_name} state differs from the previous release",
         )
-    manifest, _ = _load_backup(directory, plan, host_name)
     preserved = set(state["hosts"][host_name].get("preserved_edits") or [])
+    if runtime.get("ssh") is not None:
+        _remote_owned(plan, runtime, host_name, "verify_owned",
+                      receipt=_owned_receipt(state, host_name), preserved=sorted(preserved))
+        return current
+    manifest, _ = _load_backup(directory, plan, host_name)
     for relative, original in manifest["paths"].items():
         if relative in preserved:
             continue
@@ -2172,6 +2296,35 @@ def _finish_rollback(directory, plan, hosts, state, health, failure, *, only_hos
         state["direct_rollback"] = True
     status = {}
     errors = []
+    if any(runtime.get("ssh") is not None for runtime in hosts.values()):
+        # Check all selected remote snapshots before either host can restore.
+        # A successful SSH transport alone cannot attest that its backup exists.
+        for name in sorted(selected):
+            runtime = hosts[name]
+            entry = state["hosts"][name]
+            if runtime.get("ssh") is None or entry["rolled_back"]:
+                continue
+            if not reachable[name]:
+                errors.append(f"{name}: unreachable")
+                continue
+            try:
+                _remote_owned(plan, runtime, name, "check_owned",
+                              receipt=_owned_receipt(state, name))
+            except (OSError, ValueError, RuntimeError):
+                errors.append(f"{name}: remote owned backup could not be verified")
+        if errors:
+            for name in sorted(selected):
+                entry = state["hosts"][name]
+                if not entry["rolled_back"]:
+                    entry["rollback"] = "pending"
+                    entry["pending_reason"] = "waiting for verified remote rollback state"
+            state["phase"] = "rollback-incomplete"
+            _save_state(directory, plan, state)
+            _add_evidence(directory, plan, state, homes, None, "rollback", "remote-backup",
+                          False, "; ".join(errors), secrets=secrets)
+            return _report(directory, plan, state, "rollback-incomplete",
+                           "Rollback is incomplete; verify remote state before resuming.",
+                           extra={"errors": errors})
     if (
         all_reachable
         and not state["direct_rollback"]
@@ -2347,6 +2500,7 @@ def preview(directory, hosts, *, health=None):
     if state["phase"] == "rollback-incomplete":
         raise UpgradeRollbackError(
             "rollback is incomplete; reconnect hosts and resume rollback first")
+    hosts = _bind_remote_backups(plan, hosts)
     result = update_journal.preview(directory, hosts)
     result = dict(result)
     result["compatibility"] = "verified"
@@ -2358,7 +2512,7 @@ def apply(directory, hosts, *, health=None):
     """Apply the release after compatibility, backup and health gates."""
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
-    _require_local_owned_backup(hosts)
+    hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] == "rollback-incomplete":
         raise UpgradeRollbackError(
@@ -2403,6 +2557,9 @@ def apply(directory, hosts, *, health=None):
             state["hosts"][host_name]["backup"] = {
                 "paths": sorted(manifest["paths"]),
             }
+            if "receipt" in manifest:
+                state["hosts"][host_name]["backup"]["receipt"] = manifest["receipt"]
+    _confirm_remote_receipts(plan, hosts, state)
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         runtime = hosts[host_name]
         if state["hosts"][host_name]["baseline"] is None:
@@ -2462,11 +2619,8 @@ def apply(directory, hosts, *, health=None):
     try:
         for host_name in sorted(plan["journal_plan"]["hosts"]):
             runtime = hosts[host_name]
-            home = Path(runtime["home"])
-            post = {}
-            for relative in plan["owned_paths"]:
-                post[relative] = _public_entry(_inspect_owned(home, relative))
-            state["hosts"][host_name]["post_apply"] = post
+            state["hosts"][host_name]["post_apply"] = _host_owned_state(
+                plan, runtime, host_name)
         _save_state(directory, plan, state)
     except Exception as exc:
         failure = {
@@ -2518,7 +2672,7 @@ def rollback(directory, hosts, *, health=None, apply=False):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
     if apply:
-        _require_local_owned_backup(hosts)
+        hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] in ("idle", "rolled-back"):
         return _report(directory, plan, state, "noop", "No applied release to roll back; no changes.")
@@ -2541,7 +2695,7 @@ def resume(directory, hosts, *, health=None, apply=False):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
     if apply:
-        _require_local_owned_backup(hosts)
+        hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] == "rolled-back":
         return _report(directory, plan, state, "noop", "Release already rolled back; no changes.")
@@ -2570,6 +2724,7 @@ def resume(directory, hosts, *, health=None, apply=False):
             f"host {host_name} is unreachable; resume not started",
             HostUnreachable,
         )
+    _confirm_remote_receipts(plan, hosts, state)
     try:
         result = update_journal.resume(directory, hosts, apply=True)
     except Exception as exc:
@@ -2586,17 +2741,14 @@ def resume(directory, hosts, *, health=None, apply=False):
         return _finish_rollback(directory, plan, hosts, state, health, failure)
     state["phase"] = "activating"
     _save_state(directory, plan, state)
-    for host_name in sorted(plan["journal_plan"]["hosts"]):
-        runtime = hosts[host_name]
-        home = Path(runtime["home"])
-        state["hosts"][host_name]["post_apply"] = {
-            relative: _public_entry(_inspect_owned(home, relative))
-            for relative in plan["owned_paths"]
-        }
-        if state["hosts"][host_name]["desired_artifacts"] is None:
-            state["hosts"][host_name]["desired_artifacts"] = _desired_artifact_snapshot(runtime)
-    _save_state(directory, plan, state)
     try:
+        for host_name in sorted(plan["journal_plan"]["hosts"]):
+            runtime = hosts[host_name]
+            state["hosts"][host_name]["post_apply"] = _host_owned_state(
+                plan, runtime, host_name)
+            if state["hosts"][host_name]["desired_artifacts"] is None:
+                state["hosts"][host_name]["desired_artifacts"] = _desired_artifact_snapshot(runtime)
+        _save_state(directory, plan, state)
         for host_name in sorted(plan["journal_plan"]["hosts"]):
             _check_host_health(
                 directory, plan, state, host_name, hosts[host_name],

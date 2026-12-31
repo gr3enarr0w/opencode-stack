@@ -148,6 +148,169 @@ def artifact_path(value):
     return parts
 
 
+# Linux's user service manager owns its unit metadata separately. These are
+# the regular installer inputs that can also be restored from an owned snapshot.
+LINUX_ROLLBACK_PATHS = frozenset({
+    ".config/rex/gateway-private/providers.json",
+    ".config/rex/gateway-private/start-litellm.sh",
+    ".config/rex/gateway-private/.opencode-stack-setup-service.json",
+    ".config/opencode/.opencode-stack-migration.json",
+    ".config/opencode/opencode.json",
+})
+LINUX_ROLLBACK_STORE = ".opencode-stack-upgrade-rollback-backups"
+LINUX_ROLLBACK_FILE_LIMIT = 10_000_000
+OWNED_OPERATIONS = ("backup_owned", "observe_owned", "check_owned", "restore_owned", "verify_owned")
+
+
+def _linux_owned_file(stack, home_fd, path):
+    parent = artifact_parent(stack, home_fd, path)
+    if parent is None:
+        return parent, {"state": "missing"}, None
+    name = Path(path).name
+    item = file_at(parent, name, LINUX_ROLLBACK_FILE_LIMIT, optional=True)
+    if item is None:
+        return parent, {"state": "missing"}, None
+    info, data = item
+    mode = stat.S_IMODE(info.st_mode)
+    require(info.st_nlink == 1 and mode <= 0o777, "unsafe owned file")
+    return parent, {"state": "regular", "sha256": sha256(data).hexdigest(),
+                    "mode": mode, "size": len(data)}, data
+
+
+def _validate_linux_owned_entries(entries, paths):
+    require(isinstance(entries, dict) and set(entries) <= set(paths),
+            "invalid owned file entries")
+    for entry in entries.values():
+        require(isinstance(entry, dict), "invalid owned file entry")
+        if entry == {"state": "missing"}:
+            continue
+        require(set(entry) == {"state", "sha256", "mode", "size"}
+                and entry["state"] == "regular"
+                and isinstance(entry["sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+                and type(entry["size"]) is int
+                and 0 <= entry["size"] <= LINUX_ROLLBACK_FILE_LIMIT
+                and type(entry["mode"]) is int and 0 <= entry["mode"] <= 0o777
+                and not entry["mode"] & 0o022, "invalid owned file entry")
+
+
+def _linux_owned_replace(parent, name, data, mode):
+    scratch = ".owned-rollback-" + token_hex(12)
+    fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(fd, mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        os.replace(scratch, name, src_dir_fd=parent, dst_dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        try:
+            os.unlink(scratch, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
+
+def linux_owned_rollback(home, operation, request):
+    """Return hashes and status only. The private snapshot stays on this host."""
+    require(operation in OWNED_OPERATIONS and isinstance(request, dict)
+            and not set(request) - {"backup", "paths", "receipt", "expected", "preserved"},
+            "invalid owned operation")
+    backup, paths = request.get("backup"), request.get("paths")
+    require(isinstance(backup, str) and re.fullmatch(r"[0-9a-f]{64}", backup)
+            and isinstance(paths, list)
+            and all(isinstance(path, str) and path in LINUX_ROLLBACK_PATHS for path in paths)
+            and paths == sorted(set(paths)), "invalid owned snapshot request")
+    expected = request.get("expected", {})
+    preserved = request.get("preserved", [])
+    _validate_linux_owned_entries(expected, paths)
+    require(isinstance(preserved, list) and all(path in paths for path in preserved),
+            "invalid preserved owned files")
+
+    with ExitStack() as stack:
+        home_fd = absolute_directory(stack, home)
+        mutating = operation in ("backup_owned", "restore_owned")
+        fcntl.flock(home_fd, (fcntl.LOCK_EX if mutating else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        current = {path: _linux_owned_file(stack, home_fd, path) for path in paths}
+        entries = {path: file[1] for path, file in current.items()}
+        if operation == "observe_owned":
+            return {"paths": entries}
+
+        store = directory(stack, home_fd, LINUX_ROLLBACK_STORE, private=True,
+                          optional=operation == "backup_owned")
+        if store is None:
+            store = make_directory(stack, home_fd, LINUX_ROLLBACK_STORE)
+        target = directory(stack, store, backup, private=True, optional=operation == "backup_owned")
+        if target is None:
+            target = make_directory(stack, store, backup)
+        record = file_at(target, "manifest.json", RECORD_LIMIT,
+                         optional=operation == "backup_owned")
+        identity = [os.fstat(home_fd).st_dev, os.fstat(home_fd).st_ino]
+        if record is None:
+            manifest = {"backup": backup, "home": identity, "paths": entries}
+            for path, (_, entry, data) in current.items():
+                if data is None:
+                    continue
+                name = entry["sha256"]
+                if file_at(target, name, LINUX_ROLLBACK_FILE_LIMIT, optional=True) is None:
+                    write_new(target, name, data)
+            raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+            _linux_owned_replace(target, "manifest.json", raw, 0o600)
+        else:
+            raw = private_file(target, "manifest.json", RECORD_LIMIT)
+            manifest = read_json(raw)
+            require(isinstance(manifest, dict) and set(manifest) == {"backup", "home", "paths"}
+                    and manifest["backup"] == backup and manifest["home"] == identity
+                    and isinstance(manifest["paths"], dict)
+                    and set(manifest["paths"]) == set(paths), "invalid owned snapshot")
+        originals = manifest["paths"]
+        receipt = sha256(raw).hexdigest()
+        _validate_linux_owned_entries(originals, paths)
+        objects = {}
+        for path, entry in originals.items():
+            if entry["state"] == "regular":
+                data = private_file(target, entry["sha256"], LINUX_ROLLBACK_FILE_LIMIT)
+                require(len(data) == entry["size"] and sha256(data).hexdigest() == entry["sha256"],
+                        "owned backup contents differ")
+                objects[path] = data
+        if operation == "backup_owned":
+            require(entries == originals, "owned files changed since backup")
+            return {"receipt": receipt, "paths": originals}
+        require(request.get("receipt") == receipt, "owned receipt differs")
+        if operation == "check_owned":
+            return {"verified": True}
+        if operation == "verify_owned":
+            require(all(entries[path] == originals[path] for path in paths if path not in preserved),
+                    "owned files do not match their backup")
+            return {"verified": True}
+
+        drift = []
+        # Keep private service inputs ahead of the OpenCode client config.
+        for path in sorted(paths, key=lambda path: (not path.startswith(".config/rex/"), path)):
+            parent, current_entry, _ = current[path]
+            original = originals[path]
+            if current_entry == original:
+                continue
+            if current_entry != expected.get(path):
+                drift.append(path)
+                continue
+            parent = parent if parent is not None else artifact_parent(
+                stack, home_fd, path, create=True)
+            name = Path(path).name
+            _, latest, _ = _linux_owned_file(stack, home_fd, path)
+            if latest != current_entry:
+                drift.append(path)
+                continue
+            if original["state"] == "missing":
+                os.unlink(name, dir_fd=parent)
+                os.fsync(parent)
+            else:
+                _linux_owned_replace(parent, name, objects[path], original["mode"])
+        return {"preserved": sorted(drift)}
+
+
 def artifact_key(path):
     return sha256(path.encode('ascii')).hexdigest()
 

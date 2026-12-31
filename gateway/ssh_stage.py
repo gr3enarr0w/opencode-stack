@@ -346,14 +346,15 @@ class SSHRunner:
         self.timeout = timeout
 
     def remote_command(self, operation, arguments):
-        if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "linux_lifecycle", "prepare", "put", "commit"}:
+        if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "owned_lifecycle", "linux_lifecycle", "prepare", "put", "commit"}:
             raise StageError("invalid_operation", "Unsupported staging operation.")
         payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         helper = REMOTE_HELPER
-        if operation in ("linux_lifecycle", "observe_installed"):
+        if operation in ("linux_lifecycle", "observe_installed", "owned_lifecycle"):
             import inspect
             import remote_linux_runtime
             bootstrap = ("import re\nBUNDLE_MODULES = " + repr(remote_linux_runtime.BUNDLE_MODULES)
+                         + "\nOWNED_OPERATIONS = " + repr(remote_linux_runtime.OWNED_OPERATIONS)
                          + "\n" + inspect.getsource(remote_linux_runtime.verify_bundle)
                          + "\n" + inspect.getsource(remote_linux_runtime.execute_verified_bundle) + "\n")
             helper = helper.replace("def main():\n    try:", bootstrap + "def main():\n    try:", 1)
@@ -1867,7 +1868,7 @@ def observe_absent_baseline(args):
             "files": {path: None for path in paths}}
 
 
-def observe_installed(args):
+def observe_installed(args, *, owned=False):
     import base64
     ident = identity()
     if (ident["hostname"] != args.get("expected_hostname")
@@ -1897,17 +1898,20 @@ def observe_installed(args):
                     or spec.get("size") != len(data)
                     or spec.get("sha256") != hashlib.sha256(data).hexdigest()):
                 fail("invalid_payload", "Lifecycle input differs from pinned manifest.")
-        read_only_operation = args.get("read_only_operation", "observe")
-        if read_only_operation not in ("observe", "check_ports"):
-            fail("invalid_operation", "Unsupported read-only operation.")
+        operation = args.get("owned_operation") if owned else args.get("read_only_operation", "observe")
+        if operation not in (OWNED_OPERATIONS if owned else ("observe", "check_ports")):
+            fail("invalid_operation", "Unsupported operation on the verified lifecycle channel.")
         return execute_verified_bundle(
             files=bundle, expected_digest=args["bundle_digest"],
             expected_hostname=args["expected_hostname"], expected_user=args["expected_user"],
-            home=args["home"], operation=read_only_operation, plan=args["plan"],
-            snapshot=snapshot, file_paths=args.get("file_paths", []))
+            home=args["home"], operation=operation, plan=args["plan"],
+            snapshot=snapshot, file_paths=args.get("file_paths", []),
+            owned=args.get("owned") if owned else None)
     except Fail:
         raise
     except Exception:
+        if owned:
+            fail("owned_lifecycle_failed", "Cannot verify or recover the remote owned snapshot.")
         fail("observation_failed", "Cannot verify remote installed baseline.")
 
 
@@ -1999,6 +2003,8 @@ def main():
             result = linux_lifecycle(args)
         elif operation == "observe_installed":
             result = observe_installed(args)
+        elif operation == "owned_lifecycle":
+            result = observe_installed(args, owned=True)
         elif operation == "prepare":
             result = prepare(args)
         elif operation == "put":

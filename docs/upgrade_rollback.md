@@ -225,10 +225,17 @@ and the marked temporary root; hosted calls and provider spending are not used.
 
 ## Verification limits
 
-- SSH-bound release previews use the verified remote lifecycle. Release apply,
-  rollback and resume refuse SSH-bound hosts before writing: authenticated
-  backup and restoration of all owned remote files is not yet implemented.
-  Remote home paths must never be treated as local backup paths.
+- SSH-bound updates, rollback and resume use the verified remote lifecycle.
+  Forge keeps private snapshots of standard installer inputs under its own
+  home. The controller keeps a receipt and file digests and verifies the
+  snapshot before restoring either host. Newer operator edits are preserved,
+  and unit metadata is restored by the Linux service journal. Custom owned
+  paths and remote migration callbacks fail validation before activation.
+- The SSH wire test executes the verified helper over a simulated transport.
+  It covers backup before staging, host-local restore, stale receipts and
+  preserving later edits. The two-host controller fixture injects a failed
+  health check, disconnects Forge, and resumes rollback after reconnecting.
+  The real two-host deployment and service-manager exercise remain separate.
 - Hosts are local disposable homes with supplied `launchctl` doubles. Real SSH
   transport, remote stage copying, macOS `launchd` registration, Keychain
   resolution and installed services remain unverified here.

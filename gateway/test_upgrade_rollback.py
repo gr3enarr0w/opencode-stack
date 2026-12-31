@@ -1912,6 +1912,83 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertFalse((fixture["directory"] / upgrade_rollback.BACKUP_NAME).exists())
         self.assertFalse((fixture["directory"] / upgrade_rollback.STATE_NAME).exists())
 
+    def test_remote_owned_rollback_resumes_after_reconnect_and_preserves_edits(self):
+        fixture = self.prepare_upgrade("remote-owned", domain_base=3400)
+        remote, mac = fixture["hosts"]
+        directory = fixture["directory"]
+        profile = ".config/opencode/opencode.json"
+        marker = ".config/opencode/.opencode-stack-migration.json"
+        self.write_fixture_file(remote.home / profile, "prior Forge profile")
+        self.write_fixture_file(remote.home / marker, "prior Forge marker")
+        self.write_fixture_file(mac.home / profile, "prior Mac profile")
+        simulated = {"reachable": True, "generation": "before"}
+        operations = []
+        snapshot = {"release_revision": "a" * 40}
+
+        def lifecycle(operation, *, snapshot=None, owned=None, **options):
+            operations.append(operation)
+            if not simulated["reachable"]:
+                raise OSError("synthetic SSH disconnect")
+            self.assertEqual(snapshot, {"release_revision": "a" * 40})
+            if operation in managed_jobs.OWNED_OPERATIONS:
+                return managed_jobs.linux_owned_rollback(remote.home, operation, owned)
+            self.assertEqual(operation, "observe")
+            return {"linux": {"status": "active", "blocked": False,
+                              "active": True, "healthy": True,
+                              "managed": {"phase": "applied",
+                                          "plan_digest": simulated["generation"]},
+                              "units": {}}, "files": {}}
+
+        lifecycle.supports_owned_rollback = True
+
+        def disconnect(_context):
+            self.write_fixture_file(remote.home / marker, "later Forge edit")
+            simulated["reachable"] = False
+
+        controls, _ = self.make_health(fixture["hosts"], fail_host=remote.name,
+                                       fail_revision="release-2", fail_hook=disconnect)
+        hosts = self.make_runtimes(fixture["hosts"], fixture["stage_v2"], health=controls)
+        hosts[remote.name].update(kind="linux_services", home="/controller-must-not-use-this-home",
+                                  manager=object(), placement={}, ssh={"destination": "synthetic"},
+                                  remote_lifecycle=lifecycle)
+
+        def update(*args, **kwargs):
+            simulated["generation"] = "after"
+            self.write_fixture_file(remote.home / profile, "new Forge profile")
+            self.write_fixture_file(remote.home / marker, "new Forge marker")
+            self.write_fixture_file(mac.home / profile, "new Mac profile")
+            return {"status": "applied"}
+
+        def rollback(*args, **kwargs):
+            simulated["generation"] = "before"
+            return {"status": "rolled-back"}
+
+        with mock.patch.object(update_journal, "_validate_runtimes", return_value=hosts), \
+             mock.patch.object(update_journal, "_verify_stages", return_value={remote.name: snapshot}), \
+             mock.patch.object(update_journal, "preview", return_value={}), \
+             mock.patch.object(update_journal, "apply", side_effect=update), \
+             mock.patch.object(update_journal, "status", return_value={"phase": "applied"}), \
+             mock.patch.object(update_journal, "rollback", side_effect=rollback) as roll:
+            result = upgrade_rollback.apply(directory, hosts, health=controls)
+            self.assertEqual(result["status"], "rollback-incomplete")
+            roll.assert_not_called()
+            self.assertEqual((mac.home / profile).read_text(), "new Mac profile")
+            self.assertEqual((remote.home / profile).read_text(), "new Forge profile")
+            simulated["reachable"] = True
+            result = upgrade_rollback.resume(directory, hosts, health=controls, apply=True)
+            self.assertEqual(result["status"], "rolled-back")
+            roll.assert_called_once()
+            self.assertEqual((mac.home / profile).read_text(), "prior Mac profile")
+            self.assertEqual((remote.home / profile).read_text(), "prior Forge profile")
+            self.assertEqual((remote.home / marker).read_text(), "later Forge edit")
+
+        persisted = (directory / upgrade_rollback.STATE_NAME).read_text()
+        for content in ("prior Forge profile", "new Forge profile", "later Forge edit"):
+            self.assertNotIn(content, persisted)
+        self.assertIn("backup_owned", operations)
+        self.assertIn("restore_owned", operations)
+        self.assertIn("verify_owned", operations)
+
     def test_installer_adapter_blocks_unreachable_and_health_rolls_back(self):
         fixture = self.prepare_upgrade(
             "installer-adapter-health", domain_base=3100)
