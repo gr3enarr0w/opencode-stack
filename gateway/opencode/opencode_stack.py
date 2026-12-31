@@ -620,9 +620,12 @@ def main(argv=None, env=None, stdin=None, stdout=None):
 
 
 def _terminate(signum, _frame):
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, _terminate)
     signal.signal(signal.SIGTERM, _terminate)
     raise SystemExit(main())

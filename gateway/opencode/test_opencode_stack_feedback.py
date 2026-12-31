@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,42 @@ class OpenCodeStackFeedbackTests(unittest.TestCase):
         self.project = self.root / "project"
         self.project.mkdir()
         self.base_env = {"PATH": "", "HOME": str(self.home)}
+
+    def test_hangup_unwinds_launcher_cleanup(self):
+        script = """\
+import os
+import runpy
+import signal
+import sys
+import tempfile
+
+launcher, scratch = sys.argv[1:]
+sys.argv = [launcher, "--version"]
+
+def fake_binary(*args):
+    with tempfile.TemporaryDirectory(dir=scratch):
+        print("ready", flush=True)
+        signal.pause()
+
+os.execvpe = fake_binary
+runpy.run_path(launcher, run_name="__main__")
+"""
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        env = {**self.base_env, "OPENCODE_STACK_OPENCODE_BINARY": "/usr/bin/true"}
+        with subprocess.Popen([sys.executable, "-B", "-c", script,
+                               str(HERE / "opencode_stack.py"), str(scratch)],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                self.assertEqual(len(list(scratch.iterdir())), 1)
+                child.send_signal(signal.SIGHUP)
+                self.assertEqual(child.wait(timeout=5), 128 + signal.SIGHUP)
+                self.assertEqual(list(scratch.iterdir()), [])
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     def test_protected_session_store_is_private_and_worktree_bound(self):
         sibling = self.root / "sibling"
