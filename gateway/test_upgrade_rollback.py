@@ -1228,6 +1228,30 @@ class UpgradeRollbackTests(unittest.TestCase):
         for host in hosts:
             self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
 
+    def test_discovery_waits_for_startup_but_refuses_authentication_failure(self):
+        from urllib.error import HTTPError, URLError
+
+        url = "http://127.0.0.1:4412/v1/models"
+        runtime = {"discovery_url": url, "discovery_token": "test-token"}
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.geturl.return_value = url
+        response.read.return_value = b'{"data":[{"id":"auto"}]}'
+        opener = mock.Mock()
+        with mock.patch.object(upgrade_rollback.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(upgrade_rollback.time, "sleep") as sleep:
+            opener.open.side_effect = [URLError(ConnectionRefusedError()), response]
+            self.assertTrue(upgrade_rollback._default_discovery_probe(runtime, home=self.root, env={})["ok"])
+            self.assertEqual(opener.open.call_count, 2)
+            sleep.assert_called_once()
+            opener.reset_mock()
+            sleep.reset_mock()
+            opener.open.side_effect = HTTPError(url, 401, "unauthorized", None, None)
+            self.assertFalse(upgrade_rollback._default_discovery_probe(runtime, home=self.root, env={})["ok"])
+            opener.open.assert_called_once()
+            sleep.assert_not_called()
+
     def test_default_probes_pinned_loopback_and_persistent_bad_binary_recovery(self):
         allowed = "upgrade-rollback-fixture-scoped-token"
         state = {"replies": []}

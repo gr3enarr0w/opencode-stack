@@ -1921,6 +1921,41 @@ def verify_launcher(snapshot):
             os.close(fd)
 
 
+def verify_vendor_timeout_dropin(path):
+    expected_path = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+    if path != expected_path:
+        return False
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        parts = path.split("/")[1:]
+        for part in parts[:-1]:
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        file_fd = os.open(parts[-1], FILE_FLAGS, dir_fd=fd)
+        try:
+            info = os.fstat(file_fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022 or info.st_size > 4096):
+                return False
+            with os.fdopen(os.dup(file_fd), "rb") as stream:
+                content = stream.read(4097)
+            if len(content) > 4096:
+                return False
+            settings = [line.strip() for line in content.splitlines()
+                        if line.strip() and not line.lstrip().startswith((b"#", b";"))]
+            return settings == [b"[Service]", b"TimeoutStopFailureMode=abort"]
+        finally:
+            os.close(file_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def verify_no_dropins(snapshot):
     import subprocess
     units = snapshot.get("linux_units")
@@ -1936,7 +1971,10 @@ def verify_no_dropins(snapshot):
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
             fail("service_unavailable", "Cannot inspect effective unit overrides.")
-        if result.returncode != 0 or len(result.stdout) > 16384 or result.stdout.strip():
+        if result.returncode != 0 or len(result.stdout) > 16384:
+            fail("unit_override", "Managed unit has overrides or cannot be inspected.")
+        paths = result.stdout.decode("ascii", errors="replace").split()
+        if paths and (len(paths) != 1 or not verify_vendor_timeout_dropin(paths[0])):
             fail("unit_override", "Managed unit has overrides or cannot be inspected.")
 
 

@@ -192,6 +192,44 @@ class ScriptedRunner:
 
 
 class SSHStageTests(unittest.TestCase):
+    def test_remote_rollback_accepts_only_the_stock_fedora_timeout_dropin(self):
+        module = {"__name__": "ssh_stage_fixture"}
+        exec(ssh_stage.REMOTE_HELPER, module)
+        relative = "usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+        fixture = self.root / relative
+        fixture.parent.mkdir(parents=True)
+        fixture.write_bytes(b"# Fedora systemd default\n[Service]\nTimeoutStopFailureMode=abort\n")
+        fixture.chmod(0o644)
+        open_file = os.open
+        file_status = os.fstat
+
+        def open_under_fixture(path, flags, *, dir_fd=None):
+            return open_file(self.root if path == "/" else path, flags, dir_fd=dir_fd)
+
+        def simulated_package_owner(fd):
+            values = list(file_status(fd))
+            values[stat.ST_UID] = 0
+            return os.stat_result(values)
+
+        snapshot = {"linux_units": {"opencode-stack-litellm.service": {}}}
+        stock = b"/" + relative.encode("ascii")
+        reply = subprocess.CompletedProcess([], 0, stdout=stock)
+        with patch.object(os, "open", side_effect=open_under_fixture), \
+                patch.object(os, "fstat", side_effect=simulated_package_owner), \
+                patch.object(subprocess, "run", return_value=reply):
+            module["verify_no_dropins"](snapshot)
+            fixture.chmod(0o666)
+            with self.assertRaises(module["Fail"]):
+                module["verify_no_dropins"](snapshot)
+            fixture.chmod(0o644)
+            reply.stdout += b" /etc/systemd/user/opencode-stack-litellm.service.d/override.conf"
+            with self.assertRaises(module["Fail"]):
+                module["verify_no_dropins"](snapshot)
+            reply.stdout = stock
+            fixture.write_bytes(b"[Service]\nTimeoutStopFailureMode=abort\nExecStartPre=/usr/bin/false\n")
+            with self.assertRaises(module["Fail"]):
+                module["verify_no_dropins"](snapshot)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

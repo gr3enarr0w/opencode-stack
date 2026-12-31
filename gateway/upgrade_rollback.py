@@ -36,6 +36,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +54,8 @@ COMPONENTS = ("client", "gateway", "plugin", "configuration", "data")
 COMPONENT_ALIASES = {"config": "configuration", "plugins": "plugin"}
 CLIENT_LAUNCH_PATHS = ("terminal", "desktop")
 HEALTH_CHECKS = ("discovery", "terminal", "desktop")
+DISCOVERY_READY_TIMEOUT = 30
+DISCOVERY_RETRY_INTERVAL = 1
 PLAN_NAME = ".opencode-stack-upgrade-rollback-plan.json"
 STATE_NAME = ".opencode-stack-upgrade-rollback.json"
 BACKUP_NAME = ".opencode-stack-upgrade-rollback-backups"
@@ -1164,17 +1167,27 @@ def _default_discovery_probe(runtime, *, home, env):
         urllib.request.ProxyHandler({}),
         _NoRedirect(),
     )
-    try:
-        with opener.open(request, timeout=5) as response:
-            if response.status != 200:
-                return {"ok": False, "error": f"authenticated discovery returned {response.status}"}
-            if getattr(response, "geturl", lambda: pinned)() != pinned:
-                return {"ok": False, "error": "authenticated discovery endpoint changed"}
-            body = response.read(2 * 1024 * 1024 + 1)
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "error": f"authenticated discovery returned HTTP {exc.code}"}
-    except Exception:
-        return {"ok": False, "error": "authenticated discovery request failed"}
+    deadline = time.monotonic() + DISCOVERY_READY_TIMEOUT
+    while True:
+        try:
+            with opener.open(request, timeout=min(5, max(0.01, deadline - time.monotonic()))) as response:
+                if response.status != 200:
+                    return {"ok": False, "error": f"authenticated discovery returned {response.status}"}
+                if getattr(response, "geturl", lambda: pinned)() != pinned:
+                    return {"ok": False, "error": "authenticated discovery endpoint changed"}
+                body = response.read(2 * 1024 * 1024 + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            error = f"authenticated discovery returned HTTP {exc.code}"
+            retry = exc.code in (502, 503, 504)
+        except OSError as exc:
+            error = "authenticated discovery request failed"
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            retry = isinstance(cause, (ConnectionError, TimeoutError))
+        remaining = deadline - time.monotonic()
+        if not retry or remaining <= 0:
+            return {"ok": False, "error": error}
+        time.sleep(min(DISCOVERY_RETRY_INTERVAL, remaining))
     if len(body) > 2 * 1024 * 1024:
         return {"ok": False, "error": "authenticated discovery response is too large"}
     try:
