@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 # Running the CLI must not create bytecode caches in a checkout.
 if __name__ == '__main__':
@@ -172,6 +173,39 @@ def _git_revision(source):
     return revision
 
 
+def _bind_release_verification(hosts, rollback):
+    """Bind the existing health checks to explicit, local installer inputs."""
+    for runtime in hosts.values():
+        spec = runtime.pop('verification', None)
+        if spec is None:
+            continue
+        _require(isinstance(spec, dict) and set(spec) == {
+            'discovery_url', 'discovery_token_file', 'client_binaries',
+        }, 'Invalid release verification settings.')
+        url = rollback._pinned_loopback_discovery_url(spec['discovery_url'])
+        _require(url is not None, 'Release discovery requires a loopback URL.')
+        endpoint = urlsplit(url)
+        _require(endpoint.hostname in ('127.0.0.1', '::1')
+                 and endpoint.port is not None and endpoint.path == '/v1/models'
+                 and not endpoint.query, 'Release discovery requires an explicit loopback model endpoint.')
+
+        reference = spec['discovery_token_file']
+        _require(isinstance(reference, str), 'Release discovery requires a private credential file.')
+        key_path = Path(reference)
+        _require(key_path.is_absolute() and '..' not in key_path.parts,
+                 'Release discovery requires an absolute credential file path.')
+        with ExitStack() as stack:
+            parent = absolute_directory(stack, key_path.parent)
+            token = private_file(parent, key_path.name, 2048).decode('ascii').strip()
+        _require(re.fullmatch(r'[!-~]+', token) is not None, 'Invalid scoped discovery credential.')
+
+        binaries = spec['client_binaries']
+        _require(isinstance(binaries, dict) and set(binaries) == {'terminal', 'desktop'}
+                 and all(rollback._explicit_client_binary({'client_binaries': binaries}, role)
+                         for role in binaries), 'Release verification requires executable client paths.')
+        runtime.update(discovery_url=url, discovery_token=token, client_binaries=binaries)
+
+
 def release_update_command(source, deployment, runtimes_path, action, apply=False,
                            revision=None, manager_factories=None, health=None, ssh_binding=None,
                            local_linux_host=None, local_linux_factory=None):
@@ -222,6 +256,8 @@ def release_update_command(source, deployment, runtimes_path, action, apply=Fals
             checked = update_journal._validate_runtimes(journal_plan, hosts, require_stage=True)
             _require(checked[host_name].get("remote_lifecycle") is hosts[host_name]["remote_lifecycle"],
                      "Release plan requires the host-bound remote lifecycle.")
+        if apply and health is None:
+            _bind_release_verification(hosts, upgrade_rollback)
         if action == "update":
             _require(_is_full_git_revision(revision), "Update revision must be a full Git SHA.")
             for host in journal_plan["hosts"].values():

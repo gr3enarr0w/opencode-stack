@@ -436,6 +436,49 @@ class ProvisionMacTest(unittest.TestCase):
                 ("--update-local-linux-host", host)]), 1)
             adapter.assert_not_called()
 
+    def test_release_cli_binds_scoped_verification_for_mutation(self):
+        import upgrade_rollback
+        host = "local"
+        plan = {"journal_plan": {"hosts": {host: {
+            "domain": f"linux/{os.getuid()}", "components": {}}}}}
+        key = self.home / "discovery-key"
+        key.write_text("fixture-discovery-token\n")
+        key.chmod(0o600)
+        binary = self.root / "client"
+        binary.write_text("#!/bin/sh\nprintf 'opencode v2.7.0\\n'\n")
+        binary.chmod(0o700)
+        verification = {
+            "discovery_url": "http://127.0.0.1:16412/v1/models",
+            "discovery_token_file": str(key),
+            "client_binaries": {"desktop": str(binary), "terminal": str(binary)},
+        }
+        runtime = {"kind": "linux_services", "home": str(self.home),
+                   "stage": str(self.root / "stage"), "placement": {},
+                   "verification": verification}
+        runtimes = self.root / "local-release.json"
+        runtimes.write_text(json.dumps({host: runtime}))
+        args = ["--update-release", "--update-local-linux-host", host,
+                "--update-deployment", str(self.root / "release"),
+                "--update-runtimes", str(runtimes), "--update-resume", "--apply"]
+        with patch.object(provision_mac.sys, "platform", "linux"), \
+             patch.object(Path, "home", return_value=self.home), \
+             patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "_systemd_manager", return_value=object()), \
+             patch.object(upgrade_rollback, "installer_update",
+                          return_value={"status": "applied"}) as adapter, \
+             redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(provision_mac.main(args), 0)
+            verified = adapter.call_args.args[1][host]
+            self.assertEqual(verified["discovery_token"], "fixture-discovery-token")
+            self.assertEqual(verified["discovery_url"], verification["discovery_url"])
+            self.assertEqual(verified["client_binaries"], verification["client_binaries"])
+            self.assertNotIn("fixture-discovery-token", output.getvalue())
+            adapter.reset_mock()
+            key.chmod(0o644)
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertNotIn("fixture-discovery-token", err.getvalue())
+            adapter.assert_not_called()
+
     def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
         (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
         (self.source / 'update_journal.py').chmod(0o600)

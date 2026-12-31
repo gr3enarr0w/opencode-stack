@@ -2004,6 +2004,8 @@ def _cli_runtime_host(plan, hosts, installer=False):
         _require(kind in ('managed_jobs', 'linux_services'),
                  f'invalid host runtime kind: {host_name}')
         allowed = {'kind', 'home', 'stage'}
+        if installer:
+            allowed.add('verification')
         if kind == 'linux_services':
             allowed.update({'placement', 'check_local'})
             if installer:
@@ -2037,6 +2039,8 @@ def _cli_runtime_host(plan, hosts, installer=False):
             }
             if ssh is not None:
                 runtimes[host_name]['ssh'] = dict(ssh)
+            if 'verification' in spec:
+                runtimes[host_name]['verification'] = spec['verification']
             continue
         runtimes[host_name] = {
             'home': spec['home'],
@@ -2044,6 +2048,8 @@ def _cli_runtime_host(plan, hosts, installer=False):
             'launchctl': _local_launchctl(
                 plan['hosts'][host_name]['domain'], host_name),
         }
+        if 'verification' in spec:
+            runtimes[host_name]['verification'] = spec['verification']
     return runtimes
 
 

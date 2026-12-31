@@ -192,6 +192,28 @@ installer stage evidence. Run `./test.sh --changed origin/main` and
 `./test.sh --cli` from a feature branch as described in
 [verification](reference/verification.md).
 
+## Installer verification settings
+
+A runtime entry for `--update-release` can supply the existing discovery and
+client compatibility checks through a `verification` object. For example:
+
+```json
+{
+  "discovery_url": "http://127.0.0.1:16412/v1/models",
+  "discovery_token_file": "/absolute/path/to/private-discovery-key",
+  "client_binaries": {
+    "terminal": "/absolute/path/to/installed-terminal-client",
+    "desktop": "/absolute/path/to/installed-desktop-client"
+  }
+}
+```
+
+The credential file stays on the controller. Use an owner-only, unlinked file
+and a scoped discovery credential. For Forge, connect the loopback endpoint
+through the authenticated gateway transport before applying. The client checks
+probe the explicitly configured binaries and verify their versions. Interactive
+terminal and Desktop acceptance is a separate live check.
+
 ## Isolated real service-manager acceptance
 
 `gateway/upgrade_rollback.py` also exposes an opt-in acceptance runner for the
