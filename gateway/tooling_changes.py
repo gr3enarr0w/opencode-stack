@@ -35,6 +35,8 @@ GATEWAY_FILES = {
     "attention.py", "test_attention.py",
     "linux_services.py", "test_linux_services.py",
     "ssh_stage.py", "test_ssh_stage.py",
+    "installer_ssh.py", "remote_linux_runtime.py", "test_remote_linux_runtime.py",
+    "test_provision_mac.py", "opencode/test_update_journal_integration.py",
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
     "background_jobs.py", "test_background_jobs.py",

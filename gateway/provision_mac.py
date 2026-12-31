@@ -25,6 +25,7 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
 import check_install
+import installer_ssh
 try:
     import gsd_install
 except ImportError:  # Optional integration; normal setup remains usable without it.
@@ -110,7 +111,8 @@ def _run_tool(gateway, script, args, home, env, label, timeout=120):
     return result
 
 
-def _update_journal_runtime(source, deployment, runtimes_path, manager_factories=None):
+def _update_journal_runtime(source, deployment, runtimes_path, manager_factories=None,
+                            ssh_binding=None):
     """Validate explicit journal inputs and local host identities before running."""
     try:
         import update_journal
@@ -118,6 +120,10 @@ def _update_journal_runtime(source, deployment, runtimes_path, manager_factories
         raise ProvisionError('The update journal tool is unavailable in the gateway source.') from None
     try:
         plan = update_journal.read_plan(deployment)
+        if ssh_binding is not None:
+            _require(manager_factories is None, 'SSH binding cannot be combined with manager factories.')
+            host, config, runner = installer_ssh.bind(ssh_binding, plan, update_journal)
+            manager_factories = {host: lambda unused: installer_ssh.RemoteManagerBinding(runner)}
         if manager_factories is None:
             hosts = update_journal.load_installer_runtimes(runtimes_path, plan, None)
         else:
@@ -130,7 +136,14 @@ def _update_journal_runtime(source, deployment, runtimes_path, manager_factories
                     if callable(factory) else factory
                 )
             hosts = update_journal.load_installer_runtimes(runtimes_path, plan, bindings)
+        if ssh_binding is not None:
+            installer_ssh.attach(hosts, host, config, runner)
+            checked = update_journal._validate_runtimes(plan, hosts, require_stage=True)
+            _require(checked[host].get('remote_lifecycle') is hosts[host]['remote_lifecycle'],
+                     'Update journal does not support host-bound remote lifecycle operations.')
     except update_journal.UpdateJournalError as exc:
+        raise ProvisionError(str(exc)) from None
+    except installer_ssh.BindingError as exc:
         raise ProvisionError(str(exc)) from None
     except (OSError, ValueError, TypeError, RecursionError):
         raise ProvisionError('Cannot validate update journal deployment and runtime identities.') from None
@@ -160,7 +173,7 @@ def _git_revision(source):
 
 
 def update_journal_command(source, deployment, runtimes_path, action, apply=False,
-                           manager_factories=None, revision=None):
+                           manager_factories=None, revision=None, ssh_binding=None):
     """Run only the fixed local update_journal preview, resume or update route."""
     _require(action in ('preview', 'resume', 'update'),
              'unknown update journal installer action')
@@ -178,7 +191,7 @@ def update_journal_command(source, deployment, runtimes_path, action, apply=Fals
     _require(runtimes_path.is_absolute() and '..' not in runtimes_path.parts,
              'Update runtimes must be an absolute path without parent traversal.')
     update_journal, script, plan, hosts = _update_journal_runtime(
-        source, deployment, runtimes_path, manager_factories)
+        source, deployment, runtimes_path, manager_factories, ssh_binding)
     if action == 'update':
         plan_hosts = plan.get('hosts')
         _require(isinstance(plan_hosts, dict) and hosts
@@ -1867,6 +1880,8 @@ def build_parser():
                         help='Preview an interrupted update journal; use --apply to resume it')
     parser.add_argument('--update-revision',
                         help='Activate an update plan targeting one full lowercase 40-char Git SHA')
+    parser.add_argument('--update-ssh-binding',
+                        help='Absolute path to the explicit SSH host binding JSON')
     return parser
 
 
@@ -1874,7 +1889,7 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
     parser = build_parser()
     args = parser.parse_args(argv)
     update_requested = bool(args.update_deployment or args.update_runtimes
-                            or args.update_resume or args.update_revision)
+                            or args.update_resume or args.update_revision or args.update_ssh_binding)
     if args.home is None:
         args.home = Path.home()
     if args.gateway is None:
@@ -1904,7 +1919,7 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
                 action, revision = ('resume' if args.update_resume else 'preview'), None
             report = update_journal_command(
                 args.gateway, args.update_deployment, args.update_runtimes,
-                action, args.apply, revision=revision,
+                action, args.apply, revision=revision, ssh_binding=args.update_ssh_binding,
             )
         elif args.rollback:
             report = rollback(args.home, args.gateway, env, args.apply,

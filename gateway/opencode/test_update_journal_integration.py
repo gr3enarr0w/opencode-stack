@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import io
 import json
+import socket
 from pathlib import Path
 import stat
 import sys
@@ -25,6 +26,7 @@ GATEWAY = HERE.parent
 sys.path.insert(0, str(GATEWAY))
 
 import linux_services
+import provision_mac
 import ssh_stage
 import update_journal
 from test_update_journal import (
@@ -45,6 +47,50 @@ class SyntheticLinuxHost:
         self.home = self.root / 'home'
         self.home.mkdir(mode=0o700)
         self.home.chmod(0o700)
+
+
+class SimulatedRemoteLifecycle:
+    """Explicit host-bound lifecycle operating on a disposable remote home."""
+
+    def __init__(self, runtime):
+        self.runtime = {**runtime, 'ssh': None}
+        ssh = runtime['ssh']
+        self.ssh_destination = ssh['destination']
+        self.effective_port = ssh.get('port') or 22
+        self.ssh_runner = ssh['runner']
+        self.expected_hostname = ssh['expected_hostname']
+        self.remote_root = Path(ssh['remote_root'])
+        self.calls = []
+        self.before_activate = None
+
+    def __call__(self, operation, *, snapshot=None, file_paths=(), upgrade=False,
+                 release_revision=None, allow_plan_change=False):
+        self.calls.append((operation, self.expected_hostname, release_revision))
+        runtime = self.runtime
+        if operation == 'observe':
+            return update_journal._observe_linux_host(runtime, snapshot, file_paths)
+        common = dict(manager=runtime['manager'], credential_check=runtime['credential_check'],
+                      check_local=runtime['check_local'])
+        if operation in ('preview', 'activate'):
+            stage = runtime['stage']
+            if operation == 'activate':
+                if self.before_activate is not None:
+                    self.before_activate()
+                releases = list((self.remote_root / 'releases').iterdir())
+                if len(releases) != 1:
+                    raise ValueError('expected exactly one verified remote release')
+                stage = releases[0] / stage.name
+            return linux_services.activate(
+                runtime['placement'], runtime['home'], stage, **common,
+                apply=operation == 'activate', upgrade=upgrade,
+                release_revision=release_revision)
+        if operation == 'recover':
+            return linux_services.recover(runtime['placement'], runtime['home'], **common,
+                                          apply=True, allow_upgrade=allow_plan_change)
+        if operation == 'restore':
+            return linux_services.uninstall(runtime['placement'], runtime['home'], **common,
+                                            apply=True)
+        raise ValueError('unsupported simulated lifecycle operation')
 
 
 class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
@@ -131,7 +177,7 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         return stage
 
     def make_deployment(self, name):
-        integrity = update_journal.stage_integrity(self.stage)
+        integrity = update_journal.stage_integrity(self.stage, 'v1')
         plan = update_journal.build_plan(name, {
             host.name: {
                 'domain': f'linux/{index + 1}',
@@ -171,9 +217,12 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
                     'plan': split_placement(),
                     'destination': 'deploy@forge.internal',
                     'remote_root': str(remote_roots[host.name]),
+                    'expected_hostname': socket.gethostname(),
                     'runner': runners[host.name],
                 },
             }
+            runtimes[host.name]['remote_lifecycle'] = SimulatedRemoteLifecycle(
+                runtimes[host.name])
         return directory, runtimes, managers, runners, remote_roots
 
     def assert_local_release(self, host, manager):
@@ -232,6 +281,12 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
             name: [call[0] for call in runners[name].calls] for name in runners
         }
 
+    def assert_transport_identity(self, runner, remote_root):
+        for operation, arguments, _ in runner.calls:
+            self.assertEqual(arguments['root'], str(remote_root), operation)
+            if operation in ('observe_release', 'observe_services'):
+                self.assertEqual(arguments['expected_hostname'], socket.gethostname())
+
     def test_two_host_preview_apply_repeat_noop_and_rollback(self):
         directory, runtimes, managers, runners, remote_roots = (
             self.make_deployment('deployment-success'))
@@ -268,9 +323,16 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
             operations = runners[host.name].operations()
             self.assertEqual(operations.count('inspect'), 3)
             self.assertEqual(operations.count('put'), 4)
-            self.assertIn('prepare', operations)
-            self.assertIn('commit', operations)
-            self.assertEqual(operations[-1], 'inspect')
+            self.assertEqual(operations.count('prepare'), 1)
+            self.assertEqual(operations.count('commit'), 1)
+            prepare, commit = operations.index('prepare'), operations.index('commit')
+            self.assertLess(operations.index('inspect'), prepare)
+            self.assertTrue(all(prepare < i < commit for i, op in enumerate(operations) if op == 'put'))
+            self.assertIn('observe_release', operations[commit + 1:])
+            lifecycle = [call[0] for call in runtimes[host.name]['remote_lifecycle'].calls]
+            activation = lifecycle.index('activate')
+            self.assertIn('observe', lifecycle[activation + 1:])
+            self.assert_transport_identity(runners[host.name], remote_roots[host.name])
             self.assert_remote_release(remote_roots[host.name], revisions[host.name])
             self.assert_local_release(host, managers[host.name])
         summary = update_journal.status(directory)
@@ -289,7 +351,11 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         self.assertEqual(repeated['status'], 'noop')
         self.assertIn('no changes', repeated['message'])
         for host in self.hosts:
-            self.assertEqual(runners[host.name].operations(), ['inspect'])
+            operations = runners[host.name].operations()
+            self.assertEqual(set(operations), {'inspect', 'observe_release'})
+            self.assertLess(operations.index('inspect'), operations.index('observe_release'))
+            self.assertEqual(runtimes[host.name]['remote_lifecycle'].calls[-1][0], 'observe')
+            self.assert_transport_identity(runners[host.name], remote_roots[host.name])
         self.assertEqual(journal_path.read_bytes(), journal_bytes)
         self.assertEqual(
             {host.name: self.tree(host.home) for host in self.hosts}, trees)
@@ -303,6 +369,15 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         mutations = {
             name: list(manager.mutations()) for name, manager in managers.items()
         }
+        class FreshRemoteLifecycle(SimulatedRemoteLifecycle):
+            def __call__(self, operation, **kwargs):
+                if not self.calls and (operation != 'observe'
+                                       or kwargs.get('snapshot', {}).get('release_revision') != 'v1'):
+                    raise AssertionError('fresh lifecycle was not bound before remote observation')
+                return super().__call__(operation, **kwargs)
+
+        for runtime in runtimes.values():
+            runtime['remote_lifecycle'] = FreshRemoteLifecycle(runtime)
         rollback_preview = update_journal.rollback(directory, runtimes)
         self.assertEqual(rollback_preview['status'], 'preview')
         self.assertEqual(rollback_preview['hosts'], {
@@ -455,7 +530,10 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
             self.assertNotIn('put', operations)
             self.assertNotIn('commit', operations)
             self.assertTrue(operations)
-            self.assertEqual(set(operations), {'inspect'})
+            self.assertEqual(set(operations), {'inspect', 'observe_release'})
+            self.assertLess(operations.index('inspect'), operations.index('observe_release'))
+            self.assertEqual(runtimes[host.name]['remote_lifecycle'].calls[-1][0], 'observe')
+            self.assert_transport_identity(runners[host.name], remote_roots[host.name])
             self.assert_local_release(host, managers[host.name])
         summary = update_journal.status(directory)
         self.assertEqual(summary['phase'], 'completed')
@@ -506,6 +584,314 @@ class TwoHostUpdateJournalIntegrationTests(unittest.TestCase):
         summary = update_journal.status(directory)
         self.assertEqual(summary['phase'], 'rolled-back')
         self.assertEqual(summary['failure'], failure)
+
+    def test_shipped_installer_interrupted_activation_resume_and_noop(self):
+        """Drive the shipped provision_mac.py update route on one pinned revision."""
+        revision = 'c' * 40
+        integrity = update_journal.stage_integrity(self.stage, revision)
+        directory = self.root / 'deployment-installer'
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        pinned = update_journal.build_plan('deployment-installer', {
+            host.name: {
+                'domain': f'linux/{index + 1}',
+                'components': {
+                    'linux_services': {
+                        'previous': 'absent',
+                        'desired': revision,
+                        'integrity': integrity,
+                    },
+                },
+            }
+            for index, host in enumerate(self.hosts)
+        })
+        update_journal.write_plan(directory, pinned)
+        managers = {host.name: LinuxFakeManager() for host in self.hosts}
+        runners = {host.name: LocalHelperRunner() for host in self.hosts}
+        remote_roots = {
+            host.name: self.root / f'installer-remote-{host.name}'
+            for host in self.hosts
+        }
+        config_file = self.root / 'installer-runtimes.json'
+        config_file.write_text(json.dumps({
+            host.name: {
+                'kind': 'linux_services',
+                'home': str(host.home),
+                'stage': str(self.stage),
+                'placement': linux_placement(),
+                'check_local': True,
+            }
+            for host in self.hosts
+        }), encoding='utf-8')
+        factories = {
+            host.name: update_journal.bind_manager_factory(
+                pinned, host.name, lambda name, host=host: managers[host.name])
+            for host in self.hosts
+        }
+
+        before = {host.name: self.tree(host.home) for host in self.hosts}
+
+        def installer(action, *, apply=False):
+            with mock.patch.object(
+                    provision_mac, '_git_revision', return_value=revision), \
+                    mock.patch.object(
+                        linux_services, '_default_credential_check',
+                        side_effect=lambda reference: True):
+                return provision_mac.update_journal_command(
+                    GATEWAY, directory, config_file, action,
+                    apply=apply, revision=revision if action == 'update' else None,
+                    manager_factories=factories)
+
+        preview = installer('update')
+        self.assertEqual(preview['status'], 'preview')
+        self.assertEqual(
+            {host.name: self.tree(host.home) for host in self.hosts}, before)
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        for host in self.hosts:
+            self.assertEqual(managers[host.name].mutations(), [])
+            self.assertFalse(remote_roots[host.name].exists())
+
+        managers['host-two'].fail_start.add(LINUX_UNITS[1])
+        with self.assertRaises(provision_mac.ProvisionError) as caught:
+            installer('update', apply=True)
+        self.assertIn('activate failed on host-two', str(caught.exception))
+        summary = update_journal.status(directory)
+        self.assertEqual(summary['phase'], 'failed')
+        self.assertEqual(summary['hosts']['host-one']['status'], 'switched')
+        self.assertEqual(summary['hosts']['host-two']['status'], 'failed')
+        self.assert_local_release(self.host_one, managers['host-one'])
+        self.assertEqual(
+            managers['host-two'].state(LINUX_UNITS[0]), 'inactive')
+
+        journal_bytes = (directory / update_journal.JOURNAL_NAME).read_bytes()
+        resumed_preview = installer('resume')
+        self.assertEqual(resumed_preview['status'], 'preview')
+        self.assertEqual(
+            (directory / update_journal.JOURNAL_NAME).read_bytes(), journal_bytes)
+
+        managers['host-two'].fail_start.clear()
+        resumed = installer('resume', apply=True)
+        self.assertEqual(resumed['status'], 'resumed')
+        for host in self.hosts:
+            self.assert_local_release(host, managers[host.name])
+            self.assertEqual(runners[host.name].calls, [])
+            self.assertFalse(remote_roots[host.name].exists())
+            self.assert_preserved(host)
+        self.assertEqual(update_journal.status(directory)['phase'], 'completed')
+        snapshot, _ = self.take_snapshot(self.hosts, remote_roots, managers, runners)
+        journal_bytes = (directory / update_journal.JOURNAL_NAME).read_bytes()
+        repeated = installer('update', apply=True)
+        self.assertEqual(repeated['status'], 'noop')
+        self.assertEqual(self.take_snapshot(self.hosts, remote_roots, managers, runners)[0], snapshot)
+        self.assertEqual((directory / update_journal.JOURNAL_NAME).read_bytes(), journal_bytes)
+
+    def test_installer_simulated_remote_lifecycles_interrupt_resume_and_noop(self):
+        """Installer binds each simulated SSH host to its own lifecycle and stage."""
+        revision = 'e' * 40
+        directory, runtimes, managers, runners, roots = self.make_deployment(
+            'remote-installer')
+        # The installer requires a full immutable checkout revision.
+        plan = update_journal.build_plan('remote-installer-pinned', {
+            host.name: {'domain': f'linux/{index + 1}', 'components': {
+                'linux_services': {'previous': 'absent', 'desired': revision,
+                    'integrity': update_journal.stage_integrity(self.stage, revision)}}}
+            for index, host in enumerate(self.hosts)})
+        directory = self.root / 'remote-installer-pinned'
+        directory.mkdir(mode=0o700)
+        update_journal.write_plan(directory, plan)
+        config = self.root / 'remote-installer.json'
+        specs = {}
+        for host in self.hosts:
+            runtime = runtimes[host.name]
+            ssh = {key: value for key, value in runtime['ssh'].items() if key != 'runner'}
+            specs[host.name] = {'kind': 'linux_services', 'home': str(host.home),
+                                'stage': str(self.stage), 'placement': linux_placement(),
+                                'check_local': True, 'ssh': ssh}
+        config.write_text(json.dumps(specs), encoding='utf-8')
+        factories = {host.name: (lambda name, host=host: {
+            'runner': runners[host.name],
+            'remote_lifecycle': runtimes[host.name]['remote_lifecycle']})
+            for host in self.hosts}
+        local_home = self.root / 'local-home'
+        local_home.mkdir(mode=0o700)
+        self.write_private(local_home / 'sentinel', b'untouched')
+        local_before = self.tree(local_home)
+
+        def installer(action, apply=False):
+            with mock.patch.object(provision_mac, '_git_revision', return_value=revision), \
+                    mock.patch.object(update_journal, '_systemd_manager',
+                                      side_effect=AssertionError('local manager used')):
+                return provision_mac.update_journal_command(
+                    GATEWAY, directory, config, action, apply=apply,
+                    revision=revision if action == 'update' else None,
+                    manager_factories=factories)
+
+        self.assertEqual(installer('update')['status'], 'preview')
+        self.assertTrue(all(not root.exists() for root in roots.values()))
+        second = runtimes['host-two']['remote_lifecycle']
+        second.expected_hostname = 'wrong.example'
+        with self.assertRaises(provision_mac.ProvisionError):
+            installer('update', apply=True)
+        self.assertTrue(all(not root.exists() for root in roots.values()))
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        self.assertTrue(all(not manager.mutations() for manager in managers.values()))
+        second.expected_hostname = socket.gethostname()
+        def assert_all_staged():
+            for root in roots.values():
+                releases = list((root / 'releases').iterdir())
+                self.assertEqual(len(releases), 1)
+                self.assertTrue((releases[0] / self.stage.name).is_dir())
+        for runtime in runtimes.values():
+            runtime['remote_lifecycle'].before_activate = assert_all_staged
+        managers['host-two'].fail_start.add(LINUX_UNITS[1])
+        with self.assertRaises(provision_mac.ProvisionError) as caught:
+            installer('update', apply=True)
+        self.assertIn('activate failed on host-two', str(caught.exception))
+        self.assertEqual(update_journal.status(directory)['hosts']['host-one']['status'], 'switched')
+        for host in self.hosts:
+            self.assertTrue((roots[host.name] / 'releases').is_dir())
+            self.assert_transport_identity(runners[host.name], roots[host.name])
+        self.assert_local_release(self.host_one, managers['host-one'])
+        self.assertIn(('activate', socket.gethostname(), revision),
+                      runtimes['host-one']['remote_lifecycle'].calls)
+        for runtime in runtimes.values():
+            runtime['remote_lifecycle'].calls.clear()
+        self.assertEqual(installer('resume')['status'], 'preview')
+        for runtime in runtimes.values():
+            self.assertIn('observe', [call[0] for call in runtime['remote_lifecycle'].calls])
+        managers['host-two'].fail_start.clear()
+        self.assertEqual(installer('resume', apply=True)['status'], 'resumed')
+        for host in self.hosts:
+            self.assert_local_release(host, managers[host.name])
+        self.assertIn(('activate', socket.gethostname(), revision), second.calls)
+        snapshot, _ = self.take_snapshot(self.hosts, roots, managers, runners)
+        journal = (directory / update_journal.JOURNAL_NAME).read_bytes()
+        self.assertEqual(installer('update', apply=True)['status'], 'noop')
+        self.assertEqual(self.take_snapshot(self.hosts, roots, managers, runners)[0], snapshot)
+        self.assertEqual((directory / update_journal.JOURNAL_NAME).read_bytes(), journal)
+        self.assertEqual(self.tree(local_home), local_before)
+
+    def test_shipped_installer_main_resume_and_repeat_on_pinned_revision(self):
+        """Use provision_mac.main() for interrupted activation, resume and no-op."""
+        revision = 'd' * 40
+        integrity = update_journal.stage_integrity(self.stage, revision)
+        directory = self.root / 'deployment-installer-main'
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        pinned = update_journal.build_plan('deployment-installer-main', {
+            host.name: {
+                'domain': f'linux/{index + 1}',
+                'components': {
+                    'linux_services': {
+                        'previous': 'absent',
+                        'desired': revision,
+                        'integrity': integrity,
+                    },
+                },
+            }
+            for index, host in enumerate(self.hosts)
+        })
+        update_journal.write_plan(directory, pinned)
+        managers = {host.name: LinuxFakeManager() for host in self.hosts}
+        runners = {host.name: LocalHelperRunner() for host in self.hosts}
+        remote_roots = {
+            host.name: self.root / f'installer-main-remote-{host.name}'
+            for host in self.hosts
+        }
+        config_file = self.root / 'installer-main-runtimes.json'
+        config_file.write_text(json.dumps({
+            host.name: {
+                'kind': 'linux_services',
+                'home': str(host.home),
+                'stage': str(self.stage),
+                'placement': linux_placement(),
+                'check_local': True,
+            }
+            for host in self.hosts
+        }), encoding='utf-8')
+        original_load = update_journal.load_installer_runtimes
+
+        def load_from_fixture(path, plan, factory_binding):
+            return original_load(path, plan, {
+                host.name: update_journal.bind_manager_factory(
+                    plan, host.name, lambda name, host=host: managers[host.name])
+                for host in self.hosts
+            })
+
+        def invoke(*arguments):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                    provision_mac, '_git_revision', return_value=revision), \
+                    mock.patch.object(
+                        update_journal, 'load_installer_runtimes',
+                        side_effect=load_from_fixture), \
+                    mock.patch.object(
+                        linux_services, '_default_credential_check',
+                        side_effect=lambda reference: True), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = provision_mac.main(arguments)
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        code, out, err = invoke(
+            '--update-deployment', str(directory),
+            '--update-runtimes', str(config_file),
+            '--update-revision', revision)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['status'], 'preview')
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+
+        managers['host-two'].fail_start.add(LINUX_UNITS[1])
+        code, out, err = invoke(
+            '--update-deployment', str(directory),
+            '--update-runtimes', str(config_file),
+            '--update-revision', revision, '--apply')
+        self.assertEqual(code, 1)
+        self.assertIn('activate failed on host-two', err)
+        self.assertEqual(update_journal.status(directory)['phase'], 'failed')
+        self.assert_local_release(self.host_one, managers['host-one'])
+
+        managers['host-two'].fail_start.clear()
+        code, out, err = invoke(
+            '--update-deployment', str(directory),
+            '--update-runtimes', str(config_file), '--update-resume')
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual(report['status'], 'preview')
+        self.assertEqual(report['hosts'], {
+            'host-one': 'complete', 'host-two': 'upgrade'})
+        self.assertEqual(update_journal.status(directory)['phase'], 'failed')
+
+        code, out, err = invoke(
+            '--update-deployment', str(directory),
+            '--update-runtimes', str(config_file), '--update-resume', '--apply')
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual(report['status'], 'resumed')
+        self.assertEqual(report['hosts'], {
+            'host-one': 'complete', 'host-two': 'upgrade'})
+        for host in self.hosts:
+            self.assert_local_release(host, managers[host.name])
+            self.assert_preserved(host)
+            self.assertEqual(
+                json.loads(config_file.read_text(encoding='utf-8'))[host.name]
+                ['kind'], 'linux_services')
+
+        snapshot, _ = self.take_snapshot(
+            self.hosts, remote_roots, managers, runners)
+        journal_bytes = (directory / update_journal.JOURNAL_NAME).read_bytes()
+        code, out, err = invoke(
+            '--update-deployment', str(directory),
+            '--update-runtimes', str(config_file),
+            '--update-revision', revision, '--apply')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['status'], 'noop')
+        self.assertEqual(
+            self.take_snapshot(self.hosts, remote_roots, managers, runners)[0],
+            snapshot)
+        self.assertEqual(
+            (directory / update_journal.JOURNAL_NAME).read_bytes(), journal_bytes)
 
 
 def main():
