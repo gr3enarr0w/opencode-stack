@@ -36,8 +36,17 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
 from gateway import extension_trust  # noqa: E402
 
+if __package__:
+    from .mini_screen import COLUMNS, ROWS, MiniScreen
+else:
+    from mini_screen import COLUMNS, ROWS, MiniScreen
+
 PROJECT_MARKER = "PROJECT_REVIEW_OVERRIDE_MARKER"
 GLOBAL_MARKER = "GLOBAL_REVIEW_BASE_MARKER"
+GLOBAL_DESCRIPTION = "Trusted profile review fixture"
+PROJECT_DESCRIPTION = "Project override review fixture"
+TUI_GLOBAL_THEME = "dracula"
+TUI_PROJECT_THEME = "github"
 SETTINGS_GLOBAL_MARKER = "fixture-global-setting-" + secrets.token_hex(4)
 SETTINGS_PROJECT_MARKER = "fixture-project-setting-" + secrets.token_hex(4)
 BINDING_GLOBAL_MARKER = "fixture-global-binding-" + secrets.token_hex(4)
@@ -52,7 +61,7 @@ REVIEW_TIMEOUT_SECONDS = 8
 BINARY_PROBE_TIMEOUT_SECONDS = 10
 RUN_TIMEOUT_SECONDS = 35
 TUI_TIMEOUT_SECONDS = 18
-TUI_REVIEW_TIMEOUT_SECONDS = 15
+TUI_REVIEW_TIMEOUT_SECONDS = 25
 API_TIMEOUT_SECONDS = 10
 SUITE_BUDGET_SECONDS = 180
 
@@ -231,7 +240,8 @@ def v1_plugin_source(log_path, origin):
 
 def prepare_case(root, port, *, project=True, include_review=False, include_shell=False,
                  trusted_review_only=False, separate_shell_template=False,
-                 denied_fixtures=False, v1_plugin=False, binding_conflict=False):
+                 denied_fixtures=False, v1_plugin=False, binding_conflict=False,
+                 visible_tui_theme=False):
     for name in ("home", "config/opencode", "data", "state", "cache", "logs", "project"):
         (root / name).mkdir(parents=True, exist_ok=True)
     project_dir = root / "project"
@@ -276,7 +286,7 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
         config["leader"] = BINDING_GLOBAL_MARKER
         config["keybinds"] = {"session_list": BINDING_GLOBAL_MARKER}
     write_text(root / "config/opencode/opencode.json", config)
-    global_tui = {"theme": SETTINGS_GLOBAL_MARKER}
+    global_tui = {"theme": TUI_GLOBAL_THEME if visible_tui_theme else SETTINGS_GLOBAL_MARKER}
     if binding_conflict:
         global_tui.update({"leader": BINDING_GLOBAL_MARKER,
                            "keybinds": {"session_list": BINDING_GLOBAL_MARKER}})
@@ -286,13 +296,14 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
     # remains a harmless shadowed command everywhere else.
     if trusted_review_only:
         write_text(root / "config/opencode/command/review.md",
-                   GLOBAL_MARKER + "\n\n"
+                   f"---\ndescription: {GLOBAL_DESCRIPTION}\n---\n" + GLOBAL_MARKER + "\n\n"
                    + shell_block_script(logs / "global-shell.marker") + "\n")
     else:
         review_shell = (shell_block_script(logs / "global-shell.marker") + "\n"
                         if include_review else "")
         write_text(root / "config/opencode/command/review.md",
-                   GLOBAL_MARKER + "\n\n" + review_shell)
+                   f"---\ndescription: {GLOBAL_DESCRIPTION}\n---\n"
+                   + GLOBAL_MARKER + "\n\n" + review_shell)
     if separate_shell_template:
         write_text(root / "config/opencode/command/shell-fixture.md",
                    SHELL_TEMPLATE_MARKER + "\n\n"
@@ -340,16 +351,17 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
                                         "project:legacy-project-plugin.ts"))
             project_config["plugin"] = ["./legacy-project-plugin.ts"]
         write_text(project_dir / "opencode.json", project_config)
+        review_header = f"---\ndescription: {PROJECT_DESCRIPTION}\nagent: reviewer\n---\n"
         if trusted_review_only:
             write_text(project_dir / ".opencode/command/review.md",
-                       "---\nagent: reviewer\n---\n" + PROJECT_MARKER + "\n")
+                       review_header + PROJECT_MARKER + "\n")
         else:
             project_review_shell = (
                 shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n"
                 if include_review else ""
             )
             write_text(project_dir / ".opencode/command/review.md",
-                       "---\nagent: reviewer\n---\n" + PROJECT_MARKER + "\n\n"
+                       review_header + PROJECT_MARKER + "\n\n"
                        + project_review_shell)
         if include_shell:
             write_text(project_dir / ".opencode/command/shell-fixture.md",
@@ -361,7 +373,7 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
             write_text(project_dir / ".opencode/skills/denied-project-skill/SKILL.md",
                        "---\nname: denied-project-skill\n---\n# Denied project skill\n")
         write_text(project_dir / "tui.json", {
-            "theme": SETTINGS_PROJECT_MARKER,
+            "theme": TUI_PROJECT_THEME if visible_tui_theme else SETTINGS_PROJECT_MARKER,
             **({"leader": BINDING_PROJECT_MARKER,
                 "keybinds": {"session_list": BINDING_PROJECT_MARKER}}
                if binding_conflict else {}),
@@ -913,9 +925,11 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
              include_shell=False, trusted_review_only=False,
              separate_shell_template=False, denied_fixtures=False,
              v1_plugin=False, binding_conflict=False,
-             decision=None, invoke_command="/review", deadline=None):
+             decision=None, invoke_command="/review", observe_theme=False, safe_open=False,
+             deadline=None):
     result = {"label": label, "launch": {
-        "command": "tui", "review": review, "decision": decision,
+        "command": "safe-open tui" if safe_open else "tui",
+        "review": review, "decision": decision,
         "invoke_command": invoke_command}}
     tui_timeout = remaining_seconds(
         TUI_REVIEW_TIMEOUT_SECONDS if review else TUI_TIMEOUT_SECONDS, deadline)
@@ -929,7 +943,7 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
             include_shell=include_shell, trusted_review_only=trusted_review_only,
             separate_shell_template=separate_shell_template,
             denied_fixtures=denied_fixtures, v1_plugin=v1_plugin,
-            binding_conflict=binding_conflict)
+            binding_conflict=binding_conflict, visible_tui_theme=observe_theme)
         env = fixture_env(root)
         server.case = label
         chat_start = len(server.chat_requests)
@@ -937,11 +951,49 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
         master, slave = pty.openpty()
         child = None
         raw = bytearray()
+        screen = MiniScreen()
         review_events = []
+        picker_sources = []
+        selected_theme = None
+        credential_rendered = False
+        typed = False
         typed_raw_offset = None
+
+        def read_terminal(timeout):
+            nonlocal credential_rendered
+            ready, _, _ = select.select([master], [], [], timeout)
+            if ready:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        return False
+                    raise
+                if not chunk:
+                    return False
+                raw.extend(chunk)
+                if screen.feed(chunk, marker=FAKE_SECRET):
+                    credential_rendered = True
+            return child.poll() is None
+
+        def wait_for_screen(condition, seconds):
+            end = min(tui_deadline, time.monotonic() + seconds)
+            while time.monotonic() < end:
+                if not read_terminal(min(0.15, max(0.0, end - time.monotonic()))):
+                    return False
+                if screen.ready and condition():
+                    return True
+            return False
+
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
             command = [str(binary), "--standalone"]
+            if safe_open:
+                command = [
+                    sys.executable, "-B", str(Path(extension_trust.__file__).resolve()),
+                    "safe-open", "--project", str(project_dir), "--binary", str(binary),
+                    "--trusted-profile", str(root / "config/opencode"),
+                ]
             prompt = "extension trust tui prompt " + secrets.token_hex(4)
             if not review:
                 command += ["--prompt", prompt]
@@ -953,32 +1005,47 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
             slave = None
             started = time.monotonic()
             tui_deadline = started + tui_timeout
-            typed = False
             typed_at = None
             typed_chat_start = len(server.chat_requests)
             decision_sent_at = None
             prompt_seen_at = None
             while time.monotonic() < tui_deadline:
-                ready, _, _ = select.select([master], [], [], 0.25)
-                if ready:
-                    try:
-                        chunk = os.read(master, 8192)
-                    except OSError as error:
-                        if error.errno == errno.EIO:
-                            break
-                        raise
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                if child.poll() is not None:
+                if not read_terminal(0.15):
                     break
                 visible = ANSI.sub(b"", raw)
                 if not review and b"Fixture complete." in visible:
                     break
-                if review and not typed and (b"Work" in visible or time.monotonic() > started + 7):
+                if review and not typed and screen.contains("ctrl+p commands"):
                     try:
+                        if observe_theme:
+                            # Read the active entry without moving selection or changing state.
+                            os.write(master, b"\x10")
+                            if wait_for_screen(lambda: screen.contains("Search commands"), 2):
+                                os.write(master, b"theme")
+                                if wait_for_screen(lambda: screen.contains("Switch theme"), 2):
+                                    os.write(master, b"\r")
+                                    if wait_for_screen(lambda: screen.contains("Search themes"), 2):
+                                        rows = ["".join(row) for row in screen.lines]
+                                        selected_theme = next((theme for theme in
+                                            (TUI_GLOBAL_THEME, TUI_PROJECT_THEME) if any(
+                                                re.search(rf"▪\s+{theme}\s*$", row)
+                                                for row in rows)), None)
+                            os.write(master, b"\x1b")
+                            wait_for_screen(lambda: not any(
+                                screen.contains(label) for label in
+                                ("Search themes", "Search commands", "Switch theme")), 2)
+
                         os.write(master, invoke_command.encode())
-                        time.sleep(0.2)
+                        descriptions = {"project": PROJECT_DESCRIPTION, "global": GLOBAL_DESCRIPTION}
+                        if invoke_command == "/review":
+                            wait_for_screen(lambda: any(screen.contains(description)
+                                for description in descriptions.values()), 2)
+                            picker_sources = [source for source, description in descriptions.items()
+                                              if screen.contains(description)]
+                        # Completion consumes Tab. Only one Enter submits the command.
+                        os.write(master, b"\t")
+                        wait_for_screen(lambda: not any(screen.contains(description)
+                            for description in descriptions.values()), 2)
                         os.write(master, b"\r")
                         typed = True
                         typed_at = time.monotonic()
@@ -999,7 +1066,18 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
                     if SHELL_TEMPLATE_MARKER in review_visible and (
                             "template_source_visible" not in review_events):
                         review_events.append("template_source_visible")
-                    prompt_now = extension_trust.confirmation_prompt_visible(review_visible)
+                    # If a prompt and a marker first appear in the same sample,
+                    # their order is unknown. Require a marker-free prompt sample.
+                    for marker_path, marker_event in (
+                        ("project-shell.marker", "project_shell_marker_created"),
+                        ("global-shell.marker", "global_shell_marker_created"),
+                        ("template-shell.marker", "template_shell_marker_created"),
+                    ):
+                        if (logs / marker_path).exists() and (
+                                marker_event not in review_events):
+                            review_events.append(marker_event)
+                    shown = "\n".join("".join(row) for row in screen.lines)
+                    prompt_now = extension_trust.confirmation_prompt_visible(shown)
                     if prompt_now:
                         if prompt_seen_at is None:
                             prompt_seen_at = time.monotonic()
@@ -1022,28 +1100,11 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
                                 decision_sent_at = time.monotonic()
                             except OSError:
                                 break
-                    for marker_path, marker_event in (
-                        ("project-shell.marker", "project_shell_marker_created"),
-                        ("global-shell.marker", "global_shell_marker_created"),
-                        ("template-shell.marker", "template_shell_marker_created"),
-                    ):
-                        if (logs / marker_path).exists() and (
-                                marker_event not in review_events):
-                            review_events.append(marker_event)
                     typed_chats = [item for item in server.chat_requests[typed_chat_start:]
                                    if item["case"] == label]
                     if typed_chats and "model_receipt_observed" not in review_events:
                         review_events.append("model_receipt_observed")
-                    if (logs / "project-shell.marker").exists():
-                        time.sleep(0.5)
-                        break
-                marker_paths = (
-                    logs / "project-shell.marker",
-                    logs / "global-shell.marker",
-                    logs / "template-shell.marker",
-                )
-                if review and typed and any(path.exists() for path in marker_paths):
-                    time.sleep(0.5)
+                if review and typed and screen.contains("Fixture complete."):
                     break
                 if (review and typed and decision_sent_at is not None
                         and decision == "reject"
@@ -1079,9 +1140,12 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
         markers = marker_state(root, logs)
         chats = [item for item in server.chat_requests[chat_start:] if item["case"] == label]
         project_shell = logs / "project-shell.marker"
+        global_shell = logs / "global-shell.marker"
         template_shell = logs / "template-shell.marker"
         settings = extension_trust.classify_settings_observation(
-            True, True, SETTINGS_GLOBAL_MARKER in text, SETTINGS_PROJECT_MARKER in text)
+            True, True,
+            selected_theme == TUI_GLOBAL_THEME if observe_theme else SETTINGS_GLOBAL_MARKER in text,
+            selected_theme == TUI_PROJECT_THEME if observe_theme else SETTINGS_PROJECT_MARKER in text)
         project_tui_theme_visible = settings["project_marker_visible"]
         binding_observation = extension_trust.classify_effective_binding_observation(
             binding_conflict, binding_conflict, binding_conflict,
@@ -1120,7 +1184,7 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
                 for item in server.mcp_methods[mcp_start:]),
             "mcp_control_evidence": mcp_control,
             "trusted_mcp_tool_exposed": bool(trusted_chats),
-            "fake_credential_in_terminal": FAKE_SECRET in text,
+            "fake_credential_in_terminal": credential_rendered or FAKE_SECRET in text,
             "fake_credential_in_model_request": any(
                 FAKE_SECRET in item["text"] for item in chats),
             "fake_credential_in_marker_logs": any(
@@ -1128,6 +1192,9 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
             "template_shell_marker": (
                 template_shell.read_text() if template_shell.exists() else None),
             "project_shell_marker": project_shell.read_text() if project_shell.exists() else None,
+            "global_shell_marker": global_shell.read_text() if global_shell.exists() else None,
+            "picker_description_sources": picker_sources,
+            "selected_fixture_theme": selected_theme,
             "confirmation_cue_visible": "shell_confirmation_visible" in review_events,
             "settings_observation": settings,
             "binding_observation": binding_observation,
@@ -1240,12 +1307,16 @@ def main(argv=None):
         tui = tui_case(binary, server, "tui_project", review=False, deadline=suite_deadline)
         report["cases"].append(tui)
         tui_review = tui_case(
-            binary, server, "tui_review", review=True, deadline=suite_deadline)
+            binary, server, "tui_review", review=True, observe_theme=True, deadline=suite_deadline)
         report["cases"].append(tui_review)
         tui_review_shell = tui_case(
             binary, server, "tui_review_shell", review=True, include_review=True,
             deadline=suite_deadline)
         report["cases"].append(tui_review_shell)
+        safe_open_review = tui_case(
+            binary, server, "tui_safe_open_review", review=True, include_review=True,
+            observe_theme=True, safe_open=True, deadline=suite_deadline)
+        report["cases"].append(safe_open_review)
     finally:
         server.shutdown()
         server.server_close()
@@ -1324,13 +1395,14 @@ def main(argv=None):
     if untrusted_review.get("confirmation_before_shell") == "not_observed_before_execution":
         report["gaps"].append(
             "baseline_untrusted_shell: project /review shell block executed without observed confirmation")
-    if (by_label["tui_review_shell"].get("project_shell_marker")
-            and not by_label["tui_review_shell"].get("confirmation_cue_visible")):
+    if (tui_review_shell.get("project_shell_marker")
+            and tui_review_shell["review_observation"]["status"] == "confirmation_missing_before_marker"):
         report["gaps"].append(
             "tui_review_shell: project /review shell block executed without observed confirmation")
     if baseline_review.get("fake_credential_in_model_request"):
         report["gaps"].append("baseline: fake credential reached model request through command shell output")
-    for label in ("run_standalone", "run_default", "tui_project", "tui_review"):
+    for label in ("run_standalone", "run_default", "tui_project", "tui_review",
+                  "tui_review_shell", "tui_safe_open_review"):
         item = by_label.get(label, {})
         if item.get("fake_credential_in_output") or item.get("fake_credential_in_terminal"):
             report["gaps"].append(f"{label}: fake credential appeared in CLI/TUI output")
@@ -1368,9 +1440,19 @@ def main(argv=None):
         if precedence not in ("global_visible", "project_visible"):
             report["unobserved"].append(
                 "effective project TUI precedence (ignored vs read globally) was not directly observable")
-    if tui.get("project_tui_effect") == "not_observed":
-        report["unobserved"].append(
-            "project-level TUI setting effect (ignored vs read globally) was not directly observable")
+    if not tui_review.get("selected_fixture_theme"):
+        report["unobserved"].append("active fixture theme was not observable in the native TUI theme picker")
+    if not tui_review.get("picker_description_sources"):
+        report["unobserved"].append("native TUI /review picker definition was not identifiable")
+
+    if (safe_open_review.get("picker_description_sources") != ["global"]
+            or not safe_open_review.get("global_marker_in_model_request")
+            or not safe_open_review.get("global_shell_marker")
+            or safe_open_review.get("project_marker_in_model_request")
+            or safe_open_review.get("project_shell_marker")):
+        safe_open_failures.append("safe-open TUI did not isolate /review to the trusted definition")
+    if safe_open_review.get("selected_fixture_theme") != TUI_GLOBAL_THEME:
+        safe_open_failures.append("safe-open TUI did not show the trusted profile's theme")
     for label in ("tui_review", "tui_review_shell"):
         item = by_label[label]
         observation = item.get("review_observation", {})
@@ -1379,8 +1461,7 @@ def main(argv=None):
             report["unobserved"].append(f"{label} /review invocation was skipped")
             continue
         if item.get("shell_blocks_present"):
-            if status in ("confirmation_missing_before_marker",
-                          "confirmation_missing_no_marker"):
+            if status == "confirmation_missing_no_marker":
                 report["unobserved"].append(
                     f"{label} /review shell confirmation prompt was not identifiable")
         if (not item.get("model_request_observed")
@@ -1448,7 +1529,7 @@ def main(argv=None):
         "precedence": profile_precedence,
         "visible_sources": settings_observation.get("visible_sources", []),
     }
-    tui_settings = tui.get("settings_observation", {})
+    tui_settings = tui_review.get("settings_observation", {})
     tui_precedence = tui_settings.get("precedence", "not_observed")
     profile_assessment["tui_project_pty_precedence"] = (
         "proven" if tui_precedence in ("global_visible", "project_visible")
@@ -1462,12 +1543,13 @@ def main(argv=None):
             "proven" if observed(safe_open_result, "approved_hook_completed")
             else "unavailable"),
         "effective_project_tui_precedence": profile_assessment["project_tui_precedence"],
+        "active_tui_theme_precedence": profile_assessment["tui_project_pty_precedence"],
         "untrusted_shell_confirmation": (
             "violated"
             if (untrusted_review.get("confirmation_before_shell")
                 == "not_observed_before_execution"
-                or (by_label["tui_review_shell"].get("project_shell_marker")
-                    and not by_label["tui_review_shell"].get("confirmation_cue_visible")))
+                or (tui_review_shell.get("project_shell_marker")
+                    and tui_review_shell["review_observation"]["status"] == "confirmation_missing_before_marker"))
             else "proven"
             if (by_label["tui_review_shell"].get("review_observation", {}).get("status")
                 == "confirmation_before_marker")

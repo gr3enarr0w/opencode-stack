@@ -76,9 +76,17 @@ The probe records:
 - Local loopback MCP lifecycle requests (`initialize`, `tools/list`) for trusted and project servers, and whether a tool is exposed to the model.
 - Same-name `/review` command expansion and which definition (global or project override) reached the model, plus the ordered observation sequence for source visibility, shell confirmation and synthetic shell-marker creation. A `/review` that was never submitted is reported as `skipped_not_invoked`, separately from an invoked review whose confirmation prompt was missing (`confirmation_missing_before_marker` or `confirmation_missing_no_marker`). Only event labels are recorded, never raw terminal content.
 - Whether the fake fixture credential appears in CLI/TUI output, model requests, logs or session state (reported only as a boolean, never printed; model-request checks cover serve, run and TUI cases).
-- Whether the real TUI shows the fixture reply and whether project-level `tui.json` has any visible effect.
+- Whether the TUI shows the fixture reply and which configured theme is selected in its theme picker. The disposable profile specifies Dracula and the project root `tui.json` specifies GitHub. The safe-open TUI repeats this check with the trusted profile and asserts that only its `/review` definition reaches the picker and model.
 - Any path the binary cannot show, listed under `unobserved`, and observed isolation/confirmation gaps under `gaps`.
 - Harmless shadowed commands: the baseline `/review` cases carry only source markers, with no shell blocks, so source visibility and shadowing can be observed without running untrusted shell blocks. Separate `baseline_untrusted_shell` and `tui_review_shell` cases add the shell block solely to test confirmation before execution. Per-case source visibility records `visible_sources` (`project`, `global` or both) and `shadowing_visible`. The probe also reads the effective `/api/config` profile to compare global and project TUI setting markers, and reports `control_evidence` / `control_evidence_summary` so controls are grouped as `proven`, `unavailable` or `violated` instead of treating missing output as proof of effective precedence or confirmation.
+
+## Native boundary observed on OpenCode 2.7.0
+
+The standalone CLI and the CLI bundled with OpenCode Desktop loaded project plugins and contacted the project MCP fixture during normal startup. The native TUI `/review` picker showed the project fixture description. Submitting it ran the project template shell block without an observed confirmation, despite the fixture agent's shell deny. The synthetic credential reached the loopback model payload on both executables and appeared in the standalone CLI transcript. The theme picker showed the configured global Dracula theme when the project root `tui.json` specified GitHub.
+
+For unfamiliar repositories, open with safe-open before authorizing project extensions. The safe-open TUI showed the trusted profile's command and theme, and its shell marker and expanded template reached the fixture. The project shell marker and synthetic credential were absent from the observed TUI and model payload. Picker descriptions are authored by the command definition. Use the offline inventory to identify the command's file and scope before trusting it.
+
+These observations cover the TUI in both installed terminal executables. Desktop GUI settings, other client setting paths and the effective server configuration API require separate evidence.
 
 ## Manual-only checks for the remaining client criteria
 
@@ -125,5 +133,5 @@ The probe is also wired into [`gateway/opencode/cli_regressions.py`](../gateway/
 - Safe-open works on a disposable copy, so edits are not written back; it also does not sandbox the binary, tools or explicitly trusted profile contents, and refuses symlinks, unsupported special files and trees beyond its limits.
 - Local MCP lifecycle is observed with loopback fixtures only. No independent local MCP lifecycle/trust adapter has been added; add one only after recording a concrete case the native server cannot satisfy.
 - No independent JSON hook adapter has been added; add one only after recording a concrete case the native plugin hook cannot satisfy.
-- Confirmation before command-template shell blocks, scoped agent-rule coverage, V1 plugin ports and global/project TUI/client setting precedence require live client observation. The offline audit and probe flag these as needing observation when the installed client does not expose an observable result; legacy root config discovery, configured-plugin V1 candidates and same-key setting/file conflicts are still reported offline.
+- Use the probe after upgrades to recheck template confirmation, scoped policy coverage and theme precedence. V1 plugin ports, other client setting paths and native command file provenance need separate observation. The audit lists legacy root configuration, candidate V1 plugins and conflicting declarations.
 - Fixture results do not cover hosted provider behavior, paid calls, live services, personal memory or real credentials.
