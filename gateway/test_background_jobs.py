@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import fcntl
 import io
 import json
@@ -14,16 +14,26 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import background_jobs
 
 from opencode.test_background_jobs_integration import (
-    PTY_PREFIX, TIMEOUT_CALL_ID, WORKER, disposable_replay_for_owner, pty_receipt, replay_matches,
-    supervised_scenario, timeout_tool_result, worker_status,
+    PTY_PREFIX, TIMEOUT_CALL_ID, WORKER, disposable_pty_worker, disposable_replay_for_owner,
+    inventory, manual_replay_baseline, manual_timeout, manual_timeout_reconnected, manual_tui, process,
+    pty_read_until, pty_receipt, replay_matches, supervised_scenario, timeout_tool_result, worker_status,
 )
 
 SCRIPT = Path(__file__).with_name("background_jobs.py").resolve()
+
+
+class NativeInventoryTests(unittest.TestCase):
+    def test_inventory_checks_documented_experimental_job_list(self):
+        api = Mock()
+        api.request.return_value = (404, None)
+        with redirect_stdout(io.StringIO()):
+            inventory(api)
+        api.request.assert_any_call("/api/experimental/job")
 
 LONG_WORKER = r'''
 import pathlib, sys, time
@@ -179,6 +189,87 @@ class BackgroundJobsTests(unittest.TestCase):
              "content": [{"type": "text", "text": marker}]},
         ]))
 
+    def test_manual_timeout_requires_correlated_result_and_live_single_worker(self):
+        worker = self.root / "fixture_build.py"
+        worker.write_text(WORKER)
+        with subprocess.Popen([sys.executable, "-B", str(worker), "timeout"], cwd=self.root) as child:
+            try:
+                self.wait_for(lambda: (self.root / "timeout.heartbeat").exists(),
+                              "timeout fixture did not start")
+                self.assertIsNone(child.poll(), "fixture worker exited before the timeout check")
+                model = type("FixtureModel", (), {"timeout_returned": True})()
+                active, tick = manual_timeout(self.root, model)
+                self.assertTrue(active)
+                self.assertGreaterEqual(tick, 0)
+                self.assertEqual(self.start_count("timeout"), 1)
+                receipt = (self.owner, 2, tick)
+                model.timeout_returned = False
+                active, _ = manual_timeout(self.root, model)
+                self.assertFalse(active)
+                self.assertTrue(manual_timeout_reconnected(self.root, receipt, self.owner, 3))
+                self.assertFalse(manual_timeout_reconnected(self.root, receipt, self.owner, 2))
+                self.assertFalse(manual_timeout_reconnected(self.root, receipt, self.other_owner, 3))
+                self.assertFalse(manual_timeout_reconnected(self.root, None, self.owner, 3))
+                (self.root / "timeout.starts").write_text("first\nsecond\n")
+                self.assertFalse(manual_timeout_reconnected(self.root, receipt, self.owner, 3))
+            finally:
+                (self.root / "timeout.finish").touch()
+            self.assertEqual(child.wait(timeout=5), 0)
+
+    def test_manual_launcher_submits_timeout_only_once_and_under_its_owner(self):
+        timeout_owner = "ses_fixture_timeout_owner"
+        launcher = sys.modules[manual_tui.__module__]
+        api = Mock()
+        model = Mock(commands={"pty-input": "input command", "pty-replay": "replay command"})
+        client = Mock()
+        client.wait.return_value = 0
+        with patch.object(launcher, "create_session", side_effect=[
+                 self.owner, self.other_owner, "ses_fixture_completed_owner", timeout_owner]), \
+             patch.object(launcher, "attach_command"), \
+             patch.object(launcher, "process", return_value=nullcontext(client)), \
+             patch("builtins.input", side_effect=["timeout-prompt", "4", "timeout-prompt",
+                                                  "timeout-prompt", "1", "timeout-after", "q"]), \
+             redirect_stdout(io.StringIO()) as output:
+            manual_tui("unused-binary", api, self.root, {}, model)
+        api.prompt.assert_called_once_with(timeout_owner, "442-timeout")
+        rows = [json.loads(line.removeprefix("JOBS_442 ")) for line in output.getvalue().splitlines()
+                if line.startswith("JOBS_442 ")]
+        self.assertEqual([(row["owner"], row["outcome"]) for row in rows
+                          if row["probe"] == "manual_timeout_prompt"],
+                         [(self.owner, "not_verified"), (timeout_owner, "observed"),
+                          (timeout_owner, "not_verified")])
+        self.assertEqual(rows[-2]["reason"], "wrong_owner_or_no_prompt")
+
+    def test_manual_launcher_does_not_corroborate_reconnect_after_failed_client(self):
+        timeout_owner = "ses_fixture_timeout_owner"
+        launcher = sys.modules[manual_tui.__module__]
+        api = Mock()
+        model = Mock(commands={"pty-input": "input command", "pty-replay": "replay command"},
+                     timeout_returned=True)
+        client = Mock()
+        client.wait.side_effect = [0, 0, 0, 1, 0, 0]
+        with patch.object(launcher, "create_session", side_effect=[
+                 self.owner, self.other_owner, "ses_fixture_completed_owner", timeout_owner]), \
+             patch.object(launcher, "attach_command"), \
+             patch.object(launcher, "process", return_value=nullcontext(client)), \
+             patch.object(launcher, "wait_for"), \
+             patch.object(launcher, "manual_timeout", return_value=(True, 5)), \
+             patch.object(launcher, "manual_timeout_reconnected", return_value=True) as corroborate, \
+             patch("builtins.input", side_effect=["4", "timeout-prompt", "timeout-before",
+                                                  "timeout-after", "timeout-after", "q"]), \
+             redirect_stdout(io.StringIO()) as output:
+            manual_tui("unused-binary", api, self.root, {}, model)
+        corroborate.assert_called_once_with(self.root, (timeout_owner, 3, 5), timeout_owner, 5)
+        rows = [json.loads(line.removeprefix("JOBS_442 ")) for line in output.getvalue().splitlines()
+                if line.startswith("JOBS_442 ")]
+        self.assertTrue(any(row["probe"] == "manual_tui_exit" and row["outcome"] == "failed"
+                            and row["attachment"] == 4 and row["exit"] == 1 for row in rows))
+        self.assertTrue(any(row["probe"] == "manual_launcher_action" and row["outcome"] == "not_verified"
+                            and row["action"] == "timeout-after" and row["reason"] == "tui_exit_nonzero"
+                            for row in rows))
+        self.assertEqual([row["attachment"] for row in rows if row["probe"] == "manual_timeout_after"
+                          and row["outcome"] == "observed"], [5])
+
     def test_native_worker_status_distinguishes_flat_heartbeat_from_exit(self):
         label = "timeout"
         witness = self.root / f"{label}.alive"
@@ -202,6 +293,27 @@ class BackgroundJobsTests(unittest.TestCase):
         ):
             self.assertFalse(replay_matches(before, *current))
         self.assertFalse(replay_matches(None, self.owner, "fixture-pane", "old-marker", 3))
+
+    def test_manual_replay_baseline_uses_worker_witnesses_without_a_transcript(self):
+        worker = self.root / "fixture_build.py"
+        worker.write_text(WORKER)
+        with disposable_pty_worker(self.root, "pty-replay") as (master, _):
+            rendered = pty_read_until(master, b"\n")
+            self.assertIn(PTY_PREFIX["pty-replay"].encode(), rendered)
+            token = (self.root / "pty-replay.token").read_text()
+            marker = PTY_PREFIX["pty-replay"] + token
+            self.assertIn(marker.encode(), rendered)
+            args = (self.root, self.owner, "build", "fixture-pane", marker, 2)
+            self.assertIsNone(manual_replay_baseline(*args), "missing build worker")
+            with process([sys.executable, "-B", str(worker), "build"], cwd=self.root, env=os.environ):
+                self.wait_heartbeat("build")
+                baseline = manual_replay_baseline(*args)
+                self.assertEqual(baseline, (self.owner, "fixture-pane", marker, 2))
+                self.assertTrue(replay_matches(baseline, self.owner, "fixture-pane", marker, 3))
+                (self.root / "build.starts").write_text("first\nsecond\n")
+                self.assertIsNone(manual_replay_baseline(*args), "multiple build starts")
+            self.assertEqual(worker_status(self.root, "build"), "stopped")
+            self.assertIsNone(manual_replay_baseline(*args), "stopped build worker")
 
     def test_terminal_fixtures_keep_replay_and_input_separate(self):
         worker = self.root / "fixture_build.py"
@@ -270,7 +382,9 @@ class BackgroundJobsTests(unittest.TestCase):
                 self.assertEqual(observed, expected)
                 rows = [json.loads(line.removeprefix("JOBS_442 "))
                         for line in report.getvalue().splitlines()]
-                self.assertEqual(rows[-1]["outcome"], "observed" if expected else "not_verified")
+                self.assertEqual(rows[-1]["outcome"],
+                                 "fixture_observed_native_unverified" if expected else "not_verified")
+                self.assertFalse(rows[-1]["native_pty_replay_verified"])
                 self.assertEqual(rows[-1]["clients"], ["tui", "fixture_pty"])
                 self.assertEqual(rows[-1]["starts"], 1)
 
