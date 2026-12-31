@@ -172,6 +172,70 @@ def _git_revision(source):
     return revision
 
 
+def release_update_command(source, deployment, runtimes_path, action, apply=False,
+                           revision=None, manager_factories=None, health=None, ssh_binding=None,
+                           local_linux_host=None, local_linux_factory=None):
+    """Run a release plan only with validated host bindings."""
+    import update_journal
+    import upgrade_rollback
+    deployment, runtimes_path = Path(deployment), Path(runtimes_path)
+    _require(all(p.is_absolute() and ".." not in p.parts for p in (deployment, runtimes_path)),
+             "Release paths must be absolute without parent traversal.")
+    _require(action in ("preview", "update", "resume", "rollback"), "Unknown release action.")
+    _require(action != "preview" or not apply, "Preview cannot apply changes.")
+    try:
+        plan = upgrade_rollback.read_plan(deployment)
+        journal_plan = plan["journal_plan"]
+        bindings = {}
+        _require(not (ssh_binding is not None and local_linux_host is not None),
+                 "Local Linux and SSH bindings cannot be combined.")
+        if ssh_binding is not None:
+            _require(manager_factories is None, "SSH binding cannot be combined with manager factories.")
+            host_name, ssh_config, ssh_runner = installer_ssh.bind(
+                ssh_binding, journal_plan, update_journal)
+            manager_factories = {host_name: lambda unused: installer_ssh.RemoteManagerBinding(ssh_runner)}
+        if local_linux_host is not None:
+            _require(sys.platform.startswith("linux"), "Local Linux manager requires Linux.")
+            _require(local_linux_host in journal_plan["hosts"], "Local Linux host is not in the plan.")
+            spec = update_journal._load_cli_json(runtimes_path, update_journal.JOURNAL_LIMIT,
+                                                  "runtime configuration")
+            _require(isinstance(spec, dict) and set(spec) == set(journal_plan["hosts"]),
+                     "Runtime host identities differ from the plan.")
+            runtime = spec.get(local_linux_host)
+            host = journal_plan["hosts"][local_linux_host]
+            _require(isinstance(runtime, dict) and runtime.get("kind") == "linux_services"
+                     and runtime.get("check_local", True) is True
+                     and runtime.get("home") == str(Path.home())
+                     and host.get("domain") == f"linux/{os.getuid()}",
+                     "Local Linux manager destination is not bound to this user.")
+            _require(not manager_factories, "Conflicting Linux manager bindings.")
+            factory = local_linux_factory or update_journal._systemd_manager
+            bindings[local_linux_host] = update_journal.bind_manager_factory(
+                journal_plan, local_linux_host, factory)
+
+        for name, factory in (manager_factories or {}).items():
+            bindings[name] = (update_journal.bind_manager_factory(journal_plan, name, factory)
+                              if callable(factory) else factory)
+        hosts = update_journal.load_installer_runtimes(runtimes_path, journal_plan, bindings)
+        if ssh_binding is not None:
+            installer_ssh.attach(hosts, host_name, ssh_config, ssh_runner)
+            checked = update_journal._validate_runtimes(journal_plan, hosts, require_stage=True)
+            _require(checked[host_name].get("remote_lifecycle") is hosts[host_name]["remote_lifecycle"],
+                     "Release plan requires the host-bound remote lifecycle.")
+        if action == "update":
+            _require(_is_full_git_revision(revision), "Update revision must be a full Git SHA.")
+            for host in journal_plan["hosts"].values():
+                for component in host["components"].values():
+                    _require(component["desired"] == revision, "Release revision mismatch.")
+            _require(_git_revision(source) == revision, "Gateway checkout revision mismatch.")
+        else:
+            _require(revision is None, "Revision is only valid for update activation.")
+        return upgrade_rollback.installer_update(
+            deployment, hosts, action=action, apply=apply, health=health)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise ProvisionError("Cannot validate or execute the release plan; nothing was bypassed.") from exc
+
+
 def update_journal_command(source, deployment, runtimes_path, action, apply=False,
                            manager_factories=None, revision=None, ssh_binding=None):
     """Run only the fixed local update_journal preview, resume or update route."""
@@ -1876,6 +1940,12 @@ def build_parser():
                         help='Existing update journal deployment directory (preview or resume only)')
     parser.add_argument('--update-runtimes',
                         help='Explicit validated per-host runtime JSON file for the update journal')
+    parser.add_argument('--update-release', action='store_true',
+                        help='Use a validated upgrade rollback release plan')
+    parser.add_argument('--update-local-linux-host',
+                        help='Bind one release host to this Linux user systemd manager')
+    parser.add_argument('--update-release-rollback', action='store_true',
+                        help='Preview or apply rollback of a release plan')
     parser.add_argument('--update-resume', action='store_true',
                         help='Preview an interrupted update journal; use --apply to resume it')
     parser.add_argument('--update-revision',
@@ -1889,7 +1959,9 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
     parser = build_parser()
     args = parser.parse_args(argv)
     update_requested = bool(args.update_deployment or args.update_runtimes
-                            or args.update_resume or args.update_revision or args.update_ssh_binding)
+                            or args.update_resume or args.update_revision or args.update_ssh_binding
+                            or args.update_release or args.update_release_rollback
+                            or args.update_local_linux_host)
     if args.home is None:
         args.home = Path.home()
     if args.gateway is None:
@@ -1904,6 +1976,10 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
                 raise ProvisionError(
                     'Update journal mode cannot be combined with provisioning or rollback options.'
                 )
+            if args.update_local_linux_host and not args.update_release:
+                raise ProvisionError('Local Linux binding requires --update-release.')
+            if args.update_release_rollback and (not args.update_release or args.update_resume or args.update_revision):
+                raise ProvisionError('Release rollback requires --update-release and no other update action.')
             if args.update_resume and args.update_revision:
                 raise ProvisionError(
                     'Update journal mode cannot combine --update-resume and --update-revision.'
@@ -1913,13 +1989,19 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
                 raise ProvisionError(
                     'Update journal mode uses explicit deployment and runtime files, not --home or --gateway.'
                 )
-            if args.update_revision:
+            if args.update_release_rollback:
+                action, revision = 'rollback', None
+            elif args.update_revision:
                 action, revision = 'update', args.update_revision
             else:
                 action, revision = ('resume' if args.update_resume else 'preview'), None
-            report = update_journal_command(
+            command = release_update_command if args.update_release else update_journal_command
+            options = {'revision': revision}
+            if args.update_release:
+                options['local_linux_host'] = args.update_local_linux_host
+            report = command(
                 args.gateway, args.update_deployment, args.update_runtimes,
-                action, args.apply, revision=revision, ssh_binding=args.update_ssh_binding,
+                action, args.apply, ssh_binding=args.update_ssh_binding, **options,
             )
         elif args.rollback:
             report = rollback(args.home, args.gateway, env, args.apply,
@@ -1942,7 +2024,9 @@ def main(argv=None, *, env=None, launchctl_factory=None, health_check=None, slee
         print('Cannot complete provisioning. Check paths, ownership and permissions.', file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, sort_keys=True))
-    if report.get('status') in ('blocked', 'failed'):
+    if (report.get('status') in ('blocked', 'failed', 'rollback-incomplete')
+            or (update_requested and action == 'update'
+                and report.get('status') == 'rolled-back')):
         if report.get('error'):
             print(report['error'], file=sys.stderr)
         elif report.get('conflicts'):

@@ -79,6 +79,15 @@ upgrade_rollback.rollback(deployment_directory, runtimes, apply=True)
 upgrade_rollback.resume(deployment_directory, runtimes, apply=True)
 upgrade_rollback.status(deployment_directory)
 upgrade_rollback.read_evidence(deployment_directory)
+
+# Installer-facing adapter: revalidates compatibility/plan and explicit apply
+# before routing to preview, update, resume or rollback.
+upgrade_rollback.installer_update(
+    deployment_directory, runtimes, action="update", apply=False, health=health)
+upgrade_rollback.installer_update(
+    deployment_directory, runtimes, action="update", apply=True, health=health)
+upgrade_rollback.installer_update(
+    deployment_directory, runtimes, action="resume", apply=True, health=health)
 ```
 
 Planning and preview are read-only. Mutating calls need an explicit
@@ -183,11 +192,51 @@ installer stage evidence. Run `./test.sh --changed origin/main` and
 `./test.sh --cli` from a feature branch as described in
 [verification](reference/verification.md).
 
+## Isolated real service-manager acceptance
+
+`gateway/upgrade_rollback.py` also exposes an opt-in acceptance runner for the
+existing Linux rollback path. Automatic tests call `run_acceptance` only with an
+in-memory fake service manager; they never touch a real manager or host.
+
+```sh
+python3 -B gateway/upgrade_rollback.py --opt-in-live
+```
+
+The command refuses to run without `--opt-in-live`, on non-Linux platforms,
+from root, or for an account without an unprivileged real systemd user manager.
+It works only inside a freshly generated private temporary root (or an explicit
+`--target` that is an empty `0700` directory named for the run's hex `--token`
+and containing only the `.opencode-stack-rollback-acceptance-disposable`
+marker). Existing homes, unmarked directories, nested home paths and populated
+targets are refused before any service manager call.
+
+The runner creates synthetic OpenCode and systemd user files, stages harmless
+generated units with the existing `linux_services.stage`, and drives
+`upgrade_rollback.apply`, `rollback`, preview and `resume` with the supplied
+manager for four scenarios: initially unmanaged Linux state; an existing
+operator service that must stay active and unchanged; injected failed health
+that must restore the previous state while keeping newer operator edits and
+unmanaged files; and loss of contact during rollback that reports
+`rollback-incomplete`, blocks unsafe work, and resumes after reconnection.
+After each scenario it verifies the managed unit files are gone, the units are
+inactive, retained private managed metadata is present, and operator files
+match their expected identities. Cleanup removes only verified generated units
+and the marked temporary root; hosted calls and provider spending are not used.
+
 ## Verification limits
 
+- SSH-bound release previews use the verified remote lifecycle. Release apply,
+  rollback and resume refuse SSH-bound hosts before writing: authenticated
+  backup and restoration of all owned remote files is not yet implemented.
+  Remote home paths must never be treated as local backup paths.
 - Hosts are local disposable homes with supplied `launchctl` doubles. Real SSH
   transport, remote stage copying, macOS `launchd` registration, Keychain
   resolution and installed services remain unverified here.
+- The opt-in Linux runner is structured around the existing rollback code and
+  is covered offline with the in-memory manager fake. No real systemd
+  service-manager run, Linux accounting, or live service health is recorded by
+  these automatic tests; record such a run separately on a disposable Linux
+  account only when available and explicitly authorized.
 - Health controls default to an authenticated discovery request and installed
   client `--version` probes, but tests replace them with injectable
   `discovery_probe`/`client_probe` callbacks or synthetic fixture binaries.
@@ -196,6 +245,14 @@ installer stage evidence. Run `./test.sh --changed origin/main` and
 - The underlying journal coordinates the managed LaunchAgent/artifact upgrade
   path. Broader package upgrades and real cross-host transport are separate
   work.
-- There is no new CLI wrapper; the supported interface is the Python API above.
+- The installer accepts `--update-release` with `--update-deployment` and
+  `--update-runtimes` for release-plan preview. Add `--update-revision SHA
+  --apply` to activate, `--update-resume` to resume, or
+  `--update-release-rollback` for rollback. Existing journal mode remains
+  available without `--update-release`. Runtime bindings are validated and
+  Linux managers require an explicit bound factory; unsupported bindings fail
+  closed. A failed update that rolls back returns a nonzero exit status.
+  Fixture tests inject launchctl and health probes; they do not demonstrate
+  real service-manager or cross-host behavior.
 - The fixtures perform no hosted calls, no user-memory writes and no changes to
   real user installations.

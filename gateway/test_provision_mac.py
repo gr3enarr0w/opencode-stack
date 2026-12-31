@@ -149,6 +149,29 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(applied['status'], 'applied', applied.get('error'))
         return applied
 
+    def test_release_route_requires_bindings_and_calls_adapter(self):
+        import upgrade_rollback
+        plan = {"journal_plan": {"hosts": {"host": {"components": {
+            "gateway": {"desired": "a" * 40}}}}}}
+        deployment = self.root / "release"
+        runtimes = self.root / "runtimes.json"
+        hosts = {"host": {"home": str(self.home)}}
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "load_installer_runtimes", return_value=hosts), \
+             patch.object(upgrade_rollback, "installer_update", return_value={"status": "preview"}) as adapter:
+            result = provision_mac.release_update_command(
+                self.source, deployment, runtimes, "preview")
+            self.assertEqual(result["status"], "preview")
+            adapter.assert_called_once_with(deployment, hosts, action="preview",
+                                            apply=False, health=None)
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "load_installer_runtimes",
+                          side_effect=update_journal.UpdateJournalError("missing binding")), \
+             patch.object(upgrade_rollback, "installer_update") as adapter:
+            with self.assertRaises(provision_mac.ProvisionError):
+                provision_mac.release_update_command(self.source, deployment, runtimes, "preview")
+            adapter.assert_not_called()
+
     def test_cli_preview_is_read_only_and_reports_plan(self):
         with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)):
             out, err = io.StringIO(), io.StringIO()
@@ -347,6 +370,71 @@ class ProvisionMacTest(unittest.TestCase):
                 env=self.env)
         self.assertEqual(code, 1)
         self.assertIn('cannot combine --update-resume and --update-revision', err.getvalue())
+
+    def test_release_route_retains_verified_ssh_lifecycle_and_refuses_conflicts(self):
+        import installer_ssh
+        import upgrade_rollback
+        plan = {"journal_plan": {"hosts": {"forge": {"domain": "linux/123",
+                                                        "components": {}}}}}
+        runner = object()
+        lifecycle = object()
+        hosts = {"forge": {"kind": "linux_services", "home": str(self.home),
+                            "placement": {}, "manager": object()}}
+        def attach(values, host, config, bound_runner):
+            self.assertIs(bound_runner, runner)
+            values[host]["ssh"] = {"fixture": True}
+            values[host]["remote_lifecycle"] = lifecycle
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(installer_ssh, "bind", return_value=("forge", {}, runner)) as bind, \
+             patch.object(installer_ssh, "attach", side_effect=attach), \
+             patch.object(update_journal, "bind_manager_factory", return_value=object()), \
+             patch.object(update_journal, "load_installer_runtimes", return_value=hosts), \
+             patch.object(update_journal, "_validate_runtimes", side_effect=lambda plan, values, **kw: values), \
+             patch.object(upgrade_rollback, "installer_update", return_value={"status": "preview"}) as adapter:
+            result = provision_mac.release_update_command(
+                self.source, self.root / "release", self.root / "runtime.json",
+                "preview", ssh_binding=self.root / "ssh.json")
+            self.assertEqual(result["status"], "preview")
+            self.assertIs(adapter.call_args.args[1]["forge"]["remote_lifecycle"], lifecycle)
+            adapter.reset_mock()
+            with self.assertRaises(provision_mac.ProvisionError):
+                provision_mac.release_update_command(
+                    self.source, self.root / "release", self.root / "runtime.json",
+                    "preview", ssh_binding=self.root / "ssh.json", local_linux_host="forge")
+            adapter.assert_not_called()
+            self.assertEqual(bind.call_count, 1)
+
+    def test_release_cli_binds_only_explicit_local_linux_user(self):
+        import upgrade_rollback
+        host = "local"
+        plan = {"journal_plan": {"hosts": {host: {
+            "domain": f"linux/{os.getuid()}", "components": {}}}}}
+        runtimes = self.root / "local-linux.json"
+        runtimes.write_text(json.dumps({host: {
+            "kind": "linux_services", "home": str(self.home),
+            "stage": str(self.root / "stage"), "placement": {}}}))
+        manager = object()
+        args = ["--update-release", "--update-local-linux-host", host,
+                "--update-deployment", str(self.root / "release"),
+                "--update-runtimes", str(runtimes)]
+        with patch.object(provision_mac.sys, "platform", "linux"), \
+             patch.object(Path, "home", return_value=self.home), \
+             patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "_systemd_manager", return_value=manager), \
+             patch.object(upgrade_rollback, "installer_update",
+                          return_value={"status": "preview"}) as adapter, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(provision_mac.main(args), 0)
+            self.assertIs(adapter.call_args.args[1][host]["manager"], manager)
+            adapter.reset_mock()
+            runtimes.write_text(json.dumps({host: {
+                "kind": "linux_services", "home": str(self.root / "other"),
+                "stage": str(self.root / "stage"), "placement": {}}}))
+            self.assertEqual(provision_mac.main(args), 1)
+            adapter.assert_not_called()
+            self.assertEqual(provision_mac.main([a for a in args if a not in
+                ("--update-local-linux-host", host)]), 1)
+            adapter.assert_not_called()
 
     def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
         (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
