@@ -40,9 +40,11 @@ _AUTH_HEADER = re.compile(
 _BEARER = re.compile(
     r"(?i)\b(bearer\s+)(?!\[redacted\])([A-Za-z0-9._~+/=-]{8,})"
 )
+_STACK_GATEWAY_KEY = r"OPENCODE_(?:GATEWAY|ORCHESTRATOR)_KEY"
 _ASSIGNMENT = re.compile(
     r"""(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|refresh[_-]?token|"""
-    r"""auth[_-]?token|private[_-]?key|password|passwd|secret|credential)\b"""
+    r"""auth[_-]?token|private[_-]?key|password|passwd|secret|credential|"""
+    rf"""{_STACK_GATEWAY_KEY})\b"""
     r"""([\"']?)(\s*[:=]\s*)(?P<quote>["']?)(?!\[redacted\])([^\s"'`,;}]+)"""
 )
 _TOKEN_PATTERNS = (
@@ -52,7 +54,7 @@ _TOKEN_PATTERNS = (
 _SENSITIVE_KEY = re.compile(
     r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"private[_-]?key|client[_-]?secret|password|passwd|secret|credential|"
-    r"authorization|^token$|^auth$)"
+    rf"authorization|^token$|^auth$|^{_STACK_GATEWAY_KEY}$)"
 )
 _SENSITIVE_PART_TYPES = {
     "tool", "tool_use", "tool-use", "tool_call", "tool-call",

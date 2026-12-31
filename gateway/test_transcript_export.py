@@ -355,6 +355,27 @@ class SanitizationTests(unittest.TestCase):
         pem = "-----BEGIN PRIVATE KEY-----\nfixture-body\n-----END PRIVATE KEY-----"
         self.assertNotIn("fixture-body", exporter.redact_text(pem))
 
+    def test_stack_gateway_credentials_are_redacted_by_name(self):
+        gateway_key = "fixture-gateway-" + TOKEN
+        orchestrator_key = "fixture-orchestrator-" + TOKEN
+        output = (
+            "```sh\nexport OPENCODE_GATEWAY_KEY=\"" + gateway_key + "\"\n"
+            "OPENCODE_ORCHESTRATOR_KEY=" + orchestrator_key + "\n"
+            "OPENCODE_GATEWAY_KEY_ID=fixture-id\n```\n"
+        )
+        cleaned = exporter.sanitize_data({
+            "tool_output": output,
+            "OPENCODE_GATEWAY_KEY": gateway_key,
+            "OPENCODE_ORCHESTRATOR_KEY": orchestrator_key,
+        })
+        self.assertEqual(cleaned, {
+            "tool_output": output.replace(gateway_key, exporter.REDACTED).replace(
+                orchestrator_key, exporter.REDACTED,
+            ),
+            "OPENCODE_GATEWAY_KEY": exporter.REDACTED,
+            "OPENCODE_ORCHESTRATOR_KEY": exporter.REDACTED,
+        })
+
     def test_structured_sensitive_fields_redacted_without_dropping_structure(self):
         cleaned = exporter.sanitize_data({
             "apiKey": FAKE_CREDENTIAL,

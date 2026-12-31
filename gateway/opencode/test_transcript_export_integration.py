@@ -54,6 +54,7 @@ USER_CODE_MARKER = "fixture_user_code_marker_" + TOKEN
 FINAL_CODE_MARKER = "fixture_final_code_marker_" + TOKEN
 # Obviously synthetic and only used inside the isolated loopback fixture.
 FAKE_CREDENTIAL = "sk-proj-FAKE" + TOKEN + "000000000000000000000000000000"
+FAKE_GATEWAY_CREDENTIAL = "fixture-gateway-" + secrets.token_hex(12)
 CHILD_REPLY_MARKER = "CHILD-REPLY-" + TOKEN
 CHILD_TOOL_READ_MARKER = "CHILD-READ-" + TOKEN
 CHILD_CODE_MARKER = "fixture_child_code_marker_" + TOKEN
@@ -89,7 +90,10 @@ MARKERS = {
     "child_reply": CHILD_REPLY_MARKER,
     "nested_child_tool": NESTED_CHILD_TOOL_MARKER,
     "fake_credential": FAKE_CREDENTIAL,
+    "fake_gateway_credential": FAKE_GATEWAY_CREDENTIAL,
 }
+CREDENTIAL_MARKERS = {"fake_credential", "fake_gateway_credential"}
+FIXTURE_CREDENTIALS = (FAKE_CREDENTIAL, FAKE_GATEWAY_CREDENTIAL, KEY)
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)", re.S)
 SESSION_ID = re.compile(r"\bses_[A-Za-z0-9_-]+\b")
 FLAG = re.compile(r"(?<![\w-])(--[A-Za-z][A-Za-z0-9-]*|-[A-Za-z])(?![\w-])")
@@ -268,9 +272,9 @@ def analyze_tui_export(text, parent_session, child_sessions):
         analysis["markers"].get(name, False)
         for name in ("child_brief", "child_tool_read", "child_code", "child_reply")
     )
-    analysis["raw_credential_present"] = analysis["marker_counts"].get(
-        "fake_credential", 0,
-    ) > 0
+    analysis["raw_credential_present"] = any(
+        analysis["marker_counts"].get(name, 0) for name in CREDENTIAL_MARKERS
+    )
     analysis["redacted"] = (
         not analysis["raw_credential_present"]
         and transcript_export.REDACTED in text
@@ -520,12 +524,13 @@ class TranscriptProvider(Provider):
         return self.reply(data, content="Fixture fallback")
 
 
-def run_command(command, env, cwd, timeout=60):
+def run_command(command, env, cwd, timeout=60, *, input_text=None):
     return subprocess.run(
         [str(part) for part in command],
         cwd=cwd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if input_text is None else None,
+        input=input_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -653,6 +658,7 @@ def prepare_fixture(gateway, root):
     (project / "fixture-input.txt").write_text(
         TOOL_READ_MARKER + "\n"
         + "credential=" + FAKE_CREDENTIAL + "\n"
+        + "OPENCODE_GATEWAY_KEY=" + FAKE_GATEWAY_CREDENTIAL + "\n"
         + "```sh\necho fixture-tool-code\n```\n"
     )
     (project / "fixture-child-input.txt").write_text(
@@ -718,7 +724,7 @@ def safe_failure_excerpt(text, limit=600):
     cleaned = strip_ansi(text)
     secrets_to_redact = sorted(
         (
-            value for value in (FAKE_CREDENTIAL, KEY)
+            value for value in FIXTURE_CREDENTIALS
             if isinstance(value, str) and value
         ),
         key=len,
@@ -779,15 +785,13 @@ def fixture_session_diagnostics(
             "nonempty": bool(result.stderr.strip()),
             "mentions_error": "error" in stderr_lower,
             "mentions_permission": "permission" in stderr_lower,
-            "mentions_credential": (
-                FAKE_CREDENTIAL in result.stderr or KEY in result.stderr
-            ),
+            "mentions_credential": any(value in result.stderr for value in FIXTURE_CREDENTIALS),
         },
         "stderr_excerpt": safe_failure_excerpt(result.stderr),
         "provider_stages": stages[-40:],
     }
     rendered = json.dumps(diagnostics, sort_keys=True)
-    if FAKE_CREDENTIAL in rendered or KEY in rendered:
+    if any(value in rendered for value in FIXTURE_CREDENTIALS):
         raise AssertionError("Fixture session diagnostics exposed a credential")
     return diagnostics
 
@@ -1404,7 +1408,7 @@ def local_export_evidence():
             },
         }
     evidence_line = json.dumps(evidence, sort_keys=True)
-    if FAKE_CREDENTIAL in evidence_line:
+    if any(value in evidence_line for value in FIXTURE_CREDENTIALS):
         raise AssertionError("Local transcript export evidence exposed fixture credential")
     if not (
         evidence["raw_credential_removed"]
@@ -1488,6 +1492,7 @@ def collect_evidence(binary, strict):
             required_db_markers = (
                 "user_code", "final_code", "tool_read_output",
                 "child_brief", "child_code", "child_reply", "fake_credential",
+                "fake_gateway_credential",
             )
             missing_db = [
                 name for name in required_db_markers if not db_markers.get(name)
@@ -1577,14 +1582,33 @@ def collect_evidence(binary, strict):
                     "TRANSCRIPT_EXPORT_EVIDENCE "
                     + json.dumps(report, sort_keys=True)
                 )
-                if FAKE_CREDENTIAL in evidence_line:
-                    raise AssertionError("Evidence output exposed fixture credential")
+                if any(value in evidence_line for value in FIXTURE_CREDENTIALS):
+                    raise AssertionError("Evidence output exposed a fixture credential")
                 print(evidence_line, flush=True)
                 raise AssertionError(
                     "Native session export failed; evidence recorded (exit={})".format(
                         raw_result.returncode
                     )
                 )
+
+            local_result = run_command(
+                [sys.executable, "-B", transcript_export.__file__, "-", "--format", "json"],
+                env, project, input_text=raw_text,
+            )
+            if local_result.returncode != 0:
+                raise AssertionError("Local sanitizer failed for native session export")
+            local_scope = sanitization_scope(raw_text, local_result.stdout)
+            if not local_scope["markers"]["fake_gateway_credential"]["raw_count"]:
+                raise AssertionError("Native export did not include the gateway credential fixture")
+            if not local_scope["code_fence_preserved"] or any(
+                marker["changed"] for name, marker in local_scope["markers"].items()
+                if name not in CREDENTIAL_MARKERS
+            ):
+                raise AssertionError("Local sanitizer changed native transcript content")
+            if any(value in local_result.stdout + local_result.stderr
+                   for value in FIXTURE_CREDENTIALS):
+                raise AssertionError("Local sanitizer exposed a fixture credential")
+            report["locally_sanitized_native_export"] = local_scope
 
             sanitized_result, sanitized_attempts = invoke_export(
                 binary, session_id, project, env, sanitize=True,
@@ -1732,8 +1756,8 @@ def collect_evidence(binary, strict):
             evidence_line = (
                 "TRANSCRIPT_EXPORT_EVIDENCE " + json.dumps(report, sort_keys=True)
             )
-            if FAKE_CREDENTIAL in evidence_line:
-                raise AssertionError("Evidence output exposed fixture credential")
+            if any(value in evidence_line for value in FIXTURE_CREDENTIALS):
+                raise AssertionError("Evidence output exposed a fixture credential")
             print(evidence_line, flush=True)
             if strict:
                 failures = strict_failures(report)
@@ -1949,7 +1973,7 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
             "No new transcript file, editor capture or clipboard capture was observed"
         )
     rendered = json.dumps(evidence, sort_keys=True)
-    if FAKE_CREDENTIAL in rendered:
+    if any(value in rendered for value in FIXTURE_CREDENTIALS):
         raise AssertionError("TUI transcript export evidence exposed credential")
     return evidence
 
