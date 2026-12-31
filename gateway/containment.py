@@ -14,12 +14,15 @@ extension or MCP path is not mistaken for a contained one.
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import socket
+import shutil
+import tempfile
 import stat
 import subprocess
 from urllib.parse import urlsplit
@@ -109,7 +112,7 @@ _SANDBOX_PROFILE = """(version 1)
 _SANDBOX_LIMITS = (
     "macOS sandbox-exec scopes only the explicitly wrapped child process argv",
     "host reads are unrestricted: (allow file-read*) allows reading any host file readable by the account",
-    "writes are limited to the resolved WRITE_ROOT and /dev/null; network* is denied",
+    "writes are limited to the resolved write roots and /dev/null; unless named loopback provider ports are explicitly allowed, network* is denied; when allowed, loopback bind/inbound is limited to localhost for OpenCode's internal standalone server and outbound traffic is limited to the named loopback ports",
     "it does not contain the full OpenCode host process, its shell tool, plugins or MCP servers unless each is explicitly wrapped",
     "software inside the child (including a spawned process) runs with the same file-read and process* permissions and is not a VM or container",
 )
@@ -194,8 +197,57 @@ def _resolved_write_root(root):
     return resolved
 
 
-def sandboxed_argv(argv, write_root):
-    """Return a sandbox-exec argv list for a child limited to one write root."""
+def _sandbox_profile(write_roots, allow_network_ports=(), deny_read_paths=()):
+    """Build a scoped profile; the default single-root profile is unchanged."""
+    ports = []
+    for port in allow_network_ports or ():
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("allowed network port must be an integer between 1 and 65535")
+        if port not in ports:
+            ports.append(port)
+    if len(write_roots) == 1 and not ports and not deny_read_paths:
+        return _SANDBOX_PROFILE
+    subpaths = " ".join(
+        f'(subpath (param "{"WRITE_ROOT" if index == 0 else f"WRITE_ROOT_{index}"}"))'
+        for index in range(len(write_roots))
+    )
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process*)",
+        "(allow sysctl-read)",
+        "(allow mach-lookup)",
+        "(allow file-read*)",
+        f'(allow file-write* {subpaths} (literal "/dev/null"))',
+    ]
+    for index, (_, is_dir) in enumerate(deny_read_paths):
+        kind = "subpath" if is_dir else "literal"
+        lines.append(f'(deny file-read* ({kind} (param "DENY_READ_{index}")))')
+    if ports:
+        # OpenCode's standalone run binds and accepts connections on an
+        # internal loopback port before any tool executes. Permit the local
+        # server socket without granting general outbound loopback access;
+        # outbound connections remain limited to the named fixture ports.
+        lines.append('(allow network-bind (local ip "localhost:*"))')
+        lines.append('(allow network-inbound (local ip "localhost:*"))')
+        for port in ports:
+            # sandbox-exec accepts only '*' or 'localhost' as an address host;
+            # the named port keeps the allowance limited to the fixture provider.
+            lines.append(f'(allow network-outbound (remote ip "localhost:{port}"))')
+    else:
+        lines.append("(deny network*)")
+    return "\n".join(lines) + "\n"
+
+
+def sandboxed_argv(argv, write_root, *, extra_write_roots=(), allow_network_ports=(), deny_read_paths=()):
+    """Return a sandbox-exec argv list for a child limited to resolved write roots.
+
+    ``write_root`` remains the primary write root and is exposed as the
+    ``WRITE_ROOT`` parameter. Extra roots are exposed as ``WRITE_ROOT_1`` and
+    so on. When ``allow_network_ports`` is empty the default profile still
+    denies all network access; otherwise only outbound loopback connections to
+    the validated ports are allowed for a disposable fixture provider.
+    """
     support = sandbox_support()
     if not support["supported"] or not sandbox_exec_available():
         raise SandboxUnavailable(support["reason"])
@@ -204,22 +256,235 @@ def sandboxed_argv(argv, write_root):
     args = list(argv)
     if not args or not all(isinstance(item, str) and item and "\x00" not in item for item in args):
         raise ValueError("argv must contain non-empty string arguments")
-    root = _resolved_write_root(write_root)
-    return [
+    roots = [_resolved_write_root(write_root)]
+    for extra in extra_write_roots or ():
+        resolved = _resolved_write_root(extra)
+        if resolved not in roots:
+            roots.append(resolved)
+    denied = []
+    for item in deny_read_paths:
+        try:
+            path = os.fspath(item)
+            if not isinstance(path, str) or not os.path.isabs(path) or _CONTROL.search(path):
+                raise ValueError("denied read path must be a clean absolute path")
+            canonical = os.path.realpath(path, strict=True)
+            info = os.stat(canonical)
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise ValueError("denied read path must be a regular file or directory")
+            def check_file(name):
+                info = os.lstat(name)
+                if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+                    raise ValueError("protected trees cannot contain symlinks or hard-linked files")
+                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    raise ValueError("protected trees cannot contain special files")
+            check_file(canonical)
+            if stat.S_ISDIR(info.st_mode):
+                def walk_error(error):
+                    raise error
+                for directory, dirs, files in os.walk(canonical, followlinks=False, onerror=walk_error):
+                    for name in dirs + files:
+                        check_file(os.path.join(directory, name))
+            entry = (canonical, stat.S_ISDIR(info.st_mode))
+            if entry not in denied:
+                denied.append(entry)
+        except (OSError, TypeError) as error:
+            raise ValueError("cannot validate denied read path") from error
+    profile = _sandbox_profile(roots, allow_network_ports, denied)
+    command = [
         _SANDBOX_EXEC,
-        "-p", _SANDBOX_PROFILE,
-        "-D", f"WRITE_ROOT={root}",
-        "--",
-        *args,
+        "-p", profile,
+        "-D", f"WRITE_ROOT={roots[0]}",
     ]
+    for index, root in enumerate(roots[1:], 1):
+        command.extend(["-D", f"WRITE_ROOT_{index}={root}"])
+    for index, (path, _) in enumerate(denied):
+        command.extend(["-D", f"DENY_READ_{index}={path}"])
+    command.extend(["--", *args])
+    return command
 
 
-def run_sandboxed(argv, write_root, **kwargs):
+
+
+@contextmanager
+def protected_staging_workspace(project):
+    """Copy a bounded sanitized source using no-follow, identity-checked fds.
+
+    This is an experimental staging primitive, not a production launch gate.
+    A caller must use a trusted static source; concurrent in-place writes and
+    secrets under otherwise ordinary names cannot be excluded in general.
+    """
+    path = os.fspath(project)
+    if not isinstance(path, str) or not os.path.isabs(path) or os.path.realpath(path) != path:
+        raise ValueError("staging source must be an absolute canonical directory")
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise ValueError("descriptor-based no-follow staging unavailable")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_before = os.stat(path, follow_symlinks=False)
+        source_fd = os.open(path, directory_flags)
+        root_opened = os.fstat(source_fd)
+        if (not stat.S_ISDIR(root_opened.st_mode)
+                or (root_before.st_dev, root_before.st_ino) !=
+                   (root_opened.st_dev, root_opened.st_ino)):
+            os.close(source_fd)
+            raise ValueError("staging source directory changed")
+    except OSError as exc:
+        raise ValueError("staging source cannot be opened safely") from exc
+    try:
+        stage = Path(tempfile.mkdtemp(prefix="opencode-protected-stage-")).resolve()
+    except BaseException:
+        os.close(source_fd)
+        raise
+    count, total = 0, 0
+    withheld = {".opencode", ".claude", ".git"}
+    root_config = {"opencode.json", "opencode.jsonc", ".opencode.json",
+                   ".opencode.jsonc", "tui.json", "keybinds.json"}
+    def copy_dir(fd, destination, depth):
+        nonlocal count, total
+        if depth > 32:
+            raise ValueError("staging depth exceeded")
+        try:
+            names = sorted(os.listdir(fd))
+            for name in names:
+                lowered = name.casefold()
+                if lowered in withheld or lowered in root_config:
+                    continue
+                if (lowered == ".env" or lowered.startswith(".env.")
+                        or lowered.endswith((".pem", ".key"))
+                        or "id_rsa" in lowered or "id_ed25519" in lowered):
+                    raise ValueError("protected credential name in staging source")
+                count += 1
+                if count > 20000:
+                    raise ValueError("staging entry limit exceeded")
+                before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(before.st_mode):
+                    raise ValueError("staging source contains symlink")
+                if stat.S_ISDIR(before.st_mode):
+                    child = os.open(name, directory_flags, dir_fd=fd)
+                    try:
+                        current = os.fstat(child)
+                        if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+                            raise ValueError("staging source directory changed")
+                        target = destination / name
+                        target.mkdir(mode=0o700)
+                        copy_dir(child, target, depth + 1)
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
+                    total += before.st_size
+                    if total > 128 * 1024 * 1024:
+                        raise ValueError("staging byte limit exceeded")
+                    child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        current = os.fstat(child)
+                        if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                                or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)):
+                            raise ValueError("staging source file changed")
+                        out = os.open(destination / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                      0o600 | (stat.S_IMODE(before.st_mode) & 0o111))
+                        try:
+                            remaining = before.st_size
+                            while remaining:
+                                data = os.read(child, min(65536, remaining))
+                                if not data:
+                                    raise ValueError("staging source file changed")
+                                remaining -= len(data)
+                                while data:
+                                    written = os.write(out, data)
+                                    if written <= 0:
+                                        raise ValueError("staging write failed")
+                                    data = data[written:]
+                            after = os.fstat(child)
+                            if (after.st_size != before.st_size
+                                    or after.st_mtime_ns != before.st_mtime_ns
+                                    or after.st_ctime_ns != before.st_ctime_ns
+                                    or after.st_nlink != 1):
+                                raise ValueError("staging source file changed")
+                        finally:
+                            os.close(out)
+                    finally:
+                        os.close(child)
+                else:
+                    raise ValueError("staging source contains alias or special file")
+        except OSError as exc:
+            raise ValueError("staging source could not be copied safely") from exc
+    try:
+        os.chmod(stage, 0o700)
+        copy_dir(source_fd, stage, 0)
+        yield stage
+    finally:
+        os.close(source_fd)
+        shutil.rmtree(stage, ignore_errors=True)
+
+_RESTRICTED_RUNTIME_PATHS = ("/System", "/usr/bin", "/usr/lib", "/usr/share", "/bin", "/dev")
+_RESTRICTED_RUNTIME_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+
+
+def restricted_runtime_argv(argv, project, env):
+    """Construct a read-only, network-denied shell fixture; not a managed launcher.
+
+    Caller must use the exact supplied env and project cwd. This only covers a
+    caller-owned disposable, static project; concurrent host mutation and
+    arbitrary aliases outside that tree are not certified.
+    """
+    if not sandbox_exec_available():
+        raise SandboxUnavailable(sandbox_support()["reason"])
+    if env != _RESTRICTED_RUNTIME_ENV:
+        raise ValueError("restricted runtime requires the fixed minimal environment")
+    if (not isinstance(argv, (list, tuple)) or not argv or argv[0] != "/bin/sh"
+            or any(not isinstance(part, str) or not part or "\x00" in part for part in argv)):
+        raise ValueError("restricted runtime supports only explicit /bin/sh argv")
+    root = os.path.abspath(os.fspath(project))
+    if not os.path.isabs(os.fspath(project)) or os.path.realpath(root) != root or not os.path.isdir(root):
+        raise ValueError("restricted runtime requires a canonical project directory")
+    if any(root == path or root.startswith(path + "/") or path.startswith(root + "/")
+           for path in _RESTRICTED_RUNTIME_PATHS):
+        raise ValueError("project overlaps a runtime directory")
+    count = 0
+    def fail_walk(error):
+        raise ValueError("restricted project cannot be fully inspected") from error
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=fail_walk):
+        for name in dirs + files:
+            count += 1
+            if count > 20000:
+                raise ValueError("restricted project exceeds entry limit")
+            path = os.path.join(current, name)
+            info = os.lstat(path)
+            lowered = name.casefold()
+            if (stat.S_ISLNK(info.st_mode) or
+                    (not stat.S_ISDIR(info.st_mode) and
+                     (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+                raise ValueError("restricted project contains an alias or unsupported entry")
+            if (lowered == ".env" or lowered.startswith(".env.")
+                    or lowered.endswith((".pem", ".key"))
+                    or "id_rsa" in lowered or "id_ed25519" in lowered):
+                raise ValueError("restricted project contains a credential path")
+    profile = """(version 1)
+(deny default)
+(allow process*)
+(allow sysctl-read)
+(allow mach-lookup)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (subpath "/System") (subpath "/usr/bin")
+  (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin")
+  (subpath "/dev") (subpath (param "PROJECT")))
+(allow file-write* (literal "/dev/null"))
+(deny network*)
+"""
+    return [_SANDBOX_EXEC, "-p", profile, "-D", f"PROJECT={root}", "--", *argv]
+
+
+def run_sandboxed(argv, write_root, *, extra_write_roots=(), allow_network_ports=(), deny_read_paths=(), **kwargs):
     """Run a scoped child under macOS sandbox-exec without a shell string."""
     if "shell" in kwargs and kwargs["shell"]:
         raise ValueError("sandboxed execution never uses shell=True")
     kwargs.pop("shell", None)
-    command = sandboxed_argv(argv, write_root)
+    command = sandboxed_argv(
+        argv, write_root,
+        extra_write_roots=extra_write_roots,
+        allow_network_ports=allow_network_ports,
+        deny_read_paths=deny_read_paths,
+    )
     return subprocess.run(command, shell=False, **kwargs)
 
 
@@ -229,28 +494,39 @@ _PROTECTED_CONTROLS = ("shell", "extensions", "mcp")
 def _protected_launch_assessment(report):
     """Use existing containment enforcement to assess protected launch."""
     gate = report.get("unattended_preflight") or {}
-    blockers = list(gate.get("blockers") or [])
-    allowed = bool(
-        gate.get("configured_controls_passed") is True
-        and gate.get("start_allowed") is True
-        and not blockers
+    # These host-execution paths are contained only when the launch below is
+    # actually wrapped. Keep all ambiguity, approval, MCP and evidence blockers.
+    managed = {"shell_allow_configured", "shell_not_denied_by_configured_policy",
+               "extensions_configured"}
+    raw_blockers = gate.get("blockers")
+    valid_gate = (
+        isinstance(raw_blockers, list)
+        and all(isinstance(item, dict) and isinstance(item.get("code"), str)
+                for item in raw_blockers)
+        and gate.get("configured_controls_passed") is (not bool(raw_blockers))
+        and gate.get("start_allowed") is (not bool(raw_blockers))
     )
+    blockers = ([item for item in raw_blockers if item["code"] not in managed]
+                if valid_gate else [{"code": "preflight_invalid", "message": "preflight result is incomplete or inconsistent"}])
+    allowed = valid_gate and not blockers
     sandbox_support_state = sandbox_support()
+    if not sandbox_support_state["supported"]:
+        blockers.append({"code": "sandbox_unavailable", "message": sandbox_support_state["reason"]})
+        allowed = False
     return {
         "mode": "protected-launch",
         "status": "permitted" if allowed else "denied",
         "launch_allowed": allowed,
         "launches_opencode": False,
-        "enforcement_point": "pre-exec; covered by configured containment only",
+        "enforcement_point": "pre-exec configuration gate and inherited OS sandbox",
         "covered_surfaces": list(_PROTECTED_CONTROLS),
         "blockers": blockers,
         "unattended_preflight": gate,
         "sandbox": sandbox_support_state,
         "native_observation_preserved": True,
         "scope": (
-            "existing configured containment and observed-evidence gate run before exec for exposed "
-            "shell, extensions and mcp paths; does not wrap the OpenCode host process, does not sandbox "
-            "host processes and does not invent native surface evidence"
+            "configured containment gate and a sandbox around the launched process and its descendants; "
+            "remote services and processes launched outside this wrapper are not contained; reads are unrestricted"
         ),
     }
 
@@ -260,7 +536,7 @@ def protected_launch_preflight(project, environ=None):
     return _protected_launch_assessment(inspect(project, environ))
 
 
-def protected_launch_argv(argv, project, environ=None):
+def protected_launch_argv(argv, project, environ=None, *, allow_network_ports=(), deny_read_paths=()):
     """Return the launch argv only when protected preflight permits it."""
     if (isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple))
             or not argv
@@ -270,16 +546,29 @@ def protected_launch_argv(argv, project, environ=None):
     assessment = _protected_launch_assessment(report)
     if not assessment["launch_allowed"]:
         raise ContainmentDenied(assessment["blockers"])
-    return list(argv)
+    if deny_read_paths:
+        # Path-based sandbox rules cannot establish inode-wide protection:
+        # an alias can be created or substituted after our path validation.
+        raise ContainmentDenied([{
+            "code": "protected_read_alias_unverified",
+            "message": "path-based read denial cannot safely exclude future aliases",
+        }])
+    return sandboxed_argv(argv, project, allow_network_ports=allow_network_ports, deny_read_paths=deny_read_paths)
 
 
-def run_protected_launch(argv, project, environ=None, **kwargs):
+def run_protected_launch(argv, project, environ=None, *, allow_network_ports=(), deny_read_paths=(), **kwargs):
     """Run argv under protected pre-exec containment without a shell string."""
     if "shell" in kwargs and kwargs["shell"]:
         raise ValueError("protected launch never uses shell=True")
     kwargs.pop("shell", None)
-    command = protected_launch_argv(argv, project, environ)
-    return subprocess.run(command, shell=False, **kwargs)
+    effective_env = dict(os.environ if environ is None else environ)
+    if any(name in kwargs for name in ("env", "cwd", "executable", "preexec_fn")):
+        raise ValueError("protected launch fixes env, cwd and the sandbox executable")
+    if kwargs.get("close_fds", True) is not True or kwargs.get("pass_fds", ()):
+        raise ValueError("protected launch cannot inherit extra file descriptors")
+    kwargs["close_fds"] = True
+    command = protected_launch_argv(argv, project, effective_env, allow_network_ports=allow_network_ports, deny_read_paths=deny_read_paths)
+    return subprocess.run(command, shell=False, env=effective_env, cwd=project, **kwargs)
 
 
 def _env_flag(environ, name):

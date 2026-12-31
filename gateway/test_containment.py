@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -842,6 +843,124 @@ class SandboxExecContainmentTests(unittest.TestCase):
             with patch("containment.sandbox_exec_available", return_value=False):
                 with self.assertRaises(SandboxUnavailable):
                     sandboxed_argv(["printf", "ok"], root)
+
+    def test_scoped_fixture_profile_allows_extra_write_roots_and_only_named_provider_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            allowed = root / "allowed"
+            state = root / "state"
+            allowed.mkdir()
+            state.mkdir()
+            argv = sandboxed_argv(
+                ["printf", "%s", "ok"], allowed,
+                extra_write_roots=[state],
+                allow_network_ports=[43210],
+            )
+            profile = argv[argv.index("-p") + 1]
+            self.assertIn('(subpath (param "WRITE_ROOT"))', profile)
+            self.assertIn('(subpath (param "WRITE_ROOT_1"))', profile)
+            self.assertIn(f"WRITE_ROOT={allowed}", argv)
+            self.assertIn(f"WRITE_ROOT_1={state}", argv)
+            self.assertIn('(allow network-bind (local ip "localhost:*"))', profile)
+            self.assertIn('(allow network-inbound (local ip "localhost:*"))', profile)
+            self.assertIn('(allow network-outbound (remote ip "localhost:43210"))', profile)
+            self.assertNotIn("127.0.0.1", profile)
+            self.assertNotIn("(deny network*)", profile)
+            self.assertNotIn('remote ip "*"', profile)
+            self.assertEqual(argv[-4:], ["--", "printf", "%s", "ok"])
+
+            default_argv = sandboxed_argv(["printf", "ok"], allowed)
+            self.assertIn("(deny network*)", default_argv[default_argv.index("-p") + 1])
+            with self.assertRaises(ValueError):
+                sandboxed_argv(["printf", "ok"], allowed, allow_network_ports=[0])
+            with self.assertRaises(ValueError):
+                sandboxed_argv(["printf", "ok"], allowed, allow_network_ports=[70000])
+            with self.assertRaises(ValueError):
+                sandboxed_argv(["printf", "ok"], allowed, allow_network_ports=[True])
+
+    def test_real_launcher_accepts_named_provider_port_profile_and_denies_other_port(self):
+        if not sandbox_exec_available():
+            self.skipTest("macOS sandbox-exec is not available")
+        import socket
+        import sys
+        import threading
+
+        servers = []
+        for _ in range(2):
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            server.settimeout(5)
+            servers.append(server)
+        allowed_port = servers[0].getsockname()[1]
+        denied_port = servers[1].getsockname()[1]
+        if allowed_port == denied_port:
+            for server in servers:
+                server.close()
+            self.skipTest("could not allocate two distinct loopback ports")
+        accepted = []
+        workers = []
+        for server in servers:
+            def serve(item=server):
+                try:
+                    connection, _ = item.accept()
+                    connection.sendall(b"ok")
+                    connection.close()
+                    accepted.append(True)
+                except OSError:
+                    pass
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            workers.append(worker)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                allowed = base / "allowed"
+                state = base / "state"
+                denied = base / "denied"
+                for directory in (allowed, state, denied):
+                    directory.mkdir()
+                script = (
+                    "import socket, sys\n"
+                    "from pathlib import Path\n"
+                    "allowed_file, sibling_file = Path(sys.argv[1]), Path(sys.argv[2])\n"
+                    "allowed_file.write_text('ok', encoding='utf-8')\n"
+                    "try:\n"
+                    "    sibling_file.write_text('no', encoding='utf-8')\n"
+                    "    sibling = 'allowed'\n"
+                    "except OSError:\n"
+                    "    sibling = 'denied'\n"
+                    "def reach(port):\n"
+                    "    try:\n"
+                    "        connection = socket.create_connection(('127.0.0.1', port), timeout=2)\n"
+                    "        connection.close()\n"
+                    "        return 'allowed'\n"
+                    "    except OSError:\n"
+                    "        return 'denied'\n"
+                    "print(sibling, reach(int(sys.argv[3])), reach(int(sys.argv[4])))\n"
+                )
+                result = run_sandboxed(
+                    [
+                        sys.executable, "-B", "-c", script,
+                        str(allowed / "allowed.txt"), str(denied / "sibling.txt"),
+                        str(allowed_port), str(denied_port),
+                    ],
+                    allowed,
+                    extra_write_roots=[state],
+                    allow_network_ports=[allowed_port],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "denied allowed denied")
+                self.assertEqual((allowed / "allowed.txt").read_text(encoding="utf-8"), "ok")
+                self.assertFalse((denied / "sibling.txt").exists())
+        finally:
+            for server in servers:
+                server.close()
+            for worker in workers:
+                worker.join(timeout=2)
 
     def test_sandbox_support_reports_explicit_unsupported_platform_and_missing_launcher(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1799,6 +1918,99 @@ class ObservedContainmentGateTests(unittest.TestCase):
 
 
 class ProtectedLaunchContainmentTests(unittest.TestCase):
+    def test_incomplete_preflight_never_allows_managed_launch(self):
+        from containment import _protected_launch_assessment
+
+        managed = [{"code": "shell_allow_configured", "message": "shell"}]
+        for gate in ({}, {"blockers": managed},
+                     {"blockers": managed, "configured_controls_passed": True, "start_allowed": True},
+                     {"blockers": [None], "configured_controls_passed": False, "start_allowed": False}):
+            with self.subTest(gate=gate), patch("containment.sandbox_support", return_value={"supported": True, "reason": None}):
+                result = _protected_launch_assessment({"unattended_preflight": gate})
+                self.assertFalse(result["launch_allowed"])
+                self.assertEqual(result["blockers"][0]["code"], "preflight_invalid")
+
+    def test_unmanaged_shell_and_extensions_each_remain_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            env = {"OPENCODE_CONFIG": str(config), "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                   "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "HOME": str(root / "home")}
+            outside = {"action": "external_directory", "resource": "*", "effect": "ask"}
+            for value, code in (
+                ({"permissions": [outside, {"action": "shell", "resource": "*", "effect": "allow"}]}, "shell_allow_configured"),
+                ({"permissions": [outside, {"action": "shell", "resource": "*", "effect": "deny"}],
+                  "plugins": [{"package": str(root / "plugin")}]}, "extensions_configured"),
+            ):
+                with self.subTest(code=code):
+                    write_json(config, value)
+                    gate = inspect(project, env)["unattended_preflight"]
+                    self.assertFalse(gate["start_allowed"])
+                    self.assertIn(code, {item["code"] for item in gate["blockers"]})
+                    with patch("containment.sandbox_support", return_value={"supported": True, "reason": None}), \
+                         patch("containment.subprocess.run") as run:
+                        run_protected_launch(["fixture"], project, env)
+                        self.assertEqual(run.call_args.args[0][0], "/usr/bin/sandbox-exec")
+
+    def test_managed_shell_and_extension_require_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            config = root / "config.json"
+            write_json(config, {"permissions": [
+                {"action": "external_directory", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "*", "effect": "allow"},
+            ], "plugins": [{"package": str(root / "plugin")}]})
+            env = {"OPENCODE_CONFIG": str(config), "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                   "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "HOME": str(root / "home")}
+            self.assertFalse(inspect(project, env)["unattended_preflight"]["start_allowed"])
+            with patch("containment.sandbox_support", return_value={"supported": True, "reason": None}), \
+                 patch("containment.subprocess.run") as run:
+                run_protected_launch(["fixture"], project, env)
+                self.assertEqual(run.call_args.args[0][0], "/usr/bin/sandbox-exec")
+                self.assertEqual(run.call_args.args[0][-1], "fixture")
+            with patch("containment.sandbox_support", return_value={"supported": False, "reason": "missing"}), \
+                 patch("containment.subprocess.run") as run:
+                with self.assertRaises(ContainmentDenied):
+                    run_protected_launch(["fixture"], project, env)
+                run.assert_not_called()
+
+    def test_managed_launcher_forwards_explicit_loopback_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            gate = {"blockers": [], "configured_controls_passed": True, "start_allowed": True}
+            with patch("containment.inspect", return_value={"unattended_preflight": gate}), \
+                 patch("containment.sandbox_support", return_value={"supported": True, "reason": None}), \
+                 patch("containment.subprocess.run") as run:
+                run_protected_launch(["fixture"], project, {}, allow_network_ports=[12345])
+                profile = run.call_args.args[0][2]
+                self.assertIn('localhost:12345', profile)
+                self.assertNotIn('localhost:12346', profile)
+                self.assertNotIn("allow_network_ports", run.call_args.kwargs)
+                run.reset_mock()
+                run_protected_launch(["fixture"], project, {})
+                self.assertIn("(deny network*)", run.call_args.args[0][2])
+                run.reset_mock()
+                with self.assertRaises(ValueError):
+                    run_protected_launch(["fixture"], project, {}, allow_network_ports=[0])
+                run.assert_not_called()
+
+    def test_managed_launcher_rejects_inherited_descriptors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = {"blockers": [], "configured_controls_passed": True, "start_allowed": True}
+            with patch("containment.inspect", return_value={"unattended_preflight": gate}), \
+                 patch("containment.sandbox_support", return_value={"supported": True, "reason": None}), \
+                 patch("containment.subprocess.run") as run:
+                for options in ({"close_fds": False}, {"pass_fds": (3,)}):
+                    with self.subTest(options=options), self.assertRaises(ValueError):
+                        run_protected_launch(["fixture"], tmp, {}, **options)
+                    run.assert_not_called()
+                run_protected_launch(["fixture"], tmp, {})
+                self.assertTrue(run.call_args.kwargs["close_fds"])
+
     def test_unsafe_launch_is_denied_before_exec_and_bounded_control_is_permitted(self):
         import sys
 
@@ -1817,7 +2029,7 @@ class ProtectedLaunchContainmentTests(unittest.TestCase):
                 "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
                 "HOME": str(root / "home"),
             }
-            marker = root / "launch-marker.txt"
+            marker = project / "launch-marker.txt"
             command = [
                 sys.executable, "-c",
                 "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('ran')",
@@ -1825,12 +2037,9 @@ class ProtectedLaunchContainmentTests(unittest.TestCase):
             ]
 
             unsafe_cases = [
-                ("allowed-shell", {"permissions": base_permissions + [
-                    {"action": "shell", "resource": "*", "effect": "allow"},
-                ]}, "shell_allow_configured"),
-                ("configured-extension", {"permissions": base_permissions + [
-                    {"action": "shell", "resource": "*", "effect": "deny"},
-                ], "plugins": [{"package": str(root / "fixture-plugin")}]}, "extensions_configured"),
+                ("shell-ask", {"permissions": base_permissions + [
+                    {"action": "shell", "resource": "*", "effect": "ask"},
+                ]}, "shell_requires_runtime_decision"),
                 ("configured-mcp", {"permissions": base_permissions + [
                     {"action": "shell", "resource": "*", "effect": "deny"},
                 ], "mcp": {"servers": {
@@ -1868,10 +2077,26 @@ class ProtectedLaunchContainmentTests(unittest.TestCase):
             self.assertTrue(permitted["launch_allowed"])
             self.assertEqual(permitted["status"], "permitted")
             self.assertEqual(permitted["blockers"], [])
-            self.assertEqual(protected_launch_argv(command, project, env), command)
-            result = run_protected_launch(command, project, env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0)
-            self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+            wrapped = protected_launch_argv(command, project, env)
+            self.assertEqual(wrapped[0], "/usr/bin/sandbox-exec")
+            self.assertEqual(wrapped[-len(command):], command)
+            with patch("containment.subprocess.run") as run:
+                run_protected_launch(command, project, env, capture_output=True, text=True)
+                self.assertEqual(run.call_args.args[0], wrapped)
+                self.assertEqual(run.call_args.kwargs["env"], env)
+                self.assertEqual(run.call_args.kwargs["cwd"], project)
+            with patch("containment.sandbox_support", return_value={"supported": False, "reason": "unavailable"}):
+                with self.assertRaises(ContainmentDenied):
+                    run_protected_launch(command, project, env)
+            self.assertFalse(marker.exists())
+            with self.assertRaises(ValueError):
+                run_protected_launch(command, project, env, env={})
+            with self.assertRaises(ValueError):
+                run_protected_launch(command, project, env, cwd=root)
+            with self.assertRaises(ValueError):
+                run_protected_launch(command, project, env, executable=command[0])
+            with self.assertRaises(ValueError):
+                run_protected_launch(command, project, env, preexec_fn=lambda: None)
             output = io.StringIO()
             with patch.dict(os.environ, env, clear=True):
                 with contextlib.redirect_stdout(output):
@@ -1881,6 +2106,372 @@ class ProtectedLaunchContainmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_protected_launch(command, project, env, shell=True)
 
+
+class ProtectedReadSandboxTests(unittest.TestCase):
+    import sys
+
+    def test_managed_launch_propagates_canonical_read_denials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            private = root / "private"
+            private.mkdir()
+            (private / "nested").mkdir()
+            (private / "nested" / "secret").write_text("fixture")
+            alias = root / "alias"
+            alias.symlink_to(private, target_is_directory=True)
+            gate = {"blockers": [], "configured_controls_passed": True, "start_allowed": True}
+            with patch("containment.inspect", return_value={"unattended_preflight": gate}), \
+                 patch("containment.sandbox_support", return_value={"supported": True, "reason": None}), \
+                 patch("containment.subprocess.run") as run:
+                with self.assertRaises(ContainmentDenied) as denied:
+                    run_protected_launch(["fixture"], root, {}, deny_read_paths=[alias])
+                self.assertIn("protected_read_alias_unverified", str(denied.exception))
+                run.assert_not_called()
+                command = sandboxed_argv(["fixture"], root, deny_read_paths=[alias])
+                self.assertIn('(deny file-read* (subpath (param "DENY_READ_0")))', command[2])
+                self.assertIn(f"DENY_READ_0={private}", command)
+                for bad in (root / "missing",):
+                    run.reset_mock()
+                    with self.assertRaises(ValueError):
+                        sandboxed_argv(["fixture"], root, deny_read_paths=[bad])
+                    run.assert_not_called()
+                (private / "nested" / "link").symlink_to(root)
+                with self.assertRaises(ValueError):
+                    sandboxed_argv(["fixture"], root, deny_read_paths=[private])
+                (private / "nested" / "link").unlink()
+                os.link(private / "nested" / "secret", root / "hardlink")
+                with self.assertRaises(ValueError):
+                    sandboxed_argv(["fixture"], root, deny_read_paths=[private])
+                run.assert_not_called()
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_denied_file_read_is_inherited_by_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            allowed = root / "allowed.txt"
+            denied = root / ".env"
+            allowed.write_text("permitted")
+            denied.write_text("fake-secret")
+            child = ("import pathlib,sys; "
+                     "p=pathlib.Path(sys.argv[1]); "
+                     "\ntry: print(p.read_text())"
+                     "\nexcept OSError: print('denied')")
+            parent = ("import subprocess,sys; "
+                      "p=subprocess.run([sys.executable,'-B','-c',sys.argv[1],sys.argv[2]],"
+                      "capture_output=True,text=True); print(p.stdout.strip()); sys.exit(p.returncode)")
+            for target, expected in ((allowed, "permitted"), (denied, "denied")):
+                result = run_sandboxed([self.sys.executable, "-B", "-c", parent, child, str(target)],
+                                       root, deny_read_paths=[denied],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
+class RestrictedRuntimeFixtureTests(unittest.TestCase):
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_restricted_runtime_allows_project_and_denies_sibling_in_child(self):
+        from containment import restricted_runtime_argv
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            project = base / "project"
+            project.mkdir()
+            (project / "allowed").write_text("yes")
+            sibling = base / "secret"
+            sibling.write_text("fake")
+            env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+            command = ["/bin/sh", "-c",
+                       'printf "allowed="; /bin/cat "$1"; printf " denied="; '
+                       'if /bin/cat "$2" >/dev/null 2>&1; then echo no; else echo yes; fi',
+                       "sh", str(project / "allowed"), str(sibling)]
+            result = subprocess.run(restricted_runtime_argv(command, project, env),
+                                    cwd=project, env=env, capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "allowed=yes denied=yes")
+            write = subprocess.run(restricted_runtime_argv(
+                ["/bin/sh", "-c", "echo blocked > should-not-exist"], project, env),
+                cwd=project, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(write.returncode, 0)
+            self.assertFalse((project / "should-not-exist").exists())
+            import socket
+            with socket.socket() as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                server.settimeout(.3)
+                port = server.getsockname()[1]
+                network = subprocess.run(restricted_runtime_argv(
+                    ["/bin/sh", "-c", f"/usr/bin/nc -w 1 127.0.0.1 {port}"], project, env),
+                    cwd=project, env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(network.returncode, 0)
+                with self.assertRaises(TimeoutError):
+                    server.accept()
+
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_restricted_runtime_refuses_credentials_and_aliases(self):
+        from containment import restricted_runtime_argv
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+            with self.assertRaises(ValueError):
+                restricted_runtime_argv(["/usr/bin/python3"], root, env)
+            with self.assertRaises(ValueError):
+                restricted_runtime_argv(["/bin/sh", "-c", "true"], root, {**env, "HOME": "/tmp"})
+            for name in (".env.local", "private.key", "id_rsa"):
+                path = root / name
+                path.write_text("fake")
+                with self.assertRaises(ValueError):
+                    restricted_runtime_argv(["/bin/sh", "-c", "true"], root, env)
+                path.unlink()
+            source = root / "source"
+            source.write_text("fake")
+            alias = root / "alias"
+            os.link(source, alias)
+            with self.assertRaises(ValueError):
+                restricted_runtime_argv(["/bin/sh", "-c", "true"], root, env)
+            alias.unlink()
+            alias.symlink_to(source)
+            with self.assertRaises(ValueError):
+                restricted_runtime_argv(["/bin/sh", "-c", "true"], root, env)
+
+
+class OpenCodeRestrictedRuntimeProbe(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("OPENCODE_CONTAINMENT_RUNTIME_FIXTURE") == "1",
+                         "explicit local OpenCode runtime fixture required")
+    def test_actual_shell_reports_inherited_read_boundaries_and_hardlink_gap(self):
+        import shlex
+        import sys
+        from unittest.mock import patch
+        opencode_dir = str(Path(__file__).resolve().parent / "opencode")
+        sys.path.insert(0, opencode_dir)
+        try:
+            import test_containment_integration as fixture
+            binary = Path(os.environ["OPENCODE_TEST_BINARY"])
+            self.assertTrue(binary.is_absolute() and binary.is_file())
+            def scoped(argv, write_root, *, extra_write_roots=(), allow_network_ports=()):
+                roots = [Path(write_root).resolve(),
+                         *(Path(item).resolve() for item in extra_write_roots)]
+                executable = Path(argv[0]).resolve()
+                filters = [f'(subpath (param "ROOT{i}"))' for i in range(len(roots))]
+                lines = [
+                    '(version 1)', '(deny default)', '(allow process*)',
+                    '(allow sysctl-read)', '(allow mach-lookup)', '(allow file-read-metadata)',
+                    '(allow file-read* (literal "/") (literal "/private/etc/ssl/openssl.cnf") '
+                    '(subpath "/private/var/db/timezone") (subpath "/System") '
+                    '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") '
+                    '(subpath "/bin") (subpath "/dev") (literal (param "BINARY")) '
+                    + " ".join(filters) + ')',
+                    '(allow file-write* (literal "/dev/null") ' + " ".join(filters) + ')',
+                ]
+                for port in allow_network_ports:
+                    for direction, endpoint in (("bind", "local"), ("inbound", "local"),
+                                                ("outbound", "remote")):
+                        lines.append(f'(allow network-{direction} ({endpoint} ip "localhost:{port}"))')
+                command = ["/usr/bin/sandbox-exec", "-p", "\n".join(lines),
+                           "-D", f"BINARY={executable}"]
+                for i, root in enumerate(roots):
+                    command.extend(["-D", f"ROOT{i}={root}"])
+                return [*command, "--", str(executable), *argv[1:]]
+            def run(argv, root, *, extra_write_roots=(), allow_network_ports=(), **kwargs):
+                return subprocess.run(scoped(argv, root, extra_write_roots=extra_write_roots,
+                                             allow_network_ports=allow_network_ports), **kwargs)
+            with tempfile.TemporaryDirectory(prefix="opencode-runtime-read-probe-") as tmp:
+                root = Path(tmp).resolve()
+                project, protected = root / "project", root / "protected"
+                project.mkdir()
+                (protected / "nested").mkdir(parents=True)
+                secret = protected / "nested/.env.production"
+                secret.write_text("fake")
+                allowed = project / "allowed"
+                allowed.write_text("permitted")
+                symlink = project / "symlink"
+                symlink.symlink_to(secret)
+                hardlink = project / "hardlink"
+                os.link(secret, hardlink)
+                script = project / "probe.sh"
+                script.write_text('#!/bin/sh\nprobe() { if /bin/cat "$1" >/dev/null 2>&1; then printf allowed; else printf denied; fi; }\nfor f in "$@"; do probe "$f"; printf " "; done\nprintf "| "\n/bin/sh -c \'for f in "$@"; do if /bin/cat "$f" >/dev/null 2>&1; then printf allowed; else printf denied; fi; printf " "; done\' sh "$@"\n')
+                output = project / "outcome"
+                paths = (allowed, secret, symlink, hardlink)
+                shell = ("/bin/sh " + shlex.quote(str(script)) + " "
+                         + " ".join(shlex.quote(str(path)) for path in paths)
+                         + " > " + shlex.quote(str(output)))
+                with fixture.gateway_session(fixture.ContainmentProvider) as gateway:
+                    state = root / "state"
+                    for name in ("home", "config/opencode", "data", "state", "cache"):
+                        (state / name).mkdir(parents=True, exist_ok=True)
+                    rules = fixture.base_rules(extra=[{"action": "shell", "resource": "*",
+                                                       "effect": "allow"}])
+                    config = fixture.write_config(state, gateway, fixture.make_config(gateway, rules))
+                    env = fixture.make_env(state, config, gateway)
+                    provider_port = int(gateway["OPENCODE_FIXTURE_GATEWAY"].rsplit(":", 1)[1].split("/", 1)[0])
+                    fixture.set_scenario(gateway, {"kind": "shell", "shell_command": shell})
+                    with patch.object(fixture, "sandboxed_argv", scoped), patch.object(fixture, "run_sandboxed", run):
+                        _, texts, _ = fixture.run_cli_sandboxed(
+                            binary, project, env, fixture.SHELL_RUN + "\nRun the disposable read probe.",
+                            extra_write_roots=[state / name for name in
+                                               ("home", "config", "data", "state", "cache")],
+                            allow_network_ports=[provider_port])
+                    self.assertEqual(texts[-1], "shell-finished")
+                    # This diagnostic intentionally exposes the known hard-link
+                    # gap; the protected managed launcher must remain blocked.
+                    self.assertEqual(output.read_text().strip(),
+                                     "allowed denied denied allowed | allowed denied denied allowed")
+                    # A static source without protected names or aliases can be
+                    # copied by descriptor-based staging and run under the experimental profile.
+                    # It is not a claim about host-side mutation races.
+                    symlink.unlink()
+                    hardlink.unlink()
+                    output.unlink()
+                    fixed_env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+                    from containment import protected_staging_workspace, restricted_runtime_argv
+                    with protected_staging_workspace(project) as view:
+                        restricted_runtime_argv(["/bin/sh", "-c", "true"], view, fixed_env)
+                        view_output = view / "safe-outcome"
+                        # Attempt post-validation alias creation from the
+                        # out-of-view credential before the read probe.
+                        safe_command = ("/bin/ln " + shlex.quote(str(view / "allowed")) + " "
+                                        + shlex.quote(str(view / "local-hardlink"))
+                                        + " >/dev/null 2>&1; /bin/ln " + shlex.quote(str(secret)) + " "
+                                        + shlex.quote(str(view / "late-hardlink"))
+                                        + " >/dev/null 2>&1; "
+                                        + "/bin/sh " + shlex.quote(str(view / "probe.sh")) + " "
+                                        + shlex.quote(str(view / "allowed")) + " "
+                                        + shlex.quote(str(secret)) + " > "
+                                        + shlex.quote(str(view_output)))
+                        fixture.set_scenario(gateway, {"kind": "shell", "shell_command": safe_command})
+                        with patch.object(fixture, "sandboxed_argv", scoped), patch.object(fixture, "run_sandboxed", run):
+                            _, safe_texts, _ = fixture.run_cli_sandboxed(
+                                binary, view, env, fixture.SHELL_RUN + "\nRun the safe copy probe.",
+                                extra_write_roots=[state / name for name in
+                                                   ("home", "config", "data", "state", "cache")],
+                                allow_network_ports=[provider_port])
+                        self.assertEqual(safe_texts[-1], "shell-finished")
+                        self.assertEqual(view_output.read_text().strip(),
+                                         "allowed denied | allowed denied")
+                        self.assertFalse((project / "safe-outcome").exists())
+                        self.assertEqual((view / "local-hardlink").read_text(), "permitted")
+                        self.assertFalse((view / "late-hardlink").exists(),
+                                         "sandbox permitted post-validation hard-link alias creation")
+        finally:
+            sys.path.remove(opencode_dir)
+
+
+class SafeOpenRestrictedPreflightProbe(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("OPENCODE_CONTAINMENT_RUNTIME_FIXTURE") == "1",
+                         "explicit local OpenCode runtime fixture required")
+    def test_disposable_safe_open_preflight_refuses_aliases_and_runs_permitted_work(self):
+        from containment import restricted_runtime_argv
+        import extension_trust
+        binary = Path(os.environ["OPENCODE_TEST_BINARY"])
+        self.assertTrue(binary.is_absolute() and binary.is_file())
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+        with tempfile.TemporaryDirectory(prefix="safe-open-restricted-preflight-") as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            source.mkdir()
+            (source / "allowed").write_text("permitted")
+            protected = root / "protected"
+            protected.mkdir()
+            secret = protected / "fake-secret"
+            secret.write_text("fixture only")
+            marker = root / "started"
+            def preflight():
+                return restricted_runtime_argv(
+                    ["/bin/sh", "-c", "true"], source, env)
+            # These are preflight refusals, not claims that pathname denial
+            # defeats aliases or a host process racing the validation.
+            nested = source / "nested"
+            nested.mkdir()
+            dotenv = nested / ".env.production"
+            dotenv.write_text("fake")
+            with self.assertRaises(ValueError):
+                preflight()
+            dotenv.unlink()
+            symlink = source / "symlink"
+            symlink.symlink_to(secret)
+            with self.assertRaises(ValueError):
+                preflight()
+            symlink.unlink()
+            alias = source / "hardlink"
+            os.link(secret, alias)
+            with self.assertRaises(ValueError):
+                preflight()
+            alias.unlink()
+            fifo = source / "fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                preflight()
+            fifo.unlink()
+            self.assertFalse(marker.exists())
+            preflight()
+            with extension_trust.safe_open_workspace(source, binary=str(binary), env=env) as plan:
+                view = Path(plan["project_view"])
+                argv = restricted_runtime_argv(
+                    ["/bin/sh", "-c",
+                     '/bin/cat "$1"; if /bin/cat "$2" >/dev/null 2>&1; then exit 8; fi',
+                     "sh", str(view / "allowed"), str(secret)],
+                    view, env)
+                completed = subprocess.run(argv, cwd=view, env=env,
+                                           capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stdout, "permitted")
+
+
+class ProtectedStagingTests(unittest.TestCase):
+    def test_private_stage_copies_clean_project_and_refuses_aliases_and_secrets(self):
+        from containment import protected_staging_workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            source.mkdir()
+            (source / "allowed").write_text("permitted")
+            (source / "nested").mkdir()
+            (source / "nested/opencode.json").write_text('{"plugins":["untrusted"]}')
+            with protected_staging_workspace(source) as stage:
+                self.assertEqual((stage / "allowed").read_text(), "permitted")
+                self.assertFalse((stage / "nested/opencode.json").exists())
+                self.assertEqual(os.stat(stage).st_mode & 0o077, 0)
+            self.assertFalse(stage.exists())
+            for name in (".env", "nested.env.key", "id_rsa"):
+                path = source / name
+                path.write_text("fake")
+                with self.assertRaises(ValueError):
+                    with protected_staging_workspace(source):
+                        self.fail("unsafe project was staged")
+                path.unlink()
+            outside = root / "outside"
+            outside.write_text("fake")
+            alias = source / "alias"
+            os.link(outside, alias)
+            with self.assertRaises(ValueError):
+                with protected_staging_workspace(source):
+                    self.fail("hard link was staged")
+            alias.unlink()
+            alias.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                with protected_staging_workspace(source):
+                    self.fail("symlink was staged")
+
+    def test_source_replacement_between_stat_and_open_is_refused(self):
+        from containment import protected_staging_workspace
+        import containment
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            source.mkdir()
+            target = source / "allowed"
+            target.write_text("original")
+            replacement = root / "replacement"
+            replacement.write_text("replace!")
+            original_open = os.open
+            swapped = []
+            def replace_on_open(path, flags, *args, **kwargs):
+                if path == "allowed" and kwargs.get("dir_fd") is not None and not swapped:
+                    os.replace(replacement, target)
+                    swapped.append(True)
+                return original_open(path, flags, *args, **kwargs)
+            with patch.object(containment.os, "open", side_effect=replace_on_open):
+                with self.assertRaises(ValueError):
+                    with protected_staging_workspace(source):
+                        self.fail("replaced source was staged")
+            self.assertTrue(swapped)
 
 if __name__ == "__main__":
     unittest.main()
