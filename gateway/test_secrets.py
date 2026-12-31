@@ -437,42 +437,33 @@ class SecretsModuleTests(unittest.TestCase):
                 protect_credentials=False,
             )
 
-    def test_launcher_scopes_credentials_only_for_gateway(self):
+    def test_managed_launcher_refuses_missing_scoped_credential(self):
         with tempfile.TemporaryDirectory() as tmp:
-            binary = Path(tmp) / "probe"
-            gateway_value = "fixture-gateway-" + secrets.token_hex(4)
-            orchestrator_value = "fixture-orchestrator-" + secrets.token_hex(4)
-            unrelated_value = "fixture-unrelated-" + secrets.token_hex(4)
-            binary.write_text(
-                "#!/bin/sh\n"
-                f'test "$OPENCODE_GATEWAY_KEY" = "{gateway_value}" || exit 2\n'
-                f'test "$OPENCODE_ORCHESTRATOR_KEY" = "{orchestrator_value}" || exit 3\n'
-                'test "$TERM" = xterm || exit 4\n'
-                'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 5\n'
-            )
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            (project / ".git").touch()
+            binary = root / "probe"
+            binary.write_text("#!/bin/sh\nexit 23\n")
             binary.chmod(0o700)
-            env = {"OPENCODE_STACK_OPENCODE_BINARY": str(binary),
-                   "OPENCODE_GATEWAY_KEY": gateway_value,
-                   "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
-                   "TERM": "xterm",
-                   "UNRELATED_TOKEN": unrelated_value,
-                   "OPENAI_API_KEY": unrelated_value}
+            config = root / ".config/opencode/opencode.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"providers": {"local-gateway": {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "models": {"auto": {}},
+                "settings": {
+                    "apiKey": "{env:OPENCODE_GATEWAY_KEY}",
+                    "baseURL": "http://127.0.0.1:4412/v1",
+                },
+            }}}))
+            unrelated = "fixture-unrelated-" + secrets.token_hex(4)
+            env = {"HOME": str(root), "OPENCODE_STACK_OPENCODE_BINARY": str(binary),
+                   "OPENCODE_GATEWAY_KEY": "", "OPENAI_API_KEY": unrelated}
             command = [sys.executable, "-B", str(HERE / "opencode/opencode_stack.py"), "run"]
-            result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            env["OPENCODE_GATEWAY_KEY"] = ""
-            result = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn(b"empty local gateway key", result.stderr)
-            self.assertNotIn(unrelated_value.encode(), result.stderr)
-            del env["OPENCODE_GATEWAY_KEY"]
-            binary.write_text(
-                "#!/bin/sh\n"
-                f'test "$OPENCODE_ORCHESTRATOR_KEY" = "{orchestrator_value}" || exit 2\n'
-                'test "$TERM" = xterm || exit 3\n'
-                'test -z "${OPENAI_API_KEY+x}${UNRELATED_TOKEN+x}" || exit 4\n'
-            )
-            self.assertEqual(subprocess.run(command, cwd=tmp, env=env).returncode, 0)
+            result = subprocess.run(command, cwd=project, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"requires its scoped credential", result.stderr)
+            self.assertNotIn(unrelated.encode(), result.stderr)
 
     def _load_stack_module(self):
         stack_path = HERE / "opencode/opencode_stack.py"
@@ -524,7 +515,7 @@ class SecretsModuleTests(unittest.TestCase):
             "OPENAI_API_KEY": unrelated,
             "UNRELATED_TOKEN": unrelated,
         }
-        configured = stack.gateway_environment(env)
+        configured = stack.gateway_environment(env, required_env=["OPENCODE_ORCHESTRATOR_KEY"])
         self.assertEqual(configured, {
             "PATH": "/usr/bin",
             "TERM": "xterm",
@@ -532,7 +523,7 @@ class SecretsModuleTests(unittest.TestCase):
             "OPENCODE_ORCHESTRATOR_KEY": orchestrator_value,
         })
         del env["OPENCODE_GATEWAY_KEY"]
-        removed = stack.gateway_environment(env)
+        removed = stack.gateway_environment(env, required_env=["OPENCODE_ORCHESTRATOR_KEY"])
         self.assertEqual(removed, {
             "PATH": "/usr/bin",
             "TERM": "xterm",

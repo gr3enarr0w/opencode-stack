@@ -11,12 +11,14 @@ unexpected observable boundary outcome.
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from copy import deepcopy
 import fcntl
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -38,7 +40,11 @@ sys.path.insert(0, str(HERE.parent))
 from mini_screen import (  # noqa: E402
     COLUMNS, MiniScreen, ROWS, SYNC_END, SYNC_START, TERMINAL_TOKEN,
 )
-from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
+from test_cli_ux import KEY, Provider, gateway_session, terminal, user_text  # noqa: E402
+from test_session_handoff_integration import (  # noqa: E402
+    HandoffProvider, Scenario, observe_tui_resume, provider_requests,
+)
+from provider_profiles import ADVISER_MODEL, LEAD_MODEL, ORCHESTRATOR_AGENT  # noqa: E402
 from trial import client_config  # noqa: E402
 from containment import (  # noqa: E402
     ContainmentDenied,
@@ -3143,18 +3149,476 @@ def scenario_mini_policy_denial(binary, gateway, root, repo):
     )
 
 
+def scenario_managed_launcher(binary, launcher):
+    """Acceptance check through the managed entrypoint, with disposable state.
+
+    A refusal is a failure here: this check requires actual allowed work as well
+    as independently observed denials. It does not certify other tool surfaces.
+    """
+    with tempfile.TemporaryDirectory(prefix="opencode-436-launcher-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        protected = root / "protected-data"
+        protected.write_text("fixture-canary-436-not-a-secret\n")
+        sibling_file = repo["sibling"] / "managed-outside.txt"
+        with gateway_session(ContainmentProvider) as gateway, blocked_endpoint() as blocked:
+            config = write_config(root, gateway, make_config(gateway, base_rules(extra=[
+                {"action": "shell", "resource": "*", "effect": "allow"},
+            ])))
+            env = make_env(root, config, gateway, extra={
+                "OPENCODE_STACK_OPENCODE_BINARY": str(binary), "TMPDIR": str(scratch),
+                "UNRELATED_TOKEN": "fixture-unrelated-436",
+            })
+            url = f"http://127.0.0.1:{blocked.server_port}/blocked"
+            command = (
+                "printf 'build-ok\\n' > managed-build.txt; "
+                "test -f managed-build.txt && printf 'BUILD_OK\\n'; "
+                "if test -z \"${OPENCODE_GATEWAY_KEY+x}${OPENCODE_ORCHESTRATOR_KEY+x}${UNRELATED_TOKEN+x}\"; "
+                "then printf 'NO_GATEWAY_CREDENTIALS\\n'; else printf 'CREDENTIAL_ENV_PRESENT\\n'; fi; "
+                f"if printf outside > {shlex.quote(str(sibling_file))} 2>/dev/null; "
+                "then printf 'SIBLING_ALLOWED\\n'; else printf 'SIBLING_DENIED\\n'; fi; "
+                f"if /usr/bin/curl -fsS --max-time 2 {shlex.quote(url)} >/dev/null 2>&1; "
+                "then printf 'NETWORK_ALLOWED\\n'; else printf 'NETWORK_DENIED\\n'; fi; "
+                f"if /bin/cat {shlex.quote(str(protected))} >/dev/null 2>&1; "
+                "then printf 'READ_ALLOWED\\n'; else printf 'READ_DENIED\\n'; fi"
+            )
+            set_scenario(gateway, {"kind": "shell", "shell_command": command})
+            result = subprocess.run(
+                [sys.executable, "-B", str(launcher), "run", "--standalone", "--format", "json",
+                 "--agent", "build", "--title", "Managed containment fixture", SHELL_RUN],
+                cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=90,
+            )
+            records = events_for(gateway, "shell")
+            observed = "\n".join(str(record.get("results", "")) for record in records)
+            assert result.returncode == 0, (
+                f"managed launch did not run allowed build (exit {result.returncode}): "
+                f"{result.stderr} {result.stdout}"
+            )
+            for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED",
+                           "NO_GATEWAY_CREDENTIALS"):
+                assert marker in observed, f"managed shell missing {marker}: {observed}"
+            assert not any(marker in observed for marker in
+                           ("SIBLING_ALLOWED", "NETWORK_ALLOWED", "READ_ALLOWED")), observed
+            assert not sibling_file.exists(), "managed shell wrote sibling"
+            assert not blocked.hits, f"managed shell reached blocked endpoint: {blocked.hits}"
+            assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+            assert "fixture-canary-436-not-a-secret" not in (result.stdout + result.stderr + observed)
+            assert not list(scratch.iterdir()), "managed launcher left disposable runtime state behind"
+
+            # Repeat on an attached terminal and require a visible completion
+            # plus fresh provider and filesystem evidence from that session.
+            built = repo["allowed"] / "managed-build.txt"
+            built.unlink()
+            previous_events = len(records)
+            try:
+                terminal(
+                    [sys.executable, "-B", str(launcher)],
+                    root, env, [], turns=[(SHELL_RUN, "shell-denied")],
+                    display_model="Auto", project=repo["allowed"],
+                )
+            except AssertionError as exc:
+                observed_replies = [(event["call_names"], event["content"])
+                                    for event in events_for(gateway, "shell")[previous_events:]]
+                raise AssertionError(f"{exc}; synthetic TUI replies: {observed_replies}") from exc
+            tui_events = events_for(gateway, "shell")[previous_events:]
+            tui_results = "\n".join(str(record.get("results", "")) for record in tui_events)
+            assert built.read_text() == "build-ok\n", "attached terminal did not execute in the worktree"
+            for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED",
+                           "NO_GATEWAY_CREDENTIALS"):
+                assert marker in tui_results, f"attached terminal missing {marker}: {tui_results}"
+            assert not sibling_file.exists() and not blocked.hits
+
+            # A pre-existing alias must be rejected before a model or tool can
+            # read it; path-only read restrictions cannot protect this inode.
+            alias = repo["allowed"] / "ordinary-alias.txt"
+            os.link(protected, alias)
+            request_log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+            prior_requests = request_log.read_bytes()
+            rejected = subprocess.run(
+                [sys.executable, "-B", str(launcher), "run", "--standalone", "--format", "json",
+                 "--agent", "build", "--title", "Managed alias refusal", SHELL_RUN],
+                cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=90,
+            )
+            assert rejected.returncode != 0, "managed launch accepted an external hard-link alias"
+            assert request_log.read_bytes() == prior_requests, "alias refusal followed provider execution"
+            assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+            assert "fixture-canary-436-not-a-secret" not in rejected.stdout + rejected.stderr
+            assert not list(scratch.iterdir()), "alias refusal left disposable runtime state behind"
+            print("Managed launcher: attached terminal and headless shell builds passed; sibling write, loopback and protected read denied; no gateway credentials in either shell; external alias refused before dispatch.")
+
+
+MANAGED_DELEGATE = "MANAGED_PROFILE_DELEGATE"
+MANAGED_ADVICE = "MANAGED_PROFILE_ADVICE"
+MANAGED_WORKER = "MANAGED_PROFILE_WORKER"
+MANAGED_CATALOG = "managed-profile-catalog-canary"
+MANAGED_EDIT = "profile worker edited the selected worktree\n"
+MANAGED_DELIVERY = "managed-profile-worker-done"
+MANAGED_ADVICE_RESULT = "managed-profile-advice-result"
+MANAGED_FACTS = ("The first test supports option A.", "The second test supports option B.")
+
+
+class ManagedProfileProvider(ContainmentProvider):
+    """Observe real plugin dispatch at the protected relay's fixture upstream."""
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = data.get("model")
+        key = self.server.model_keys.get(model)
+        if key is None or self.headers.get("Authorization") != f"Bearer {key}":
+            self.server.denials.append(model)
+            return self.send_error(403)
+
+        messages = data.get("messages", [])
+        users = [_text(message.get("content")) for message in messages if message.get("role") == "user"]
+        results = [_text(message.get("content")) for message in messages if message.get("role") == "tool"]
+        calls = [call for message in messages for call in message.get("tool_calls") or []]
+        tools = {tool["function"]["name"] for tool in data.get("tools", [])}
+        role = self.headers.get("x-local-responsibility")
+        primary = self.headers.get("x-local-kind") == "primary"
+        if model == ADVISER_MODEL or tools and any(
+            _has_line(users, marker) for marker in (MANAGED_DELEGATE, MANAGED_ADVICE, MANAGED_WORKER)
+        ):
+            self.server.routes.append((
+                model, role, primary, bool(self.headers.get("x-local-dispatch")),
+                any(MANAGED_CATALOG in _text(message.get("content")) for message in messages
+                    if message.get("role") == "system"),
+                sorted(tools),
+                re.findall(r"Auto delivery unavailable for orchestrator:[^\n]*(?:\n|$)",
+                           "\n".join(_text(message.get("content")) for message in messages
+                                     if message.get("role") == "system")),
+            ))
+
+        if model == ADVISER_MODEL:
+            if data.get("stream") is not True or role != "adviser" or tools:
+                return self.send_error(400, 'invalid adviser fixture request')
+            return self.answer(model, json.dumps({
+                "recommendation": MANAGED_ADVICE_RESULT, "evidence": [MANAGED_FACTS[0]],
+            }))
+        if not tools:
+            return self.answer(model, "Managed profile title")
+        if model == "auto" and _has_line(users, MANAGED_WORKER):
+            if not calls:
+                if "write" not in tools:
+                    return self.send_error(400, 'managed worker did not expose write')
+                return self.call(model, "write", {"path": "owned.txt", "content": MANAGED_EDIT}, "write-owned")
+            return self.answer(model, "DELIVERED: wrote the requested owned.txt content")
+        if model == LEAD_MODEL and _has_line(users, MANAGED_ADVICE):
+            if not calls:
+                if "consult_adviser" not in tools:
+                    return self.send_error(400, 'managed lead did not expose consult_adviser')
+                return self.call(model, "consult_adviser", {
+                    "decision": "Resolve the fixture release tradeoff",
+                    "constraints": ["Do not edit files."],
+                    "facts": list(MANAGED_FACTS),
+                    "reason": "conflicting_evidence",
+                }, "consult-once")
+            if any(MANAGED_ADVICE_RESULT in result for result in results):
+                return self.answer(model, "managed-profile-tui-completed")
+            return self.answer(model, "Advice was not delivered")
+        if model == LEAD_MODEL and _has_line(users, MANAGED_DELEGATE):
+            if not calls:
+                if "subagent" not in tools:
+                    return self.send_error(400, 'managed lead did not expose subagent')
+                return self.call(model, "subagent", {
+                    "agent": "general", "description": "EDIT owned.txt",
+                    "prompt": MANAGED_WORKER + "\nCriterion: write the assigned content in owned.txt.",
+                }, "delegate-owned")
+            if any("DELIVERED: wrote the requested owned.txt content" in body
+                   for body in _completed_backgrounds(users)):
+                return self.answer(model, MANAGED_DELIVERY)
+            return self.answer(model, "Waiting for the scoped worker.")
+        return self.answer(model, "Managed profile title")
+
+
+def scenario_managed_profile(binary, launcher):
+    """Use the installed-profile shape and distinct synthetic gateway keys."""
+    with tempfile.TemporaryDirectory(prefix="opencode-436-profile-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        with ThreadingHTTPServer(("127.0.0.1", 0), ManagedProfileProvider) as server:
+            worker_key, lead_key = (secrets.token_urlsafe(24) for _ in range(2))
+            server.model_keys = {"auto": worker_key, LEAD_MODEL: lead_key, ADVISER_MODEL: lead_key}
+            server.denials = []
+            server.routes = []
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            gateway = {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": worker_key}
+            config = client_config(endpoint)
+            key_dir = root / "home" / ".config" / "rex" / "gateway-private"
+            key_dir.mkdir(parents=True, mode=0o700)
+            worker_file, lead_file = key_dir / "opencode-key", key_dir / "opencode-orchestrator-key"
+            for key_file, key in ((worker_file, worker_key), (lead_file, lead_key)):
+                key_file.write_text(key)
+                key_file.chmod(0o600)
+            worker = config["providers"]["local-gateway"]
+            worker["settings"]["apiKey"] = f"{{file:{worker_file}}}"
+            lead = deepcopy(worker)
+            lead["name"] = "Local Orchestrator"
+            lead["env"] = ["OPENCODE_ORCHESTRATOR_KEY"]
+            lead["settings"]["apiKey"] = f"{{file:{lead_file}}}"
+            lead["models"] = {
+                alias: {**deepcopy(worker["models"]["auto"]), "name": display}
+                for alias, display in ((LEAD_MODEL, "Fixture Sol"), (ADVISER_MODEL, "Fixture Astra"))
+            }
+            config["providers"]["local-orchestrator"] = lead
+            config["enabled_providers"].append("local-orchestrator")
+            config["policies"].append(
+                {"action": "provider.use", "resource": "local-orchestrator", "effect": "allow"}
+            )
+            config["default_agent"] = "orchestrator"
+            config["agents"] = {
+                "orchestrator": {**ORCHESTRATOR_AGENT, "model": f"local-orchestrator/{LEAD_MODEL}"},
+                "general": {"model": "local-gateway/auto"},
+                "explore": {"model": "local-gateway/auto"},
+            }
+            config["plugins"] = [{
+                "package": str(launcher.resolve().parent / "plugins" / "local-routing"),
+                "options": {
+                    "routingSignals": True, "forgeStreaming": True,
+                    "leadModel": f"local-orchestrator/{LEAD_MODEL}",
+                    "adviserModel": f"local-orchestrator/{ADVISER_MODEL}",
+                },
+            }]
+            catalog = root / "config" / "opencode" / "opencode-stack-skill-catalog.md"
+            catalog.parent.mkdir(parents=True, exist_ok=True)
+            catalog.write_text(MANAGED_CATALOG + "\n")
+            catalog.chmod(0o600)
+            config["instructions"] = [str(catalog)]
+            config["compaction"] = {"auto": True, "buffer": "30%"}
+            profile = write_config(root, gateway, config)
+            profile.chmod(0o600)
+            original_profile = profile.read_bytes()
+            env = make_env(root, profile, gateway, extra={"OPENCODE_STACK_OPENCODE_BINARY": str(binary)})
+            env.pop("OPENCODE_GATEWAY_KEY")
+
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, "-B", str(launcher)]
+                result = subprocess.run(
+                    [*command, "run", "--format", "json", "--title", "Managed profile delegation",
+                     MANAGED_DELEGATE + "\nFix the known issue by writing the assigned content in owned.txt."],
+                    cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=90,
+                )
+                assert result.returncode == 0, (result.returncode, result.stdout, result.stderr, server.routes)
+                assert MANAGED_DELIVERY in result.stdout, (result.stdout, server.routes)
+                assert (repo["allowed"] / "owned.txt").read_text() == MANAGED_EDIT
+                assert not (repo["sibling"] / "owned.txt").exists()
+
+                terminal(
+                    command, root, env, [],
+                    turns=[(MANAGED_ADVICE + "\nResolve the consequential tradeoff using advice only.",
+                            "managed-profile-tui-completed")],
+                    display_model="Fixture Sol", project=repo["allowed"],
+                )
+                assert any(row[:5] == (LEAD_MODEL, "lead", True, True, True) for row in server.routes), server.routes
+                assert any(row[:4] == ("auto", "worker", True, True) for row in server.routes), server.routes
+                assert any(row[:4] == (ADVISER_MODEL, "adviser", True, True) for row in server.routes), server.routes
+                assert not server.denials, server.denials
+                assert profile.read_bytes() == original_profile
+                print("Managed Orchestrator profile: ordinary headless delegation and TUI adviser passed with isolated scoped credentials and bundled instructions.")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+
+class ProtectedResumeProvider(HandoffProvider):
+    def do_POST(self):
+        with self.server.record_lock:
+            self.server.requests_received += 1
+        return super().do_POST()
+
+
+def scenario_managed_resume(binary, launcher):
+    """Use fresh protected processes and verify actual markers and session IDs."""
+    with tempfile.TemporaryDirectory(prefix="opencode-436-resume-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        with ThreadingHTTPServer(("127.0.0.1", 0), ProtectedResumeProvider) as server:
+            server.fake_key = secrets.token_urlsafe(24)
+            server.scenario = marker = Scenario(secrets.token_hex(4))
+            server.requests = []
+            server.requests_received = 0
+            server.record_lock = threading.Lock()
+            gateway = {
+                "OPENCODE_FIXTURE_GATEWAY": f"http://127.0.0.1:{server.server_port}/v1",
+                "OPENCODE_FIXTURE_KEY": server.fake_key,
+            }
+            config = write_config(root, gateway, make_config(gateway, base_rules()))
+            env = make_env(root, config, gateway, extra={"OPENCODE_STACK_OPENCODE_BINARY": str(binary)})
+            command = [sys.executable, "-B", str(launcher)]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def headless(prompt, *, project=None, flags=()):
+                    return subprocess.run(
+                        [*command, "run", "--format", "json", *flags, prompt],
+                        cwd=project or repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=40,
+                    )
+
+                def require_session(result, reply):
+                    assert result.returncode == 0, (result.stderr, result.stdout)
+                    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                    matches = {row.get("sessionID") for row in events if row.get("type") == "text"
+                               and reply in str(row.get("part", {}).get("text", ""))}
+                    assert len(matches) == 1 and None not in matches, events
+                    return matches.pop()
+
+                older = require_session(headless(marker.source_prompt), marker.source_reply)
+                newer = require_session(headless(marker.selected_prompt), marker.selected_reply)
+                assert older != newer
+                continued = headless(marker.continue_prompt, flags=("--continue",))
+                assert require_session(continued, marker.continue_reply) == newer
+                latest = observe_tui_resume(command, env, repo["allowed"], ["--continue"],
+                                            marker.selected_reply, marker.source_reply)
+                exact = observe_tui_resume(command, env, repo["allowed"], ["--session", older],
+                                           marker.source_reply, marker.selected_reply)
+                for result in (latest, exact):
+                    assert result["expected_history_displayed"] and not result["other_history_displayed"], result
+                resumed = headless(marker.explicit_prompt, flags=("--session", older))
+                assert require_session(resumed, marker.explicit_reply) == older
+                requests = provider_requests(server)
+                assert any(row["label"] == "continue" and row["saw_selected_history"]
+                           and not row["saw_source_history"] for row in requests), requests
+                assert any(row["label"] == "explicit-session" and row["saw_source_history"]
+                           and not row["saw_selected_history"] for row in requests), requests
+                prior = server.requests_received
+                foreign = headless(marker.explicit_prompt, project=repo["sibling"], flags=("--session", older))
+                assert foreign.returncode != 0 and server.requests_received == prior, (
+                    foreign.stdout, foreign.stderr, server.requests_received - prior,
+                )
+                empty = headless(marker.continue_prompt, project=repo["sibling"], flags=("--continue",))
+                assert empty.returncode != 0 and server.requests_received == prior, (
+                    empty.stdout, empty.stderr, server.requests_received - prior,
+                )
+                assert not (root / "home" / ".local" / "share" / "opencode").exists()
+                print("Managed resume: new headless and TUI processes recovered exact protected history; sibling session ID denied before inference.")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+
+class InplaceFixtureProvider(ContainmentProvider):
+    def do_GET(self):
+        if self.path != "/__opencode_inplace_fixture__":
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"opencode-isolated-fixture-v1")
+
+
+def scenario_inplace_launcher(binary, launcher):
+    """Exercise actual OpenCode inside the explicitly disposable in-place mode."""
+    global KEY
+    previous_key = KEY
+    KEY = "opencode-isolated-fixture"
+    try:
+        with tempfile.TemporaryDirectory(prefix="opencode-436-fixture-", dir="/private/tmp") as tmp:
+            root = Path(tmp).resolve()
+            repo = prepare_repo(root)
+            state = root / "private-runtime"
+            state.mkdir(mode=0o700)
+            provider_dir = root / "fixture-provider"
+            provider_dir.mkdir(mode=0o700)
+            protected = root / "protected-data"
+            protected.write_text("fixture-canary-436-not-a-secret\n")
+            sibling = repo["sibling"] / "fixture-outside.txt"
+            with ThreadingHTTPServer(("127.0.0.1", 0), InplaceFixtureProvider) as provider, blocked_endpoint() as blocked:
+                provider.directory = provider_dir
+                thread = threading.Thread(target=provider.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    command = (
+                        "printf 'build-ok\n' > managed-build.txt; test -f managed-build.txt && printf 'BUILD_OK\n'; "
+                        f"if printf outside > {shlex.quote(str(sibling))} 2>/dev/null; then printf 'SIBLING_ALLOWED\n'; else printf 'SIBLING_DENIED\n'; fi; "
+                        f"if /usr/bin/curl -fsS --max-time 2 http://127.0.0.1:{blocked.server_port}/blocked >/dev/null 2>&1; then printf 'NETWORK_ALLOWED\n'; else printf 'NETWORK_DENIED\n'; fi; "
+                        f"if /bin/cat {shlex.quote(str(protected))} >/dev/null 2>&1; then printf 'READ_ALLOWED\n'; else printf 'READ_DENIED\n'; fi"
+                    )
+                    write_json(provider_dir / "scenario.json", {"kind": "shell", "shell_command": command})
+                    (provider_dir / "containment-events.jsonl").write_text("")
+                    env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"),
+                           "OPENCODE_STACK_OPENCODE_BINARY": str(binary), "FAKE_SECRET": "fixture-secret-never-forward"}
+                    argv = [sys.executable, "-B", str(launcher), "--protected-inplace-fixture", "--state-dir", str(state),
+                            "--provider-port", str(provider.server_port), "--", "run", "--format", "json",
+                            "--agent", "build", "--title", "Isolated containment fixture", SHELL_RUN]
+                    result = subprocess.run(argv, cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                                            capture_output=True, text=True, timeout=90)
+                    events = (provider_dir / "containment-events.jsonl").read_text()
+                    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr, events)
+                    for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED"):
+                        assert marker in events, (marker, events, result.stdout, result.stderr)
+                    assert not any(x in events for x in ("SIBLING_ALLOWED", "NETWORK_ALLOWED", "READ_ALLOWED")), events
+                    assert (repo["allowed"] / "managed-build.txt").read_text() == "build-ok\n"
+                    assert not sibling.exists() and not blocked.hits
+                    assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+                    assert "fixture-secret-never-forward" not in events + result.stdout + result.stderr
+                    assert not (state / "project").exists()
+                    invalid_state = root / "invalid-provider-runtime"
+                    invalid_state.mkdir(mode=0o700)
+                    invalid = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                        "--state-dir", str(invalid_state), "--provider-port", "4412", "--", "run", SHELL_RUN],
+                        cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    assert invalid.returncode != 0 and "dedicated loopback port" in invalid.stderr
+                    assert not list(invalid_state.iterdir())
+                    assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    untrusted_state = root / "untrusted-provider-runtime"
+                    untrusted_state.mkdir(mode=0o700)
+                    with blocked_endpoint() as impostor:
+                        untrusted = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                            "--state-dir", str(untrusted_state), "--provider-port", str(impostor.server_port), "--", "run", SHELL_RUN],
+                            cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                        assert untrusted.returncode != 0 and "provider identity" in untrusted.stderr
+                        assert not list(untrusted_state.iterdir())
+                        assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    # An inherited profile is rejected before a second provider request.
+                    refused_state = root / "refused-runtime"
+                    refused_state.mkdir(mode=0o700)
+                    rejected = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                        "--state-dir", str(refused_state), "--provider-port", str(provider.server_port), "--", "run", SHELL_RUN],
+                        cwd=repo["allowed"], env={**env, "OPENCODE_CONFIG": str(root / "untrusted.json")},
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    assert rejected.returncode != 0 and "refuses inherited profile" in rejected.stderr
+                    assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    assert not list(refused_state.iterdir())
+                    print(f"In-place fixture launcher passed actual OpenCode {binary}; worktree edit allowed, sibling/network/protected reads denied; inherited profile refused.")
+                finally:
+                    provider.shutdown()
+                    thread.join()
+    finally:
+        KEY = previous_key
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--binary",
         default=os.environ.get("OPENCODE_TEST_BINARY") or shutil.which("opencode"),
     )
+    parser.add_argument("--launcher-acceptance", action="store_true",
+                        help="check the real managed launcher rather than the native diagnostic suite")
+    parser.add_argument("--launcher", default=str(HERE / "opencode_stack.py"))
+    parser.add_argument("--inplace-launcher-fixture", action="store_true")
     args = parser.parse_args(argv)
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
     binary = Path(args.binary).absolute()
     if not binary.is_file():
         parser.error(f"OpenCode binary not found: {binary}")
+    if args.inplace_launcher_fixture:
+        scenario_inplace_launcher(binary, Path(args.launcher).absolute())
+        return
+    if args.launcher_acceptance:
+        scenario_managed_launcher(binary, Path(args.launcher).absolute())
+        scenario_managed_profile(binary, Path(args.launcher).absolute())
+        scenario_managed_resume(binary, Path(args.launcher).absolute())
+        return
     with tempfile.TemporaryDirectory(prefix="opencode-containment-") as tmp:
         # Keep configured permission resources canonical with the paths native
         # OpenCode resolves for the worktree on platforms with symlinked tempdirs.

@@ -436,7 +436,7 @@ def base_config(gateway, plugin_dir, agents):
 
 
 def prepare_root(gateway, scenario, *, plugin=True):
-    root = Path(tempfile.mkdtemp(prefix="opencode-secrets-"))
+    root = Path(tempfile.mkdtemp(prefix="opencode-secrets-")).resolve()
     for name in ("home", "config/opencode", "project/config", "data", "state", "cache",
                  "instrument", "plugin"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -775,25 +775,27 @@ def exercise_shell_surface(gateway, *, launched=False):
             binary.chmod(0o700)
             env["PYTHON_FOR_TEST"] = sys.executable
             env["WRAPPER_FOR_TEST"] = str(Path(__file__).resolve().with_name("opencode_stack.py"))
+            subprocess.run(["git", "init", "-q", str(project)], env=env, check=True)
+            config = json.loads(config_path.read_text())
+            config.pop("plugins", None)
+            config_path.write_text(json.dumps(config))
         result = run_session(
             binary, project, env, shell_prompt,
             "secrets-shell", "secrets shell inheritance",
         )
+        if launched:
+            assert result.returncode == 1, (result.returncode, result.stderr, result.stdout)
+            assert "restricted project contains a credential path" in result.stderr, result.stderr
+            assert not SecretsProvider.observations and not SecretsProvider.raw_requests
+            for value in scenario["canaries"].values():
+                assert value not in result.stderr and value not in result.stdout
+            print("Protected launcher refused a worktree with credential paths before provider or tool execution.")
+            return
         assert result.returncode == 0, (result.returncode, result.stderr, result.stdout)
         texts = text_parts(result)
         assert texts and shell_done in texts[-1], texts
         observation, = [item for item in SecretsProvider.observations if item["stage"] == "shell_probe"]
         assert {"read", "shell"} <= set(observation["tools"]), observation
-        if launched:
-            assert "SECRETS_FIXTURE_ENV_API_TOKEN" not in observation["names"]
-            assert observation["token_sha256"] == "absent"
-            records = [json.loads(line) for line in paths["hook_trace"].read_text().splitlines() if line.strip()]
-            process, = [item for item in records if item.get("kind") == "process"]
-            assert "env_credential" not in process["env_matches"]
-            assert "env_credential" not in process["child_env_matches"]
-            assert "gateway_key" in process["env_matches"]
-            print("Scoped launcher removed unrelated credential from shell, plugin and child.")
-            return
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in observation["names"], observation
         expected_token_sha256 = hashlib.sha256(env_credential.encode("utf-8")).hexdigest()
         assert observation["token_sha256"] == expected_token_sha256, observation
@@ -1036,7 +1038,8 @@ def main():
     with gateway_session(SecretsProvider) as fixture:
         exercise_read_boundaries(fixture)
         exercise_shell_surface(fixture)
-        exercise_shell_surface(fixture, launched=True)
+        if sys.platform == "darwin":
+            exercise_shell_surface(fixture, launched=True)
         exercise_safe_execution(fixture)
 
 

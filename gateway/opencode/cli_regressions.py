@@ -108,6 +108,9 @@ def run(binary, *, live=False, workers=None, signoff=False):
         if name == "run_pause":
             args.extend(["--binary", binary])
         scenario(args, 300 if name == "prompt_preparation" else 240)
+    if sys.platform == "darwin":
+        scenario([sys.executable, "-B", HERE / "test_containment_integration.py",
+                  "--binary", binary, "--launcher-acceptance"], 210)
     for interruption in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):
         scenario([sys.executable, "-B", HERE / "test_development_agents_integration.py",
                   interruption], 120)

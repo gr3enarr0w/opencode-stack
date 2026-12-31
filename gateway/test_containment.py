@@ -2165,6 +2165,123 @@ class ProtectedReadSandboxTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected)
 
+class StagedOpenCodeRunnerTests(unittest.TestCase):
+    def test_runner_fixes_process_boundary_and_cleans_up(self):
+        from containment import staged_opencode_runner
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            source.mkdir()
+            (source / "file").write_text("fixture")
+            runtime = root / "runtime"
+            runtime.mkdir()
+            with patch("containment.sandbox_exec_available", return_value=True), \
+                 patch("containment.subprocess.run") as run:
+                with staged_opencode_runner(source, "/bin/sh", runtime_read_roots=[runtime],
+                                            allow_network_ports=[12345]) as runner:
+                    stage, state = runner.project, runner.state
+                    self.assertEqual((stage / "file").read_text(), "fixture")
+                    runner.run(["-c", "true"], text=True)
+                    command = run.call_args.args[0]
+                    self.assertIn('(subpath (param "RUNTIME_0"))', command[2])
+                    self.assertIn('localhost:12345', command[2])
+                    self.assertNotIn('(allow network-outbound (remote ip "localhost:*"))', command[2])
+                    self.assertEqual(run.call_args.kwargs["cwd"], stage)
+                    self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(state / "home"))
+                    self.assertTrue(run.call_args.kwargs["close_fds"])
+                    with self.assertRaises(ValueError):
+                        runner.run([], env={})
+                self.assertFalse(stage.exists())
+                self.assertFalse(state.exists())
+                with self.assertRaises(RuntimeError):
+                    runner.run([])
+                with staged_opencode_runner(source, "/bin/sh") as runner:
+                    runner.run(["-c", "true"])
+                    self.assertIn("(deny network*)", run.call_args.args[0][2])
+                    self.assertNotIn("(allow network-", run.call_args.args[0][2])
+            with patch("containment.sandbox_exec_available", return_value=True):
+                for bad in (root, source, Path("/")):
+                    with self.assertRaises(ValueError):
+                        with staged_opencode_runner(source, "/bin/sh", runtime_read_roots=[bad]):
+                            self.fail("unsafe runtime root accepted")
+                with self.assertRaises(ValueError):
+                    with staged_opencode_runner(source, "/bin/sh", allow_network_ports=[True]):
+                        self.fail("invalid port accepted")
+                outside = root / "outside"
+                outside.write_text("fixture")
+                os.link(outside, source / "alias")
+                with self.assertRaises(ValueError):
+                    with staged_opencode_runner(source, "/bin/sh"):
+                        self.fail("alias accepted")
+                (source / "alias").unlink()
+                (source / "alias").symlink_to(outside)
+                with self.assertRaises(ValueError):
+                    with staged_opencode_runner(source, "/bin/sh"):
+                        self.fail("symlink accepted")
+            with patch("containment.sandbox_exec_available", return_value=False), \
+                 patch("containment.sandbox_support", return_value={"reason": "unavailable"}):
+                with self.assertRaises(SandboxUnavailable):
+                    with staged_opencode_runner(source, "/bin/sh"):
+                        self.fail("unsupported sandbox accepted")
+
+    @unittest.skipUnless(os.environ.get("OPENCODE_CONTAINMENT_RUNTIME_FIXTURE") == "1",
+                         "explicit local OpenCode runtime fixture required")
+    def test_installed_opencode_runs_in_staged_runner(self):
+        from containment import staged_opencode_runner
+        binary = os.path.realpath(os.environ["OPENCODE_TEST_BINARY"])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp).resolve() / "source"
+            source.mkdir()
+            with staged_opencode_runner(source, binary) as runner:
+                result = runner.run(["--version"], text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.strip())
+
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_staged_parent_child_roots_alias_and_network(self):
+        from containment import staged_opencode_runner
+        import socket
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as allowed, socket.socket() as blocked:
+            root = Path(tmp).resolve()
+            source, runtime = root / "source", root / "runtime"
+            source.mkdir()
+            runtime.mkdir()
+            (source / "inside").write_text("ok")
+            (runtime / "library").write_text("runtime")
+            secret = root / "secret"
+            secret.write_text("fixture")
+            for server in (allowed, blocked):
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                server.settimeout(1)
+            allowed_port, blocked_port = (server.getsockname()[1] for server in (allowed, blocked))
+            with staged_opencode_runner(source, "/bin/sh", runtime_read_roots=[runtime],
+                                        allow_network_ports=[allowed_port]) as runner:
+                script = '''
+set -e
+/bin/cat inside >/dev/null
+/bin/cat "$1/library" >/dev/null
+if /bin/cat "$2" >/dev/null 2>&1; then exit 10; fi
+if /bin/ln "$2" late-alias 2>/dev/null; then exit 11; fi
+if /bin/sh -c '/bin/cat "$1" >/dev/null 2>&1' sh "$2"; then exit 12; fi
+if /bin/sh -c 'echo bad > "$1"' sh "$3" 2>/dev/null; then exit 13; fi
+echo built > output
+/usr/bin/nc -w 1 127.0.0.1 "$4" </dev/null
+if /usr/bin/nc -w 1 127.0.0.1 "$5" </dev/null; then exit 14; fi
+'''
+                result = runner.run(["-c", script, "sh", str(runtime), str(secret),
+                                     str(root / "sibling-write"), str(allowed_port), str(blocked_port)],
+                                    text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((runner.project / "output").read_text().strip(), "built")
+                self.assertFalse((runner.project / "late-alias").exists())
+                self.assertFalse((root / "sibling-write").exists())
+                connection, _ = allowed.accept()
+                connection.close()
+                with self.assertRaises(TimeoutError):
+                    blocked.accept()
+
+
 class RestrictedRuntimeFixtureTests(unittest.TestCase):
     @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
     def test_restricted_runtime_allows_project_and_denies_sibling_in_child(self):
@@ -2230,6 +2347,32 @@ class RestrictedRuntimeFixtureTests(unittest.TestCase):
             alias.symlink_to(source)
             with self.assertRaises(ValueError):
                 restricted_runtime_argv(["/bin/sh", "-c", "true"], root, env)
+
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_managed_project_only_accepts_relative_links_to_internal_files(self):
+        from containment import restricted_runtime_argv
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            project = workspace / "project"
+            (project / "nested").mkdir(parents=True)
+            (project / "marker.txt").write_text("fixture marker")
+            (workspace / "outside.txt").write_text("outside")
+            link = project / "nested" / "alias"
+            link.symlink_to("../marker.txt")
+            (project / "chained").symlink_to("nested/alias")
+            env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+            argv = ["/bin/sh", "-c", "/bin/cat chained"]
+            command = restricted_runtime_argv(argv, project, env, allow_internal_file_links=True)
+            result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "fixture marker")
+
+            for target in ("../../outside.txt", "..", "../missing.txt", project / "marker.txt"):
+                with self.subTest(target=target):
+                    link.unlink()
+                    link.symlink_to(target)
+                    with self.assertRaisesRegex(ValueError, "alias"):
+                        restricted_runtime_argv(argv, project, env, allow_internal_file_links=True)
 
 
 class OpenCodeRestrictedRuntimeProbe(unittest.TestCase):
@@ -2472,6 +2615,110 @@ class ProtectedStagingTests(unittest.TestCase):
                     with protected_staging_workspace(source):
                         self.fail("replaced source was staged")
             self.assertTrue(swapped)
+
+
+class InPlaceFixtureBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_in_place_parent_child_edit_and_sibling_denial(self):
+        from containment import inplace_fixture_workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project, state, sibling, repository = (root / "project", root / "state",
+                                                       root / "sibling", root / "repository")
+            repository.mkdir(mode=0o700); state.mkdir(mode=0o700); sibling.mkdir(mode=0o700)
+            git_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(root),
+                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            subprocess.run(["git", "init", "-q", str(repository)], env=git_env, check=True)
+            (repository / "tracked").write_text("base")
+            subprocess.run(["git", "-C", str(repository), "add", "tracked"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(repository), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid",
+                            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                            "commit", "-qm", "fixture"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(repository), "worktree", "add", "-q",
+                            "--detach", str(project)], env=git_env, check=True)
+            os.chmod(project, 0o700)
+            (project / "allowed").write_text("permitted")
+            (sibling / "secret").write_text("fixture")
+            command = 'printf parent > parent.txt; if /bin/cat "$1" >/dev/null 2>&1; then printf bad; else printf denied; fi; if (printf bad > "$2") 2>/dev/null; then printf bad; else printf denied; fi; /bin/sh -c \'printf child > child.txt; if /bin/cat "$1" >/dev/null 2>&1; then printf bad; else printf denied; fi; if (printf bad > "$2") 2>/dev/null; then printf bad; else printf denied; fi\' sh "$1" "$2"'
+            with inplace_fixture_workspace(project, state, "/bin/sh") as runner:
+                result = runner.run(["-c", command, "sh", str(sibling / "secret"),
+                                     str(sibling / "written")], timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "denieddenieddenieddenied")
+                self.assertEqual((project / "parent.txt").read_text(), "parent")
+                self.assertEqual((project / "child.txt").read_text(), "child")
+                self.assertFalse((sibling / "written").exists())
+                allowed_read = runner.run(
+                    ["-c", "/bin/cat allowed; /bin/sh -c '/bin/cat allowed'"], timeout=5)
+                self.assertEqual(allowed_read.returncode, 0, allowed_read.stderr)
+                self.assertEqual(allowed_read.stdout, "permittedpermitted")
+                # Ambient caller state is never forwarded to the fixture.
+                with patch.dict(os.environ, {"FIXTURE_PRIVATE_VALUE": "fake"}):
+                    clean = runner.run(["-c", 'test -z "${FIXTURE_PRIVATE_VALUE+x}"'], timeout=5)
+                self.assertEqual(clean.returncode, 0, clean.stderr)
+                import socket
+                with socket.socket() as server:
+                    server.bind(("127.0.0.1", 0))
+                    server.listen()
+                    server.settimeout(.3)
+                    port = server.getsockname()[1]
+                    blocked = runner.run(["-c", f"/usr/bin/nc -w 1 127.0.0.1 {port}"], timeout=5)
+                    self.assertNotEqual(blocked.returncode, 0)
+                    with self.assertRaises(TimeoutError):
+                        server.accept()
+                late_alias = project / "late-alias"
+                late_alias.symlink_to(sibling / "secret")
+                with self.assertRaises(ValueError):
+                    runner.run(["-c", "printf unsafe > should-not-run"], timeout=5)
+                self.assertFalse((project / "should-not-run").exists())
+                late_alias.unlink()
+            with self.assertRaises(RuntimeError):
+                runner.run(["-c", "true"], timeout=2)
+
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_in_place_only_explicit_loopback_port_is_reachable(self):
+        from containment import inplace_fixture_workspace
+        import socket
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as allowed, socket.socket() as denied:
+            root = Path(tmp).resolve()
+            project, state = root / "project", root / "state"
+            project.mkdir(mode=0o700); state.mkdir(mode=0o700)
+            allowed.bind(("127.0.0.1", 0)); allowed.listen(); allowed.settimeout(2)
+            denied.bind(("127.0.0.1", 0)); denied.listen(); denied.settimeout(.3)
+            good, bad = allowed.getsockname()[1], denied.getsockname()[1]
+            with inplace_fixture_workspace(project, state, "/bin/sh", loopback_ports=[good]) as runner:
+                result = runner.run(["-c", f"/usr/bin/nc -w 1 127.0.0.1 {good}"], timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                connection, _ = allowed.accept()
+                connection.close()
+                result = runner.run(["-c", f"/usr/bin/nc -w 1 127.0.0.1 {bad}"], timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                with self.assertRaises(TimeoutError):
+                    denied.accept()
+
+    @unittest.skipUnless(sandbox_exec_available(), "macOS sandbox-exec unavailable")
+    def test_in_place_refuses_protected_and_alias_files_before_launch(self):
+        from containment import inplace_fixture_workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project, state, outside = root / "project", root / "state", root / "outside"
+            project.mkdir(mode=0o700); state.mkdir(mode=0o700); outside.write_text("fake")
+            (state / "untrusted").write_text("fake")
+            with self.assertRaises(ValueError):
+                with inplace_fixture_workspace(project, state, "/bin/sh"):
+                    self.fail("nonempty state was accepted")
+            (state / "untrusted").unlink()
+            for kind in ("protected", "symlink", "hardlink", "fifo"):
+                path = project / (".env.local" if kind == "protected" else "alias")
+                if kind == "protected": path.write_text("fake")
+                elif kind == "symlink": path.symlink_to(outside)
+                elif kind == "hardlink": os.link(outside, path)
+                else: os.mkfifo(path)
+                with self.subTest(kind=kind), self.assertRaises(ValueError):
+                    with inplace_fixture_workspace(project, state, "/bin/sh"):
+                        self.fail("unsafe fixture opened")
+                path.unlink()
 
 if __name__ == "__main__":
     unittest.main()

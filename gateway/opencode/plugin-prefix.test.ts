@@ -364,6 +364,26 @@ function makeHarness(root: string, options: Record<string, unknown>, behavior: S
   }
 }
 
+test("managed loopback honors native choice while other HTTP servers ignore it", async () => {
+  const { nativeBehaviorSelected } = await import("./plugins/local-routing/scope-offer.ts")
+  const env = {
+    OPENCODE_STACK_INTERACTIVE_SCOPE: "standalone-native",
+    OPENCODE_STACK_PRIVATE_SERVER_PORT: "45678",
+    OPENCODE_PASSWORD: "a".repeat(32),
+  }
+  const argv = ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "45678"]
+  assert.equal(nativeBehaviorSelected({ argv, env }), true)
+  assert.equal(nativeBehaviorSelected({
+    argv, env: { ...env, OPENCODE_STACK_PRIVATE_SERVER_PORT: "45679" },
+  }), false)
+  assert.equal(nativeBehaviorSelected({
+    argv: ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "45678"], env,
+  }), false)
+  assert.equal(nativeBehaviorSelected({
+    argv, env: { ...env, OPENCODE_PASSWORD: undefined },
+  }), false)
+})
+
 test("ordinary interactive Auto offers no form and keeps prior scoped behavior", async () => {
   const root = await mkdtemp(join(tmpdir(), "opencode-scope-offer-"))
   try {

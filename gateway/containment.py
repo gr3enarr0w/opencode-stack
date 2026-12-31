@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only execution-boundary preflight for ordinary OpenCode builds.
+"""Execution-boundary preflight and scoped sandbox helpers for OpenCode.
 
 Reports the execution host, workspace, Git worktree, nominal and configured
 write roots, configured network/provider policy, and the configured permission
@@ -10,17 +10,23 @@ permissions, start OpenCode, contact endpoints, or claim runtime enforcement.
 Configured rules are reported with redacted resources. The report keeps
 native defaults, wildcard matching and configuration merge precedence as
 explicit unknowns. Host-level gaps are listed separately so an allowed shell,
-extension or MCP path is not mistaken for a contained one.
+extension or MCP path is not mistaken for a contained one. The separately
+called staged runner has its own documented scope and does not change the
+preflight or enable the managed launcher.
 """
 
 import argparse
+from base64 import b64encode
 from contextlib import contextmanager
 import json
+import http.client
 import os
 from pathlib import Path
 import platform
 import re
 import socket
+import secrets
+import time
 import shutil
 import tempfile
 import stat
@@ -420,7 +426,117 @@ _RESTRICTED_RUNTIME_PATHS = ("/System", "/usr/bin", "/usr/lib", "/usr/share", "/
 _RESTRICTED_RUNTIME_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
 
 
-def restricted_runtime_argv(argv, project, env):
+@contextmanager
+def staged_opencode_runner(project, binary, *, runtime_read_roots=(), allow_network_ports=()):
+    """Yield a disposable staged OpenCode runner on macOS.
+
+    The source must be trusted and quiescent during staging. The caller must
+    trust the binary, system runtime, and every additional read root, and must
+    ensure none contains credentials. These roots are readable by descendants.
+    Filesystem metadata is readable outside these roots as well.
+    The stage and isolated XDG state are destroyed on exit; no changes are
+    copied back. Same-account host processes can still mutate the stage.
+
+    ``runner.project`` and ``runner.state`` are paths for fixture/config setup;
+    ``runner.run(args, **kwargs)`` executes the fixed binary with isolated env
+    and cwd. Only named loopback ports are available for outbound connections;
+    local bind/inbound is allowed for OpenCode's standalone server. A remote
+    service or process outside this sandbox is never contained by this API.
+    Descendants inherit the sandbox but are not supervised or terminated when
+    the direct process exits; callers must provide lifecycle supervision.
+    """
+    if not sandbox_exec_available():
+        raise SandboxUnavailable(sandbox_support()["reason"])
+    binary = os.fspath(binary)
+    if (not isinstance(binary, str) or not os.path.isabs(binary)
+            or os.path.realpath(binary) != binary or _CONTROL.search(binary)
+            or not os.path.isfile(binary) or not os.access(binary, os.X_OK)):
+        raise ValueError("binary must be a canonical absolute executable file")
+    source = os.fspath(project)
+    if not isinstance(source, str) or not os.path.isabs(source) or os.path.realpath(source) != source:
+        raise ValueError("staging source must be an absolute canonical directory")
+    runtime_system = (*_RESTRICTED_RUNTIME_PATHS, "/private/var/db/timezone")
+    if any(os.path.commonpath((source, root)) in (source, root) for root in runtime_system):
+        raise ValueError("staging source overlaps a system runtime root")
+    if os.path.commonpath((source, binary)) == source:
+        raise ValueError("binary must be outside the source")
+    ports = []
+    for port in allow_network_ports:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("allowed network port must be an integer between 1 and 65535")
+        if port not in ports:
+            ports.append(port)
+    roots = []
+    for item in runtime_read_roots:
+        root = os.fspath(item)
+        if (not isinstance(root, str) or not os.path.isabs(root) or _CONTROL.search(root)
+                or os.path.realpath(root) != root or not os.path.isdir(root) or root == "/"):
+            raise ValueError("runtime read roots must be canonical absolute directories")
+        if os.path.commonpath((source, root)) in (source, root):
+            raise ValueError("runtime read root overlaps source")
+        if root not in roots:
+            roots.append(root)
+    with protected_staging_workspace(source) as stage, tempfile.TemporaryDirectory(prefix="opencode-protected-state-") as state_dir:
+        state = Path(state_dir).resolve()
+        for root in roots:
+            if any(os.path.commonpath((str(path), root)) in (str(path), root) for path in (stage, state)):
+                raise ValueError("runtime read root overlaps private staging or state")
+        for name in ("home", "config", "data", "state", "cache", "tmp"):
+            (state / name).mkdir(mode=0o700)
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(state / "home"),
+               "TMPDIR": str(state / "tmp"),
+               "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "true",
+               "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+               **{f"XDG_{name.upper()}_HOME": str(state / name) for name in ("config", "data", "state", "cache")}}
+        filters = ['(subpath (param "PROJECT"))', '(subpath (param "STATE"))']
+        filters += [f'(subpath (param "RUNTIME_{i}"))' for i in range(len(roots))]
+        lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)",
+                 "(allow mach-lookup)", "(allow file-read-metadata)",
+                 '(allow file-read* (literal "/") (literal "/private/etc/ssl/openssl.cnf") '
+                 '(subpath "/private/var/db/timezone") (subpath "/System") '
+                 '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") '
+                 '(subpath "/bin") (subpath "/dev") (literal (param "BINARY")) '
+                 + " ".join(filters) + ")",
+                 '(allow file-write* (literal "/dev/null") (subpath (param "PROJECT")) (subpath (param "STATE")))']
+        if ports:
+            lines += ['(allow network-bind (local ip "localhost:*"))',
+                      '(allow network-inbound (local ip "localhost:*"))']
+            lines += [f'(allow network-outbound (remote ip "localhost:{port}"))' for port in ports]
+        else:
+            lines.append("(deny network*)")
+        prefix = [_SANDBOX_EXEC, "-p", "\n".join(lines), "-D", f"BINARY={binary}",
+                  "-D", f"PROJECT={stage}", "-D", f"STATE={state}"]
+        for i, root in enumerate(roots):
+            prefix += ["-D", f"RUNTIME_{i}={root}"]
+
+        class Runner:
+            project = stage
+            active = True
+
+            def __init__(self):
+                self.state = state
+
+            def run(self, args, **kwargs):
+                if not self.active:
+                    raise RuntimeError("staged runner is closed")
+                if (not isinstance(args, (list, tuple)) or
+                        any(not isinstance(arg, str) or "\x00" in arg for arg in args)):
+                    raise ValueError("args must be a sequence of strings")
+                if set(kwargs) - {"timeout", "text", "input", "check", "encoding", "errors"}:
+                    raise ValueError("unsupported subprocess option")
+                if "input" not in kwargs:
+                    kwargs["stdin"] = subprocess.DEVNULL
+                return subprocess.run([*prefix, "--", binary, *args], cwd=stage, env=env,
+                                      capture_output=True, close_fds=True, **kwargs)
+
+        runner = Runner()
+        try:
+            yield runner
+        finally:
+            runner.active = False
+
+
+def restricted_runtime_argv(argv, project, env, *, allow_internal_file_links=False):
     """Construct a read-only, network-denied shell fixture; not a managed launcher.
 
     Caller must use the exact supplied env and project cwd. This only covers a
@@ -451,14 +567,28 @@ def restricted_runtime_argv(argv, project, env):
             path = os.path.join(current, name)
             info = os.lstat(path)
             lowered = name.casefold()
-            if (stat.S_ISLNK(info.st_mode) or
-                    (not stat.S_ISDIR(info.st_mode) and
-                     (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
-                raise ValueError("restricted project contains an alias or unsupported entry")
             if (lowered == ".env" or lowered.startswith(".env.")
                     or lowered.endswith((".pem", ".key"))
                     or "id_rsa" in lowered or "id_ed25519" in lowered):
                 raise ValueError("restricted project contains a credential path")
+            if stat.S_ISLNK(info.st_mode) and allow_internal_file_links:
+                relative_target = os.readlink(path)
+                raw_target = os.path.join(current, relative_target)
+                target = os.path.abspath(raw_target)
+                resolved_target = os.path.realpath(raw_target)
+                if (not os.path.isabs(relative_target)
+                        and os.path.commonpath((root, target)) == root
+                        and os.path.commonpath((root, resolved_target)) == root):
+                    try:
+                        target_info = os.lstat(resolved_target)
+                    except FileNotFoundError:
+                        target_info = None
+                    if target_info is not None:
+                        if stat.S_ISREG(target_info.st_mode) and target_info.st_nlink == 1:
+                            continue
+            if (not stat.S_ISDIR(info.st_mode) and
+                    (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+                raise ValueError("restricted project contains an alias or unsupported entry")
     profile = """(version 1)
 (deny default)
 (allow process*)
@@ -473,6 +603,297 @@ def restricted_runtime_argv(argv, project, env):
 """
     return [_SANDBOX_EXEC, "-p", profile, "-D", f"PROJECT={root}", "--", *argv]
 
+
+
+def inplace_fixture_workspace(project, state, binary, *, loopback_ports=(), fixture_provider_port=None):
+    return _inplace_workspace(project, state, binary, loopback_ports=loopback_ports,
+                              fixture_provider_port=fixture_provider_port)
+
+
+def managed_workspace(project, state, binary, profile, relay_port, *, assets=None, session_data=None,
+                      terminal_marker=None, terminal_device=None):
+    """Use the same OS boundary with an independently built private profile."""
+    if type(relay_port) is not int or not 1 <= relay_port <= 65535:
+        raise ValueError("protected gateway relay requires a loopback port")
+    return _inplace_workspace(project, state, binary, loopback_ports=(relay_port,),
+                              managed_profile=profile, managed_assets=assets, session_data=session_data,
+                              terminal_marker=terminal_marker,
+                              terminal_device=terminal_device)
+
+
+@contextmanager
+def _inplace_workspace(project, state, binary, *, loopback_ports=(), fixture_provider_port=None,
+                       managed_profile=None, managed_assets=None, session_data=None,
+                       terminal_marker=None, terminal_device=None):
+    """Run a local fixture in place under a narrow inherited macOS sandbox.
+
+    This is not a production authorization or an isolation attestation.
+    Same-UID host processes can mutate these paths after validation; secret
+    content under ordinary names is not discoverable by filename inspection.
+    Call only with a disposable, caller-controlled fixture and fake data.
+    No ambient environment, external config, or additional runtime roots are
+    accepted. The runner does not supervise descendants after the direct child.
+    """
+    if not sandbox_exec_available():
+        raise SandboxUnavailable(sandbox_support()["reason"])
+    managed = managed_profile is not None
+    paths = []
+    if session_data is not None and not managed:
+        raise ValueError("persistent session storage requires a managed profile")
+    roots = (project, state) if session_data is None else (project, state, session_data)
+    for index, value in enumerate(roots):
+        path = os.fspath(value)
+        if (not isinstance(path, str) or not os.path.isabs(path)
+                or os.path.realpath(path) != path or not os.path.isdir(path)
+                or ((not managed or index == 1) and not any(
+                    path.startswith(parent + "/") for parent in ("/private/tmp", "/private/var/folders")))):
+            raise ValueError("protected roots must be canonical directories")
+        info = os.lstat(path)
+        forbidden_mode = 0o022 if managed and index == 0 else 0o077
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & forbidden_mode:
+            raise ValueError("protected roots must be caller-owned and non-writable by others")
+        paths.append(path)
+    project_path, state_path = paths[:2]
+    for index, path in enumerate(paths):
+        if any(os.path.commonpath((path, other)) in (path, other) for other in paths[:index]):
+            raise ValueError("fixture project and state must be disjoint")
+    executable = os.fspath(binary)
+    if (not isinstance(executable, str) or not os.path.isabs(executable)
+            or os.path.realpath(executable) != executable or not os.path.isfile(executable)
+            or not os.access(executable, os.X_OK) or _CONTROL.search(executable)
+            or any(os.path.commonpath((executable, root)) == root for root in paths)):
+        raise ValueError("fixture binary must be a canonical external executable")
+    if fixture_provider_port is not None and (type(fixture_provider_port) is not int
+            or not 1 <= fixture_provider_port <= 65535 or fixture_provider_port == 4412):
+        raise ValueError("fixture provider must use a dedicated loopback port")
+    if fixture_provider_port is not None:
+        connection = http.client.HTTPConnection("127.0.0.1", fixture_provider_port, timeout=2)
+        try:
+            connection.request("GET", "/__opencode_inplace_fixture__")
+            response = connection.getresponse()
+            if response.status != 200 or response.read(65) != b"opencode-isolated-fixture-v1":
+                raise ValueError("fixture provider identity was not confirmed")
+        except (OSError, http.client.HTTPException) as exc:
+            raise ValueError("fixture provider identity was not confirmed") from exc
+        finally:
+            connection.close()
+    ports = []
+    server_port = None
+    if fixture_provider_port is not None:
+        ports.append(fixture_provider_port)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            server_port = reservation.getsockname()[1]
+        if server_port == fixture_provider_port:
+            raise ValueError("fixture server port conflicts with provider")
+        ports.append(server_port)
+    if managed:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            server_port = reservation.getsockname()[1]
+        ports.append(server_port)
+    for port in loopback_ports:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("fixture ports must be integers from 1 to 65535")
+        if port not in ports:
+            ports.append(port)
+    root_identities = [(os.stat(path).st_dev, os.stat(path).st_ino) for path in paths]
+    def validate():
+        for index, (path, identity) in enumerate(zip(paths, root_identities)):
+            info = os.lstat(path)
+            forbidden_mode = 0o022 if managed and index == 0 else 0o077
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & forbidden_mode
+                    or (info.st_dev, info.st_ino) != identity):
+                raise ValueError("fixture root changed or is no longer private")
+            restricted_runtime_argv(
+                ["/bin/sh", "-c", "true"], path, _RESTRICTED_RUNTIME_ENV,
+                allow_internal_file_links=managed and index == 0,
+            )
+    validate()
+    if os.listdir(state_path):
+        raise ValueError("fixture state directory must initially be empty")
+    for name in ("home", "config", "data", "state", "cache", "tmp"):
+        target = Path(state_path) / name
+        target.mkdir(mode=0o700, exist_ok=False)
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": state_path + "/home",
+           "TMPDIR": state_path + "/tmp",
+           "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "true",
+           "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+           **{f"XDG_{name.upper()}_HOME": state_path + "/" + name
+              for name in ("config", "data", "state", "cache")}}
+    if session_data is not None:
+        env["XDG_DATA_HOME"] = paths[2]
+    if fixture_provider_port is not None or managed:
+        config_dir = Path(state_path) / "config" / "opencode"
+        config_dir.mkdir(mode=0o700)
+        for relative, data in (managed_assets or {}).items():
+            path = Path(relative)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError("protected profile asset path must remain within its config")
+            target = config_dir / path
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(target, "xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+        config = {
+            "model": "local-gateway/auto", "enabled_providers": ["local-gateway"],
+            "providers": {"local-gateway": {
+                "name": "Fixture Gateway", "package": "@opencode/ai/providers/openai-compatible",
+                "models": {"auto": {"name": "Fixture", "capabilities": {"input": ["text"], "output": ["text"], "tools": True}}},
+                "settings": {"apiKey": "opencode-isolated-fixture", "baseURL": f"http://127.0.0.1:{fixture_provider_port}/v1"},
+            }},
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"},
+                            *[{"action": action, "resource": "*", "effect": "allow"}
+                              for action in ("read", "edit", "write", "glob", "grep", "shell")]],
+        }
+        config_path = config_dir / "opencode.json"
+        config_path.write_text(json.dumps(managed_profile if managed else config), encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        env["OPENCODE_CONFIG"] = str(config_path)
+        env["OPENCODE_PASSWORD"] = secrets.token_urlsafe(24)
+    if managed and terminal_marker in ("standalone", "standalone-native"):
+        env["OPENCODE_STACK_INTERACTIVE_SCOPE"] = terminal_marker
+    if managed:
+        env["TERM"] = "xterm-256color"
+    lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)",
+             "(allow mach-lookup)", "(allow file-read-metadata)",
+             '(allow file-read* (literal "/") (literal "/private/etc/ssl/openssl.cnf") '
+             '(subpath "/private/var/db/timezone") (subpath "/System") '
+             '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") '
+             '(subpath "/bin") (subpath "/dev") (literal (param "BINARY")) '
+             '(subpath (param "PROJECT")) (subpath (param "STATE")))',
+             '(allow file-write* (literal "/dev/null") (subpath (param "PROJECT")) '
+             '(subpath (param "STATE")))']
+    if session_data is not None:
+        lines.append('(allow file-read* file-write* (subpath (param "SESSION_DATA")))')
+    for port in ports:
+        for direction, endpoint in (("bind", "local"), ("inbound", "local"),
+                                    ("outbound", "remote")):
+            lines.append(f'(allow network-{direction} ({endpoint} ip "localhost:{port}"))')
+    if terminal_device is not None:
+        if (not managed or not re.fullmatch(r"/dev/ttys[0-9]+", terminal_device)
+                or not stat.S_ISCHR(os.stat(terminal_device).st_mode)):
+            raise ValueError("protected terminal requires a local terminal device")
+        lines.append('(allow file-ioctl (literal (param "TERMINAL")))')
+    prefix = [_SANDBOX_EXEC, "-p", "\n".join(lines), "-D", f"BINARY={executable}",
+              "-D", f"PROJECT={project_path}", "-D", f"STATE={state_path}"]
+    if terminal_device is not None:
+        prefix += ["-D", f"TERMINAL={terminal_device}"]
+    if session_data is not None:
+        prefix += ["-D", f"SESSION_DATA={paths[2]}"]
+    class FixtureRunner:
+        active = True
+        def run(self, args, *, timeout):
+            if not self.active:
+                raise RuntimeError("in-place fixture runner is closed")
+            if (not isinstance(args, (list, tuple))
+                    or any(not isinstance(arg, str) or "\x00" in arg for arg in args)):
+                raise ValueError("fixture arguments must be a sequence of strings")
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
+                raise ValueError("fixture timeout must be between 0 and 60 seconds")
+            validate()
+            return subprocess.run([*prefix, "--", executable, *args],
+                                  cwd=project_path, env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, close_fds=True, timeout=timeout)
+        def run_opencode(self, args, *, timeout):
+            if server_port is None or not self.active:
+                raise ValueError("fixture provider is required")
+            if (not isinstance(args, (list, tuple)) or not args or args[0] != "run"
+                    or any(not isinstance(arg, str) or "\x00" in arg for arg in args)
+                    or any(arg in ("--server", "--hostname", "--port", "--standalone")
+                           or arg.startswith(("--server=", "--hostname=", "--port=")) for arg in args)):
+                raise ValueError("fixture accepts only a fixed local run")
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
+                raise ValueError("fixture timeout must be between 0 and 60 seconds")
+            return self._run_server_session(args, timeout=timeout, interactive=False, capture=True)
+
+        def run_managed(self, args, *, interactive, resume=None):
+            if not self.active or not managed or server_port is None:
+                raise ValueError("managed launch context is unavailable")
+            if not interactive and (not args or args[0] != "run"):
+                raise ValueError("managed launch supports an attached terminal or run")
+            return self._run_server_session(args, timeout=None, interactive=interactive, capture=False,
+                                            resume=resume)
+
+        def _run_server_session(self, args, *, timeout, interactive, capture, resume=None):
+            validate()
+            with tempfile.TemporaryFile(dir=state_path) as startup:
+                return self._launch_server(startup, args, timeout=timeout,
+                                           interactive=interactive, capture=capture, resume=resume)
+
+        def _require_session(self, selection):
+            auth = b64encode(("opencode:" + env["OPENCODE_PASSWORD"]).encode()).decode()
+            connection = http.client.HTTPConnection("127.0.0.1", server_port, timeout=5)
+            endpoint = "/api/session" if selection == "latest" else "/api/session/" + selection
+            try:
+                connection.request("GET", endpoint, headers={"Authorization": "Basic " + auth})
+                with connection.getresponse() as response:
+                    if response.status == 200:
+                        payload = json.loads(response.read(1_048_577))
+                        if isinstance(payload, dict):
+                            payload = payload.get("data", payload)
+                        if selection == "latest" and isinstance(payload, list) and payload:
+                            return
+                        if isinstance(payload, dict) and payload.get("id") == selection:
+                            return
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            finally:
+                connection.close()
+            raise ValueError("requested protected session is unavailable in the selected worktree")
+
+        def _launch_server(self, startup, args, *, timeout, interactive, capture, resume):
+            server_env = dict(env)
+            if managed:
+                server_env["OPENCODE_STACK_PRIVATE_SERVER_PORT"] = str(server_port)
+            server = subprocess.Popen(
+                [*prefix, "--", executable, "serve", "--hostname", "127.0.0.1", "--port", str(server_port)],
+                cwd=project_path, env=server_env, stdin=subprocess.DEVNULL,
+                stdout=startup, stderr=subprocess.DEVNULL, close_fds=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + min(timeout or 20, 20)
+                ready = f"server listening on http://127.0.0.1:{server_port}".encode()
+                while time.monotonic() < deadline:
+                    if server.poll() is not None:
+                        raise RuntimeError("protected server exited before readiness")
+                    if ready in os.pread(startup.fileno(), 65536, 0).splitlines():
+                        break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError("protected server did not become ready")
+                validate()
+                if resume is not None:
+                    self._require_session(resume)
+                forwarding = ["--server", f"http://127.0.0.1:{server_port}"]
+                if interactive:
+                    forwarding.extend(args)
+                else:
+                    forwarding = ["run", *forwarding, *args[1:]]
+                return subprocess.run(
+                    [*prefix, "--", executable, *forwarding], cwd=project_path, env=env,
+                    stdin=subprocess.DEVNULL if capture else None, capture_output=capture,
+                    text=True, close_fds=True, timeout=timeout,
+                )
+            finally:
+                import signal
+                try:
+                    os.killpg(server.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
+
+    runner = FixtureRunner()
+    try:
+        yield runner
+    finally:
+        runner.active = False
 
 def run_sandboxed(argv, write_root, *, extra_write_roots=(), allow_network_ports=(), deny_read_paths=(), **kwargs):
     """Run a scoped child under macOS sandbox-exec without a shell string."""
