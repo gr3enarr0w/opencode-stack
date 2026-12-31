@@ -524,12 +524,16 @@ def waves(tasks, approved):
 
 
 def _native_dispatch_worker(task):
-    """The existing dispatcher owns developer and read-only reviewer delivery."""
+    """The existing dispatcher owns developer, tester and reviewer delivery."""
     worker = worker_for(task)
-    expected = ROLE_DEVELOPER if task.get("writes") else ROLE_REVIEWER
-    if task.get("commands") or worker != expected:
+    expected = (
+        ROLE_DEVELOPER if task.get("writes")
+        else ROLE_TESTER if task.get("commands")
+        else ROLE_REVIEWER
+    )
+    if worker != expected:
         raise ValueError(
-            "native wave dispatch supports developer or read-only reviewer tasks"
+            "native wave dispatch supports developer, tester or read-only reviewer tasks"
         )
     return worker
 

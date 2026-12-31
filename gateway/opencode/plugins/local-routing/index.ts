@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { createConnection } from "node:net"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import { keepFreeAtBudgetCap } from "./free-budget-fallback.ts"
 import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
@@ -79,6 +81,41 @@ const ordinaryOrchestratorGuidance = orchestratorBaseGuidance
 const orchestratorAutoDeliveryGuidance = ordinaryOrchestratorGuidance
   + " Apply the following scoped protocol ONLY when edit tools are unavailable and the assignment is coordinated. For ordinary edits never start REVIEW, wait for the worker, read the result yourself and report once."
   + " Never pass sessionID input for EDIT or REVIEW. For explicitly named files DO NOT discover or list directories with glob, grep or read; read only those named paths as exact workspace-relative paths, never '.' or absolute paths. When this turn restricts tools to coordination, follow the scoped workflows below and delegate implementation. On producer/consumer coordination assignments with explicitly named files: read only the named files and their constraints. For independent producers send one fresh general worker call per producer in the SAME response with description EXACTLY 'EDIT <producer path>' and no sessionID input, each owning only its assigned file; never combine producers or a producer with the consumer. Give each producer its exact path, objective, observable Criterion lines for that file only, and schema or unchanged-file restrictions outside Criterion lines. Wait for every producer's DELIVERED result and fresh REVIEW with evidence before any dependent work. After each producer reports DELIVERED, call agent general with description exactly 'REVIEW <that producer sessionID>' and no sessionID input. Never make a producer depend on the consumer. Never dispatch the consumer before every producer's fresh REVIEW returns VERIFIED: the runner enforces ordering and rejects a consumer reserved early, a missing producer, or partial, unrelated, unknown or stale dependencies. For the dependent consumer send one fresh general worker call with description EXACTLY 'EDIT <consumer path>' and no sessionID input. OMIT Depends-on entirely: in detected producer/consumer mode the trusted graph binds all verified producer inputs automatically; NEVER copy producer session IDs into the consumer brief. Tell the consumer to read only its assigned file and verified prerequisite files and use only verified producer values passed in the assignment. Stop and report if required read access is unavailable; never widen permissions. On coordinated code-and-test assignments: When paths are not explicit, discover only relevant source and test paths with glob/grep/read. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each, one worker owning source only and another owning tests only; never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only with description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, and no sessionID input. Put assignment details in the prompt; list each required outcome on its own line beginning Criterion: describing observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history and cross-file checks outside Criterion lines and report unverified requirements separately. After each worker reports DELIVERED, call agent general with description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry. Runner rules above still apply to producer/consumer for REVIEW, RESUME, BLOCKED, withheld results, missing authority and missing evidence."
+
+function explicitApprovedGsdRequest(messages: readonly { role?: string; content?: unknown; metadata?: Record<string, unknown> }[]) {
+  const textOf = (message: typeof messages[number]) => {
+    const content = message?.content
+    if (typeof content === "string") return content
+    return (Array.isArray(content) ? content : [])
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => part.text as string).join("\n")
+  }
+  const message = [...messages].reverse().find((item) => {
+    if (item?.role !== "user" || /^\s*<background-result\b/.test(textOf(item))) return false
+    const metadata = item.metadata
+    return !metadata?.childID && metadata?.source !== "subagent"
+  })
+  const visible = textOf(message ?? {}).trim().replace(/\s+/g, " ")
+  return /^(?:please )?(?:execute|implement|run|start|proceed with|carry out) (?:the |this |our )?approved phased GSD plan[.!]?$/i.test(visible)
+}
+
+function approvedPhasedPlanOption(options: Record<string, unknown>) {
+  const value = options.approvedPhasedPlan
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.objective !== "string" || !candidate.objective.trim()) return undefined
+  if (!Array.isArray(candidate.approved) || candidate.approved.length === 0
+      || candidate.approved.some((path) => typeof path !== "string" || !path.trim())) return undefined
+  if (!candidate.plan || typeof candidate.plan !== "object" || Array.isArray(candidate.plan)) return undefined
+  if (candidate.gatewayAlias !== undefined && (typeof candidate.gatewayAlias !== "string"
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(candidate.gatewayAlias))) return undefined
+  return {
+    objective: candidate.objective,
+    approved: candidate.approved as string[],
+    plan: candidate.plan as Record<string, unknown>,
+    ...(candidate.gatewayAlias === undefined ? {} : { gatewayAlias: candidate.gatewayAlias as string }),
+  }
+}
 
 function normalizedWritePath(input: unknown) {
   if (!input || typeof input !== "object") return undefined
@@ -566,6 +603,11 @@ export default Plugin.define({
     }
     const options = ctx.options && typeof ctx.options === "object"
       ? ctx.options as unknown as Record<string, unknown> : {}
+    const configuredApprovedPlan = approvedPhasedPlanOption(options)
+    const authorizedGsdPlans = new Map<string, NonNullable<typeof configuredApprovedPlan>>()
+    const runningGsdPlans = new Set<string>()
+    const consumedGsdPlans = new Set<string>()
+    const dispatchScript = fileURLToPath(new URL("../../dispatch.py", import.meta.url))
     const routingSignals = options.routingSignals === true
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const nativeAutoSelected = nativeBehaviorSelected()
@@ -612,6 +654,114 @@ export default Plugin.define({
       authorization?: string
       malformedAuthorization?: boolean
     }>()
+    if (configuredApprovedPlan) {
+      await ctx.tool.transform((tools) => {
+        tools.add({
+          name: "execute_approved_phased_plan",
+          description: "Only for an explicit operator-approved phased GSD plan and the exact current user request to execute it. Routes the approved plan through the existing native dispatcher; never infers approval from files or prompts and never retries denials.",
+          options: { codemode: false },
+          input: { type: "object", properties: {}, additionalProperties: false },
+          execute: async (_args, context) => {
+            if (runningGsdPlans.has(context.sessionID)) throw new Error("approved phased GSD execution is already running for this session")
+            const plan = authorizedGsdPlans.get(context.sessionID)
+            if (!plan || consumedGsdPlans.has(context.sessionID)) throw new Error("approved phased GSD execution is not authorized for this session")
+            orchestratorTurnGuard.beforeTool({
+              sessionID: context.sessionID,
+              agent: "orchestrator",
+              tool: "execute_approved_phased_plan",
+              input: {},
+            })
+            consumedGsdPlans.add(context.sessionID)
+            runningGsdPlans.add(context.sessionID)
+            try {
+              const python = process.env.OPENCODE_STACK_PYTHON || "python3"
+              const script = "import json,sys; from pathlib import Path; root=Path(sys.argv[1]); sys.path[:0]=[str(root), str(root.parent)]; import dispatch; p=json.loads(sys.stdin.readline()); raise SystemExit(dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=Path(p['project']), gateway_alias=p.get('gatewayAlias')))"
+              const payload = JSON.stringify({
+                objective: plan.objective,
+                approved: plan.approved,
+                plan: plan.plan,
+                project: ctx.location.directory,
+                ...(plan.gatewayAlias === undefined ? {} : { gatewayAlias: plan.gatewayAlias }),
+              })
+              const approvalForm = async (item: string, prompt: string) => {
+                const form = await ctx.session.form.create({
+                  sessionID: context.sessionID,
+                  title: "Approve phased GSD task " + item + "?",
+                  fields: [{
+                    key: "verdict", type: "string", required: true, custom: false,
+                    title: "Verdict", description: prompt,
+                    options: [
+                      { value: "accepted", label: "Accept verified task" },
+                      { value: "rejected", label: "Reject verified task" },
+                    ],
+                  }],
+                })
+                const ref = { sessionID: context.sessionID, formID: form.id }
+                try {
+                  const deadline = Date.now() + 180_000
+                  while (!context.signal.aborted && Date.now() < deadline) {
+                    const { state } = await ctx.session.form.get(ref)
+                    if (state.status === "answered") {
+                      const verdict = state.answer?.verdict
+                      return typeof verdict === "string" ? verdict : "rejected"
+                    }
+                    if (state.status !== "pending") return "rejected"
+                    await new Promise((resolve) => setTimeout(resolve, 250))
+                  }
+                  return "rejected"
+                } finally {
+                  await ctx.session.form.cancel(ref).catch(() => {})
+                }
+              }
+              return await new Promise((resolve, reject) => {
+                const child = spawn(python, ["-B", "-c", script, dirname(dispatchScript)], {
+                  cwd: ctx.location.directory,
+                  env: { ...process.env, OPENCODE_GSD_SESSION_APPROVAL: "1" },
+                  stdio: ["pipe", "pipe", "pipe"],
+                  signal: context.signal,
+                })
+                let output = ""
+                let errorOutput = ""
+                let pending = ""
+                let queue = Promise.resolve()
+                child.stdout.setEncoding("utf8").on("data", (chunk) => {
+                  output += chunk
+                  pending += chunk
+                  let newline
+                  while ((newline = pending.indexOf("\n")) >= 0) {
+                    const line = pending.slice(0, newline)
+                    pending = pending.slice(newline + 1)
+                    let message: { type?: string; item?: string; prompt?: string } | undefined
+                    try { message = JSON.parse(line) } catch { continue }
+                    if (message?.type !== "gsd_gate" || !message.item) continue
+                    queue = queue.then(async () => {
+                      const verdict = await approvalForm(
+                        message.item as string, typeof message.prompt === "string" ? message.prompt : "",
+                      )
+                      child.stdin.write(verdict + "\n")
+                    }).catch(() => {
+                      child.stdin.write("rejected\n")
+                    })
+                  }
+                })
+                child.stderr.setEncoding("utf8").on("data", (chunk) => { errorOutput += chunk })
+                child.stdin.on("error", () => {})
+                child.on("error", reject)
+                child.on("close", (code) => {
+                  queue.then(() => {
+                    if (code === 0) resolve({ content: output.trim() || "approved phased GSD plan accepted" })
+                    else reject(new Error([output.trim(), errorOutput.trim()].filter(Boolean).join("\n") || "approved phased GSD dispatch failed"))
+                  }).catch(() => reject(new Error([output.trim(), errorOutput.trim()].filter(Boolean).join("\n") || "approved phased GSD dispatch failed")))
+                })
+                child.stdin.write(payload + "\n")
+              })
+            } finally {
+              runningGsdPlans.delete(context.sessionID)
+            }
+          },
+        })
+      })
+    }
     if (adviserEnabled) {
       await ctx.tool.transform((tools) => {
         tools.add({
@@ -772,6 +922,7 @@ export default Plugin.define({
       adviser.cleanup(sessionID)
       authorizedAdviserSessions.delete(sessionID)
       adviserLeadMetadata.delete(sessionID)
+      authorizedGsdPlans.delete(sessionID)
     }
     await ctx.session.hook("context", (event) => {
       orchestratorTurnGuard.context(event)
@@ -841,6 +992,23 @@ export default Plugin.define({
         }
       }, { providerID: "local-gateway" })
       await registerForRoutingProviders("context", async (event) => {
+        if (configuredApprovedPlan && event.tools && typeof event.tools === "object"
+            && "execute_approved_phased_plan" in event.tools) {
+          const allowed = (event.agent === "orchestrator" || event.agent === "stack-orchestrator")
+            && !consumedGsdPlans.has(event.sessionID)
+            && explicitApprovedGsdRequest(event.messages)
+          if (allowed) {
+            authorizedGsdPlans.set(event.sessionID, configuredApprovedPlan)
+            event.system.push({
+              type: "text",
+              text: "For this explicitly approved phased GSD request, call execute_approved_phased_plan to delegate and review the approved tasks. Follow the session's task verdict prompts and report any partial result or denial accurately.",
+            })
+          }
+          else {
+            authorizedGsdPlans.delete(event.sessionID)
+            delete (event.tools as Record<string, unknown>).execute_approved_phased_plan
+          }
+        }
         // Edit permission for assigned paths does not authorize worktree changes.
         if (event.agent?.startsWith("stack-") && event.tools) {
           delete event.tools.opencode_worktree_create
@@ -970,6 +1138,12 @@ export default Plugin.define({
             }
           }
           const promptText = latestUserText()
+          const gsdAuthorized = Boolean(configuredApprovedPlan)
+            && (event.agent === "orchestrator" || event.agent === "stack-orchestrator")
+            && explicitApprovedGsdRequest(event.messages)
+            && event.tools !== undefined
+            && Object.prototype.hasOwnProperty.call(event.tools, "execute_approved_phased_plan")
+            && authorizedGsdPlans.has(event.sessionID)
           // A direct request may narrow this turn to coordination. It cannot
           // approve a plan, alter worker ownership, or grant tool permissions.
           const explicitGsdExecution = () => {
@@ -1044,6 +1218,7 @@ export default Plugin.define({
               }
             }
             const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
+            if (gsdAuthorized) allowed.add("execute_approved_phased_plan")
             for (const tool of Object.keys(event.tools)) {
               if (!allowed.has(tool)) delete event.tools[tool]
             }
@@ -1202,7 +1377,10 @@ export default Plugin.define({
         }
         if (workers.isParent(event.sessionID)) {
           const allowed = new Set(["read", "grep", "glob", "question", "subagent"])
-          if (!allowed.has(event.tool)) throw new Error("Worker scope: parent may only read, search, question, or delegate")
+          const approvedGsd = event.tool === "execute_approved_phased_plan"
+            && (event.agent === "orchestrator" || event.agent === "stack-orchestrator")
+            && authorizedGsdPlans.has(event.sessionID) && !consumedGsdPlans.has(event.sessionID)
+          if (!allowed.has(event.tool) && !approvedGsd) throw new Error("Worker scope: parent may only read, search, question, or delegate")
           if (event.tool === "subagent") {
             const input = event.input as Record<string, unknown>
             const description = typeof input?.description === "string" ? input.description : ""
