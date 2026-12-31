@@ -380,7 +380,7 @@ class ProvisionMacTest(unittest.TestCase):
         lifecycle = object()
         hosts = {"forge": {"kind": "linux_services", "home": str(self.home),
                             "placement": {}, "manager": object()}}
-        def attach(values, host, config, bound_runner):
+        def attach(values, host, config, bound_runner, *, allow_system_service=False):
             self.assertIs(bound_runner, runner)
             values[host]["ssh"] = {"fixture": True}
             values[host]["remote_lifecycle"] = lifecycle

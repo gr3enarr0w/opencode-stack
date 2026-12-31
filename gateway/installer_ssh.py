@@ -30,7 +30,7 @@ def bind(path, plan, journal, runner_factory=ssh_stage.SSHRunner):
     config = journal._load_cli_json(path, journal.JOURNAL_LIMIT, 'SSH binding', trusted=True)
     if not isinstance(config, dict) or set(config) - {
             'host', 'placement_host', 'destination', 'port', 'known_hosts', 'remote_root',
-            'expected_hostname', 'transport_placement', 'transport_home'}:
+            'expected_hostname', 'transport_placement', 'transport_home', 'system_service'}:
         raise BindingError('Invalid SSH binding fields.')
     host = config.get('host')
     if not isinstance(host, str) or host not in plan.get('hosts', {}):
@@ -77,7 +77,7 @@ def _transport_plan(runtime, config):
     return placement, transport['hosts'], home
 
 
-def attach(hosts, host, config, runner):
+def attach(hosts, host, config, runner, *, allow_system_service=False):
     runtime = hosts.get(host)
     if not isinstance(runtime, dict) or runtime.get('kind') != 'linux_services':
         raise BindingError('SSH binding must select a Linux runtime.')
@@ -97,6 +97,11 @@ def attach(hosts, host, config, runner):
     }
     if transport_home is not None:
         runtime['ssh']['home'] = transport_home
+    if 'system_service' in config:
+        from forge_system_service import UNIT
+        if not allow_system_service or config['system_service'] != UNIT:
+            raise BindingError('Unsupported Forge system service binding.')
+        runtime['ssh']['system_service'] = UNIT
     try:
         import remote_linux_runtime
     except ImportError:

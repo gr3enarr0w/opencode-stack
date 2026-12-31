@@ -18,6 +18,7 @@ import threading
 import unittest
 from unittest import mock
 
+import installer_ssh
 import managed_jobs
 import provision_runtime
 import provision_mac
@@ -1863,6 +1864,124 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["status"], "rolled-back")
         for host in hosts:
             self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+
+    def test_installer_forge_system_release_failed_discovery_reconnect_and_restore(self):
+        from test_forge_system_service import ForgeFixture
+        from test_update_journal import split_placement
+
+        fixture = self.prepare_upgrade("forge-system", domain_base=3240)
+        mac, linux = fixture["hosts"]
+        remote = ForgeFixture(self.root / "forge-system-target")
+        directory = fixture["directory"]
+        stage = self.root / "forge-approval.json"
+        self.write_fixture_file(stage, remote.approval_file.read_bytes())
+        mac_component = self.host_specs(
+            [mac], fixture["stage_v2"], desired=remote.release_revision)[mac.name]
+        plan = upgrade_rollback.build_plan(
+            "deployment-forge-system", {mac.name: mac_component, linux.name: {
+                "domain": "linux/system", "components": {"linux_services": {
+                    "previous": remote.previous_revision, "desired": remote.release_revision,
+                    "integrity": update_journal.stage_integrity(stage, system_service=True),
+                }},
+            }}, fixture["plan"]["releases"], compatibility=fixture["plan"]["compatibility"],
+        )
+        (directory / upgrade_rollback.PLAN_NAME).unlink()
+        (directory / update_journal.PLAN_NAME).unlink()
+        upgrade_rollback.write_plan(directory, plan)
+
+        token = "forge-discovery-fixture"
+        key_file = self.root / "discovery-key"
+        self.write_fixture_file(key_file, token)
+        discovery = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                verified = self.headers.get("Authorization") == f"Bearer {token}"
+                discovery.append((self.path, verified))
+                failed = (len(discovery) == 2 and remote.contents() == remote.desired)
+                if failed:
+                    remote.online = False
+                self.send_response(200 if verified and not failed else 401)
+                self.end_headers()
+                if verified and not failed:
+                    self.wfile.write(b'{"data":[{"id":"auto"}]}')
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(server.shutdown)
+
+        launches = self.root / "launches"
+        clients = {}
+        for check in ("terminal", "desktop"):
+            binary = self.root / check
+            self.write_fixture_file(
+                binary,
+                f'#!/bin/sh\nprintf "%s\\n" {check} >> "{launches}"\n'
+                f'if /usr/bin/cmp -s "{remote.live / "gateway.py"}" '
+                f'"{remote.approval_dir / "gateway.py"}"; then\n'
+                '  echo 1.1.0\nelse\n  echo 1.0.0\nfi\n', mode=0o700)
+            clients[check] = str(binary)
+        verification = {
+            "discovery_url": f"http://127.0.0.1:{server.server_port}/v1/models",
+            "discovery_token_file": str(key_file), "client_binaries": clients,
+        }
+        runtimes_file = self.root / "forge-runtimes.json"
+        self.write_fixture_file(runtimes_file, json.dumps({
+            mac.name: {"home": str(mac.home), "stage": str(fixture["stage_v2"]),
+                       "verification": verification},
+            linux.name: {"kind": "linux_services", "home": "/home/deploy",
+                         "stage": str(stage), "placement": split_placement(), "verification": verification},
+        }))
+        known = self.root / "known_hosts"
+        self.write_fixture_file(known, "fixture host key")
+        binding = self.root / "forge-binding.json"
+        self.write_fixture_file(binding, json.dumps({
+            "host": linux.name, "placement_host": "forge", "destination": remote.destination,
+            "port": remote.port, "known_hosts": str(known), "remote_root": "/var/lib/unused-stage",
+            "expected_hostname": remote.hostname, "system_service": "forge-litellm.service",
+        }))
+        args = ["--update-release", "--update-deployment", str(directory),
+                "--update-runtimes", str(runtimes_file), "--update-ssh-binding", str(binding)]
+
+        def run(extra):
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                code = provision_mac.main([*args, *extra])
+            self.assertTrue(output.getvalue(), errors.getvalue())
+            return code, json.loads(output.getvalue())
+
+        real_bind = installer_ssh.bind
+        with mock.patch.object(update_journal, "_local_launchctl", return_value=mac.launchctl), \
+             mock.patch.object(provision_mac, "_git_revision", return_value=remote.release_revision), \
+             mock.patch.object(installer_ssh, "bind", side_effect=lambda *a: real_bind(
+                 *a, runner_factory=lambda *_a, **_kw: remote)):
+            code, preview = run([])
+            self.assertEqual((code, preview["status"]), (0, "preview"))
+            self.assertFalse(list((remote.store / "backups").iterdir()))
+            code, failed = run(["--update-revision", remote.release_revision, "--apply"])
+            self.assertEqual((code, failed["status"]), (1, "rollback-incomplete"))
+            self.assertEqual(remote.contents(), remote.desired)
+            self.assert_stage_applied(mac, fixture["stage_v2"], fixture["artifacts_v2"])
+            remote.online = True
+            code, restored = run(["--update-resume", "--apply"])
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"))
+        self.assert_stage_applied(mac, fixture["stage_v1"], fixture["artifacts_v1"])
+        self.assert_registered(mac)
+        self.assertEqual(remote.contents(), remote.previous)
+        self.assertEqual(remote.restarts, 2)
+        self.assertEqual(discovery, [("/v1/models", True)] * 4)
+        self.assertEqual(launches.read_text().splitlines(), ["terminal", "desktop"] * 3)
+        self.assertLess(remote.operations.index("backup_owned"), remote.operations.index("activate"))
+        self.assertIn("verify_owned", remote.operations)
+        controller_record = (directory / upgrade_rollback.STATE_NAME).read_text()
+        for content in (*remote.previous.values(), *remote.desired.values()):
+            self.assertNotIn(content.decode(), controller_record)
 
     def test_installer_adapter_gates_compatibility_and_routes_update(self):
         fixture = self.prepare_upgrade("installer-adapter", domain_base=3080)

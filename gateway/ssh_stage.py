@@ -346,6 +346,11 @@ class SSHRunner:
         self.timeout = timeout
 
     def remote_command(self, operation, arguments):
+        if operation == "forge_system_release":
+            if arguments:
+                raise StageError("invalid_operation", "Forge release accepts input only on stdin.")
+            from forge_system_service import HELPER
+            return "/usr/bin/sudo -n -- " + HELPER
         if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "owned_lifecycle", "linux_lifecycle", "prepare", "put", "commit"}:
             raise StageError("invalid_operation", "Unsupported staging operation.")
         payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

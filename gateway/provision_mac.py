@@ -255,7 +255,7 @@ def release_update_command(source, deployment, runtimes_path, action, apply=Fals
                               if callable(factory) else factory)
         hosts = update_journal.load_installer_runtimes(runtimes_path, journal_plan, bindings)
         if ssh_binding is not None:
-            installer_ssh.attach(hosts, host_name, ssh_config, ssh_runner)
+            installer_ssh.attach(hosts, host_name, ssh_config, ssh_runner, allow_system_service=True)
             checked = update_journal._validate_runtimes(journal_plan, hosts, require_stage=True)
             _require(checked[host_name].get("remote_lifecycle") is hosts[host_name]["remote_lifecycle"],
                      "Release plan requires the host-bound remote lifecycle.")

@@ -1362,6 +1362,9 @@ def _host_reachable(host_name, runtime):
     if runtime.get("ssh") is not None:
         try:
             _remote_lifecycle(runtime, "observe")
+        except update_journal.ssh_stage.StageError as exc:
+            return (update_journal._system_service_runtime(runtime)
+                    and exc.code in ("forge_release_refused", "forge_release_failed"))
         except (OSError, ValueError, RuntimeError):
             return False
     return True
@@ -1599,6 +1602,8 @@ def _linux_status(runtime):
 
 
 def _remote_owned_paths(plan, runtime):
+    if update_journal._system_service_runtime(runtime):
+        return list(update_journal.forge_system_service.OWNED)
     paths = sorted(path for path in plan["owned_paths"]
                    if not _is_foreign_service_metadata(runtime, path)
                    and not _is_retained_linux_metadata(runtime, path))
@@ -2205,7 +2210,7 @@ def _direct_restore_linux_host(host_name, runtime, domain, baseline):
             return
         _require(not current["linux"]["blocked"], f"remote Linux state is blocked on {host_name}")
         manager = current["linux"].get("managed") or {}
-        if manager.get("pending"):
+        if manager.get("pending") and not update_journal._system_service_runtime(runtime):
             recovered = _remote_lifecycle(runtime, "recover", allow_plan_change=True)
             _require(not recovered.get("blocked"), f"remote Linux recovery blocked on {host_name}")
             current = _observe_baseline(runtime, domain)
@@ -2771,7 +2776,7 @@ def resume(directory, hosts, *, health=None, apply=False):
     state = _load_state(directory, plan)
     if state["phase"] == "rolled-back":
         return _report(directory, plan, state, "noop", "Release already rolled back; no changes.")
-    if state["phase"] == "rollback-incomplete":
+    if state["phase"] in ("rollback-incomplete", "rolling-back"):
         if not apply:
             return _report(
                 directory, plan, state, "preview",

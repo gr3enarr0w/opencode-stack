@@ -35,6 +35,7 @@ import stat
 import subprocess
 import sys
 
+import forge_system_service
 import install_plan
 import linux_services
 import managed_jobs
@@ -330,11 +331,27 @@ def _with_ssh_lifecycle(stage, snapshot):
     return {**snapshot, 'unit_ports': unit_ports, 'unit_launchers': unit_launchers, 'lifecycle_files': files, 'ssh_stage_files': {**staged, **files}}
 
 
-def stage_integrity(stage, revision=None, *, ssh_lifecycle=False):
+def _system_stage_snapshot(stage):
+    with ExitStack() as stack:
+        parent = managed_jobs.absolute_directory(stack, stage.parent)
+        raw = managed_jobs.private_file(parent, stage.name, JOURNAL_LIMIT)
+    approval = forge_system_service.validate_approval(forge_system_service.load(raw))
+    return {'system_service': approval, 'plan_digest': forge_system_service.digest(approval['desired']),
+            'release_revision': approval['release_revision']}
+
+
+def stage_integrity(stage, revision=None, *, ssh_lifecycle=False, system_service=False):
     """Verify the stage and bind a release revision and optional SSH lifecycle."""
-    snapshot, _ = _stage_snapshot(stage)
-    if ssh_lifecycle:
-        snapshot = _with_ssh_lifecycle(stage, snapshot)
+    if system_service:
+        _require(not ssh_lifecycle, 'Select one Forge lifecycle.')
+        snapshot = _system_stage_snapshot(Path(stage))
+        _require(revision is None or revision == snapshot['release_revision'],
+                 'Forge approval has a different release revision.')
+        revision = snapshot['release_revision']
+    else:
+        snapshot, _ = _stage_snapshot(stage)
+        if ssh_lifecycle:
+            snapshot = _with_ssh_lifecycle(stage, snapshot)
     if revision is not None:
         _require(_valid_text(revision), 'invalid stage release revision')
     return _stage_bound_integrity(snapshot, revision)
@@ -620,6 +637,9 @@ def _require_before_valid(observation, host_name, runtime, plan=None):
 
 
 def _linux_expected_files(snapshot):
+    if 'system_service' in snapshot:
+        return {name: {'sha256': digest, 'mode': 0o644}
+                for name, digest in snapshot['system_service']['desired'].items()}
     return {
         f'{LINUX_UNIT_DIRECTORY}/{name}': {'sha256': digest, 'mode': 0o600}
         for name, digest in snapshot['linux_units'].items()
@@ -642,6 +662,10 @@ def _linux_matches_desired(observation, snapshot):
     if (snapshot.get('release_revision') is not None
             and managed.get('release_revision') != snapshot['release_revision']):
         return False
+    if 'system_service' in snapshot:
+        return (summary.get('units') == {
+                    forge_system_service.UNIT: {'owned': True, 'manager_state': 'active'}}
+                and observation['files'] == _linux_expected_files(snapshot))
     if set(summary.get('units', {})) != set(snapshot['linux_units']):
         return False
     expected = _linux_expected_files(snapshot)
@@ -681,6 +705,8 @@ def _linux_matches_before(observation, before):
 
 
 def _linux_activation_ready(observation, snapshot):
+    if 'system_service' in snapshot:
+        return _linux_matches_desired(observation, snapshot)
     summary = observation.get('linux')
     if not isinstance(summary, dict) or summary.get('blocked'):
         return False
@@ -819,7 +845,7 @@ def _matches_before(observation, before):
 
 
 def _matches_desired(observation, snapshot):
-    if 'linux_units' in snapshot:
+    if 'linux_units' in snapshot or 'system_service' in snapshot:
         return _linux_matches_desired(observation, snapshot)
     if observation['managed'].get('status') != 'applied':
         return False
@@ -1024,11 +1050,31 @@ def _stage_bound_integrity(snapshot, revision):
 
 def _runtime_stage_snapshot(runtime):
     stage = runtime['stage']
+    if _system_service_runtime(runtime):
+        return _system_stage_snapshot(stage)
     snapshot, _ = _stage_snapshot(stage)
     if (runtime.get('ssh') is not None
             and getattr(runtime.get('remote_lifecycle'), 'requires_bundle', False) is True):
         snapshot = _with_ssh_lifecycle(stage, snapshot)
     return snapshot
+
+
+def _system_service_runtime(runtime):
+    return (runtime.get('ssh') or {}).get('system_service') == forge_system_service.UNIT
+
+
+def _require_system_approval(plan, runtime, snapshot, host_name):
+    host = plan['hosts'][host_name]
+    component = host['components'][LINUX_COMPONENT]
+    approval = snapshot['system_service']
+    config = runtime['ssh']
+    _require(host['domain'] == 'linux/system'
+             and approval['hostname'] == config['expected_hostname']
+             and approval['account'] == config['destination'].split('@', 1)[0]
+             and approval['previous_revision'] == component['previous']
+             and approval['release_revision'] == component['desired']
+             and _stage_bound_integrity(snapshot, component['desired']) == component['integrity'],
+             f'Forge system approval differs from the release plan on {host_name}')
 
 
 def _verify_stages(plan, runtimes):
@@ -1049,7 +1095,9 @@ def _verify_stages(plan, runtimes):
                      f'observed {declared_revision}')
         bound = _stage_bound_integrity(snapshot, component['desired'])
         legacy = _stage_bound_integrity(snapshot, None)
-        if runtime['kind'] == 'linux_services':
+        if _system_service_runtime(runtime):
+            _require_system_approval(plan, runtime, snapshot, host_name)
+        elif runtime['kind'] == 'linux_services':
             _require(bound == component['integrity'],
                      f'staged artifacts do not bind to pinned revision for '
                      f'{host_name}/{component_name}: expected {component["desired"]}, '
@@ -1182,8 +1230,9 @@ def _require_remote_binding(runtime, host_name):
     runner = config.get('runner')
     port = 22 if config.get('port') is None else config['port']
     allowed = {'plan', 'source', 'destination', 'remote_root', 'home', 'host', 'port',
-               'known_hosts', 'runner', 'expected_hostname'}
+               'known_hosts', 'runner', 'expected_hostname', 'system_service'}
     _require(set(config) <= allowed and isinstance(config.get('plan'), dict)
+             and ('system_service' not in config or _system_service_runtime(runtime))
              and isinstance(config.get('remote_root'), str)
              and Path(config['remote_root']).is_absolute()
              and '..' not in Path(config['remote_root']).parts
@@ -1202,6 +1251,9 @@ def _require_remote_binding(runtime, host_name):
 
 
 def _preview_ssh_host(runtime, snapshot, host_name):
+    if _system_service_runtime(runtime):
+        # The root-owned approval and objects are checked by lifecycle preview.
+        return None
     settings = _ssh_stage_settings(runtime, snapshot, host_name)
     if settings is None:
         return None
@@ -1711,6 +1763,20 @@ def _rollback(fd, plan, hosts, apply):
         status = host_journal['status']
         paths = sorted(host_journal['before']['files'])
         snapshot = None
+        if _system_service_runtime(runtime):
+            _require(runtime['stage'] is not None, f'Forge rollback requires an approval on {host_name}')
+            snapshot = _runtime_stage_snapshot(runtime)
+            _require_system_approval(plan, runtime, snapshot, host_name)
+            observation = _observe_runtime(runtime, snapshot=snapshot, file_paths=paths)
+            equals_before = _matches_before(observation, host_journal['before'])
+            if equals_before:
+                actions[host_name] = 'none'
+            else:
+                _require(status in ('switching', 'failed', 'switched')
+                         and _interrupted_consistent(observation, host_journal['before'], snapshot),
+                         f'live drift on {host_name} before Forge rollback')
+                actions[host_name] = 'restore'
+            continue
         if runtime.get('ssh') is not None and status in ('switching', 'failed', 'switched'):
             _require(runtime['stage'] is not None,
                      f'SSH rollback requires the verified stage on {host_name}')

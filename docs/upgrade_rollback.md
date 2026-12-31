@@ -287,3 +287,50 @@ and the marked temporary root; hosted calls and provider spending are not used.
   real service-manager or cross-host behavior.
 - The fixtures perform no hosted calls, no user-memory writes and no changes to
   real user installations.
+
+### Existing Forge system gateway
+
+The release installer can bind an SSH host to the existing
+`forge-litellm.service` by adding `"system_service": "forge-litellm.service"`
+to its SSH binding. Use `linux/system` for that host's journal domain and
+`linux_services` for its component. Continue using the SSH host key, explicit
+login account, port and expected hostname. Point the Forge runtime's `stage` at
+a mode-0600 copy of the approval JSON. Compute its plan integrity with
+`update_journal.stage_integrity(stage, system_service=True)`.
+
+The approval JSON contains `version` (1), `unit` (`forge-litellm.service`),
+`hostname`, `account` (the authenticated SSH login), `previous_revision` and
+`release_revision` (full Git SHAs), `policy`, and `previous` and `desired`
+maps containing SHA-256 digests for exactly `gateway.py` and `active.json`.
+Verify the provenance of both generations before approving the descriptor.
+Those files belong to the running service under
+`/opt/forge-litellm/subscription-v1/`.
+
+A Forge administrator provisions the reviewed standalone helper
+`gateway/forge_system_service.py` as the root-owned executable
+`/usr/local/libexec/opencode-forge-release`. The administrator runs the
+installed helper with `--inspect-policy` from a root session to obtain the
+`policy` digest without exposing private drop-in contents. The helper verifies
+the systemd fragment, effective drop-in order and contents, interpreter,
+launcher, and adjacent stream relay. It keeps the installed unit and those
+settings in place.
+
+The administrator creates root-owned mode-0700 directories
+`/var/lib/opencode-forge-release/{approvals,backups}` under a root-owned
+mode-0700 base. Place the approval JSON and its two reviewed desired files
+under `approvals/<approval-id>/`, with a mode-0700 directory and mode-0600
+files. Name the JSON `approval.json`. The approval ID is
+`forge_system_service.digest(approval)`, the SHA-256 of the descriptor's
+canonical JSON. Limit the selected login's sudo rule to the installed helper,
+with no arguments and no environment setting privileges (the sudoers
+command specification ends in `/usr/local/libexec/opencode-forge-release ""`).
+Only the administrator publishes approved objects.
+
+Use the same installer preview, apply and resume commands as for other
+coordinated releases. The controller verifies authenticated loopback discovery
+and both local client binaries. It receives the Forge hashes, receipt and
+service status. The helper retains the prior Forge bytes in its private backup
+store and can finish a partial switch after interruption. Unexpected bytes,
+service policy changes, or a missing receipt block rollback until the observed
+state can be reconciled. A disconnected Forge blocks the coordinated rollback
+until it can be observed again.

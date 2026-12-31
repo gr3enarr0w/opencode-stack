@@ -49,6 +49,9 @@ def make_lifecycle(runtime):
             or not isinstance(plan, dict)):
         raise ValueError("remote lifecycle requires explicit stage and placement")
     ssh_stage._validate_remote_root(remote_root)
+    if "system_service" in config:
+        return _system_lifecycle(config["system_service"], runner, destination, port,
+                                 expected_hostname, expected_user)
 
     def lifecycle(operation, *, snapshot=None, file_paths=(), upgrade=False,
                   release_revision=None, allow_plan_change=False, owned=None):
@@ -160,6 +163,40 @@ def make_lifecycle(runtime):
     lifecycle.requires_bundle = True
     lifecycle.supports_owned_rollback = True
     return lifecycle
+
+def _system_lifecycle(unit, runner, destination, port, hostname, account):
+    """Use the fixed, installed root helper. Only approval metadata crosses SSH."""
+    import forge_system_service as forge
+
+    if unit != forge.UNIT:
+        raise ValueError("unsupported Forge system service")
+    approval_id = None
+
+    def lifecycle(operation, *, snapshot=None, file_paths=(), upgrade=False,
+                  release_revision=None, allow_plan_change=False, owned=None):
+        nonlocal approval_id
+        if snapshot is not None and "system_service" in snapshot:
+            approval = forge.validate_approval(snapshot["system_service"])
+            if approval["hostname"] != hostname or approval["account"] != account:
+                raise ValueError("Forge release approval differs from SSH identity")
+            current = forge.digest(approval)
+            if approval_id is not None and approval_id != current:
+                raise ValueError("cannot rebind a Forge system lifecycle to another release")
+            approval_id = current
+        if operation not in forge.OPERATIONS or approval_id is None:
+            raise ValueError("Forge system lifecycle requires a pinned approval and operation")
+        request = {"operation": operation, "approval": approval_id}
+        if operation in ("check_owned", "restore_owned", "verify_owned"):
+            request["receipt"] = owned["receipt"]
+        return runner.call("forge_system_release", {}, forge.encode(request))
+
+    lifecycle.ssh_destination = destination
+    lifecycle.effective_port = port
+    lifecycle.ssh_runner = runner
+    lifecycle.expected_hostname = hostname
+    lifecycle.supports_owned_rollback = True
+    return lifecycle
+
 
 # The independently pinned digest covers exactly this fixed dependency closure.
 BUNDLE_MODULES = ("install_inventory", "managed_jobs", "service_lifecycle",
