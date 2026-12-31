@@ -3,6 +3,10 @@ from tooling_changes import affects_cli
 
 
 class ToolingChangeTests(unittest.TestCase):
+    def test_forge_relay_selects_cli_regressions(self):
+        for name in ("subscription_routes.py", "scoped_auto.py", "test_attempt_scope.py"):
+            self.assertTrue(affects_cli("gateway/forge/" + name))
+
     def test_desktop_parity_selects_cli_regressions(self):
         for name in ("desktop_parity.py", "test_desktop_parity.py"):
             self.assertTrue(affects_cli("gateway/" + name))

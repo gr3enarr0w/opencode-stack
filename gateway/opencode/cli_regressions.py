@@ -94,6 +94,7 @@ def run(binary, *, live=False, workers=None, signoff=False):
         else:
             jobs.append((argv, timeout))
 
+    scenario([sys.executable, "-B", HERE.parent / "forge/probe_go_affinity.py", binary], 90)
     for name in ("routing", "recovery", "gsd_recovery", "tier_refresh", "delegation", "development_agents", "trial", "mcp",
                  "allowance", "paid_fallback", "auto_cache_recovery", "lsp", "decision_review", "prompt_prefix",
                  "context_usage", "question", "role_developer", "containment", "extension_trust", "secrets", "steering", "compaction", "code_mode", "engram_form", "attention", "worktree_isolation", "index_comparison", "prompt_selection", "prompt_preparation", "approvals", "gsd_install", "gsd_intake", "gateway_stream", "team_dispatch", "remote_tasks", "gsd_waves", "gateway_accounts", "rollback", "run_pause"):
