@@ -22,6 +22,7 @@ explicit ``apply=True``.
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack
 from hashlib import sha256
 import inspect
@@ -829,10 +830,13 @@ def _redact(message, homes=(), secrets=()):
 
 
 def _runtime_secrets(runtime):
-    env = runtime.get("env") if isinstance(runtime, dict) else None
-    if not isinstance(env, dict):
+    if not isinstance(runtime, dict):
         return []
-    values = []
+    token = runtime.get("discovery_token")
+    values = [token] if isinstance(token, str) and token else []
+    env = runtime.get("env")
+    if not isinstance(env, dict):
+        return values
     for key, value in env.items():
         if (isinstance(key, str) and isinstance(value, str)
                 and len(value) >= 6
@@ -961,18 +965,73 @@ def _invoke_context(function, available, positional_order):
     return function(*(available[name] for name in positional_order[:count]))
 
 
+def _trusted_client_path(path):
+    """Resolve owned symlinks without trusting writable intermediate paths."""
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    admin_group = None
+    if sys.platform == "darwin":
+        import grp
+
+        try:
+            admin_group = grp.getgrnam("admin").gr_gid
+        except KeyError:
+            pass
+    trusted_users = {0, os.geteuid()}
+    pending = deque(path.parts[1:])
+    resolved = Path("/")
+    links = 0
+    try:
+        while pending:
+            part = pending.popleft()
+            if part == "..":
+                resolved = resolved.parent
+                continue
+            entry = resolved / part
+            info = entry.lstat()
+            mode = info.st_mode
+            if info.st_uid not in trusted_users:
+                return None
+            if stat.S_ISLNK(mode):
+                links += 1
+                if links > 40:
+                    return None
+                target = entry.readlink()
+                if target.is_absolute():
+                    resolved = Path("/")
+                parts = target.parts[1:] if target.is_absolute() else target.parts
+                pending.extendleft(reversed(parts))
+                continue
+            if mode & 0o022:
+                # macOS /Applications is root:admin and group-writable.
+                # System sticky directories protect each trusted entry's name.
+                system_sticky = (info.st_uid == 0 and stat.S_ISDIR(mode)
+                                 and bool(mode & stat.S_ISVTX))
+                system_admin = (info.st_uid == 0 and info.st_gid == admin_group
+                                and not mode & 0o002)
+                if not (system_sticky or system_admin):
+                    return None
+            if not pending:
+                if stat.S_ISREG(mode) and os.access(entry, os.X_OK):
+                    return str(entry)
+                return None
+            if not stat.S_ISDIR(mode):
+                return None
+            resolved = entry
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _explicit_client_binary(runtime, check):
-    """Only an explicitly configured client path is accepted; never search PATH."""
+    """Use only an explicitly configured executable under trusted ownership."""
     binaries = runtime.get("client_binaries")
     if not isinstance(binaries, dict):
         return None
     configured = binaries.get(check) or binaries.get("cli" if check == "terminal" else check)
     if not isinstance(configured, str) or not configured.strip():
         return None
-    path = Path(configured)
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        return None
-    return str(path)
+    return _trusted_client_path(Path(configured))
 
 
 def _client_probe_env(env):

@@ -61,7 +61,7 @@ def directory(stack, parent, name, *, private=False, ancestor=False, optional=Fa
     return fd
 
 
-def absolute_directory(stack, path):
+def absolute_directory(stack, path, *, allow_system_parent=False):
     require(path.is_absolute() and '..' not in path.parts and len(path.parts) > 1,
             f'expected absolute non-root directory without parent traversal: {path}')
     parts = path.parts[1:]
@@ -71,7 +71,8 @@ def absolute_directory(stack, path):
             parts = ('private', *parts)
     fd = directory(stack, None, '/', ancestor=True)
     for index, name in enumerate(parts):
-        fd = directory(stack, fd, name, ancestor=index < len(parts) - 1)
+        fd = directory(stack, fd, name,
+                       ancestor=allow_system_parent or index < len(parts) - 1)
     return fd
 
 

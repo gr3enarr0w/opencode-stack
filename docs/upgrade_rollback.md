@@ -208,11 +208,13 @@ client compatibility checks through a `verification` object. For example:
 }
 ```
 
-The credential file stays on the controller. Use an owner-only, unlinked file
-and a scoped discovery credential. For Forge, connect the loopback endpoint
-through the authenticated gateway transport before applying. The client checks
-probe the explicitly configured binaries and verify their versions. Interactive
-terminal and Desktop acceptance is a separate live check.
+Use a controller-owned runtime JSON with no link aliases or group or public
+write access. The credential file also stays on the controller. Use an
+owner-only, unlinked file and a scoped discovery credential. For Forge, connect
+the loopback endpoint through the authenticated gateway transport before
+applying. The client checks resolve trusted installed binary paths, including
+owned OpenCode symlinks, and verify their versions. Interactive terminal and
+Desktop acceptance is a separate live check.
 
 ## Isolated real service-manager acceptance
 

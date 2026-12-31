@@ -444,13 +444,20 @@ class ProvisionMacTest(unittest.TestCase):
         key = self.home / "discovery-key"
         key.write_text("fixture-discovery-token\n")
         key.chmod(0o600)
-        binary = self.root / "client"
+        install_dir = self.root / "installed"
+        install_dir.mkdir(mode=0o700)
+        binary = install_dir / "client"
         binary.write_text("#!/bin/sh\nprintf 'opencode v2.7.0\\n'\n")
         binary.chmod(0o700)
+        bindir = self.root / "bin"
+        bindir.mkdir(mode=0o700)
+        (bindir / "managed").symlink_to("../installed/client")
+        alias = bindir / "opencode"
+        alias.symlink_to("managed")
         verification = {
             "discovery_url": "http://127.0.0.1:16412/v1/models",
             "discovery_token_file": str(key),
-            "client_binaries": {"desktop": str(binary), "terminal": str(binary)},
+            "client_binaries": {"desktop": str(binary), "terminal": str(alias)},
         }
         runtime = {"kind": "linux_services", "home": str(self.home),
                    "stage": str(self.root / "stage"), "placement": {},
@@ -471,13 +478,34 @@ class ProvisionMacTest(unittest.TestCase):
             verified = adapter.call_args.args[1][host]
             self.assertEqual(verified["discovery_token"], "fixture-discovery-token")
             self.assertEqual(verified["discovery_url"], verification["discovery_url"])
-            self.assertEqual(verified["client_binaries"], verification["client_binaries"])
+            self.assertEqual(verified["client_binaries"],
+                             {"desktop": str(binary), "terminal": str(binary)})
             self.assertNotIn("fixture-discovery-token", output.getvalue())
             adapter.reset_mock()
             key.chmod(0o644)
             self.assertEqual(provision_mac.main(args), 1)
             self.assertNotIn("fixture-discovery-token", err.getvalue())
             adapter.assert_not_called()
+            key.chmod(0o600)
+            with patch.object(provision_mac, "private_file") as read_key:
+                runtimes.chmod(0o666)
+                self.assertEqual(provision_mac.main(args), 1)
+                runtimes.chmod(0o644)
+                hardlink = runtimes.with_name("runtime-hardlink.json")
+                hardlink.hardlink_to(runtimes)
+                self.assertEqual(provision_mac.main(args), 1)
+                hardlink.unlink()
+                binary.chmod(0o722)
+                self.assertEqual(provision_mac.main(args), 1)
+                binary.chmod(0o700)
+                bindir.chmod(0o777)
+                self.assertEqual(provision_mac.main(args), 1)
+                bindir.chmod(0o700)
+                install_dir.chmod(0o777)
+                self.assertEqual(provision_mac.main(args), 1)
+                read_key.assert_not_called()
+                adapter.assert_not_called()
+            self.assertNotIn("fixture-discovery-token", err.getvalue())
 
     def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
         (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')

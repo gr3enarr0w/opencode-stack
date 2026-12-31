@@ -189,6 +189,13 @@ def _bind_release_verification(hosts, rollback):
                  and endpoint.port is not None and endpoint.path == '/v1/models'
                  and not endpoint.query, 'Release discovery requires an explicit loopback model endpoint.')
 
+        binaries = spec['client_binaries']
+        _require(isinstance(binaries, dict) and set(binaries) == {'terminal', 'desktop'},
+                 'Release verification requires terminal and Desktop paths.')
+        resolved = {role: rollback._explicit_client_binary({'client_binaries': binaries}, role)
+                    for role in binaries}
+        _require(all(resolved.values()), 'Release verification requires trusted executable paths.')
+
         reference = spec['discovery_token_file']
         _require(isinstance(reference, str), 'Release discovery requires a private credential file.')
         key_path = Path(reference)
@@ -199,11 +206,7 @@ def _bind_release_verification(hosts, rollback):
             token = private_file(parent, key_path.name, 2048).decode('ascii').strip()
         _require(re.fullmatch(r'[!-~]+', token) is not None, 'Invalid scoped discovery credential.')
 
-        binaries = spec['client_binaries']
-        _require(isinstance(binaries, dict) and set(binaries) == {'terminal', 'desktop'}
-                 and all(rollback._explicit_client_binary({'client_binaries': binaries}, role)
-                         for role in binaries), 'Release verification requires executable client paths.')
-        runtime.update(discovery_url=url, discovery_token=token, client_binaries=binaries)
+        runtime.update(discovery_url=url, discovery_token=token, client_binaries=resolved)
 
 
 def release_update_command(source, deployment, runtimes_path, action, apply=False,
@@ -232,7 +235,7 @@ def release_update_command(source, deployment, runtimes_path, action, apply=Fals
             _require(sys.platform.startswith("linux"), "Local Linux manager requires Linux.")
             _require(local_linux_host in journal_plan["hosts"], "Local Linux host is not in the plan.")
             spec = update_journal._load_cli_json(runtimes_path, update_journal.JOURNAL_LIMIT,
-                                                  "runtime configuration")
+                                                  "runtime configuration", trusted=True)
             _require(isinstance(spec, dict) and set(spec) == set(journal_plan["hosts"]),
                      "Runtime host identities differ from the plan.")
             runtime = spec.get(local_linux_host)
@@ -256,8 +259,6 @@ def release_update_command(source, deployment, runtimes_path, action, apply=Fals
             checked = update_journal._validate_runtimes(journal_plan, hosts, require_stage=True)
             _require(checked[host_name].get("remote_lifecycle") is hosts[host_name]["remote_lifecycle"],
                      "Release plan requires the host-bound remote lifecycle.")
-        if apply and health is None:
-            _bind_release_verification(hosts, upgrade_rollback)
         if action == "update":
             _require(_is_full_git_revision(revision), "Update revision must be a full Git SHA.")
             for host in journal_plan["hosts"].values():
@@ -266,6 +267,8 @@ def release_update_command(source, deployment, runtimes_path, action, apply=Fals
             _require(_git_revision(source) == revision, "Gateway checkout revision mismatch.")
         else:
             _require(revision is None, "Revision is only valid for update activation.")
+        if apply and health is None:
+            _bind_release_verification(hosts, upgrade_rollback)
         return upgrade_rollback.installer_update(
             deployment, hosts, action=action, apply=apply, health=health)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:

@@ -1914,14 +1914,8 @@ def status(directory):
         }
 
 
-def _load_cli_json(path, limit, label):
+def _load_cli_json(path, limit, label, *, trusted=False):
     target = Path(path)
-    try:
-        info = target.lstat()
-    except OSError:
-        raise UpdateJournalError(f'{label} is unreadable') from None
-    _require(stat.S_ISREG(info.st_mode), f'{label} must be a regular file')
-    _require(info.st_size <= limit, f'{label} is too large')
 
     def unique_object(items):
         result = {}
@@ -1934,7 +1928,22 @@ def _load_cli_json(path, limit, label):
         raise UpdateJournalError(f'{label} contains a non-finite number')
 
     try:
-        raw = target.read_bytes()
+        if trusted:
+            # An installer runtime can select executables and a discovery
+            # credential. Read the same verified inode under owned parents.
+            with ExitStack() as stack:
+                parent = managed_jobs.absolute_directory(
+                    stack, target.parent, allow_system_parent=True)
+                info, raw = managed_jobs.file_at(parent, target.name, limit)
+                _require(info.st_nlink == 1, f'{label} must be unlinked')
+        else:
+            try:
+                info = target.lstat()
+            except OSError:
+                raise UpdateJournalError(f'{label} is unreadable') from None
+            _require(stat.S_ISREG(info.st_mode), f'{label} must be a regular file')
+            _require(info.st_size <= limit, f'{label} is too large')
+            raw = target.read_bytes()
         _require(len(raw) <= limit, f'{label} is too large')
         return json.loads(
             raw.decode('utf-8'), object_pairs_hook=unique_object,
@@ -1942,6 +1951,8 @@ def _load_cli_json(path, limit, label):
     except UpdateJournalError:
         raise
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        if trusted:
+            raise UpdateJournalError(f'{label} must be safe, owned JSON') from None
         raise UpdateJournalError(f'invalid JSON in {label}') from None
 
 
@@ -2069,7 +2080,7 @@ def load_installer_runtimes(path, plan, factory_binding):
     ``expected_hostname``). Restore receives the journal's before observation as
     its snapshot; it must restore that generation or remove a new installation.
     """
-    hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration')
+    hosts = _load_cli_json(path, JOURNAL_LIMIT, 'runtime configuration', trusted=True)
     runtimes = _cli_runtime_host(plan, hosts, installer=True)
     linux_hosts = [
         host_name for host_name in sorted(runtimes)
