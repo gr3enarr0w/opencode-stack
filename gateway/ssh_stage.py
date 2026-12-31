@@ -1897,10 +1897,13 @@ def observe_installed(args):
                     or spec.get("size") != len(data)
                     or spec.get("sha256") != hashlib.sha256(data).hexdigest()):
                 fail("invalid_payload", "Lifecycle input differs from pinned manifest.")
+        read_only_operation = args.get("read_only_operation", "observe")
+        if read_only_operation not in ("observe", "check_ports"):
+            fail("invalid_operation", "Unsupported read-only operation.")
         return execute_verified_bundle(
             files=bundle, expected_digest=args["bundle_digest"],
             expected_hostname=args["expected_hostname"], expected_user=args["expected_user"],
-            home=args["home"], operation="observe", plan=args["plan"],
+            home=args["home"], operation=read_only_operation, plan=args["plan"],
             snapshot=snapshot, file_paths=args.get("file_paths", []))
     except Fail:
         raise
