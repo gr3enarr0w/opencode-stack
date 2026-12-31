@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import remote_linux_runtime
+import linux_services
 import installer_ssh
 import ssh_stage
 from test_ssh_stage import LocalHelperRunner
@@ -117,6 +118,14 @@ class LifecycleBundleTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.stage_plan()
         snapshot, _ = update_journal._linux_stage_snapshot(fixture.stage)
+        snapshot["unit_ports"] = {
+            name: linux_services.unit_listen_port(name, (fixture.stage / name).read_bytes())
+            for name in snapshot["linux_units"]
+        }
+        snapshot["unit_launchers"] = {
+            name: linux_services.unit_launcher_path((fixture.stage / name).read_bytes())
+            for name in snapshot["linux_units"]
+        }
         bundle = remote_linux_runtime.build_bundle(Path(__file__).parent.resolve())
         user = pwd.getpwuid(os.geteuid()).pw_name
         identity = types.SimpleNamespace(pw_name=user, pw_dir=str(fixture.home))
@@ -191,14 +200,25 @@ class SSHLifecycleWireTests(unittest.TestCase):
         fixture = test_linux_services.LinuxServicesTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.stage_plan()
+        plan = test_linux_services.local_plan()
+        plan["services"]["litellm"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        plan["services"]["client"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        fixture.stage_plan(plan)
         snapshot, _ = update_journal._linux_stage_snapshot(fixture.stage)
+        snapshot["unit_ports"] = {
+            name: linux_services.unit_listen_port(name, (fixture.stage / name).read_bytes())
+            for name in snapshot["linux_units"]
+        }
+        snapshot["unit_launchers"] = {
+            name: linux_services.unit_launcher_path((fixture.stage / name).read_bytes())
+            for name in snapshot["linux_units"]
+        }
         bundle = remote_linux_runtime.build_bundle(Path(__file__).parent.resolve())
         user = pwd.getpwuid(os.geteuid()).pw_name
         identity = types.SimpleNamespace(pw_name=user, pw_dir=str(fixture.home))
         args = dict(files=bundle["files"], expected_digest=bundle["digest"],
                     expected_hostname="fixture-host", expected_user=user,
-                    home=str(fixture.home), plan=test_linux_services.local_plan(),
+                    home=str(fixture.home), plan=plan,
                     manager=fixture.manager, credential_check=fixture.credentials,
                     snapshot=snapshot)
         original_socket = socket.socket
@@ -214,18 +234,27 @@ class SSHLifecycleWireTests(unittest.TestCase):
                 def __exit__(self, *args):
                     self.sock.close()
                 def bind(self, address):
-                    self.sock.bind(("127.0.0.1", occupied if address[1] == 4412 else 0))
+                    self.sock.bind(("127.0.0.1", occupied if address[1] == 54412 else 0))
             with patch.object(sys, "platform", "linux"), \
                  patch("socket.gethostname", return_value="fixture-host"), \
                  patch("pwd.getpwuid", return_value=identity), \
                  patch("socket.socket", side_effect=FixtureProbe):
                 blocked = remote_linux_runtime.execute_verified_bundle(operation="check_ports", **args)
                 self.assertEqual(blocked["status"], "blocked")
-                self.assertEqual(blocked["unavailable"], 4412)
-                with self.assertRaisesRegex(ValueError, "4412"):
+                self.assertEqual(blocked["unavailable"], 54412)
+                with self.assertRaisesRegex(ValueError, "54412"):
                     remote_linux_runtime.execute_verified_bundle(
                         operation="activate", stage=str(fixture.stage), **args)
             self.assertEqual(fixture.manager.calls, [])
+        collision = dict(snapshot, unit_ports={**snapshot["unit_ports"],
+                         "opencode-stack-litellm.service": 4413})
+        with patch.object(sys, "platform", "linux"), \
+             patch("socket.gethostname", return_value="fixture-host"), \
+             patch("pwd.getpwuid", return_value=identity):
+            with self.assertRaisesRegex(ValueError, "unit ports"):
+                remote_linux_runtime.execute_verified_bundle(
+                    **dict(args, snapshot=collision), operation="check_ports")
+        self.assertEqual(fixture.manager.calls, [])
 
     def test_pinned_bundle_over_fake_ssh_without_live_services(self):
         import json
@@ -239,7 +268,19 @@ class SSHLifecycleWireTests(unittest.TestCase):
         fixture = test_linux_services.LinuxServicesTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.stage_plan()
+        import shutil
+        launcher_dir = fixture.root / "fixture-launcher"
+        launcher_dir.mkdir(mode=0o700)
+        launcher = launcher_dir / "run-service.sh"
+        shutil.copyfile(Path(linux_services.__file__).with_name("run-service.sh"), launcher)
+        launcher.chmod(0o600)
+        plan = test_linux_services.local_plan()
+        plan["services"]["litellm"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        plan["services"]["client"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        staged_local = linux_services.stage(plan, fixture.home,
+                                            fixture.stage, credential_check=fixture.credentials,
+                                            gateway=launcher_dir)
+        self.assertEqual(staged_local["status"], "staged")
         import test_update_journal
         bundle_source, revision = test_update_journal.make_git_bundle_source(fixture.root)
         update_journal.prepare_ssh_lifecycle(
@@ -257,7 +298,9 @@ class SSHLifecycleWireTests(unittest.TestCase):
             "root=pathlib.Path(" + repr(str(state_dir)) + ")\n"
             "action=sys.argv[2]; unit=sys.argv[-1]; p=root/unit\n"
             "with (root/'calls').open('a') as f: f.write(action+' '+unit+'\\n')\n"
-            "if action == 'show': print('loaded' if p.exists() else 'not-found'); "
+            "if action == 'show' and '--property=DropInPaths' in sys.argv: "
+            "print('/fixture/override.conf' if (root/'override').exists() else '')\n"
+            "elif action == 'show': print('loaded' if p.exists() else 'not-found'); "
             "print('active' if p.exists() else 'inactive')\n"
             "elif action == 'start': p.touch()\n"
             "elif action == 'stop': p.unlink(missing_ok=True)\n"
@@ -305,7 +348,7 @@ class SSHLifecycleWireTests(unittest.TestCase):
                                            response.get("message", "failed"))
         runner = WireRunner()
         runtime = {"kind": "linux_services", "home": home, "stage": str(fixture.stage),
-                   "placement": test_linux_services.local_plan(),
+                   "placement": plan,
                    "ssh": {"runner": runner, "destination": runner.destination,
                            "port": 22, "expected_hostname": hostname, "remote_root": str(remote)}}
         with patch.object(ssh_stage, "REMOTE_HELPER", helper):
@@ -313,7 +356,15 @@ class SSHLifecycleWireTests(unittest.TestCase):
             self.assertTrue(lifecycle.requires_bundle)
             before = lifecycle("preview", snapshot=snapshot)
             self.assertFalse(before["blocked"])
+            self.assertEqual(snapshot["unit_ports"]["opencode-stack-litellm.service"], 54412)
+            port_calls = [args for op, args, _ in runner.calls
+                          if op == "observe_installed" and args.get("read_only_operation") == "check_ports"]
+            self.assertEqual(port_calls[-1]["stage_snapshot"]["unit_ports"]["opencode-stack-litellm.service"], 54412)
             self.assertFalse(remote.exists())
+            (state_dir / "override").touch()
+            with self.assertRaises(ssh_stage.StageError):
+                lifecycle("preview", snapshot=snapshot)
+            (state_dir / "override").unlink()
             files = sorted(snapshot["ssh_stage_files"])
             preview = ssh_stage.preview(test_ssh_stage.split_plan(), fixture.home,
                 destination=runner.destination, source=fixture.root, approved_files=files,
@@ -326,6 +377,12 @@ class SSHLifecycleWireTests(unittest.TestCase):
             self.assertEqual(staged["status"], "staged")
             calls_file = state_dir / "calls"
             calls_before = calls_file.read_bytes()
+            approved_launcher = launcher.read_bytes()
+            launcher.write_bytes(approved_launcher + b"\n# tampered")
+            with self.assertRaises(ssh_stage.StageError):
+                lifecycle("activate", snapshot=snapshot, release_revision=revision)
+            self.assertEqual(calls_file.read_bytes(), calls_before)
+            launcher.write_bytes(approved_launcher)
             staged_revision = staged["result"]["revision"]
             code_path = remote / "releases" / staged_revision / "lifecycle" / "linux_services.py"
             original_code = code_path.read_bytes()
