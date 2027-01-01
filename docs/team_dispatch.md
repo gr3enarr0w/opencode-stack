@@ -141,9 +141,11 @@ python3 -B -m unittest discover -s gateway -p 'test_team_dispatch.py'
 
 ## Prerequisites
 
-- An installed, executable OpenCode binary to test. The default expected
-  version is `2.6.7`; pass the actual path with `--binary` (or set
-  `OPENCODE_TEST_BINARY`). A version mismatch fails before fixture startup.
+- An installed, executable OpenCode binary to test. Version 2.7.0 was
+  exercised; the probe accepts versions in the shared verified registry by
+  default. Pass the actual path with `--binary` (or set
+  `OPENCODE_TEST_BINARY`). An unsupported version or explicit version
+  mismatch fails before fixture startup.
 - Python able to run the repository's existing loopback fixtures. The probe
   reuses `gateway/opencode/test_cli_ux.py`, `fixture_proxy.py`,
   `provider_profiles.py`, and helpers from
@@ -172,7 +174,7 @@ binary:
 
 ```sh
 python3 -B gateway/opencode/test_team_dispatch_integration.py \
-  --binary /path/to/opencode --expected-version 2.6.7
+  --binary /path/to/opencode --expected-version 2.7.0
 ```
 
 The probe prints per-topic confirmation and one machine-readable line:
@@ -207,8 +209,8 @@ For the remaining manual-only observations, use the installed binary with a
 disposable home, profile and project; do not point it at a personal profile,
 real service, hosted credential or user checkout:
 
-1. Record the binary and version with `opencode --version` (expected `2.6.7`)
-   and the probe summary from the command above.
+1. Record the binary and version with `opencode --version` (2.7.0 was
+   exercised) and the probe summary from the command above.
 2. Start the installed TUI in a temporary project with a disposable generated
    profile and the same loopback-only fixture arrangement the probe uses, with
    `HOME` and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and
@@ -258,9 +260,8 @@ real service, hosted credential or user checkout:
 The summary must be reviewed with the blockers before any behavior change.
 Open items include:
 
-- Whether installed OpenCode 2.6.7 exposes named ownership, elapsed/time,
-  budget, cancellation, child navigation, and current team visibility in the
-  TUI/effective profile rather than only native background subagent wrappers.
+- Whether installed OpenCode exposes enforceable elapsed/time, budget,
+  cancellation and worktree controls through ordinary Orchestrator delegation.
   The opt-in helper signals cancellation and checks returned usage for callers
   that invoke it explicitly; it does not add hard controls to the native tool
   schema or TUI.
@@ -278,12 +279,9 @@ Open items include:
 - Hosted elapsed time, token use, rework, and live-service behavior require
   separate authorized evidence. Fixed fixture `usage` values and simulated
   helper counters are synthetic, not hosted accounting.
-- Existing guidance notes that OpenCode 2.6.7 TUI may ignore `default_agent`;
-  the probe records what the TUI actually exposes instead of assuming manual
-  Shift+Tab selection.
-- Direct TUI child navigation, team visibility, `--require-team-controls`
-  live clearance, and a complete installed-binary run remain unverified in
-  this isolated change.
+- The probe records the effective TUI profile and selection instead of assuming
+  manual Shift+Tab selection. Parent and child navigation was observed in the
+  2.7.0 fixture run above; strict team-control clearance remains open.
 
 Until the blockers clear, keep native team controls inactive. Use this probe,
 the opt-in helper only when explicitly invoked, and the existing

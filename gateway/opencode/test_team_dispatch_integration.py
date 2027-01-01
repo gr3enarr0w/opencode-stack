@@ -51,8 +51,6 @@ from test_delegation_integration import (
     run_cli,
 )
 
-VERSION = "2.6.7"
-
 SMALL_PARENT = "team-small-fix-" + secrets.token_hex(6)
 SMALL_CHILD = "team-small-child-" + secrets.token_hex(6)
 SMALL_EDIT = "team-small-value-" + secrets.token_hex(6)
@@ -1724,7 +1722,10 @@ def print_summary(summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=default_binary())
-    parser.add_argument("--expected-version", default=None)
+    parser.add_argument(
+        "--expected-version", default=None,
+        help="Require this specific supported version; by default accept a version in the shared verified registry (2.7.0 was exercised).",
+    )
     parser.add_argument(
         "--require-team-controls",
         action="store_true",
