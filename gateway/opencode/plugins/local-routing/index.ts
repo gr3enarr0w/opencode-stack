@@ -112,11 +112,24 @@ function approvedPhasedPlanOption(options: Record<string, unknown>) {
   if (!candidate.plan || typeof candidate.plan !== "object" || Array.isArray(candidate.plan)) return undefined
   if (candidate.gatewayAlias !== undefined && (typeof candidate.gatewayAlias !== "string"
       || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(candidate.gatewayAlias))) return undefined
+  let recovery: { stateDir: string; profile: "work" | "personal"; deliveryId?: string } | undefined
+  if (candidate.recovery !== undefined) {
+    if (!candidate.recovery || typeof candidate.recovery !== "object" || Array.isArray(candidate.recovery)) return undefined
+    const item = candidate.recovery as Record<string, unknown>
+    if (Object.keys(item).some((key) => !["stateDir", "profile", "deliveryId"].includes(key))
+        || typeof item.stateDir !== "string" || !isAbsolute(item.stateDir)
+        || (item.profile !== "work" && item.profile !== "personal")
+        || (item.deliveryId !== undefined && (typeof item.deliveryId !== "string"
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.deliveryId)))) return undefined
+    recovery = { stateDir: item.stateDir, profile: item.profile,
+      ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId as string }) }
+  }
   return {
     objective: candidate.objective,
     approved: candidate.approved as string[],
     plan: candidate.plan as Record<string, unknown>,
     ...(candidate.gatewayAlias === undefined ? {} : { gatewayAlias: candidate.gatewayAlias as string }),
+    ...(recovery === undefined ? {} : { recovery }),
   }
 }
 
@@ -685,13 +698,25 @@ export default Plugin.define({
             runningGsdPlans.add(context.sessionID)
             try {
               const python = process.env.OPENCODE_STACK_PYTHON || "python3"
-              const script = "import json,sys; from pathlib import Path; root=Path(sys.argv[1]); sys.path[:0]=[str(root), str(root.parent)]; import dispatch; p=json.loads(sys.stdin.readline()); raise SystemExit(dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=Path(p['project']), gateway_alias=p.get('gatewayAlias')))"
+              const script = `import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root), str(root.parent)]
+import dispatch
+p = json.loads(sys.stdin.readline())
+project = Path(p['project'])
+recovery = {}
+if 'recovery' in p:
+    import gsd_session
+    recovery = gsd_session.recovery_options(project, p['recovery'])
+raise SystemExit(dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=project, gateway_alias=p.get('gatewayAlias'), **recovery))`
               const payload = JSON.stringify({
                 objective: plan.objective,
                 approved: plan.approved,
                 plan: plan.plan,
                 project: ctx.location.directory,
                 ...(plan.gatewayAlias === undefined ? {} : { gatewayAlias: plan.gatewayAlias }),
+                ...(plan.recovery === undefined ? {} : { recovery: plan.recovery }),
               })
               const approvalForm = async (item: string, prompt: string) => {
                 const form = await ctx.session.form.create({

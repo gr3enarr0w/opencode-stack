@@ -888,22 +888,26 @@ test("approved GSD tool invokes dispatcher and preserves partial results on fail
     await writeFile(join(stub, "index.js"), "export const Plugin = { define: (definition) => definition }\n")
     await writeFile(join(root, "dispatch.py"), `import json, sys
 from pathlib import Path
-def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None):
+def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None, **recovery):
     import time
     time.sleep(0.2)
-    Path(project, "received.json").write_text(json.dumps([objective, sorted(approved), plan, gateway_alias]))
+    Path(project, "received.json").write_text(json.dumps([objective, sorted(approved), plan, gateway_alias, recovery]))
     print(json.dumps({"type": "gsd_gate", "item": "alpha", "prompt": "verified"}), flush=True)
     verdict = sys.stdin.readline().strip()
     print("accepted: alpha; denied: beta; verdict: " + verdict, flush=True)
     print("dependent task blocked", file=sys.stderr, flush=True)
     return 1
 `)
+    await writeFile(join(root, "gsd_session.py"), `def recovery_options(project, value):
+    return {"state_dir": value["stateDir"], "profile": value["profile"], "authorized": True}
+`)
     const plugin = (await import(pathToFileURL(join(root, "plugins/local-routing/index.ts")).href)).default
     const contexts: Array<(event: ContextEvent) => unknown> = []
     let execute: (args: object, context: object) => Promise<unknown> = async () => { throw Error("tool missing") }
     const ctx = {
       options: { routingSignals: true, trustedAssignments: true, approvedPhasedPlan: {
-        objective: "fixture", approved: ["src/a"], plan: { phases: [] }, gatewayAlias: "local" } },
+        objective: "fixture", approved: ["src/a"], plan: { phases: [] }, gatewayAlias: "local",
+        recovery: { stateDir: join(root, "state"), profile: "work" } } },
       location: { directory: join(root, "project") },
       session: {
         hook: async (name: string, handler: (event: ContextEvent) => unknown) => { if (name === "context") contexts.push(handler) },
@@ -927,7 +931,7 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
         return true
       })
       assert.deepEqual(JSON.parse(await readFile(join(root, "project", "received.json"), "utf8")),
-        ["fixture", ["src/a"], { phases: [] }, "local"])
+        ["fixture", ["src/a"], { phases: [] }, "local", { state_dir: join(root, "state"), profile: "work", authorized: true }])
     } finally { dispose?.() }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
