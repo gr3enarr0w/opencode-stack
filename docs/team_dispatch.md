@@ -229,6 +229,17 @@ does not expose the configured Orchestrator prompt. The default mode is
 evidence-only and exits after reporting the observed baseline and missing
 controls, so a passing exit status alone does not establish team readiness.
 
+## Verify the Sol-led split-provider profile
+
+The Orchestrator can lead with Sol through `local-orchestrator` while bounded workers use `local-gateway/auto`. The adapter resolves the worker route from the configured Auto provider and checks the worker role, provider activation and model policy before launch. The fixture uses separate synthetic credentials for the two providers.
+
+```sh
+python3 -B gateway/opencode/test_team_dispatch_integration.py \
+  --binary "$OPENCODE_TEST_BINARY" --expected-version 2.7.0 --split-provider-only
+```
+
+Check `bounded_split_provider` in `TEAM_DISPATCH_EVIDENCE` for a Sol lead, both Auto workers, one reconciled result and separate writer worktrees. Check `bounded_split_provider_denied` for a failed start and zero accepted Auto requests when access is denied. This scenario also runs in the regular CLI suite.
+
 ## Manual installed-TUI verification
 
 The automated probe does not press navigation keys or drive child/team views.
