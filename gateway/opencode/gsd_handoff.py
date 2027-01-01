@@ -133,14 +133,15 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
             if (current["branch"], current["head"]) != (branch, head):
                 raise ValueError("branch or commit changed during revalidation confirmation")
             report = store.revalidate(args.delivery_id, owner=owner, authorized=True,
-                                      branch=branch, head=head)
+                                      branch=branch, head=head, require_inactive=True)
             print("gsd-handoff: revalidated; rerun invalidated tasks: " +
                   (", ".join(report.invalidated) or "none"), file=stdout)
             return 2
         if delivery["handoff"] and delivery["handoff"]["title"] != args.title:
             raise ValueError("the prepared handoff has a different title")
         # Revalidate first so a changed file cannot reuse stale evidence.
-        store.revalidate(args.delivery_id, owner=owner, authorized=True, branch=branch, head=head)
+        store.revalidate(args.delivery_id, owner=owner, authorized=True, branch=branch, head=head,
+                         require_inactive=True)
         git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                        GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")

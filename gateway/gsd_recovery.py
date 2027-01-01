@@ -1322,16 +1322,30 @@ class RecoveryStore:
             return acceptance
 
     def revalidate(self, delivery_id: str, *, owner: str, authorized: bool,
-                   branch: str | None = None, head: str | None = None) -> Revalidation:
+                   branch: str | None = None, head: str | None = None,
+                   require_inactive: bool = False) -> Revalidation:
         """Recheck approved files and the supplied branch/head identity.
 
         Unrelated files outside the approved scope are never inspected or
         modified. Only tasks whose read/write scope overlaps a changed approved
         path (or all valid tasks when the branch/head changed) are invalidated.
+        ``require_inactive`` rejects active claims inside the write transaction
+        before changing any evidence, branch binding or task status.
         """
+        if type(require_inactive) is not bool:
+            raise ValueError("require_inactive must be boolean")
         supplied = self._current_branch(None, branch, head)
         with self._tx() as conn:
             delivery = self._delivery_row(conn, delivery_id, owner, authorized)
+            if require_inactive:
+                active = conn.execute(
+                    "SELECT task_id FROM tasks WHERE delivery_id=? AND status='active' "
+                    "ORDER BY position LIMIT 1", (delivery_id,),
+                ).fetchone()
+                if active is not None:
+                    raise RecoveryConflict(
+                        f"active task requires explicit reconciliation before resume: {active['task_id']}"
+                    )
             paths = json.loads(delivery["approved_paths"])
             binding = self._binding(self._root, paths)
             if binding.workspace != (delivery["workspace_dev"], delivery["workspace_ino"]):

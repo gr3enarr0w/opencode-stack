@@ -1102,6 +1102,33 @@ class GSDRunTests(unittest.TestCase):
         self.assertEqual((alpha["status"], alpha["attempt"]), ("active", 1))
         self.assertEqual(saved["counts"].duplicate_attempts, 0)
 
+    def test_orchestrator_revalidation_refuses_claim_after_binding_check(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6", requires_review=False,
+        )
+        ident = delivery["delivery_id"]
+        original = dispatch._validate_recovery_binding
+        claims = []
+        def claim_after_binding(*args):
+            original(*args)
+            claims.append(store.claim_task(ident, "alpha", owner="operator", authorized=True))
+        with patch.object(dispatch, "_validate_recovery_binding", side_effect=claim_after_binding), \
+                patch.object(dispatch, "main") as runner:
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "active task requires explicit reconciliation"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, phased_plan(), project=self.project,
+                    state_dir=state, owner="operator", branch="feature/gsd",
+                    head="a1b2c3d4e5f6", authorized=True, delivery_id=ident,
+                )
+        runner.assert_not_called()
+        saved = store.get_delivery(ident, owner="operator", authorized=True)
+        alpha = next(task for task in saved["tasks"] if task["id"] == "alpha")
+        self.assertEqual((alpha["status"], alpha["claim_token"]), ("active", claims[0]))
+
 
 class ToolingRegistrationTests(unittest.TestCase):
     def test_tooling_changes_registers_gsd_wave_adapter_and_tests(self):

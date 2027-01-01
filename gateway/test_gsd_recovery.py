@@ -150,6 +150,30 @@ class RecoveryStoreTests(unittest.TestCase):
             delivery_id, task_id, owner=self.owner, authorized=True
         )
 
+    def test_revalidate_require_inactive_rechecks_claim_in_write_transaction(self):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )
+        ident = delivery["delivery_id"]
+        before = self.store.get_delivery(ident, owner=self.owner, authorized=True)
+        self.assertEqual(before["tasks"][0]["status"], "pending")
+        other = self.fixture.open("work")
+        token = other.claim_task(ident, "fix", owner=self.owner, authorized=True)
+        with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "active task.*explicit reconciliation"):
+            self.store.revalidate(ident, owner=self.owner, authorized=True,
+                                  branch="feature/other", head="ffffffffffff", require_inactive=True)
+        saved = self.store.get_delivery(ident, owner=self.owner, authorized=True)
+        self.assertEqual((saved["branch"], saved["head"]), (BRANCH, HEAD))
+        self.assertEqual((saved["tasks"][0]["status"], saved["tasks"][0]["claim_token"]), ("active", token))
+        self.assertEqual(saved["counts"].stale_evidence, 0)
+        other.complete_task(ident, "fix", token,
+                            {"status": "completed", "checks": {"regression passes": "passed"}},
+                            owner=self.owner, authorized=True)
+        report = self.store.revalidate(ident, owner=self.owner, authorized=True,
+                                       branch="feature/other", head="ffffffffffff", require_inactive=True)
+        self.assertEqual(report.invalidated, ("fix",))
+
     def test_restart_status_requires_revalidation_when_prepared_handoff_is_stale(self):
         delivery = self.store.create_delivery(
             quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,

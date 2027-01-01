@@ -152,6 +152,34 @@ class HandoffTests(unittest.TestCase):
                          ["tasks"][0]["status"], "active")
         self.assertEqual(self.calls, [])
 
+    def test_concurrent_claim_before_each_revalidation_remains_active(self):
+        original = gsd_recovery.RecoveryStore.revalidate
+        for branch_changed in (False, True):
+            with self.subTest(branch_changed=branch_changed):
+                current_head = subprocess.check_output(
+                    ["git", "-C", str(self.project), "rev-parse", "HEAD"], text=True).strip()
+                ident = self.store.create_delivery(
+                    self.plan, ["app.txt"], owner=self.owner, authorized=True,
+                    branch="feature", head=current_head)["delivery_id"]
+                self.args[self.args.index("--delivery-id") + 1] = ident
+                if branch_changed:
+                    subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Fixture", "-c",
+                                    "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "next"], check=True)
+                tokens = []
+                def claim_before_transaction(store, *args, **kwargs):
+                    tokens.append(self.store.claim_task(ident, "fix", owner=self.owner, authorized=True))
+                    return original(store, *args, **kwargs)
+                with patch.object(gsd_recovery.RecoveryStore, "revalidate", autospec=True,
+                                  side_effect=claim_before_transaction):
+                    code, output = self.run_cli("revalidate\n")
+                self.assertEqual(code, 2)
+                self.assertIn("active task requires explicit reconciliation", output)
+                saved = self.store.get_delivery(ident, owner=self.owner, authorized=True)
+                self.assertEqual(saved["head"], current_head)
+                self.assertEqual((saved["tasks"][0]["status"], saved["tasks"][0]["claim_token"]),
+                                 ("active", tokens[0]))
+                self.assertEqual(self.calls, [])
+
     def test_publisher_rejects_remote_head_mismatch_without_creating_pr(self):
         import gsd_handoff
         payload = {"remote": "acme/project", "head": "feature", "base": "main",
