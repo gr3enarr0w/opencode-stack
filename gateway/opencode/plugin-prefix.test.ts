@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -777,4 +777,184 @@ test("ordinary interactive Auto offers no form and keeps prior scoped behavior",
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test("approved GSD requests expose and explain the dispatcher only to the orchestrator", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-gsd-route-"))
+  try {
+    await cp(plugins, join(root, "plugins"), { recursive: true })
+    await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }))
+    const stub = join(root, "node_modules", "@opencode", "plugin")
+    await mkdir(stub, { recursive: true })
+    await writeFile(join(stub, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }))
+    await writeFile(join(stub, "index.js"), "export const Plugin = { define: (definition) => definition }\n")
+    const plugin = (await import(pathToFileURL(join(root, "plugins/local-routing/index.ts")).href)).default
+    const contexts: Array<(event: ContextEvent) => unknown> = []
+    const added: string[] = []
+    const ctx = {
+      options: { routingSignals: true, trustedAssignments: true, approvedPhasedPlan: {
+        objective: "fixture", approved: ["src/a"], plan: { phases: [] },
+      } },
+      location: { directory: join(root, "project") },
+      session: { hook: async (name: string, handler: (event: ContextEvent) => unknown) => {
+        if (name === "context") contexts.push(handler)
+      } },
+      tool: { hook: async () => {}, transform: async (f: (tools: unknown) => void) =>
+        f({ add: (tool: { name: string }) => added.push(tool.name) }) },
+      event: { subscribe: async function* () {} },
+    }
+    const dispose = await plugin.setup(ctx as never)
+    try {
+      assert.ok(added.includes("execute_approved_phased_plan"))
+      const run = async (agent: string, content: string, sessionID: string) => {
+        const event: ContextEvent = { sessionID, agent, model: { id: "auto" }, system: [],
+          messages: [{ role: "user", content }], tools: { read: {}, execute_approved_phased_plan: {} } }
+        for (const handler of contexts) await handler(event)
+        return event
+      }
+      const approved = await run("orchestrator", "Execute the approved phased GSD plan", "ses_GsdApproved")
+      assert.ok("execute_approved_phased_plan" in approved.tools)
+      assert.match(JSON.stringify(approved.system), /execute_approved_phased_plan/)
+      for (const event of [
+        await run("orchestrator", "Discuss the phased GSD plan", "ses_GsdDiscuss"),
+        await run("stack-developer", "Execute the approved phased GSD plan", "ses_GsdWorker"),
+      ]) {
+        assert.ok(!("execute_approved_phased_plan" in event.tools))
+        assert.doesNotMatch(JSON.stringify(event.system), /execute_approved_phased_plan/)
+      }
+    } finally { dispose?.() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+
+test("approved GSD tool invokes dispatcher and preserves partial results on failure", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-gsd-dispatch-"))
+  try {
+    await cp(plugins, join(root, "plugins"), { recursive: true })
+    await mkdir(join(root, "project"))
+    await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }))
+    const stub = join(root, "node_modules", "@opencode", "plugin")
+    await mkdir(stub, { recursive: true })
+    await writeFile(join(stub, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }))
+    await writeFile(join(stub, "index.js"), "export const Plugin = { define: (definition) => definition }\n")
+    await writeFile(join(root, "dispatch.py"), `import json, sys
+from pathlib import Path
+def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_alias=None):
+    import time
+    time.sleep(0.2)
+    Path(project, "received.json").write_text(json.dumps([objective, sorted(approved), plan, gateway_alias]))
+    print(json.dumps({"type": "gsd_gate", "item": "alpha", "prompt": "verified"}), flush=True)
+    verdict = sys.stdin.readline().strip()
+    print("accepted: alpha; denied: beta; verdict: " + verdict, flush=True)
+    print("dependent task blocked", file=sys.stderr, flush=True)
+    return 1
+`)
+    const plugin = (await import(pathToFileURL(join(root, "plugins/local-routing/index.ts")).href)).default
+    const contexts: Array<(event: ContextEvent) => unknown> = []
+    let execute: (args: object, context: object) => Promise<unknown> = async () => { throw Error("tool missing") }
+    const ctx = {
+      options: { routingSignals: true, trustedAssignments: true, approvedPhasedPlan: {
+        objective: "fixture", approved: ["src/a"], plan: { phases: [] }, gatewayAlias: "local" } },
+      location: { directory: join(root, "project") },
+      session: {
+        hook: async (name: string, handler: (event: ContextEvent) => unknown) => { if (name === "context") contexts.push(handler) },
+        form: { create: async () => ({ id: "form" }), get: async () => ({ state: { status: "answered", answer: { verdict: "accepted" } } }), cancel: async () => {} },
+      },
+      tool: { hook: async () => {}, transform: async (f: (tools: unknown) => void) => f({ add: (tool: { name: string; execute: typeof execute }) => { if (tool.name === "execute_approved_phased_plan") execute = tool.execute } }) },
+      event: { subscribe: async function* () {} },
+    }
+    const dispose = await plugin.setup(ctx as never)
+    try {
+      const context = { sessionID: "ses_GsdDispatch", signal: new AbortController().signal }
+      await assert.rejects(() => execute({}, context), /not authorized/)
+      const event: ContextEvent = { sessionID: context.sessionID, agent: "orchestrator", model: { id: "auto" }, system: [],
+        messages: [{ role: "user", content: "Execute the approved phased GSD plan" }], tools: { execute_approved_phased_plan: {} } }
+      for (const handler of contexts) await handler(event)
+      const first = execute({}, context)
+      await assert.rejects(() => execute({}, context), /already running/)
+      await assert.rejects(() => first, (error: Error) => {
+        assert.match(error.message, /accepted: alpha; denied: beta; verdict: accepted/)
+        assert.match(error.message, /dependent task blocked/)
+        return true
+      })
+      assert.deepEqual(JSON.parse(await readFile(join(root, "project", "received.json"), "utf8")),
+        ["fixture", ["src/a"], { phases: [] }, "local"])
+    } finally { dispose?.() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("approved GSD tool executes real waves and repairs only the failed task", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-gsd-real-"))
+  const realDispatch = fileURLToPath(new URL("./dispatch.py", import.meta.url))
+  try {
+    await cp(plugins, join(root, "plugins"), { recursive: true })
+    await mkdir(join(root, "project", "src"), { recursive: true })
+    await writeFile(join(root, "project", "src", "input"), "fixture")
+    await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }))
+    const stub = join(root, "node_modules", "@opencode", "plugin")
+    await mkdir(stub, { recursive: true })
+    await writeFile(join(stub, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }))
+    await writeFile(join(stub, "index.js"), "export const Plugin = { define: (definition) => definition }\n")
+    await writeFile(join(root, "dispatch.py"), `import importlib.util, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(${JSON.stringify(realDispatch)}).parent))
+spec = importlib.util.spec_from_file_location('fixture_real_dispatch', ${JSON.stringify(realDispatch)})
+real = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(real)
+sys.modules["dispatch"] = real
+real._preflight = lambda alias: None
+real._startup_preflight = lambda project: None
+counts = {}
+def deliver(project, item, alias, approved):
+    with (project / 'calls').open('a') as f:
+        f.write(item['id'] + (' repair' if item.get('repair_gaps') else '') + '\\n')
+    return 'delivered'
+def verify(project, item, criteria, alias):
+    counts[item['id']] = counts.get(item['id'], 0) + 1
+    status = 'failed' if item['id'] == 'beta' and counts[item['id']] == 1 else 'passed'
+    return json.dumps({'checks': [{'index': i, 'status': status, 'observation': 'fixture observation'} for i in range(len(criteria))]})
+real._deliver = deliver
+real._verify = verify
+orchestrate_approved_plan = real.orchestrate_approved_plan
+`)
+    const task = (id: string, reads: string[], writes: string[], depends_on: string[] = []) => ({
+      id, objective: `complete ${id}`, requirements: ["R"], reads, writes, depends_on, checks: [`verify ${id}`],
+    })
+    const plan = { requirements: [{ id: "R", text: "produce and review fixture outputs" }], phases: [
+      { id: "one", tasks: [task("alpha", ["src/input"], ["src/alpha"]), task("beta", ["src/input"], ["src/beta"])] },
+      { id: "two", tasks: [task("join", ["src/alpha", "src/beta"], [], ["alpha", "beta"])] },
+    ] }
+    const plugin = (await import(pathToFileURL(join(root, "plugins/local-routing/index.ts")).href)).default
+    const contexts: Array<(event: ContextEvent) => unknown> = []
+    let execute: (args: object, context: object) => Promise<unknown> = async () => { throw Error("tool missing") }
+    const verdicts: string[] = []
+    const ctx = {
+      options: { routingSignals: true, trustedAssignments: true, approvedPhasedPlan: {
+        objective: "fixture", approved: ["src/input", "src/alpha", "src/beta"], plan, gatewayAlias: "local" } },
+      location: { directory: join(root, "project") },
+      session: {
+        hook: async (name: string, handler: (event: ContextEvent) => unknown) => { if (name === "context") contexts.push(handler) },
+        form: { create: async ({ title }: { title: string }) => { verdicts.push(title); return { id: "form" } }, get: async () => ({ state: { status: "answered", answer: { verdict: "accepted" } } }), cancel: async () => {} },
+      },
+      tool: { hook: async () => {}, transform: async (f: (tools: unknown) => void) => f({ add: (tool: { name: string; execute: typeof execute }) => { if (tool.name === "execute_approved_phased_plan") execute = tool.execute } }) },
+      event: { subscribe: async function* () {} },
+    }
+    const dispose = await plugin.setup(ctx as never)
+    try {
+      const context = { sessionID: "ses_RealGsd", signal: new AbortController().signal }
+      const event: ContextEvent = { sessionID: context.sessionID, agent: "orchestrator", model: { id: "auto" }, system: [], messages: [{ role: "user", content: "Execute the approved phased GSD plan" }], tools: { execute_approved_phased_plan: {} } }
+      for (const handler of contexts) await handler(event)
+      const result = await execute({}, context)
+      assert.match(JSON.stringify(result), /accepted: alpha, beta, join/)
+      const calls = (await readFile(join(root, "project", "calls"), "utf8")).trim().split("\n")
+      assert.equal(calls.filter((call) => call === "alpha").length, 1)
+      assert.equal(calls.filter((call) => call === "beta").length, 1)
+      assert.equal(calls.filter((call) => call === "beta repair").length, 1)
+      assert.equal(calls.at(-1), "join")
+      assert.equal(verdicts.length, 3)
+      for (const handler of contexts) await handler(event)
+      await assert.rejects(() => execute({}, context), /not authorized/)
+      assert.deepEqual((await readFile(join(root, "project", "calls"), "utf8")).trim().split("\n"), calls)
+    } finally { dispose?.() }
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

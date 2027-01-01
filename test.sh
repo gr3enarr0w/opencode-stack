@@ -48,6 +48,7 @@ fi
 "$test_python" -B -m unittest discover -s gateway/opencode -p 'test_*feedback.py'
 # The relay is deployed as a separate Python import root on Forge.
 "$test_python" -B -m unittest discover -s gateway/forge -p 'test_*.py'
+"$test_python" -B -m unittest discover -s gateway/opencode -p 'test_gsd_waves_controller.py'
 node --test gateway/opencode/plugin-prefix.test.ts gateway/opencode/task-signals.test.ts gateway/opencode/free-budget-fallback.test.ts gateway/opencode/plugins/local-skill-router/selector.test.mjs gateway/opencode/compaction-receipt.test.ts
 case "${1:-}" in
     --signoff) "$test_python" -B gateway/opencode/cli_regressions.py --signoff ;;
