@@ -48,7 +48,9 @@ TIMEOUT_MESSAGE = re.compile(
     r"\btimed\s+out\b|\btimeout\s+(?:exceeded|after)\b|\bexceed(?:ed|ing)\s+(?:the\s+)?timeout\b", re.I,
 )
 PTY_LABELS = ("pty-replay", "pty-input")
-PTY_PREFIX = {"pty-replay": "442-PTY-REPLAY:", "pty-input": "442-PTY-INPUT:"}
+NATIVE_PTY_LABELS = ("native-pty-replay", "native-pty-input")
+PTY_PREFIX = {label: "442-PTY-" + label.rsplit("-", 1)[-1].upper() + ":"
+              for label in (*PTY_LABELS, *NATIVE_PTY_LABELS)}
 # All commands issued by the scripted provider are assembled here, not from input.
 WORKER = '''\
 from pathlib import Path
@@ -61,6 +63,7 @@ import time
 
 label = sys.argv[1]
 assert label in ("build", "sibling", "completed", "timeout", "pty-replay", "pty-input",
+                 "native-pty-replay", "native-pty-input",
                  "sup-build", "sup-sibling", "sup-complete", "sup-timeout")
 root = Path(__file__).resolve().parent
 # Keep the lock until process exit, including when the worker is killed.
@@ -68,13 +71,13 @@ liveness = (root / f"{label}.alive").open("a")
 fcntl.flock(liveness, fcntl.LOCK_SH)
 with (root / f"{label}.starts").open("a") as starts:
     starts.write(f"{os.getpid()}\\n")
-if label in ("pty-replay", "pty-input"):
+if label in ("pty-replay", "pty-input", "native-pty-replay", "native-pty-input"):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise SystemExit("442: run this worker in the native terminal pane")
     token = secrets.token_hex(8)
     (root / f"{label}.token").write_text(token)
     (root / f"{label}.heartbeat").write_text("0")
-    if label == "pty-replay":
+    if label.endswith("pty-replay"):
         print(f"442-PTY-REPLAY:{token}", flush=True)
         for _ in range(240):
             if (root / f"{label}.finish").exists():
@@ -1052,10 +1055,13 @@ def exercise(binary, api, project, env, model, abort_path):
     supervised_scenario(owner_ids, project)
     if not timeout_probe(api, project, model):
         gaps.append("shell_timeout")
+    native_pty = native_terminal_workflow(binary, api, project, env, model)
+    if not native_pty:
+        gaps.append("native_terminal_selector_input_replay")
     require(all(starts(project, label) == 1 for label in LABELS), "Fixture descendant started more than once")
     report("workflow", "gaps_observed" if gaps else "automated_checks_observed", gaps=gaps,
-           not_exercised=["per_job_cancel", "unconsumed_job_state", "terminal_selector_action", "pty_replay", "pty_input",
-                          "approval_control", "server_restart", "older_server_presentation"])
+           not_exercised=["per_job_cancel", "unconsumed_job_state", "approval_control", "server_restart",
+                          "older_server_presentation"])
     require(not any(probe.startswith("tui_") for probe in gaps), "Native TUI attach/reconnect was not verified")
     return gaps
 
@@ -1069,12 +1075,94 @@ def pty_receipt(project, label, rendered):
         token = (project / f"{label}.token").read_text()
         if rendered != prefix + token or starts(project, label) != 1:
             return False
-        if label == "pty-input":
+        if label.endswith("pty-input"):
             # Input is independent of whether the pane survives a client exit.
             return (project / f"{label}.received").read_text() == token
         return worker_status(project, label) == "active"
     except FileNotFoundError:
         return False
+
+
+def native_terminal_list(api, owner):
+    code, payload = api.request(f"/api/experimental/session/{owner}/terminal")
+    if code == 404:
+        return None
+    rows = response_data(payload)
+    require(code == 200 and isinstance(rows, list), f"Unexpected terminal list response: HTTP {code}")
+    require(all(isinstance(row, dict) and row.get("sessionID") == owner for row in rows),
+            "Terminal list returned a pane from a different owner")
+    return rows
+
+
+def native_terminal_workflow(binary, api, project, env, model):
+    replay_title, input_title = "442 native replay owner", "442 native input owner"
+    replay_owner, input_owner = (create_session(api, title) for title in (replay_title, input_title))
+    replay_label, input_label = NATIVE_PTY_LABELS
+    if native_terminal_list(api, replay_owner) is None:
+        report("native_terminal_selector_input_replay", "owner_scoped_terminal_api_unavailable")
+        return False
+
+    def select(term, pane):
+        term.send(b"\x18\x1b[B")  # Ctrl+X, Down: Select terminal.
+        require(term.see("+ New terminal"), "Native terminal selector did not open")
+        labels = ["".join(row).strip().lstrip("┃").strip() for row in term.screen.lines]
+        require(pane["title"] in labels, "Native selector did not list the owner's terminal")
+        term.send(b"\r")  # Select the sole running pane in this owner.
+
+        def selector_closed():
+            term.pump(.2)
+            return term.screen.ready and not term.screen.contains("+ New terminal")
+
+        wait_for(selector_closed, "Native terminal selector did not close", seconds=4)
+
+    def prepare(term, title, owner):
+        require(term.see(title), "Native terminal owner did not render")
+        require(native_terminal_list(api, owner) == [], "Expected an owner with no preexisting panes")
+        term.send(b"/terminal")
+        require(term.see("New terminal"), "Native New terminal command was unavailable")
+        term.send(b"\r")
+        panes = wait_for(lambda: native_terminal_list(api, owner), "Native pane did not start")
+        require(len(panes) == 1 and isinstance(panes[0].get("id"), str)
+                and panes[0].get("status") == "running", "Native pane identity was ambiguous")
+        select(term, panes[0])
+        return panes[0]
+
+    def marker(label):
+        path = project / f"{label}.token"
+        return PTY_PREFIX[label] + wait_for(path.read_text, "Native terminal worker did not start")
+
+    with tui(binary, api, replay_owner, project, env) as term:
+        replay_pane = prepare(term, replay_title, replay_owner)
+        term.send(model.commands[replay_label].encode() + b"\r")
+        replay_marker = marker(replay_label)
+        require(term.see(replay_marker) and pty_receipt(project, replay_label, replay_marker),
+                "Live native pane did not render the replay worker marker")
+
+    with tui(binary, api, replay_owner, project, env) as term:
+        require(term.see(replay_title), "Native replay owner did not render after reattachment")
+        panes = native_terminal_list(api, replay_owner)
+        require(panes and [pane["id"] for pane in panes] == [replay_pane["id"]],
+                "Native terminal changed identity after client reattachment")
+        select(term, replay_pane)
+        require((term.screen.contains(replay_marker) or term.see(replay_marker, seconds=4))
+                and pty_receipt(project, replay_label, replay_marker),
+                "Selected native pane did not replay the live worker marker")
+        report("native_terminal_replay", "observed", owner=replay_owner, pane=replay_pane["id"],
+               selector_observed=True, client_reattached=True, worker_starts=1, input_replayed=False)
+
+    with tui(binary, api, input_owner, project, env) as term:
+        input_pane = prepare(term, input_title, input_owner)
+        require(input_pane["id"] != replay_pane["id"], "Input and replay panes used the same ID")
+        term.send(model.commands[input_label].encode() + b"\r")
+        require(term.see("442-PTY-INPUT-READY"), "Native input worker did not render readiness")
+        term.send(b"fixture-input\r")
+        input_marker = marker(input_label)
+        require(term.see(input_marker) and pty_receipt(project, input_label, input_marker),
+                "Selected native pane did not deliver the input to its worker")
+        require(pty_receipt(project, replay_label, replay_marker), "Input disturbed the separate replay worker")
+        report("native_terminal_input", "observed", owner=input_owner, pane=input_pane["id"],
+               selector_observed=True, worker_receipts=1, separate_replay_worker_active=True)
+    return True
 
 
 def replay_matches(previous, owner, pane, marker, attachment):
@@ -1378,7 +1466,7 @@ def main():
         worker = project / "fixture_build.py"
         worker.write_text(WORKER)
         model.commands = {label: shlex.join([sys.executable, str(worker), label])
-                          for label in (*LABELS, "timeout", "pty-replay", "pty-input")}
+                          for label in (*LABELS, "timeout", *PTY_LABELS, *NATIVE_PTY_LABELS)}
         model.tool_names, model.shell_fields = set(), set()
         model.shell_results = {}
         model.timeout_fields = []
@@ -1414,11 +1502,11 @@ def main():
                     report("scenario", "failed", reason=str(error), server_exit=server.poll(),
                            provider_tools=sorted(model.tool_names),
                            fixture_starts={label: starts(project, label)
-                                           for label in (*LABELS, "timeout", *SUPERVISED_LABELS)})
+                                           for label in (*LABELS, "timeout", *SUPERVISED_LABELS, *NATIVE_PTY_LABELS)})
                     raise
                 finally:
                     # Release only this fixture's own bounded workers, including on failed checks.
-                    for label in (*LABELS, "timeout", "pty-replay", "pty-input", *SUPERVISED_LABELS):
+                    for label in (*LABELS, "timeout", *PTY_LABELS, *NATIVE_PTY_LABELS, *SUPERVISED_LABELS):
                         (project / f"{label}.finish").touch()
                     time.sleep(.6)
         finally:
