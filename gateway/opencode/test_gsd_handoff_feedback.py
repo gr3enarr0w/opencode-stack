@@ -44,6 +44,7 @@ class HandoffTests(unittest.TestCase):
             {"id": "one", "tasks": [{"id": "fix", "objective": "fix app",
              "requirements": ["R1"], "reads": [], "writes": ["app.txt"],
              "checks": ["app is fixed"]}]}]}
+        self.plan = plan
         self.delivery = self.store.create_delivery(
             plan, ["app.txt"], owner=self.owner, authorized=True,
             branch="feature", head=self.head)["delivery_id"]
@@ -137,6 +138,19 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("already_published", output)
         self.assertEqual(len(self.calls), 1)
+
+    def test_active_task_is_not_revalidated_or_published(self):
+        delivery = self.store.create_delivery(
+            self.plan, ["app.txt"], owner=self.owner, authorized=True,
+            branch="feature", head=self.head)["delivery_id"]
+        self.store.claim_task(delivery, "fix", owner=self.owner, authorized=True)
+        self.args[self.args.index("--delivery-id") + 1] = delivery
+        code, output = self.run_cli("revalidate\npublish\n")
+        self.assertEqual(code, 2)
+        self.assertIn("active tasks require explicit reconciliation", output)
+        self.assertEqual(self.store.get_delivery(delivery, owner=self.owner, authorized=True)
+                         ["tasks"][0]["status"], "active")
+        self.assertEqual(self.calls, [])
 
     def test_publisher_rejects_remote_head_mismatch_without_creating_pr(self):
         import gsd_handoff

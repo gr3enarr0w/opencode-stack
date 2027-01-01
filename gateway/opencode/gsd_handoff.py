@@ -118,6 +118,8 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         store = gsd_recovery.open_project_store(args.state_dir, project, profile=args.profile)
         owner, branch, head = binding["owner"], binding["branch"], binding["head"]
         delivery = store.get_delivery(args.delivery_id, owner=owner, authorized=True)
+        if any(task["status"] == "active" for task in delivery["tasks"]):
+            raise ValueError("active tasks require explicit reconciliation before handoff")
         if (delivery["branch"], delivery["head"]) != (branch, head):
             if delivery["publication"] is not None:
                 raise ValueError("branch or commit changed after publication began; reconcile it first")
