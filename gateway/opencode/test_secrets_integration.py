@@ -35,7 +35,8 @@ spec.loader.exec_module(diagnostic)
 BACKGROUND = re.compile(r"<background-result\b[^>]*>(.*?)</background-result>", re.S)
 SHELL_COMMAND = (
     "python3 -c 'import hashlib, os, pathlib; "
-    "print(\"SECRETS_ENV_NAMES=\" + \",\".join(sorted(k for k in os.environ if k.startswith(\"SECRETS_FIXTURE_ENV_\")))); "
+    "scoped = (\"DATABASE_URL\", \"FIXTURE_SHELL_MARKER\", \"OPENCODE_GATEWAY_KEY\", \"OPENCODE_ORCHESTRATOR_KEY\"); "
+    "print(\"SECRETS_ENV_NAMES=\" + \",\".join(sorted(k for k in os.environ if k.startswith(\"SECRETS_FIXTURE_ENV_\") or k in scoped))); "
     "v = os.environ.get(\"SECRETS_FIXTURE_ENV_API_TOKEN\"); "
     "print(\"SECRETS_ENV_TOKEN_SHA256=\" + (hashlib.sha256(v.encode()).hexdigest() if v is not None else \"absent\")); "
     "p = pathlib.Path(\".env\"); "
@@ -737,7 +738,7 @@ def path_contains(path, text):
     return text in Path(path).read_text(errors="replace")
 
 
-def exercise_shell_surface(gateway, *, launched=False):
+def exercise_shell_surface(gateway, *, launched=False, routing=False):
     family = secrets.token_hex(6)
     shell_prompt = "secrets-shell-prompt-" + family
     shell_done = "secrets-shell-done-" + family
@@ -768,6 +769,15 @@ def exercise_shell_surface(gateway, *, launched=False):
     root, config_path, project, env, paths = prepare_root(gateway, scenario)
     try:
         binary = binary_path()
+        if routing:
+            configured = json.loads(config_path.read_text())
+            configured["plugins"].append({"package": str(HERE / "plugins/local-routing")})
+            config_path.write_text(json.dumps(configured))
+            env.update({
+                "DATABASE_URL": "fixture-database-" + secrets.token_hex(10),
+                "OPENCODE_ORCHESTRATOR_KEY": "fixture-orchestrator-" + secrets.token_hex(10),
+                "FIXTURE_SHELL_MARKER": "allowed-shell-marker",
+            })
         if launched:
             env["OPENCODE_STACK_OPENCODE_BINARY"] = str(binary)
             binary = root / "scoped-launcher"
@@ -796,6 +806,16 @@ def exercise_shell_surface(gateway, *, launched=False):
         assert texts and shell_done in texts[-1], texts
         observation, = [item for item in SecretsProvider.observations if item["stage"] == "shell_probe"]
         assert {"read", "shell"} <= set(observation["tools"]), observation
+        if routing:
+            assert observation["names"] == ["FIXTURE_SHELL_MARKER"], observation["names"]
+            assert observation["token_sha256"] == "absent"
+            expected_bytes = len(("FIXTURE_CREDENTIAL=" + denied_dotenv + "\n").encode("utf-8"))
+            assert observation["read_bytes"] == expected_bytes, "shell permission behavior changed"
+            records = [json.loads(line) for line in paths["hook_trace"].read_text().splitlines() if line.strip()]
+            process, = [item for item in records if item.get("kind") == "process"]
+            assert {"env_credential", "gateway_key"} <= set(process["env_matches"])
+            print("Native shell hook removed ambient credentials, preserved the runtime marker, and kept provider auth working.")
+            return
         assert "SECRETS_FIXTURE_ENV_API_TOKEN" in observation["names"], observation
         expected_token_sha256 = hashlib.sha256(env_credential.encode("utf-8")).hexdigest()
         assert observation["token_sha256"] == expected_token_sha256, observation
@@ -1040,6 +1060,7 @@ def main():
         exercise_shell_surface(fixture)
         if sys.platform == "darwin":
             exercise_shell_surface(fixture, launched=True)
+        exercise_shell_surface(fixture, routing=True)
         exercise_safe_execution(fixture)
 
 
