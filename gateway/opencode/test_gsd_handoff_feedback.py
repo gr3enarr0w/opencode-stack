@@ -65,7 +65,8 @@ class HandoffTests(unittest.TestCase):
     def publish(self, payload):
         self.assertEqual((payload["head_oid"], payload["base_oid"]), (self.head, self.base_oid))
         self.calls.append(payload)
-        return {"number": 7, "url": "https://github.com/acme/project/pull/7"}
+        return {"number": 7, "url": "https://github.com/acme/project/pull/7",
+                "head_oid": self.head, "base_oid": self.base_oid}
 
     def run_cli(self, answer=""):
         output = Terminal()
@@ -98,6 +99,11 @@ class HandoffTests(unittest.TestCase):
         code, output = self.run_cli()
         self.assertEqual(code, 0, output)
         self.assertIn("already_published", output)
+        self.assertEqual(len(self.calls), 1)
+        self.args[self.args.index("--base") + 1] = "release"
+        code, output = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("another handoff or publication target", output)
         self.assertEqual(len(self.calls), 1)
 
     def test_denial_and_changed_evidence_never_publish(self):
@@ -247,7 +253,8 @@ class HandoffTests(unittest.TestCase):
         self.store.prepare_handoff(self.delivery, title="Fix app", owner=self.owner, authorized=True)
         broker = approvals.ApprovalBroker(approvals.Containment(str(self.project)))
         options = dict(owner=self.owner, authorized=True, broker=broker, session_id="fixture-session",
-                       request_id="fixture-request", forge=self.publish, remote="acme/project")
+                       request_id="fixture-request", forge=SimpleNamespace(create_if_revisions=self.publish),
+                       remote="acme/project")
         first = self.store.publish_handoff(self.delivery, base_oid=self.base_oid, **options)
         self.assertEqual(first.status, "approval_required")
         broker.resolve(first.approval["decision_id"], "allow_once")
@@ -255,6 +262,48 @@ class HandoffTests(unittest.TestCase):
         changed = self.store.publish_handoff(self.delivery, base_oid=moved_base, **options)
         self.assertEqual(changed.status, "approval_required")
         self.assertNotEqual(first.approval["decision_id"], changed.approval["decision_id"])
+        self.assertEqual(self.calls, [])
+
+    def test_handoff_changed_during_preview_does_not_request_approval(self):
+        self.review()
+        publisher = SimpleNamespace(create_if_revisions=self.publish)
+        output = Terminal()
+
+        def replace_handoff(*args, **kwargs):
+            self.store.prepare_handoff(self.delivery, title="Replacement",
+                                       owner=self.owner, authorized=True, changes=["different change"])
+            return self.base_oid
+
+        with patch("gsd_handoff._preflight", side_effect=replace_handoff):
+            code = gsd_handoff.main(self.args[1:], stdin=Terminal("publish\n"), stdout=output, publisher=publisher)
+        self.assertEqual(code, 2)
+        self.assertIn("reviewed-handoff-changed", output.getvalue())
+        self.assertNotIn("Type publish", output.getvalue())
+        delivery = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
+        self.assertEqual(delivery["handoff"]["title"], "Replacement")
+        self.assertIsNone(delivery["publication"])
+        self.assertEqual(self.calls, [])
+
+    def test_head_move_during_preview_can_revalidate_unclaimed_approval(self):
+        self.review()
+        output = Terminal()
+        stdin = Terminal()
+
+        def move_head():
+            subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "move"], check=True)
+            return "publish\n"
+
+        with patch.object(stdin, "readline", side_effect=move_head), patch("gsd_handoff._preflight", return_value=self.base_oid):
+            code = gsd_handoff.main(self.args[1:], stdin=stdin, stdout=output,
+                                    publisher=SimpleNamespace(create_if_revisions=self.publish))
+        self.assertEqual(code, 2)
+        self.assertIn("Git revision changed after preview", output.getvalue())
+        state = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)["publication"]
+        self.assertEqual(state["state"], "pending_approval")
+        revalidate = Terminal()
+        self.assertEqual(opencode_stack.main(self.args, stdin=Terminal("revalidate\n"), stdout=revalidate), 2)
+        self.assertIn("revalidated; rerun invalidated tasks", revalidate.getvalue())
         self.assertEqual(self.calls, [])
 
     def test_conditional_backend_rejects_a_ref_move_after_approval_before_create(self):

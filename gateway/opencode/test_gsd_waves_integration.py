@@ -550,7 +550,8 @@ def fixture_pr_publisher(root, env, base_head, feature_head):
         "            raise ValueError('fixture refs changed before conditional creation')\n"
         f"        with Path({str(calls)!r}).open('a') as output:\n"
         "            print(json.dumps(payload), file=output)\n"
-        "        return {'number': 7, 'url': 'https://github.com/fixture/gsd/pull/7'}\n"
+        "        return {'number': 7, 'url': 'https://github.com/fixture/gsd/pull/7',\n"
+        "                'head_oid': heads[payload['head']], 'base_oid': heads[payload['base']]}\n"
         "raise SystemExit(gsd_handoff.main(sys.argv[2:], publisher=SimpleNamespace(create_if_revisions=create_if_revisions)))\n",
         encoding="utf-8",
     )
