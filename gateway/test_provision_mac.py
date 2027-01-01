@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gsd_install, managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service, update_journal
+import installer_ssh, ssh_stage
 from test_gsd_install import integrity_for, make_tar
 
 SECRET = 'provision-mac-fixture-provider-secret-41'
@@ -403,6 +404,93 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(call_deployment, deployment)
         self.assertIs(call_hosts['linux']['manager'], manager)
         self.assertNotIn('manager', call_hosts['mac'])
+
+    def test_cli_ssh_binding_parsing_and_wrong_host_refusal(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        deployment = self.root / 'ssh-deployment'
+        deployment.mkdir(mode=0o700)
+        plan = update_journal.build_plan('ssh-installer', {'linux': {
+            'domain': 'linux/1', 'components': {'linux_services': {
+                'previous': 'absent', 'desired': 'v1', 'integrity': 'b' * 64}}}})
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'ssh-runtimes.json'
+        runtimes.write_text(json.dumps({'linux': {
+            'kind': 'linux_services', 'home': str(self.home),
+            'stage': str(self.root / 'stage'), 'placement': {'hosts': [
+                {'id': 'forge', 'kind': 'remote', 'address': 'forge.example'}]}}}))
+        known = self.root / 'known_hosts'
+        known.write_text('fixture\n')
+        binding = self.root / 'binding.json'
+        spec = {'host': 'linux', 'placement_host': 'forge',
+                'destination': 'deploy@forge.example', 'known_hosts': str(known),
+                'remote_root': '/srv/stage', 'expected_hostname': 'forge'}
+        binding.write_text(json.dumps(spec))
+        calls = []
+
+        class FakeRunner:
+            def __init__(self, destination, *, port, known_hosts):
+                self.destination, self.port, self.known_hosts = destination, port, known_hosts
+            def call(self, operation, arguments, input_bytes=b''):
+                calls.append(operation)
+                return {'hostname': 'wrong-host'}
+
+        def lifecycle(runtime):
+            def observe(operation, **kwargs):
+                ssh = runtime['ssh']
+                return ssh_stage.observe_release(
+                    runner=ssh['runner'], destination=ssh['destination'], port=22,
+                    remote_root=ssh['remote_root'], expected_hostname=ssh['expected_hostname'],
+                    files={}, release_revision='a' * 40)
+            observe.ssh_runner = runtime['ssh']['runner']
+            observe.ssh_destination = runtime['ssh']['destination']
+            observe.effective_port = 22
+            observe.expected_hostname = runtime['ssh']['expected_hostname']
+            return observe
+
+        fake_module = types.SimpleNamespace(make_lifecycle=lifecycle)
+        def fake_bind(path, plan, journal):
+            return original_bind(path, plan, journal, runner_factory=FakeRunner)
+        original_bind = installer_ssh.bind
+        args = ['--update-deployment', str(deployment), '--update-runtimes', str(runtimes),
+                '--update-ssh-binding', str(binding)]
+        def remote_preview(deployment, hosts):
+            hosts['linux']['remote_lifecycle']('observe')
+        with patch.dict('sys.modules', {'remote_linux_runtime': fake_module}), \
+                patch.object(installer_ssh, 'bind', side_effect=fake_bind), \
+                patch.object(update_journal, 'preview', return_value={'status': 'preview'}) as preview, \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(provision_mac.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue())['status'], 'preview')
+            remote = preview.call_args.args[1]['linux']
+            self.assertEqual(remote['ssh']['destination'], spec['destination'])
+            self.assertEqual(remote['ssh']['known_hosts'], str(known))
+            self.assertIs(remote['remote_lifecycle'].ssh_runner, remote['ssh']['runner'])
+        with patch.dict('sys.modules', {'remote_linux_runtime': fake_module}), \
+                patch.object(installer_ssh, 'bind', side_effect=fake_bind), \
+                patch.object(update_journal, 'preview', side_effect=remote_preview), \
+                redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertIn('refused or failed', errors.getvalue())
+            self.assertEqual(calls, ['observe_release'])
+            calls.clear()
+            spec['destination'] = 'deploy@other.example'
+            binding.write_text(json.dumps(spec))
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertEqual(calls, [])
+            spec['destination'] = 'deploy@forge.example'
+            spec['executable'] = '/tmp/evil'
+            binding.write_text(json.dumps(spec))
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertEqual(calls, [])
+
+    def test_journal_runtime_retains_lifecycle(self):
+        lifecycle = lambda *a, **k: None
+        checked = update_journal._validate_runtimes(
+            {'hosts': {'linux': {}}}, {'linux': {
+                'kind': 'linux_services', 'home': str(self.home), 'stage': str(self.root / 'stage'),
+                'placement': {}, 'manager': object(), 'remote_lifecycle': lifecycle}},
+            require_stage=True)
+        self.assertIs(checked['linux']['remote_lifecycle'], lifecycle)
 
     def test_missing_prerequisites_block_apply_without_activation(self):
         findings = ['ERROR: macOS is required by the documented installation.',

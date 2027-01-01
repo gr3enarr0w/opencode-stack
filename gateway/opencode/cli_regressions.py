@@ -116,6 +116,7 @@ def run(binary, *, live=False, workers=None, signoff=False):
                     "--binary", binary], 300)
     scenario([sys.executable, "-B", HERE / "test_skill_router_integration.py"], 240)
     scenario([sys.executable, "-B", HERE / "test_tracker_reconciliation_integration.py", "--binary", binary], 240)
+    scenario([sys.executable, "-B", HERE / "test_update_journal_integration.py"], 120)
     scenario([sys.executable, "-B", HERE / "test_background_jobs_integration.py", "--binary", binary,
                     "--suite"], 200)
     scenario([sys.executable, "-B", HERE / "test_transcript_export_integration.py",

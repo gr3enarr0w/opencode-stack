@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 from pathlib import Path
 import stat
 import subprocess
@@ -260,6 +261,90 @@ class SSHStageTests(unittest.TestCase):
         self.assertFalse(applied["ssh_used"])
         self.assertEqual(applied["result"]["action"], "none")
         self.assertFalse(self.remote_root.exists())
+
+    def test_remote_observation_binds_host_root_and_generation(self):
+        runner = LocalHelperRunner()
+        runner.destination = "deploy@forge.internal"
+        runner.port = 22
+        preview = self.preview(runner, release_revision="revision-a")
+        self.assertEqual(self.apply(runner, preview["preview_digest"],
+                                    release_revision="revision-a")["status"], "staged")
+        files = runner.calls[0][1]["files"]
+        values = dict(runner=runner, destination=runner.destination, port=22,
+                      remote_root=str(self.remote_root), expected_hostname=socket.gethostname(),
+                      files=files, release_revision="revision-a")
+        observed = ssh_stage.observe_release(**values)
+        self.assertEqual(observed["revision"], preview["payload"]["revision"])
+        self.assertEqual(len(observed["manifest_sha256"]), 64)
+        before = len(runner.calls)
+        with self.assertRaises(ssh_stage.StageError):
+            ssh_stage.observe_release(**dict(values, destination="other@forge.internal"))
+        self.assertEqual(len(runner.calls), before)
+        for change in ({"expected_hostname": "wrong-host"}, {"release_revision": "revision-b"},
+                       {"remote_root": str(self.root / "other-root")}):
+            with self.subTest(change=change), self.assertRaises(ssh_stage.StageError):
+                ssh_stage.observe_release(**dict(values, **change))
+        release = self.remote_root / "releases" / observed["revision"]
+        (release / self.files[0]).write_bytes(b"tampered")
+        with self.assertRaises(ssh_stage.StageError):
+            ssh_stage.observe_release(**values)
+
+    def test_remote_service_observation_checks_identity_manifest_and_stopped_state(self):
+        unit = "opencode-stack-litellm.service"
+        self.files.append("units/" + unit)
+        self.write_source("units/" + unit, b"[Service]\n")
+        runner = LocalHelperRunner()
+        runner.destination, runner.port = "deploy@forge.internal", 22
+        preview = self.preview(runner, release_revision="revision-a")
+        self.assertEqual(self.apply(runner, preview["preview_digest"],
+                                    release_revision="revision-a")["status"], "staged")
+        files = runner.calls[0][1]["files"]
+        marker = self.root / "called"
+        fake = self.root / "systemctl"
+        fake.write_text("#!/bin/sh\nprintf called >> " + str(marker) + "\necho inactive\n")
+        fake.chmod(0o700)
+        helper = ssh_stage.REMOTE_HELPER.replace('"/usr/bin/systemctl"', repr(str(fake)))
+        values = dict(runner=runner, destination=runner.destination, port=22,
+                      remote_root=str(self.remote_root), expected_hostname=socket.gethostname(),
+                      files=files, release_revision="revision-a", services=[unit])
+        with patch.object(ssh_stage, "REMOTE_HELPER", helper):
+            with self.assertRaises(ssh_stage.StageError):
+                ssh_stage.observe_services(**dict(values, expected_hostname="wrong-host"))
+            self.assertFalse(marker.exists())
+            observed = ssh_stage.observe_services(**values)
+            self.assertEqual(observed["services"], {unit: "inactive"})
+            before = marker.read_bytes()
+            with self.assertRaises(ssh_stage.StageError):
+                ssh_stage.observe_services(**dict(values, services=["other.service"]))
+            self.assertEqual(marker.read_bytes(), before)
+            release = self.remote_root / "releases" / observed["revision"]
+            (release / "units" / unit).write_text("tampered")
+            with self.assertRaises(ssh_stage.StageError):
+                ssh_stage.observe_services(**values)
+            self.assertEqual(marker.read_bytes(), before)
+
+    def test_release_revision_binds_preview_apply_and_remote_validation(self):
+        runner = LocalHelperRunner()
+        first = self.preview(runner, release_revision="release-a")
+        other = self.preview(LocalHelperRunner(), release_revision="release-b")
+        legacy = self.preview(LocalHelperRunner())
+        self.assertEqual(first["status"], "ready")
+        self.assertNotEqual(first["payload"]["revision"], other["payload"]["revision"])
+        self.assertNotEqual(first["payload"]["revision"], legacy["payload"]["revision"])
+        request = dict(runner.calls[0][1], release_revision="release-b")
+        with self.assertRaises(ssh_stage.StageError) as error:
+            runner.call("inspect", request)
+        self.assertEqual(error.exception.code, "revision_mismatch")
+        refused = self.apply(LocalHelperRunner(), first["preview_digest"],
+                             release_revision="release-b")
+        self.assertTrue(refused["blocked"])
+        self.assertFalse(self.remote_root.exists())
+        applied = self.apply(LocalHelperRunner(), first["preview_digest"],
+                             release_revision="release-a")
+        self.assertFalse(applied["blocked"], applied["conflicts"])
+        self.assertEqual(applied["status"], "staged")
+        repeated = self.preview(LocalHelperRunner(), release_revision="release-a")
+        self.assertEqual(repeated["planned_changes"]["action"], "already-staged")
 
     def test_split_preview_is_read_only_deterministic_and_shows_plan(self):
         runner = LocalHelperRunner()

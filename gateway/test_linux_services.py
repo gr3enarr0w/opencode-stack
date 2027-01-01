@@ -203,6 +203,25 @@ class LinuxServicesTests(unittest.TestCase):
         self.assertEqual(result["status"], "staged", result["conflicts"])
         return result
 
+    def test_revision_bound_stage_manifest_is_checked_before_activation(self):
+        self.stage_plan()
+        ownership = self.root / "stage.ownership.json"
+        record = json.loads(ownership.read_text())
+        record["release_revision"] = "release-v2"
+        ownership.write_text(json.dumps(record))
+        ownership.chmod(0o600)
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            payloads, actual = linux_services._read_stage(
+                stack, self.stage, record["plan_digest"], "release-v2")
+            self.assertEqual(set(payloads), set(record["units"]))
+            self.assertEqual(actual["release_revision"], "release-v2")
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "revision"):
+            linux_services._read_stage(stack, self.stage, record["plan_digest"], "wrong")
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "revision"):
+            linux_services._read_stage(stack, self.stage, record["plan_digest"])
+        self.assertEqual(self.manager.calls, [])
+
     def test_inventory_reports_owned_units_dependencies_ports_and_external_services(self):
         before = snapshot(self.home)
         report = linux_services.inventory(

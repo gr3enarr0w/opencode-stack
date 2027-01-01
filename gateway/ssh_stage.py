@@ -149,8 +149,19 @@ def _digest(value):
     return sha256(_canonical_bytes(value)).hexdigest()
 
 
+def payload_revision(files, release_revision=None):
+    if release_revision is not None and (not isinstance(release_revision, str)
+            or not release_revision or len(release_revision) > 512
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in release_revision)):
+        raise StageError("invalid_release_revision", "Invalid release revision.")
+    body = {"files": files}
+    if release_revision is not None:
+        body["release_revision"] = release_revision
+    return sha256(REVISION_DOMAIN + _canonical_bytes(body)).hexdigest()
+
+
 def _compute_revision(files):
-    return sha256(REVISION_DOMAIN + _canonical_bytes({"files": files})).hexdigest()
+    return payload_revision(files)
 
 
 def _manifest_bytes(revision, files):
@@ -228,7 +239,7 @@ def _validate_remote_root(remote_root):
     return remote_root
 
 
-def _build_payload(source, approved_files):
+def _build_payload(source, approved_files, release_revision=None):
     if not approved_files:
         raise StageError("payload_required", "At least one approved --file path is required.")
     if isinstance(approved_files, (str, bytes)) or not isinstance(approved_files, (list, tuple)):
@@ -300,7 +311,7 @@ def _build_payload(source, approved_files):
         raise
     except (OSError, ValueError, RecursionError):
         raise StageError("invalid_source", "Source must be an accessible directory without symlink traversal.") from None
-    revision = _compute_revision(files)
+    revision = payload_revision(files, release_revision)
     return {
         "revision": revision,
         "files": files,
@@ -335,16 +346,24 @@ class SSHRunner:
         self.timeout = timeout
 
     def remote_command(self, operation, arguments):
-        if operation not in {"inspect", "prepare", "put", "commit"}:
+        if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "linux_lifecycle", "prepare", "put", "commit"}:
             raise StageError("invalid_operation", "Unsupported staging operation.")
         payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        helper = REMOTE_HELPER
+        if operation in ("linux_lifecycle", "observe_installed"):
+            import inspect
+            import remote_linux_runtime
+            bootstrap = ("import re\nBUNDLE_MODULES = " + repr(remote_linux_runtime.BUNDLE_MODULES)
+                         + "\n" + inspect.getsource(remote_linux_runtime.verify_bundle)
+                         + "\n" + inspect.getsource(remote_linux_runtime.execute_verified_bundle) + "\n")
+            helper = helper.replace("def main():\n    try:", bootstrap + "def main():\n    try:", 1)
         return " ".join(
             [
                 "python3",
                 "-I",
                 "-B",
                 "-c",
-                shlex.quote(REMOTE_HELPER),
+                shlex.quote(helper),
                 shlex.quote(operation),
                 shlex.quote(payload),
             ]
@@ -550,6 +569,7 @@ def _preview_state(
     port=None,
     known_hosts=None,
     runner=None,
+    release_revision=None,
 ):
     plan_report = install_plan.preview(plan, home)
     base = _base_report(plan_report, "preview")
@@ -599,7 +619,7 @@ def _preview_state(
     }
     base["target"] = target_info
     try:
-        payload = _build_payload(source, approved_files)
+        payload = _build_payload(source, approved_files, release_revision)
     except StageError as exc:
         report = _blocked_report(
             plan_report, [exc.message], [exc.code], mode="preview", ssh_used=False, target=target_info
@@ -610,7 +630,8 @@ def _preview_state(
     try:
         remote = runner.call(
             "inspect",
-            {"root": remote_root, "revision": payload["revision"], "files": payload["files"]},
+            {"root": remote_root, "revision": payload["revision"], "files": payload["files"],
+             **({"release_revision": release_revision} if release_revision is not None else {})},
         )
         summary = _remote_summary(remote, payload["files"])
     except StageError as exc:
@@ -707,6 +728,60 @@ def _preview_state(
     return report, payload, runner
 
 
+
+def observe_release(*, runner, destination, port, remote_root, expected_hostname,
+                    files, release_revision):
+    """Read and verify a staged generation through one host-bound SSH runner."""
+    destination = _validate_destination(destination)
+    remote_root = _validate_remote_root(remote_root)
+    if (not isinstance(expected_hostname, str) or not expected_hostname
+            or len(expected_hostname) > 253 or any(ord(c) < 33 or ord(c) > 126 for c in expected_hostname)):
+        raise StageError("invalid_identity", "Expected remote hostname is invalid.")
+    if (type(port) is not int or not 1 <= port <= 65535
+            or getattr(runner, "destination", None) != destination
+            or (getattr(runner, "port", None) or 22) != port
+            or not callable(getattr(runner, "call", None))):
+        raise StageError("host_mismatch", "SSH runner does not match the expected host and port.")
+    revision = payload_revision(files, release_revision)
+    response = runner.call("observe_release", {
+        "root": remote_root, "files": files, "revision": revision,
+        "release_revision": release_revision, "expected_hostname": expected_hostname,
+    })
+    expected_manifest = sha256(_manifest_bytes(revision, files)).hexdigest()
+    if (not isinstance(response, dict) or response.get("hostname") != expected_hostname
+            or response.get("root") != remote_root or response.get("revision") != revision
+            or response.get("manifest_sha256") != expected_manifest):
+        raise StageError("invalid_remote_response", "Remote release observation did not match its binding.")
+    return response
+
+def observe_services(*, runner, destination, port, remote_root, expected_hostname,
+                     files, release_revision, services):
+    """Observe only explicitly listed managed units bound to a verified release."""
+    allowed = {"opencode-stack-storage.service", "opencode-stack-litellm.service",
+               "opencode-stack-classification.service"}
+    if (not isinstance(services, list) or not services or len(set(services)) != len(services)
+            or any(not isinstance(name, str) or name not in allowed
+                   or sum(path.endswith("/" + name) for path in files) != 1 for name in services)):
+        raise StageError("invalid_services", "Services must be unique managed units in the release manifest.")
+    binding = observe_release(runner=runner, destination=destination, port=port,
+                              remote_root=remote_root, expected_hostname=expected_hostname,
+                              files=files, release_revision=release_revision)
+    result = runner.call("observe_services", {
+        "root": remote_root, "files": files, "revision": binding["revision"],
+        "release_revision": release_revision, "expected_hostname": expected_hostname,
+        "services": services,
+    })
+    states = result.get("services") if isinstance(result, dict) else None
+    if (not isinstance(result, dict) or result.get("hostname") != expected_hostname
+            or result.get("revision") != binding["revision"]
+            or result.get("manifest_sha256") != binding["manifest_sha256"]
+            or not isinstance(states, dict) or set(states) != set(services)
+            or any(value not in ("active", "inactive", "failed", "activating", "deactivating")
+                   for value in states.values())):
+        raise StageError("invalid_remote_response", "Remote service observation did not match its binding.")
+    return result
+
+
 def preview(
     plan,
     home,
@@ -719,6 +794,7 @@ def preview(
     port=None,
     known_hosts=None,
     runner=None,
+    release_revision=None,
 ):
     """Return a bounded preview; local-only plans never invoke SSH."""
     report, _, _ = _preview_state(
@@ -732,6 +808,7 @@ def preview(
         port=port,
         known_hosts=known_hosts,
         runner=runner,
+        release_revision=release_revision,
     )
     return report
 
@@ -749,6 +826,7 @@ def apply(
     port=None,
     known_hosts=None,
     runner=None,
+    release_revision=None,
 ):
     """Apply an approved preview, resuming any matching interrupted staging."""
     if (
@@ -770,6 +848,7 @@ def apply(
         port=port,
         known_hosts=known_hosts,
         runner=runner,
+        release_revision=release_revision,
     )
     result = {
         "schema_version": SCHEMA_VERSION,
@@ -868,7 +947,8 @@ def apply(
     try:
         committed = runner.call(
             "commit",
-            {"root": root, "revision": revision, "files": payload["files"]},
+            {"root": root, "revision": revision, "files": payload["files"],
+             **({"release_revision": release_revision} if release_revision is not None else {})},
         )
     except StageError as exc:
         result["status"] = "blocked"
@@ -1019,7 +1099,15 @@ def validate_payload(args):
         for other in paths[i + 1:]:
             if other.startswith(path + "/"):
                 fail("invalid_path", "Payload paths conflict as file and directory.")
-    digest = hashlib.sha256(DOMAIN + canonical({"files": files})).hexdigest()
+    release_revision = args.get("release_revision")
+    if release_revision is not None and (not isinstance(release_revision, str)
+            or not release_revision or len(release_revision) > 512
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in release_revision)):
+        fail("invalid_release_revision", "Invalid release revision.")
+    body = {"files": files}
+    if release_revision is not None:
+        body["release_revision"] = release_revision
+    digest = hashlib.sha256(DOMAIN + canonical(body)).hexdigest()
     if digest != revision:
         fail("revision_mismatch", "Payload revision does not match the supplied files.")
     return files, revision
@@ -1677,6 +1765,220 @@ def commit(args):
         os.close(root_fd)
 
 
+
+def observe_release(args):
+    files, revision = validate_payload(args)
+    expected = args.get("expected_hostname")
+    actual = identity().get("hostname")
+    if not isinstance(expected, str) or not expected or actual != expected:
+        fail("host_mismatch", "Remote hostname does not match the expected host.")
+    report = inspect(args)
+    release = report["release"]
+    if not report["root_exists"] or not release["exists"] or not release["matches"]:
+        fail("release_mismatch", "Remote staged generation is missing or differs.")
+    return {"hostname": actual, "root": args["root"], "revision": revision,
+            "manifest_sha256": hashlib.sha256(manifest_bytes(revision, files)).hexdigest()}
+
+def observe_services(args):
+    import subprocess
+    services = args.get("services")
+    files = args.get("files")
+    allowed = {"opencode-stack-storage.service", "opencode-stack-litellm.service",
+               "opencode-stack-classification.service"}
+    if (type(services) is not list or not services or len(services) != len(set(services))
+            or any(not isinstance(name, str) or name not in allowed
+                   or not isinstance(files, dict)
+                   or sum(path.endswith("/" + name) for path in files) != 1
+                   for name in services)):
+        fail("invalid_services", "Services must be managed units in the release manifest.")
+    binding = observe_release(args)
+    states = {}
+    for name in services:
+        try:
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "--user", "show", "--property=ActiveState",
+                 "--value", "--", name], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            fail("service_unavailable", "Cannot observe remote service state.")
+        state = result.stdout.decode("ascii", "strict").strip()
+        if result.returncode != 0 or state not in (
+                "active", "inactive", "failed", "activating", "deactivating"):
+            fail("service_unavailable", "Cannot observe remote service state.")
+        states[name] = state
+    return dict(binding, services=states)
+
+
+def observe_absent_baseline(args):
+    import subprocess
+    expected_host, expected_user = args.get("expected_hostname"), args.get("expected_user")
+    ident = identity()
+    if (ident["hostname"] != expected_host or ident["user"] != expected_user
+            or ident["platform"] != "linux" or pwd is None):
+        fail("host_mismatch", "Remote account or hostname does not match.")
+    home = os.path.realpath(pwd.getpwuid(os.geteuid()).pw_dir)
+    if args.get("home") != home:
+        fail("host_mismatch", "Remote home does not match the account.")
+    allowed = {"opencode-stack-storage.service", "opencode-stack-litellm.service",
+               "opencode-stack-classification.service"}
+    paths = args.get("file_paths")
+    prefix = ".config/systemd/user/"
+    if (type(paths) is not list or len(paths) != len(set(paths))
+            or any(type(path) is not str or not path.startswith(prefix)
+                   or path[len(prefix):] not in allowed for path in paths)):
+        fail("invalid_request", "Unsupported observation paths.")
+    # Descriptor-relative traversal refuses symlinks and never follows user input.
+    fd = os.open(home, DIR_FLAGS)
+    try:
+        for part in (".config", "systemd", "user"):
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                os.close(fd)
+                fd = None
+                break
+            os.close(fd)
+            fd = child
+        if fd is not None:
+            for name in allowed | {".opencode-stack-managed-units"}:
+                try:
+                    os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                fail("baseline_not_absent", "Managed service files or state already exist.")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    for name in sorted(allowed):
+        try:
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "--user", "show", "-p", "LoadState",
+                 "-p", "ActiveState", "--value", "--", name],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            fail("service_unavailable", "Cannot observe remote service state.")
+        lines = result.stdout.decode("ascii", "strict").splitlines()
+        if result.returncode != 0 or len(lines) != 2 or lines[1] != "inactive":
+            fail("baseline_not_absent", "Remote service is not confirmed inactive.")
+    return {"hostname": ident["hostname"], "user": ident["user"], "home": home,
+            "linux": {"status": "absent", "blocked": False, "conflict_codes": [],
+                      "active": False, "healthy": False, "managed": None, "units": {}},
+            "files": {path: None for path in paths}}
+
+
+def observe_installed(args):
+    import base64
+    ident = identity()
+    if (ident["hostname"] != args.get("expected_hostname")
+            or ident["user"] != args.get("expected_user") or pwd is None
+            or ident["platform"] != "linux"
+            or os.path.realpath(pwd.getpwuid(os.geteuid()).pw_dir) != args.get("home")):
+        fail("host_mismatch", "Remote account, hostname or home does not match.")
+    snapshot = args.get("stage_snapshot")
+    names = ("install_inventory", "managed_jobs", "service_lifecycle",
+             "preview_install", "install_plan", "linux_services")
+    if not isinstance(snapshot, dict):
+        fail("invalid_payload", "Pinned lifecycle snapshot is required.")
+    metadata = snapshot.get("lifecycle_files")
+    if not isinstance(metadata, dict) or set(metadata) != {"lifecycle/" + name + ".py" for name in names}:
+        fail("invalid_payload", "Invalid pinned lifecycle metadata.")
+    raw = sys.stdin.buffer.read(8000001)
+    if len(raw) > 8000000:
+        fail("invalid_payload", "Lifecycle input exceeds limit.")
+    try:
+        encoded = json.loads(raw.decode("ascii"))
+        if not isinstance(encoded, dict) or set(encoded) != {name + ".py" for name in names}:
+            fail("invalid_payload", "Invalid lifecycle input.")
+        bundle = {name: base64.b64decode(value, validate=True) for name, value in encoded.items()}
+        for name, data in bundle.items():
+            spec = metadata["lifecycle/" + name]
+            if (not isinstance(spec, dict) or spec.get("mode") != 0o600
+                    or spec.get("size") != len(data)
+                    or spec.get("sha256") != hashlib.sha256(data).hexdigest()):
+                fail("invalid_payload", "Lifecycle input differs from pinned manifest.")
+        read_only_operation = args.get("read_only_operation", "observe")
+        if read_only_operation not in ("observe", "check_ports"):
+            fail("invalid_operation", "Unsupported read-only operation.")
+        return execute_verified_bundle(
+            files=bundle, expected_digest=args["bundle_digest"],
+            expected_hostname=args["expected_hostname"], expected_user=args["expected_user"],
+            home=args["home"], operation=read_only_operation, plan=args["plan"],
+            snapshot=snapshot, file_paths=args.get("file_paths", []))
+    except Fail:
+        raise
+    except Exception:
+        fail("observation_failed", "Cannot verify remote installed baseline.")
+
+
+def linux_lifecycle(args):
+    files, revision = validate_payload(args)
+    ident = identity()
+    if (ident["hostname"] != args.get("expected_hostname")
+            or ident["user"] != args.get("expected_user") or pwd is None
+            or ident["platform"] != "linux"
+            or os.path.realpath(pwd.getpwuid(os.geteuid()).pw_dir) != args.get("home")):
+        fail("host_mismatch", "Remote account, hostname or home does not match.")
+    operation = args.get("operation")
+    if operation not in ("observe", "activate", "recover", "restore"):
+        fail("invalid_operation", "Unsupported lifecycle operation.")
+    observe_release(args)
+    snapshot = args.get("stage_snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("ssh_stage_files") != files:
+        fail("invalid_payload", "Staged lifecycle manifest differs from pinned snapshot.")
+    metadata = snapshot.get("lifecycle_files")
+    names = ("install_inventory", "managed_jobs", "service_lifecycle",
+             "preview_install", "install_plan", "linux_services")
+    if (not isinstance(metadata, dict)
+            or set(metadata) != {"lifecycle/" + name + ".py" for name in names}
+            or any(files.get(path) != spec for path, spec in metadata.items())):
+        fail("invalid_payload", "Lifecycle bundle differs from pinned snapshot.")
+    root_fd = open_root(args["root"])
+    releases = release = bundle_fd = None
+    try:
+        releases = open_sub(root_fd, "releases")
+        release = open_sub(releases, revision) if releases is not None else None
+        bundle_fd = open_sub(release, "lifecycle") if release is not None else None
+        if bundle_fd is None:
+            fail("release_mismatch", "Lifecycle bundle is missing.")
+        bundle = {}
+        for name in names:
+            filename = name + ".py"
+            spec = metadata["lifecycle/" + filename]
+            if check_file(bundle_fd, filename, spec) != "match":
+                fail("release_mismatch", "Lifecycle bundle differs from manifest.")
+            fd = os.open(filename, FILE_FLAGS, dir_fd=bundle_fd)
+            try:
+                data = bytearray()
+                while len(data) <= spec["size"]:
+                    chunk = os.read(fd, min(65536, spec["size"] + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if len(data) != spec["size"] or hashlib.sha256(data).hexdigest() != spec["sha256"]:
+                    fail("release_mismatch", "Lifecycle bundle changed while reading.")
+                bundle[filename] = bytes(data)
+            finally:
+                os.close(fd)
+        stage_name = args.get("stage_name")
+        if (not isinstance(stage_name, str) or not stage_name
+                or "/" in stage_name or stage_name in (".", "..")):
+            fail("invalid_path", "Invalid staged unit directory.")
+        stage_path = os.path.join(args["root"], "releases", revision, stage_name)
+        kwargs = {"files": bundle, "expected_digest": args["bundle_digest"],
+                  "expected_hostname": args["expected_hostname"], "expected_user": args["expected_user"],
+                  "home": args["home"], "operation": operation, "plan": args["plan"],
+                  "stage": stage_path, "snapshot": args.get("operation_snapshot", snapshot),
+                  "file_paths": args.get("file_paths", []), "upgrade": args.get("upgrade", False),
+                  "release_revision": args.get("release_revision"),
+                  "allow_plan_change": args.get("allow_plan_change", False)}
+        return execute_verified_bundle(**kwargs)
+    finally:
+        for fd in (bundle_fd, release, releases, root_fd):
+            if fd is not None:
+                os.close(fd)
+
+
 def main():
     try:
         if len(sys.argv) != 3:
@@ -1687,6 +1989,16 @@ def main():
             fail("invalid_request", "Invalid staging request.")
         if operation == "inspect":
             result = inspect(args)
+        elif operation == "observe_release":
+            result = observe_release(args)
+        elif operation == "observe_services":
+            result = observe_services(args)
+        elif operation == "observe_absent_baseline":
+            result = observe_absent_baseline(args)
+        elif operation == "linux_lifecycle":
+            result = linux_lifecycle(args)
+        elif operation == "observe_installed":
+            result = observe_installed(args)
         elif operation == "prepare":
             result = prepare(args)
         elif operation == "put":
