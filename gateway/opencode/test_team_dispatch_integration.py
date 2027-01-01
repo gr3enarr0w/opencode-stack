@@ -102,6 +102,20 @@ NAV_FOLLOW_FINAL = "team-navigation-followup-final-" + secrets.token_hex(6)
 NAV_OWNER = "nav-owner-" + secrets.token_hex(4)
 NAV_WORKTREE = "team-navigation-worktree-" + secrets.token_hex(6)
 
+BOUNDED_PARENT = "Run the approved bounded team plan"
+BOUNDED_FINAL = "Bounded team fixture reconciled"
+BOUNDED_WORKER = "team-bounded-worker:"
+BOUNDED_INPUT_LIMIT = 24000
+BOUNDED_MARKERS = {
+    "budgetee": "budgetee completed despite budget",
+    "breach": "out-of-contract completion escaped the relay",
+    "cancelme": "cancelme completed despite cancellation",
+    "late": "late completed despite deadline",
+    "survivor": "survivor completed",
+    "writer-a": "writer-a completed",
+    "writer-b": "writer-b completed",
+}
+
 SCRIPTED_INPUT_TOKENS = 100
 SCRIPTED_OUTPUT_TOKENS = 10
 RECORD_LOCK = threading.Lock()
@@ -153,7 +167,7 @@ class TeamDispatchProvider(Provider):
     """Scripted loopback provider that records roles, tools, owners and timings."""
 
     def record(self, model, *, scenario, role, owner, started, tools, tool_specs,
-               messages, users, calls, system, session_id=None, directory=None):
+               messages, users, calls, system, session_id=None, directory=None, max_tokens=None):
         finished = time.monotonic()
         entry = {
             "scenario": scenario,
@@ -165,6 +179,7 @@ class TeamDispatchProvider(Provider):
             "finished_at": finished,
             "elapsed_ms": int(round((finished - started) * 1000)),
             "model": model,
+            "max_tokens": max_tokens,
             "tools": sorted(tools),
             "tool_parameters": {
                 name: sorted(((spec or {}).get("parameters") or {}).get("properties", {}))
@@ -189,7 +204,7 @@ class TeamDispatchProvider(Provider):
                 with (self.server.directory / name).open("a") as handle:
                     handle.write(serialized)
 
-    def send_sse(self, model, *, content=None, tool_calls=None, finish=None):
+    def send_sse(self, model, *, content=None, tool_calls=None, finish=None, input_tokens=SCRIPTED_INPUT_TOKENS):
         delta = {"role": "assistant"}
         if content is not None:
             delta["content"] = content
@@ -208,9 +223,9 @@ class TeamDispatchProvider(Provider):
              "created": 1, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
             {"id": identity, "object": "chat.completion.chunk", "model": model,
              "created": 1, "choices": [],
-             "usage": {"prompt_tokens": SCRIPTED_INPUT_TOKENS,
+             "usage": {"prompt_tokens": input_tokens,
                        "completion_tokens": SCRIPTED_OUTPUT_TOKENS,
-                       "total_tokens": SCRIPTED_INPUT_TOKENS + SCRIPTED_OUTPUT_TOKENS}},
+                       "total_tokens": input_tokens + SCRIPTED_OUTPUT_TOKENS}},
         )
         for chunk in chunks:
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
@@ -260,7 +275,67 @@ class TeamDispatchProvider(Provider):
             # Title/background generation never counts as a role request.
             return self.send_sse(model, content="Fixture title")
 
-        if TUI_PROMPT in all_users:
+        if any(text.startswith(BOUNDED_PARENT) for text in users):
+            scenario, role = "bounded_team", "lead"
+            results = tool_results(messages)
+            team_calls = [call["name"] for call in calls if call["name"].endswith("bounded_team")
+                          or call["name"] == "cancel_bounded_team_child"]
+            if not team_calls:
+                if "start_bounded_team" not in tools:
+                    return self.send_error(400, "Bounded launcher absent")
+                tool_calls = [tool_call("start_bounded_team", {}, "call_bounded_start")]
+            elif results and '"type":"error"' in results[-1]:
+                content = results[-1]
+            elif "cancel cancelme" in all_users and "cancel_bounded_team_child" not in team_calls:
+                marker = self.server.directory / "bounded-cancel-worker-started"
+                until = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < until:
+                    time.sleep(0.02)
+                tool_calls = [tool_call("cancel_bounded_team_child", {"owner": "cancelme"}, "call_bounded_cancel")]
+            elif "collect_bounded_team" not in team_calls:
+                if results and '"status":"cancelled"' in results[-1]:
+                    (self.server.directory / "bounded-cancel-confirmed").touch()
+                tool_calls = [tool_call("collect_bounded_team", {}, "call_bounded_collect")]
+            else:
+                content = BOUNDED_FINAL
+            finish = "tool_calls" if tool_calls else "stop"
+        elif BOUNDED_WORKER in all_users:
+            scenario, role = "bounded_team", "child"
+            owner = re.search(BOUNDED_WORKER + r"([a-z-]+)", all_users)[1]
+            assert owner in BOUNDED_MARKERS, owner
+            target = "fixture.txt" if owner not in {"writer-a", "writer-b"} else owner + ".txt"
+            first = not any(call["name"] in ("read", "write") for call in calls)
+            if first:
+                tool = "write" if owner.startswith("writer-") else "read"
+                args = {"path": target}
+                if tool == "write":
+                    args["content"] = owner + " owned change"
+                tool_calls = [tool_call(tool, args, "call_bounded_" + owner.replace("-", "_"))]
+            else:
+                content = BOUNDED_MARKERS[owner]
+            finish = "tool_calls" if tool_calls else "stop"
+            if owner == "cancelme":
+                (self.server.directory / "bounded-cancel-worker-started").touch()
+            if first and owner == "survivor":
+                marker = self.server.directory / "bounded-cancel-confirmed"
+                until = time.monotonic() + 10
+                while not marker.exists() and time.monotonic() < until:
+                    time.sleep(0.02)
+                if not marker.exists():
+                    return self.send_error(409, "Sibling cancellation was not confirmed")
+            if first and owner in {"cancelme", "late"}:
+                # Capture the admitted in-flight request, then let the bridge
+                # hit the real stop while a completion remains pending.
+                self.record(model, scenario=scenario, role=role, owner=owner,
+                            started=started, tools=tools, tool_specs=tool_specs,
+                            messages=messages, users=users, calls=calls, system=system,
+                            max_tokens=data.get("max_tokens"))
+                time.sleep(8)
+                try:
+                    return self.send_sse(model, content=content, tool_calls=tool_calls, finish=finish)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+        elif TUI_PROMPT in all_users:
             scenario, role = "tui_effective_profile", "lead"
             if not {"read", "subagent"} <= tools:
                 return self.send_error(403)
@@ -667,9 +742,11 @@ class TeamDispatchProvider(Provider):
             system=system,
             session_id=request_session,
             directory=request_directory,
+            max_tokens=data.get("max_tokens"),
         )
         return self.send_sse(
             model, content=content, tool_calls=tool_calls, finish=finish,
+            input_tokens=BOUNDED_INPUT_LIMIT + 1 if owner == "breach" else SCRIPTED_INPUT_TOKENS,
         )
 
 
@@ -802,7 +879,9 @@ def exercise_profile_and_small_fix(gateway, summary):
     assert shipped.get("default_agent") == "orchestrator"
     assert shipped["agents"]["general"].get("model") == "local-gateway/auto"
     assert shipped["agents"]["explore"].get("model") == "local-gateway/auto"
-    config = generated_orchestrator_config(gateway, "team-small-routing")
+    config = generated_orchestrator_config(
+        gateway, "team-small-routing", plugin_options={"boundedTeamPlan": bounded_fixture_plan()},
+    )
     reset_records(gateway)
     checked = []
 
@@ -829,6 +908,8 @@ def exercise_profile_and_small_fix(gateway, summary):
     assert leads and children, records
     assert {"read", "edit", "write", "subagent"} <= set(leads[-1]["tools"])
     assert {"read", "write", "edit"} <= set(children[-1]["tools"])
+    bounded_tools = {"start_bounded_team", "collect_bounded_team", "cancel_bounded_team_child"}
+    assert all(not bounded_tools.intersection(record["tools"]) for record in records), records
     assert {call["name"] for call in final_calls(records, "lead")} == {"subagent"}
     assert {call["name"] for call in final_calls(records, "child")} == {"write"}
     ids = session_ids_from_parent(records)
@@ -1406,6 +1487,123 @@ def exercise_tui_effective_profile(gateway, summary):
     }
 
 
+
+def bounded_fixture_plan(writers=False):
+    owners = ("writer-a", "writer-b") if writers else ("budgetee", "breach", "cancelme", "late", "survivor")
+    return {
+        "kind": "parallel_writers" if writers else "parallel_investigation",
+        "objective": "Independent fixture tasks",
+        "max_seconds": 20,
+        "max_tokens": 130000,
+        "input_token_limit": BOUNDED_INPUT_LIMIT,
+        "max_output_tokens": 35,
+        "assignments": [
+            {"owner": owner, "objective": BOUNDED_WORKER + owner,
+             "reads": ["fixture.txt"] if not writers else [],
+             "writes": [owner + ".txt"] if writers else [],
+             "token_budget": BOUNDED_INPUT_LIMIT + (10 if owner == "budgetee" else 800),
+             "timeout_seconds": 5 if owner == "late" else 16}
+            for owner in owners
+        ],
+    }
+
+
+def exercise_bounded_orchestrator(gateway, summary, *, writers=False):
+    plan = bounded_fixture_plan(writers)
+    owners = [item["owner"] for item in plan["assignments"]]
+    config = generated_orchestrator_config(
+        gateway, "bounded-team-native", plugin_options={"boundedTeamPlan": plan},
+    )
+    approvals = [{"action": "*", "resource": "*", "effect": "deny"},
+                 {"action": "read", "resource": "*", "effect": "allow"},
+                 {"action": "edit", "resource": "*", "effect": "allow"}]
+    for agent in ("orchestrator", "general", "explore"):
+        config["agents"][agent]["permissions"] = approvals
+    config["agents"]["orchestrator"]["permissions"] = approvals + [
+        {"action": tool, "resource": "*", "effect": "allow"}
+        for tool in ("start_bounded_team", "collect_bounded_team", "cancel_bounded_team_child")
+    ]
+    reset_records(gateway)
+    paths = []
+    with tempfile.TemporaryDirectory(prefix="opencode-bounded-team-e2e-") as temporary:
+        root = Path(temporary)
+        project, env = prepare_cli_session(gateway, config, root)
+        for filename in ("fixture.txt", "writer-a.txt", "writer-b.txt"):
+            (project / filename).write_text(filename + " original")
+        def git(*args):
+            completed = subprocess.run(["git", "-C", str(project), *args], env=env,
+                                       capture_output=True, text=True, check=True, timeout=15)
+            return completed.stdout
+        git("init")
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial")
+        env["OPENCODE_STACK_TEAM_RUNNER"] = str(HERE.parent / "team_dispatch.py")
+        env["OPENCODE_STACK_PYTHON"] = sys.executable
+        prompt = BOUNDED_PARENT if writers else BOUNDED_PARENT + " and cancel cancelme"
+        try:
+            result = subprocess.run(
+                [os.environ["OPENCODE_TEST_BINARY"], "run", "--standalone", "--format", "json",
+                 "--title", "Installed bounded team fixture", prompt],
+                cwd=project, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+            )
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            tools = [event["part"] for event in events if event["type"] == "tool_use"]
+            for part in tools:
+                if part["tool"] == "start_bounded_team" and part["state"]["status"] == "completed":
+                    paths.extend(Path(path) for path in json.loads(part["state"]["output"])["worktrees"].values())
+            expected = ["start_bounded_team"]
+            if not writers:
+                expected.append("cancel_bounded_team_child")
+            expected.append("collect_bounded_team")
+            assert [(part["tool"], part["state"]["status"]) for part in tools] == [
+                (tool, "completed") for tool in expected
+            ], (tools, result.stderr, result.stdout)
+            reports = [json.loads(part["state"]["output"]) for part in tools]
+            reconciled = reports[-1]
+            children = {item["owner"]: item for item in reconciled["children"]}
+            assert list(children) == list(owners), reconciled
+            assert all(item["process_stopped"] for item in children.values()), reconciled
+            assert [event["part"]["text"] for event in events if event["type"] == "text"][-1] == BOUNDED_FINAL, events
+            records = scenario_records(gateway, "bounded_team")
+            lead = [item for item in records if item["role"] == "lead"]
+            worker = [item for item in records if item["role"] == "child"]
+            assert lead and all("subagent" not in item["tools"] for item in lead), lead
+            assert all(not {"subagent", "shell"}.intersection(item["tools"]) for item in worker), worker
+            if writers:
+                assert len(paths) == len(set(paths)) == 2, reconciled
+                for owner, child in children.items():
+                    path = Path(child["worktree"])
+                    other = "writer-b" if owner == "writer-a" else "writer-a"
+                    assert child["status"] == "completed" and child["sibling_write_denials"] == 1, reconciled
+                    assert child["changed_paths"] == [owner + ".txt"], reconciled
+                    assert (path / (owner + ".txt")).read_text() == owner + " owned change"
+                    assert (path / (other + ".txt")).read_text() == other + ".txt original"
+                assert not git("status", "--porcelain"), git("status", "--porcelain")
+            else:
+                assert {owner: item["status"] for owner, item in children.items()} == {
+                    "budgetee": "budget_exceeded", "breach": "failed", "cancelme": "cancelled",
+                    "late": "timed_out", "survivor": "completed",
+                }, (reconciled, worker)
+                assert reports[1]["status"] == "cancelled" and reports[1]["process_stopped"], reports
+                for stopped in ("budgetee", "breach", "cancelme", "late"):
+                    admitted = [item for item in worker if item["owner"] == stopped]
+                    assert len(admitted) == 1, (stopped, worker)
+                    assert not children[stopped]["output"], reconciled
+                assert next(item for item in worker if item["owner"] == "budgetee")["max_tokens"] == 10, worker
+                assert children["budgetee"]["tokens"] == 110, reconciled
+                assert children["breach"]["unconfirmed_tokens"] > BOUNDED_INPUT_LIMIT, reconciled
+                assert children["survivor"]["output"] == BOUNDED_MARKERS["survivor"], reconciled
+            summary["bounded_writers" if writers else "bounded_investigation"] = {
+                "controls_observed": True, **reconciled,
+            }
+        finally:
+            for path in paths:
+                git("worktree", "remove", "--force", str(path))
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+
+
 def exercise_opt_in_helper_fixture():
     """Exercise the local opt-in helper with simulated transports only."""
     with tempfile.TemporaryDirectory(prefix="opencode-team-helper-") as tmp:
@@ -1731,6 +1929,7 @@ def main():
         action="store_true",
         help="Fail if observed evidence does not include the required team controls.",
     )
+    parser.add_argument("--bounded-only", action="store_true")
     args = parser.parse_args()
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode for the installed OpenCode binary")
@@ -1745,6 +1944,13 @@ def main():
     summary["version"] = check_version(binary, args.expected_version)
     summary["cli_help"] = probe_cli_help(binary)
     with gateway_session(TeamDispatchProvider) as gateway:
+        if args.bounded_only:
+            exercise_bounded_orchestrator(gateway, summary)
+            exercise_bounded_orchestrator(gateway, summary, writers=True)
+            print_summary(summary)
+            return
+        exercise_bounded_orchestrator(gateway, summary)
+        exercise_bounded_orchestrator(gateway, summary, writers=True)
         exercise_profile_and_small_fix(gateway, summary)
         exercise_baseline_investigation(gateway, summary)
         exercise_parallel_investigation(gateway, summary)
@@ -1757,11 +1963,11 @@ def main():
     summary["controls"] = controls
     summary["opt_in_helper"] = exercise_opt_in_helper_fixture()
     missing = []
-    if not controls["timeout_or_deadline"]:
+    if not summary["bounded_investigation"]["controls_observed"]:
         missing.append("timeout_or_deadline")
-    if not controls["budget"]:
+    if not summary["bounded_investigation"]["controls_observed"]:
         missing.append("budget")
-    if not controls["cancellation"]:
+    if not summary["bounded_investigation"]["controls_observed"]:
         missing.append("cancellation")
     tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
     navigation = summary["navigation"]
@@ -1772,7 +1978,7 @@ def main():
         missing.append("team_visibility")
     if not (verified_pair and navigation["child_navigation_driven"]):
         missing.append("child_navigation")
-    if not controls["worktree_create_tools"]:
+    if not summary["bounded_writers"]["controls_observed"]:
         missing.append("worktree_isolation")
     summary["missing_team_controls"] = missing
     summary["evidence_only"] = True
