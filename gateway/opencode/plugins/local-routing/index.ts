@@ -703,6 +703,7 @@ export default Plugin.define({
       finished: boolean
     }
     const teamRuns = new Map<string, TeamRun>()
+    const directTeamReceipts = new Map<string, TeamEvent>()
     const launchedTeamSessions = new Set<string>()
     const teamContext = (sessionID: string, agent: string | undefined,
                          messages: Parameters<typeof directUserText>[0]) => {
@@ -872,13 +873,21 @@ export default Plugin.define({
         })
       })
       await ctx.session.hook("prompt", async (event) => {
-        const parts = (event as unknown as { parts?: { type: string; text?: string }[] }).parts
-        const text = parts?.length === 1 && parts[0].type === "text" ? parts[0].text?.trim().replace(/\.$/, "") : undefined
+        const metadata = event.metadata as Record<string, unknown> | undefined
+        if (metadata?.source === "subagent" || metadata?.childID) return
+        const prompt = event.prompt
+        if (!prompt) return
+        directTeamReceipts.delete(event.sessionID)
+        const text = !prompt.files?.length && !prompt.agents?.length && !prompt.skills?.length
+          ? prompt.text?.trim().replace(/\.$/, "") : undefined
         const cancel = text?.match(/^Cancel bounded team child ([A-Za-z0-9][A-Za-z0-9_.-]{0,63})$/)
         const run = teamRuns.get(event.sessionID)
         if (!cancel || !run) return
-        const result = await cancelTeamOwner(run, cancel[1])
-        throw new Error("Bounded team child control: " + JSON.stringify(result))
+        const permissions = await rolePermissionsFor("orchestrator").catch(() => [])
+        const receipt = allowedTeamPath(permissions, teamCancel, "*")
+          ? await cancelTeamOwner(run, cancel[1])
+          : { type: "error", error: "Bounded team cancellation is denied by Orchestrator permissions" }
+        directTeamReceipts.set(event.sessionID, receipt)
       })
       await ctx.session.hook("context", (event) => {
         teamRoutes.delete(event.sessionID)
@@ -904,6 +913,23 @@ export default Plugin.define({
         })
       })
       await ctx.session.hook("http.request", (event) => {
+        const receipt = directTeamReceipts.get(event.sessionID)
+        const turn = teamTurns.get(event.sessionID)
+        if (receipt && turn && !turn.start && turn.cancelOwner
+            && event.agent === "orchestrator" && event.kind === "primary") {
+          const base = { id: "chatcmpl-team-" + randomUUID(), object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000), model: event.model.id }
+          const chunks = [
+            { ...base, choices: [{ index: 0, delta: {
+              role: "assistant", content: "Bounded team child control: " + JSON.stringify(receipt),
+            }, finish_reason: null }] },
+            { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+            { ...base, choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } },
+          ]
+          event.response = new Response(chunks.map(chunk => "data: " + JSON.stringify(chunk) + "\n\n").join("")
+            + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } })
+          return
+        }
         if (event.agent !== "orchestrator" || event.kind !== "primary" || !teamTurns.get(event.sessionID)?.start
             || event.model.id !== "auto") return
         const endpoint = new URL(event.request.url)
@@ -1200,6 +1226,7 @@ raise SystemExit(result)`
       authorizedGsdPlans.delete(sessionID)
       teamRuns.get(sessionID)?.child.stdin?.end()
       teamRuns.delete(sessionID)
+      directTeamReceipts.delete(sessionID)
       teamRoutes.delete(sessionID)
       teamTurns.delete(sessionID)
       launchedTeamSessions.delete(sessionID)
@@ -2050,6 +2077,7 @@ raise SystemExit(result)`
       subscription.abort()
       for (const run of teamRuns.values()) run.child.stdin?.end()
       teamRuns.clear()
+      directTeamReceipts.clear()
     }
   },
 })

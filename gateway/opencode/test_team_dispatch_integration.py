@@ -18,6 +18,7 @@ import secrets
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -104,6 +105,9 @@ NAV_WORKTREE = "team-navigation-worktree-" + secrets.token_hex(6)
 
 BOUNDED_PARENT = "Run the approved bounded team plan"
 BOUNDED_FINAL = "Bounded team fixture reconciled"
+BOUNDED_DIRECT_START = BOUNDED_PARENT + "."
+BOUNDED_DIRECT_READY = "The bounded fixture team is active."
+BOUNDED_DIRECT_COLLECT = "Collect the bounded team result"
 BOUNDED_WORKER = "team-bounded-worker:"
 BOUNDED_INPUT_LIMIT = 24000
 BOUNDED_MARKERS = {
@@ -292,6 +296,8 @@ class TeamDispatchProvider(Provider):
                 while not marker.exists() and time.monotonic() < until:
                     time.sleep(0.02)
                 tool_calls = [tool_call("cancel_bounded_team_child", {"owner": "cancelme"}, "call_bounded_cancel")]
+            elif BOUNDED_DIRECT_START in users and BOUNDED_DIRECT_COLLECT not in users:
+                content = BOUNDED_DIRECT_READY
             elif "collect_bounded_team" not in team_calls:
                 if results and '"status":"cancelled"' in results[-1]:
                     (self.server.directory / "bounded-cancel-confirmed").touch()
@@ -1604,6 +1610,85 @@ def exercise_bounded_orchestrator(gateway, summary, *, writers=False):
                     path.parent.rmdir()
 
 
+def exercise_direct_bounded_cancel(gateway, summary):
+    plan = bounded_fixture_plan()
+    plan["assignments"] = [item for item in plan["assignments"] if item["owner"] in {"cancelme", "survivor"}]
+    config = generated_orchestrator_config(
+        gateway, "bounded-team-direct", plugin_options={"boundedTeamPlan": plan},
+    )
+    fixture = Path(gateway["OPENCODE_FIXTURE_DIR"])
+    for marker in ("bounded-cancel-worker-started", "bounded-cancel-confirmed"):
+        (fixture / marker).unlink(missing_ok=True)
+    reset_records(gateway)
+    with tempfile.TemporaryDirectory(prefix="opencode-direct-team-") as temporary:
+        project, env = prepare_cli_session(gateway, config, Path(temporary))
+        (project / "fixture.txt").write_text("disposable direct cancellation fixture")
+        env["OPENCODE_STACK_TEAM_RUNNER"] = str(HERE.parent / "team_dispatch.py")
+        env["OPENCODE_STACK_PYTHON"] = sys.executable
+        env["OPENCODE_PASSWORD"] = secrets.token_urlsafe(20)
+        binary = os.environ["OPENCODE_TEST_BINARY"]
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{port}"
+        with tempfile.TemporaryFile() as output:
+            server = subprocess.Popen(
+                [binary, "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                cwd=project, env=env, stdout=output, stderr=output, stdin=subprocess.DEVNULL,
+            )
+            try:
+                ready = f"server listening on {endpoint}".encode()
+                until = time.monotonic() + 8
+                while (time.monotonic() < until and server.poll() is None
+                       and ready not in os.pread(output.fileno(), 65536, 0).splitlines()):
+                    time.sleep(0.02)
+                assert ready in os.pread(output.fileno(), 65536, 0).splitlines()
+
+                def operator(prompt, session=None):
+                    attached = [binary, "run", "--server", endpoint, "--format", "json"]
+                    attached.extend(["--session", session] if session else ["--title", "Bounded operator cancellation"])
+                    return subprocess.run(
+                        [*attached, prompt], cwd=project, env=env,
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                    )
+
+                opened = operator(BOUNDED_DIRECT_START)
+                assert opened.returncode == 0 and BOUNDED_DIRECT_READY in opened.stdout, (opened.stdout, opened.stderr)
+                session = json.loads(opened.stdout.splitlines()[0])["sessionID"]
+                marker = fixture / "bounded-cancel-worker-started"
+                until = time.monotonic() + 8
+                while not marker.exists() and time.monotonic() < until:
+                    time.sleep(0.02)
+                assert marker.exists(), "the target child never started"
+                before_cancel = [item for item in scenario_records(gateway, "bounded_team") if item["role"] == "lead"]
+                stopped = operator("Cancel bounded team child cancelme", session)
+                receipt_text = stopped.stdout + stopped.stderr
+                assert "Bounded team child control" in receipt_text and "process_stopped" in receipt_text, receipt_text
+                assert "cancelled" in receipt_text and "cancelme" in receipt_text, receipt_text
+                after_cancel = [item for item in scenario_records(gateway, "bounded_team") if item["role"] == "lead"]
+                assert before_cancel == after_cancel, "direct cancellation reached the parent model"
+                (fixture / "bounded-cancel-confirmed").touch()
+                collected = operator(BOUNDED_DIRECT_COLLECT, session)
+                assert collected.returncode == 0 and BOUNDED_FINAL in collected.stdout, (collected.stdout, collected.stderr)
+                events = [json.loads(line) for line in collected.stdout.splitlines()]
+                parts = [event["part"] for event in events if event["type"] == "tool_use"]
+                assert [part["tool"] for part in parts] == ["collect_bounded_team"], parts
+                reconciled = json.loads(parts[0]["state"]["output"])
+                assert [(item["owner"], item["status"], item["process_stopped"])
+                        for item in reconciled["children"]] == [
+                            ("cancelme", "cancelled", True), ("survivor", "completed", True),
+                        ], reconciled
+                summary["direct_bounded_cancel"] = {"parent_model_called": False, **reconciled}
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+
 def exercise_opt_in_helper_fixture():
     """Exercise the local opt-in helper with simulated transports only."""
     with tempfile.TemporaryDirectory(prefix="opencode-team-helper-") as tmp:
@@ -1930,6 +2015,7 @@ def main():
         help="Fail if observed evidence does not include the required team controls.",
     )
     parser.add_argument("--bounded-only", action="store_true")
+    parser.add_argument("--direct-cancel-only", action="store_true")
     args = parser.parse_args()
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode for the installed OpenCode binary")
@@ -1943,14 +2029,22 @@ def main():
     }
     summary["version"] = check_version(binary, args.expected_version)
     summary["cli_help"] = probe_cli_help(binary)
+    sandbox = team_dispatch.containment.sandbox_support()
+    summary["bounded_sandbox"] = sandbox
+    if (args.bounded_only or args.direct_cancel_only) and not sandbox["supported"]:
+        parser.error(sandbox["reason"])
     with gateway_session(TeamDispatchProvider) as gateway:
-        if args.bounded_only:
-            exercise_bounded_orchestrator(gateway, summary)
-            exercise_bounded_orchestrator(gateway, summary, writers=True)
+        if args.direct_cancel_only:
+            exercise_direct_bounded_cancel(gateway, summary)
             print_summary(summary)
             return
-        exercise_bounded_orchestrator(gateway, summary)
-        exercise_bounded_orchestrator(gateway, summary, writers=True)
+        if sandbox["supported"]:
+            exercise_bounded_orchestrator(gateway, summary)
+            exercise_bounded_orchestrator(gateway, summary, writers=True)
+            exercise_direct_bounded_cancel(gateway, summary)
+        if args.bounded_only:
+            print_summary(summary)
+            return
         exercise_profile_and_small_fix(gateway, summary)
         exercise_baseline_investigation(gateway, summary)
         exercise_parallel_investigation(gateway, summary)
@@ -1963,11 +2057,11 @@ def main():
     summary["controls"] = controls
     summary["opt_in_helper"] = exercise_opt_in_helper_fixture()
     missing = []
-    if not summary["bounded_investigation"]["controls_observed"]:
+    if not summary.get("bounded_investigation", {}).get("controls_observed"):
         missing.append("timeout_or_deadline")
-    if not summary["bounded_investigation"]["controls_observed"]:
+    if not summary.get("bounded_investigation", {}).get("controls_observed"):
         missing.append("budget")
-    if not summary["bounded_investigation"]["controls_observed"]:
+    if not summary.get("direct_bounded_cancel"):
         missing.append("cancellation")
     tui_observation = summary["tui_effective_profile"]["team_visibility_observation"]
     navigation = summary["navigation"]
@@ -1978,7 +2072,7 @@ def main():
         missing.append("team_visibility")
     if not (verified_pair and navigation["child_navigation_driven"]):
         missing.append("child_navigation")
-    if not summary["bounded_writers"]["controls_observed"]:
+    if not summary.get("bounded_writers", {}).get("controls_observed"):
         missing.append("worktree_isolation")
     summary["missing_team_controls"] = missing
     summary["evidence_only"] = True

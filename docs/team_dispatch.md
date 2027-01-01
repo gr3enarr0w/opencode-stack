@@ -79,7 +79,8 @@ In an ordinary Orchestrator session, enter `Run the approved bounded team
 plan` to execute the configuration once for that session. Prompt text and
 worker reports cannot supply or replace the configured plan. The owner can
 append `and cancel alpha` to authorize that child stop, or enter
-`Cancel bounded team child alpha` while the run is active. The operator can
+`Cancel bounded team child alpha` while the run is active. The direct command
+reports the stop without a provider request. The operator can
 enter `Collect the bounded team result` in the same session if work is still
 running. If a child has already exited, inspect its actual outcome in the
 reconciled report. Close the parent process or delete the session to end its
