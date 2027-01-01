@@ -1,6 +1,7 @@
 """Terminal handoff and replay with local state and a simulated publisher."""
 
 import io
+import json
 import os
 from pathlib import Path
 import pwd
@@ -145,6 +146,49 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "remote branch"):
                 gsd_handoff._publish(payload, self.head)
             self.assertEqual(run.call_count, 1)
+
+    def test_post_create_mismatch_remains_in_flight_and_replay_creates_nothing(self):
+        import gsd_handoff
+        self.review()
+        actual_run = subprocess.run
+        calls = []
+        def fake_run(command, **kwargs):
+            if command[0] != "gh":
+                return actual_run(command, **kwargs)
+            calls.append(command)
+            if command[1] == "api":
+                output = self.head + "\n"
+            elif command[2] == "create":
+                output = "https://github.com/acme/project/pull/7\n"
+            else:
+                output = json.dumps({"number": 7, "url": "https://github.com/acme/project/pull/7",
+                    "title": "Fix app", "headRefName": "feature", "headRefOid": "0" * 40,
+                    "baseRefName": "main"})
+            return subprocess.CompletedProcess(command, 0, output, "")
+        with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
+            output = Terminal()
+            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
+            self.assertEqual(code, 2)
+            self.assertIn("differs from the approved handoff", output.getvalue())
+            output = Terminal()
+            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
+            self.assertEqual(code, 2)
+            self.assertIn("publication-in-flight-reconcile", output.getvalue())
+        self.assertEqual(sum(command[1:3] == ["pr", "create"] for command in calls), 1)
+        self.assertEqual(self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
+                         ["publication"]["state"], "publishing")
+
+    def test_publisher_accepts_only_matching_verified_pr_metadata(self):
+        import gsd_handoff
+        payload = {"remote": "acme/project", "head": "feature", "base": "main",
+                   "title": "Fix app", "body": "fixture"}
+        url = "https://github.com/acme/project/pull/7"
+        outputs = [self.head, url, json.dumps({"number": 7, "url": url, "title": "Fix app",
+                   "headRefName": "feature", "headRefOid": self.head, "baseRefName": "main"})]
+        with patch("gsd_handoff.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, output, "") for output in outputs]) as run:
+            self.assertEqual(gsd_handoff._publish(payload, self.head), {"number": 7, "url": url})
+            self.assertEqual(run.call_count, 3)
 
 
 if __name__ == "__main__":

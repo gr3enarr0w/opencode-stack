@@ -1,6 +1,7 @@
 """Interactive, explicitly approved native GSD handoff through tracker #91."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -36,10 +37,25 @@ def _publish(payload, expected_head):
         text=True, capture_output=True, check=True, timeout=120, env=env,
     )
     url = result.stdout.strip()
-    match = re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)", url)
-    if not match:
+    match = re.fullmatch(r"https://github\.com/([^/]+)/([^/]+)/pull/([1-9][0-9]*)", url)
+    if not match or f"{match.group(1)}/{match.group(2)}".casefold() != payload["remote"].casefold():
         raise ValueError("publisher did not return a single PR URL; reconcile the attempt")
-    return {"number": int(match.group(1)), "url": url}
+    number = int(match.group(3))
+    view = subprocess.run(
+        ["gh", "pr", "view", str(number), "--repo", payload["remote"], "--json",
+         "number,url,title,headRefName,headRefOid,baseRefName"],
+        text=True, capture_output=True, check=True, timeout=30, env=env,
+    )
+    try:
+        observed = json.loads(view.stdout)
+    except (TypeError, ValueError):
+        raise ValueError("published PR could not be verified; reconcile the attempt") from None
+    expected = {"number": number, "url": url, "title": payload["title"],
+                "headRefName": payload["head"], "headRefOid": expected_head,
+                "baseRefName": payload["base"]}
+    if not isinstance(observed, dict) or any(observed.get(key) != value for key, value in expected.items()):
+        raise ValueError("published PR differs from the approved handoff; reconcile the attempt")
+    return {"number": number, "url": url}
 
 
 def main(argv=None, *, stdin=None, stdout=None, publisher=None):
