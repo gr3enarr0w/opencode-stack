@@ -211,7 +211,7 @@ class ChildOutcome:
 
 @dataclass(frozen=True)
 class ChildRecord:
-    """Recorded outcome for one named owner, including terminal status."""
+    """Recorded outcome and transport-thread liveness at return for one owner."""
 
     owner: str
     agent: str
@@ -225,6 +225,7 @@ class ChildRecord:
     worktree: dict | None
     session_id: str | None
     error: str | None
+    transport_thread_alive_at_return: bool = False
 
     def as_dict(self):
         return {
@@ -240,6 +241,7 @@ class ChildRecord:
             "worktree": self.worktree,
             "session_id": self.session_id,
             "error": self.error,
+            "transport_thread_alive_at_return": self.transport_thread_alive_at_return,
         }
 
 
@@ -650,6 +652,7 @@ def _execute(plans, transport, *, max_tokens, run_seconds, external_cancel,
             worktree=plan.worktree,
             session_id=session_id,
             error=error,
+            transport_thread_alive_at_return=threads[index].is_alive(),
         ))
     return tuple(records), stop_reason
 
@@ -688,6 +691,10 @@ def _build_result(*, mode, team_launched, records, stop_reason,
         "budget_exceeded_owners": [
             record.owner for record in records
             if record.status == "budget_exceeded"
+        ],
+        "live_transport_owners": [
+            record.owner for record in records
+            if record.transport_thread_alive_at_return
         ],
         "changed_paths": {
             record.owner: list(record.changed_paths)

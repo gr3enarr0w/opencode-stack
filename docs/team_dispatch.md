@@ -58,9 +58,16 @@ and leaves every shipped profile, agent and permission unchanged.
   changed paths against each owner's writable paths. The resulting workdirs
   can be reviewed, committed and integrated with `worktree_isolation`.
 - Timeouts, budget overruns, ownership violations and explicit cancellation
-  set the shared cancellation event, stop pending owners, and keep terminal
-  status visible per owner. Transport failures fail only that owner unless a
-  bound is exceeded.
+  set the shared cancellation event and keep terminal status visible per
+  owner. The transport must observe the event and stop its own work: the
+  helper cannot terminate a non-cooperative transport. Token usage is checked
+  when a transport returns, so a budget overrun can already have occurred.
+  Transport failures fail only that owner unless a bound is exceeded.
+- Each returned child record includes `transport_thread_alive_at_return`; the
+  reconciled result lists `live_transport_owners`. A live thread means work
+  may continue after the helper returns, even when its result is marked timed
+  out or cancelled. A finished thread does not prove an external worker has
+  stopped; the transport must confirm that separately.
 - `compare_to_solo_baseline(team_result, solo_result)` records elapsed time,
   tokens, rework and child count deltas against a supplied solo baseline.
 
@@ -87,7 +94,42 @@ assert result.reconciled["completed_owners"] == ["alpha", "beta"]
 The transport contract is the only execution boundary. Regression tests use a
 simulated transport and local disposable fixtures; the integration probe also
 records this simulated helper fixture. Nothing wires the helper into automatic
-OpenCode dispatch or TUI controls.
+OpenCode dispatch or TUI controls. Its timeout, cancellation and token checks
+are not hard limits on native OpenCode workers.
+
+## Installed-path baseline
+
+On 2027-01-01, the strict probe ran `/Users/ceverson/.local/bin/opencode`
+version 2.7.0 with a disposable generated profile, loopback scripted provider
+and temporary LiteLLM proxy. It exited with the expected missing-controls
+failure: timeout/deadline, budget, cancellation and worktree isolation were
+not exposed through the ordinary Orchestrator delegation path. The small fix
+used one General child and no team tool. Two named investigation children
+overlapped and produced a reconciled parent result. The scripted team used 660
+tokens in 1,564 ms versus 440 tokens in 536 ms for the scripted solo baseline;
+both recorded zero fixture rework. These are fixture measurements, not hosted
+usage or a performance claim. Two native writers both wrote the same fixture
+path in the shared workspace, with no separate worktrees observed.
+
+The same run drove parent and child views and matched their session IDs to the
+local receipt. It did not demonstrate a bounded integrated team transport.
+The prior [#483](https://github.com/gr3enarr0w/opencode-stack/pull/483)
+evidence covers separate writer worktrees and cooperative cancellation; the
+[#559](https://github.com/gr3enarr0w/opencode-stack/pull/559) evidence covers
+installed child navigation, including 2.6.7. A production adapter still needs
+actual worker termination and enforceable accounting before these controls can
+be claimed on the ordinary path. Hosted behavior was not exercised in this
+baseline.
+
+The [native job controls](background_jobs.md) require a job ID that the server
+lists under the exact owner session before they request cancellation. The
+ordinary delegation receipt identifies a child session; this probe does not
+establish a mapping from that receipt to an active job ID or show that a job
+cancel stops the child model run. Session abort is a separate operation. A
+native adapter would need to bind each child to its own cancellable execution,
+confirm termination, reserve or enforce usage before further requests, and
+carry permissions into each writer worktree. A missing or uncertain control
+must remain an explicit failure rather than a reported successful cancellation.
 
 Run the focused regressions with:
 
@@ -217,9 +259,9 @@ Open items include:
 - Whether installed OpenCode 2.6.7 exposes named ownership, elapsed/time,
   budget, cancellation, child navigation, and current team visibility in the
   TUI/effective profile rather than only native background subagent wrappers.
-  The opt-in helper supplies local bounded enforcement for callers that invoke
-  it explicitly; it does not add those controls to the native tool schema or
-  TUI.
+  The opt-in helper signals cancellation and checks returned usage for callers
+  that invoke it explicitly; it does not add hard controls to the native tool
+  schema or TUI.
 - Automatic native parallel-writer worktrees remain a native gap; the opt-in
   helper creates separate worktrees through `worktree_isolation` and rejects
   contradictory file ownership, and its reported transport change paths must

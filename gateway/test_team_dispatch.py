@@ -180,6 +180,33 @@ class TeamDispatchTests(unittest.TestCase):
         self.assertEqual(sorted(calls), ["alpha", "beta"])
         self.assertEqual(cancelled, {"alpha": True, "beta": True})
 
+    def test_timeout_reports_transport_threads_still_running(self):
+        release = threading.Event()
+        entered = threading.Barrier(2)
+
+        def transport(request):
+            entered.wait(timeout=2)
+            release.wait(2)
+            return {"output": "late", "tokens": 1}
+
+        request = DispatchRequest(
+            "parallel_investigation", "inspect", (
+                Assignment("alpha", "explore", "one", reads=("a.txt",)),
+                Assignment("beta", "explore", "two", reads=("b.txt",)),
+            ),
+        )
+        try:
+            result = dispatch(request, transport=transport, opt_in=True,
+                              max_seconds=0.1, max_tokens=100,
+                              cancel_grace_seconds=0.01)
+            self.assertEqual(result.status, "timed_out")
+            self.assertEqual(result.reconciled["output"], "")
+            self.assertEqual(result.reconciled["live_transport_owners"], ["alpha", "beta"])
+            self.assertTrue(all(child.as_dict()["transport_thread_alive_at_return"]
+                                for child in result.children))
+        finally:
+            release.set()
+
     def test_budget_overrun_cancels_sibling_and_keeps_within_limit(self):
         cancelled = {}
 
