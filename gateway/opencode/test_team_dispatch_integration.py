@@ -1533,6 +1533,7 @@ class SplitProviderBoundary(TeamDispatchProvider):
             return super().do_POST()
         if model != "auto" or auth != "Bearer " + self.server.gateway_key:
             return self.send_error(403)
+        self.server.accepted_auto.append(1)
         headers = {"Content-Type": "application/json",
                    "Authorization": "Bearer " + self.server.gateway_key}
         headers.update({name: value for name, value in self.headers.items()
@@ -1556,6 +1557,8 @@ def split_provider_config(gateway, plan):
     from provider_profiles import generate
     with ThreadingHTTPServer(("127.0.0.1", 0), SplitProviderBoundary) as server:
         server.directory = Path(gateway["OPENCODE_FIXTURE_DIR"])
+        server.accepted_auto = []
+        gateway["split_accepted_auto"] = server.accepted_auto
         server.gateway_url = gateway["OPENCODE_FIXTURE_GATEWAY"]
         server.gateway_key = gateway["OPENCODE_FIXTURE_KEY"]
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1588,12 +1591,18 @@ def split_provider_config(gateway, plan):
             server.shutdown()
 
 
-def exercise_bounded_orchestrator(gateway, summary, *, writers=False, split_config=None):
+def exercise_bounded_orchestrator(gateway, summary, *, writers=False, split_config=None, denied=False):
     plan = bounded_fixture_plan(writers)
     owners = [item["owner"] for item in plan["assignments"]]
     config = split_config or generated_orchestrator_config(
         gateway, "bounded-team-native", plugin_options={"boundedTeamPlan": plan},
     )
+    if denied:
+        assert split_config
+        config["policies"] = [rule for rule in config["policies"]
+                              if rule.get("resource") != "local-gateway"]
+        config["policies"].append({"action": "provider.use", "resource": "local-gateway", "effect": "deny"})
+        gateway["split_accepted_auto"].clear()
     approvals = [{"action": "*", "resource": "*", "effect": "deny"},
                  {"action": "read", "resource": "*", "effect": "allow"},
                  {"action": "edit", "resource": "*", "effect": "allow"}]
@@ -1635,6 +1644,16 @@ def exercise_bounded_orchestrator(gateway, summary, *, writers=False, split_conf
             for part in tools:
                 if part["tool"] == "start_bounded_team" and part["state"]["status"] == "completed":
                     paths.extend(Path(path) for path in json.loads(part["state"]["output"])["worktrees"].values())
+            if denied:
+                assert tools and tools[0]["tool"] == "start_bounded_team", tools
+                assert tools[0]["state"]["status"] == "error", tools
+                assert not gateway["split_accepted_auto"], gateway["split_accepted_auto"]
+                assert not [item for item in scenario_records(gateway, "bounded_team")
+                            if item["role"] == "child"]
+                summary["bounded_split_provider_denied"] = {
+                    "start_status": "error", "accepted_auto_requests": 0,
+                }
+                return
             expected = ["start_bounded_team"]
             if not writers:
                 expected.append("cancel_bounded_team_child")
@@ -1657,8 +1676,14 @@ def exercise_bounded_orchestrator(gateway, summary, *, writers=False, split_conf
                 assert len(lead) == 3 and all(item["model"] == "gpt-6.2-sol" for item in lead), lead
                 assert worker and {item["owner"] for item in worker} == set(owners), worker
                 assert all(item["model"] == "fixture-light" for item in worker), worker
-                summary["bounded_split_provider"] = {"lead_model": "sol", "worker_model": "auto",
-                    "lead_requests": len(lead), "owners": owners, "reconciled": reconciled}
+                accepted_auto = len(gateway["split_accepted_auto"])
+                assert accepted_auto >= len(worker), (accepted_auto, worker)
+                summary["bounded_split_provider"] = {
+                    "lead_model": "gpt-6.2-sol", "worker_model": "auto",
+                    "lead_requests": len(lead), "accepted_auto_requests": accepted_auto,
+                    "reconciliation_count": sum(part["tool"] == "collect_bounded_team" for part in tools),
+                    "owners": owners, "reconciled": reconciled,
+                }
             if writers:
                 assert len(paths) == len(set(paths)) == 2, reconciled
                 for owner, child in children.items():
@@ -2121,6 +2146,7 @@ def main():
         if args.split_provider_only:
             with split_provider_config(gateway, bounded_fixture_plan(writers=True)) as config:
                 exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config)
+                exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config, denied=True)
             print_summary(summary)
             return
         if args.direct_cancel_only:
@@ -2130,6 +2156,7 @@ def main():
         if sandbox["supported"]:
             with split_provider_config(gateway, bounded_fixture_plan(writers=True)) as config:
                 exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config)
+                exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config, denied=True)
             exercise_bounded_orchestrator(gateway, summary)
             exercise_bounded_orchestrator(gateway, summary, writers=True)
             exercise_direct_bounded_cancel(gateway, summary)
