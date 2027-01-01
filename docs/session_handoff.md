@@ -253,7 +253,9 @@ a suite failure or retrying the gated action.
 ### Isolated interactive TUI evidence
 
 The installed `/Applications/OpenCode.app/Contents/Resources/opencode-cli`
-reported **2.7.0**. In both standalone and shared loopback fixture modes, the
+reported **2.7.0**. A separate disposable official package reported **2.6.7**;
+both binaries gave the following results. In standalone and shared loopback
+fixture modes, the
 `/sessions` picker opened the older conversation, and the command palette's
 `Fork session` → `Full session` created a distinct branch. The branch retained
 source history and received a scripted marker; the source payload stayed
