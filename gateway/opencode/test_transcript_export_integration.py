@@ -1344,7 +1344,8 @@ def local_export_evidence():
                     "text": (
                         "Fixture prompt " + PARENT_PROMPT + "\n\n"
                         "```python\nprint('" + USER_CODE_MARKER + "')\n```\n"
-                        "credential=" + FAKE_CREDENTIAL
+                        "credential=" + FAKE_CREDENTIAL + "\n"
+                        "OPENCODE_GATEWAY_KEY=" + FAKE_GATEWAY_CREDENTIAL
                     ),
                 }],
             },
@@ -1467,8 +1468,8 @@ def local_export_evidence():
         assert result.stdout.strip() == str(managed_output)
         managed_text = managed_output.read_text(encoding="utf-8")
         assert all(marker in managed_text for name, marker in MARKERS.items()
-                   if name != "fake_credential")
-        assert FAKE_CREDENTIAL not in managed_text
+                   if name not in CREDENTIAL_MARKERS)
+        assert all(MARKERS[name] not in managed_text for name in CREDENTIAL_MARKERS)
         assert transcript_export.REDACTED in managed_text
         assert managed_output.stat().st_mode & 0o777 == 0o600
         refused = subprocess.run([*managed, str(managed_output)], env=managed_env,
@@ -1605,7 +1606,8 @@ def local_export_evidence():
                 "# credential=" + transcript_export.REDACTED in sanitized
             ),
             "raw_credential_removed": raw_counts["fake_credential"] == 6
-            and sanitized_counts["fake_credential"] == 0,
+            and raw_counts["fake_gateway_credential"] == 1
+            and all(sanitized_counts[name] == 0 for name in CREDENTIAL_MARKERS),
             "details_preserved": all(
                 sanitized_counts[name] > 0
                 for name in (
@@ -1628,7 +1630,7 @@ def local_export_evidence():
             "editor_export_mode": oct(Path(editor_path).stat().st_mode & 0o777),
             "editor_details_preserved": editor_details_preserved,
             "editor_credential_removed": (
-                editor_counts["fake_credential"] == 0
+                all(editor_counts[name] == 0 for name in CREDENTIAL_MARKERS)
                 and transcript_export.REDACTED in editor_text
             ),
             "editor_capture_present": editor_capture.is_file(),
