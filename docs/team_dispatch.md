@@ -113,12 +113,10 @@ path in the shared workspace, with no separate worktrees observed.
 
 The same run drove parent and child views and matched their session IDs to the
 local receipt. It did not demonstrate a bounded integrated team transport.
-The official pinned 2.6.7 binary reported the same four missing controls in
-the disposable fixture.
 The prior [#483](https://github.com/gr3enarr0w/opencode-stack/pull/483)
 evidence covers separate writer worktrees and cooperative cancellation; the
 [#559](https://github.com/gr3enarr0w/opencode-stack/pull/559) evidence covers
-installed child navigation, including 2.6.7. A production adapter still needs
+installed child navigation. A production adapter still needs
 actual worker termination and enforceable accounting before these controls can
 be claimed on the ordinary path. Hosted behavior was not exercised in this
 baseline.

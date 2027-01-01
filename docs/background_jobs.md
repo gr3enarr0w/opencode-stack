@@ -1,6 +1,6 @@
 # OpenCode background jobs and reconnect (#442)
 
-Use native controls first. This branch adds a baseline probe and an explicit, owner-scoped supervisor fallback for controls the connected server does not expose; it does not modify the live profile, grant permissions, change key bindings, or add UI controls. The current 2.6.7 baseline observed that `--server` attach and client reconnect rendered the owner and left active workers progressing, while an active child-session abort returned HTTP 404. Other native TUI behavior remains in the manual checklist below. A fixture result does not establish behavior for a personal profile or every client/server combination.
+Use native controls first. The installed OpenCode 2.7.0 fixture reattached both owners while their workers kept running. An exact child-session interrupt stopped its build while the sibling continued. The owner-scoped supervisor provides controls for jobs explicitly launched through it. These observations apply to the disposable server and fixture profile.
 
 ## Run the isolated baseline
 
@@ -62,8 +62,9 @@ must retain the correct cursor for the same PTY and server and separately
 verify the resulting stream. A connection closing before the requested replay
 window expires returns an error because the output may be incomplete; output
 already written to stdout can be partial. Missing advertised routes fail closed. This
-adapter has simulated transport coverage; compatibility with installed 2.6.7
-and native terminal selection remains unverified where loopback is unavailable.
+adapter has simulated transport coverage. The installed 2.7.0 check verified
+owner-scoped cancellation and refused a repeat after the job disappeared.
+The TUI fixture exercises persistent pane selection separately. [Native cancellation evidence](https://github.com/gr3enarr0w/opencode-stack/pull/563)
 
 When the native server lacks a needed owner, status, recent-output, or cancellation control, use the explicit local CLI for commands you launch through it. It records one private job directory per command under `--state-dir` (default `$XDG_STATE_HOME/opencode/background-jobs`, or `~/.local/state/opencode/background-jobs`). Use a disposable state directory for fixtures. The owner is an exact identifier such as the OpenCode session ID; jobs are never listed or mutated across owners.
 
@@ -141,7 +142,7 @@ Check for `active` before cancellation and `stopped` after. `unknown` is not pro
 
 ## Open verification gaps
 
-- Native 2.6.7 per-job cancellation and unconsumed job state remain unverified/unsupported; the active child abort probe returned HTTP 404 in the baseline. Native active child output and a correlated shell timeout still need evidence. The automated native pane scenario verifies selection, input and replay only for the disposable server and profile it exercises. Record the actual 2.6.7 TUI behavior for Ctrl+B, the pane and selector, child controls, and which results stay unconsumed. The automated route inventory has finite probe paths and is not proof that an undiscovered operation does not exist. Native per-job cancellation is not exercised automatically; the automated abort diagnostic targets a bound child session only.
+- Native active child output, a correlated shell timeout, and unconsumed job state still need evidence. The automated native pane scenario verifies selection, input and replay for its disposable server and profile. Per-job cancellation evidence comes from the installed API check above. The automated abort diagnostic targets a bound child session.
 - Use the manual fixture to check native selector actions, PTY input, and PTY replay on another effective profile or client/server pair. The offline PTY regression validates worker receipts, not OpenCode's terminal implementation. For #426, share the `client_disconnect`, `descendant_binding`, `tui_child_attach`, `recent_output_snapshot`, and `manual_replay_after` rows when available. Same-server client reattachment is the only reconnect scenario here. The probe persists nothing beyond its disposable server and workspace; it proves nothing about server restart, crash, host reboot, replay retention, or orphan repair. The supervisor CLI persists only local job metadata/output and cannot repair processes that detached into another session or survived a host crash.
 - Verify old-server presentation only after confirming the server's capabilities and compatible client controls. Inventory-only mode does not verify TUI presentation or capability enforcement. The fallback adds no UI surface, does not infer approvals or permissions from process observations, and requires an explicit operator invocation; it is not a permission grant or sandbox. Local `--pty` input/replay is verified only by the offline supervisor regression, not inside a native OpenCode terminal pane; prototype persistence is limited to the supervisor lifetime and private state directory, replay is a text tail rather than terminal emulation, and native selector/pane identity remains a manual check. It supervises only commands started through its CLI and does not adopt or signal an already-running native server-owned child whose abort route returned 404. Its state directory is private but not encrypted, output is read as a bounded tail, and cancellation covers the job's verified process group only.
 
