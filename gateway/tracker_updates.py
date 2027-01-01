@@ -21,7 +21,7 @@ UNSAFE_MARKDOWN = re.compile(r"(?mi)^\s*(?:`{3,}|~{3,})|<!--|<\?|<![A-Z]|</?[a-z
 def resume_gsd_handoff(*, tracker, project, state_dir, profile, delivery_id,
                        owner, authorized, branch, head, title, broker,
                        session_id, request_id, forge, remote,
-                       base_branch="main", base_oid=None, published_result=None,
+                       base_branch="main", base_oid=None, expected_handoff_digest=None, published_result=None,
                        changes=None, risks=None, links=None):
     """Resume a reviewed handoff for an explicitly bound tracker and project.
 
@@ -44,7 +44,7 @@ def resume_gsd_handoff(*, tracker, project, state_dir, profile, delivery_id,
         branch=branch, head=head, changes=changes, risks=risks, links=links,
         broker=broker, session_id=session_id, request_id=request_id,
         forge=forge, remote=remote, base_branch=base_branch, base_oid=base_oid,
-        published_result=published_result,
+        expected_handoff_digest=expected_handoff_digest, published_result=published_result,
     )
 
 

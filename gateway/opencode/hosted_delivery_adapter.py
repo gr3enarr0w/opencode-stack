@@ -171,7 +171,8 @@ def prepare_reviewed_handoff(store, delivery_id, *, owner, authorized,
 
 def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
                              broker, session_id, request_id, forge, remote,
-                             base_branch="main", branch=None, head=None, base_oid=None):
+                             base_branch="main", branch=None, head=None, base_oid=None,
+                             expected_handoff_digest=None):
     """Publish only an accepted, prepared, non-stale handoff at most once."""
     status = _recovery_status(
         store, delivery_id, owner=owner, authorized=authorized,
@@ -193,6 +194,7 @@ def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
             delivery_id, owner=owner, authorized=authorized, broker=broker,
             session_id=session_id, request_id=request_id, forge=forge,
             remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
+            expected_handoff_digest=expected_handoff_digest,
         )
     # Replaying a terminal or in-flight effect must not call the publisher
     # callback again. Branch identity was checked above, so the store can
@@ -200,8 +202,9 @@ def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
     return store.publish_handoff(
         delivery_id, owner=owner, authorized=authorized, broker=broker,
         session_id=session_id, request_id=request_id,
-        forge=lambda payload: _no_publication(),
+        forge=None,
         remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
+        expected_handoff_digest=expected_handoff_digest,
     )
 
 
@@ -209,7 +212,8 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
                             branch=None, head=None, changes=None, risks=None,
                             links=None, broker=None, session_id=None,
                             request_id=None, forge=None, remote=None,
-                            base_branch="main", base_oid=None, published_result=None):
+                            base_branch="main", base_oid=None, expected_handoff_digest=None,
+                            published_result=None):
     """Resume a durable reviewed handoff using explicit recovery inputs.
 
     Status is read first so stale work and missing publication inputs fail
@@ -254,10 +258,12 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
         store.reconcile_effect(
             delivery_id, "handoff:publish", published_result,
             owner=owner, authorized=authorized,
+            publication_target={"branch": branch, "head": head, "remote": remote,
+                                "base": base_branch, "base_oid": base_oid},
         )
     if (
         broker is None or session_id is None or request_id is None
-        or forge is None or remote is None
+        or remote is None or (forge is None and status["publication_state"] not in ("publishing", "published", "denied"))
     ):
         return RecoveryAction(
             "blocked", "publication-inputs-required",
@@ -267,11 +273,8 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
         store, delivery_id, owner=owner, authorized=authorized, broker=broker,
         session_id=session_id, request_id=request_id, forge=forge,
         remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
+        expected_handoff_digest=expected_handoff_digest,
     )
-
-
-def _no_publication():
-    raise RuntimeError("publication replay must not invoke publisher")
 
 
 def validate_opt_in(opt_in):

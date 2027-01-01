@@ -1540,7 +1540,7 @@ class RecoveryStore:
             return EffectClaim(key, None, "completed", False, normalized)
 
     def reconcile_effect(self, delivery_id: str, effect_key: str, result, *,
-                         owner: str, authorized: bool) -> EffectClaim:
+                         owner: str, authorized: bool, publication_target: Mapping | None = None) -> EffectClaim:
         """Record an externally verified result for an interrupted claim."""
         key = self._effect_key(effect_key)
         normalized = _structured(result, "effect result")
@@ -1550,7 +1550,12 @@ class RecoveryStore:
                 publication = json.loads(delivery["publication"] or "null")
                 if not isinstance(publication, dict) or not publication.get("remote"):
                     raise RecoveryConflict("publication binding is unavailable")
-                normalized = _validated_pr(normalized, publication["remote"])
+                if publication_target is not None:
+                    self._check_branch(delivery, publication_target["branch"], publication_target["head"])
+                    if any(publication_target[name] != publication.get(name) for name in ("remote", "base", "base_oid")):
+                        raise RecoveryConflict("reconciliation target differs from the publication claim")
+                revisions = {name: publication[name] for name in ("head_oid", "base_oid") if name in publication}
+                normalized = _validated_pr(normalized, publication["remote"], revisions=revisions)
             result_digest = _digest(normalized)
             row = conn.execute(
                 "SELECT * FROM effects WHERE delivery_id=? AND effect_key=?",
@@ -1721,6 +1726,8 @@ class RecoveryStore:
             old_handoff = json.loads(delivery["handoff"]) if delivery["handoff"] else None
             if isinstance(old_handoff, dict) and old_handoff.get("digest") == digest:
                 return old_handoff
+            if isinstance(publication, dict) and publication.get("state") == "publishing":
+                raise RecoveryConflict("delivery handoff cannot change after publication begins")
             conn.execute(
                 "UPDATE deliveries SET handoff=?, publication=NULL, updated_at=? "
                 "WHERE delivery_id=?",
@@ -1730,21 +1737,21 @@ class RecoveryStore:
 
     def publish_handoff(self, delivery_id: str, *, owner: str, authorized: bool,
                         broker, session_id: str, request_id: str,
-                        forge: Callable[[object], object], remote: str,
+                        forge, remote: str,
                         base_branch: str = "main", branch: str | None = None,
-                        head: str | None = None, base_oid: str | None = None) -> Publication:
+                        head: str | None = None, base_oid: str | None = None,
+                        expected_handoff_digest: str | None = None) -> Publication:
         """Publish once after a scoped host approval and accepted handoff.
 
         The work profile is disconnected from a Forge and returns ``blocked``.
-        The personal profile may call the supplied publisher callback. The
-        callback is invoked at most once for a handoff/remote binding; replay
+        The personal profile may call a trusted conditional publisher. The
+        publisher is invoked at most once for a handoff/remote binding; replay
         returns the recorded PR without calling it again.
 
         A base OID binds both exact Git revisions into the approval and the
         publisher payload. Its caller must enforce both OIDs at creation.
         """
-        if not callable(forge):
-            raise ValueError("forge publisher must be callable")
+        create_if_revisions = getattr(forge, "create_if_revisions", None)
         if not hasattr(broker, "evaluate") or not callable(broker.evaluate):
             raise ValueError("an approval broker is required")
         session_id = _text(session_id, "session id", limit=200)
@@ -1760,19 +1767,25 @@ class RecoveryStore:
             if not isinstance(handoff, dict):
                 raise RecoveryConflict("prepare a handoff before publication")
             handoff_digest = handoff.get("digest")
+            if expected_handoff_digest is not None and handoff_digest != expected_handoff_digest:
+                return Publication("blocked", "reviewed-handoff-changed", handoff_digest=handoff_digest)
             publication = json.loads(delivery["publication"]) if delivery["publication"] else None
             if isinstance(publication, dict) and publication.get("state") == "published":
                 if (
                     publication.get("handoff_digest") != handoff_digest
                     or publication.get("remote") != remote
+                    or publication.get("base") != base_branch
+                    or (base_oid is not None and publication.get("base_oid") != base_oid)
                 ):
-                    raise RecoveryConflict("another handoff or remote is already published")
+                    raise RecoveryConflict("another handoff or publication target is already published")
                 return Publication(
                     "already_published", "recorded-publication",
                     handoff_digest=handoff_digest,
                     approval=publication.get("approval"),
                     pr=publication.get("pr"),
                 )
+            if base_oid is None and isinstance(publication, dict) and publication.get("state") in ("publishing", "denied"):
+                base_oid = publication.get("base_oid")
             revisions = {}
             if base_oid is not None:
                 head_oid = delivery["head"]
@@ -1861,6 +1874,8 @@ class RecoveryStore:
                     "blocked", "forge-disabled-in-work-profile",
                     handoff_digest=handoff_digest,
                 )
+            if base_oid is None or not callable(create_if_revisions):
+                return Publication("blocked", "revision-bound-publisher-required", handoff_digest=handoff_digest)
             request = {
                 "request_id": request_id,
                 "session_id": session_id,
@@ -2010,8 +2025,8 @@ class RecoveryStore:
         # The publisher callback runs outside the SQLite transaction. A crash
         # after this point leaves the durable claim in place so replay cannot
         # create a duplicate PR; reconcile_effect records the known result.
-        raw = forge(pending_action["pr_payload"])
-        pr = _validated_pr(raw, remote)
+        raw = create_if_revisions(pending_action["pr_payload"])
+        pr = _validated_pr(raw, remote, revisions=revisions)
         with self._tx() as conn:
             self._delivery_row(conn, delivery_id, owner, authorized)
             row = conn.execute(
@@ -2146,7 +2161,7 @@ def _approval_summary(record) -> dict:
     return result
 
 
-def _validated_pr(value, remote: str) -> dict:
+def _validated_pr(value, remote: str, *, revisions=None) -> dict:
     if not isinstance(value, Mapping):
         raise ValueError("publisher must return a PR mapping")
     structured = _structured(value, "publisher result")
@@ -2167,4 +2182,6 @@ def _validated_pr(value, remote: str) -> dict:
         or int(path_number) != number
     ):
         raise ValueError("publisher PR URL does not match the approved remote or number")
+    if revisions and any(structured.get(key) != oid for key, oid in revisions.items()):
+        raise RecoveryConflict("published PR revisions do not match the approval")
     return {"number": number, "url": url}

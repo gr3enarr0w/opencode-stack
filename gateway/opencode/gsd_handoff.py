@@ -87,10 +87,11 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
     try:
         gsd_recovery.validate_publication_target(args.remote, args.base)
         project = Path(args.project).resolve(strict=True)
-        binding = gsd_session.recovery_options(project, {
+        recovery = {
             "stateDir": args.state_dir, "profile": args.profile,
             "deliveryId": args.delivery_id,
-        })
+        }
+        binding = gsd_session.recovery_options(project, recovery)
         path = gsd_recovery.store_path(args.state_dir, project, profile=args.profile)
         if not path.is_file():
             raise ValueError("recovery delivery store does not exist")
@@ -100,15 +101,15 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         if any(task["status"] == "active" for task in delivery["tasks"]):
             raise ValueError("active tasks require explicit reconciliation before handoff")
         if (delivery["branch"], delivery["head"]) != (branch, head):
-            if delivery["publication"] is not None:
+            publication = delivery["publication"] or {}
+            if publication.get("state") in ("publishing", "published", "denied"):
                 raise ValueError("branch or commit changed after publication began; reconcile it first")
             print(f"Branch or commit changed: {delivery['branch']} ({delivery['head']}) -> "
                   f"{branch} ({head}). Revalidation invalidates prior task evidence.", file=stdout)
             print("Type revalidate to invalidate the old evidence: ", end="", file=stdout, flush=True)
             if stdin.readline().strip() != "revalidate":
                 raise ValueError("branch revalidation was not confirmed")
-            current = gsd_session.recovery_options(project, {
-                "stateDir": args.state_dir, "profile": args.profile, "deliveryId": args.delivery_id})
+            current = gsd_session.recovery_options(project, recovery)
             if (current["branch"], current["head"]) != (branch, head):
                 raise ValueError("branch or commit changed during revalidation confirmation")
             report = store.revalidate(args.delivery_id, owner=owner, authorized=True,
@@ -145,8 +146,7 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
                   "Type record-review to record that approval: ", end="", file=stdout, flush=True)
             if stdin.readline().strip() != "record-review":
                 raise ValueError("independent review was not confirmed")
-            current = gsd_session.recovery_options(project, {
-                "stateDir": args.state_dir, "profile": args.profile, "deliveryId": args.delivery_id})
+            current = gsd_session.recovery_options(project, recovery)
             if ((current["branch"], current["head"]) != (branch, head)
                     or derive_revision_digest(project, delivery["approved_paths"]) != revision):
                 raise ValueError("revision changed during independent review confirmation")
@@ -156,7 +156,7 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         revision = derive_revision_digest(project, delivery["approved_paths"])
         if existing and ((existing["branch"], existing["head"], existing["acceptance_revision"]) != (
                 branch, head, revision) or "- Closes #455" in existing["body"]):
-            if delivery["publication"] is not None:
+            if (delivery["publication"] or {}).get("state") in ("publishing", "published", "denied"):
                 raise ValueError("prepared handoff is stale after publication began; reconcile it first")
             store.prepare_handoff(args.delivery_id, title=args.title, owner=owner, authorized=True,
                                   branch=branch, head=head, changes=existing["changes"],
@@ -170,9 +170,7 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         create_if_revisions = getattr(publisher, "create_if_revisions", None)
 
         def publish(payload):
-            current = gsd_session.recovery_options(project, {
-                "stateDir": args.state_dir, "profile": args.profile, "deliveryId": args.delivery_id,
-            })
+            current = gsd_session.recovery_options(project, recovery)
             if (current["branch"], current["head"]) != (branch, head):
                 raise ValueError("Git revision changed before publication; reconcile the attempt")
             if not store.delivery_acceptance(args.delivery_id, owner=owner, authorized=True,
@@ -186,7 +184,7 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
                       state_dir=args.state_dir, profile=args.profile,
                       delivery_id=args.delivery_id, owner=owner, authorized=True,
                       branch=branch, head=head, title=args.title, broker=broker,
-                      session_id=session_id, request_id=request_id, forge=publish if replay else None,
+                      session_id=session_id, request_id=request_id, forge=None,
                       remote=args.remote, base_branch=args.base, base_oid=base_oid)
         result = tracker_updates.resume_gsd_handoff(**common)
         if result.status == "prepared" or result.reason == "publication-inputs-required":
@@ -200,16 +198,19 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
                 return 2
             target = {"remote": args.remote, "head": branch, "base": args.base}
             base_oid = _preflight(target, head, project=project, approved_paths=delivery["approved_paths"])
-            common.update(forge=publish, base_oid=base_oid)
+            common.update(forge=SimpleNamespace(create_if_revisions=publish), base_oid=base_oid,
+                          expected_handoff_digest=handoff["digest"])
             result = tracker_updates.resume_gsd_handoff(**common)
             if result.status == "approval_required":
                 _preview(handoff, base_oid=base_oid, **preview)
                 print("Type publish to approve this exact PR once; anything else denies: ", end="", file=stdout, flush=True)
                 choice = "allow_once" if stdin.readline().strip() == "publish" else "reject"
-                if choice == "allow_once" and _preflight(
-                    target, head, project=project, approved_paths=delivery["approved_paths"],
-                ) != base_oid:
-                    raise ValueError("remote base changed after preview; request a fresh approval")
+                if choice == "allow_once":
+                    current = gsd_session.recovery_options(project, recovery)
+                    if (current["branch"], current["head"]) != (branch, head):
+                        raise ValueError("Git revision changed after preview; revalidate before requesting approval")
+                    if _preflight(target, head, project=project, approved_paths=delivery["approved_paths"]) != base_oid:
+                        raise ValueError("remote base changed after preview; request a fresh approval")
                 broker.resolve(result.approval["decision_id"], choice)
                 result = tracker_updates.resume_gsd_handoff(**common)
         print(f"gsd-handoff: {result.status}" + (f" ({result.reason})" if result.reason else ""), file=stdout)
