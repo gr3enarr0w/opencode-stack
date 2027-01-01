@@ -7,6 +7,8 @@ permissions, or activation, and it does not claim unobserved team controls.
 """
 
 import argparse
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
 import errno
 import fcntl
 import json
@@ -26,6 +28,7 @@ import tempfile
 import termios
 import threading
 import time
+from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -251,7 +254,7 @@ class TeamDispatchProvider(Provider):
                 break
         request_directory = self.headers.get("x-opencode-directory")
         model = data.get("model")
-        if model not in ("fixture-light", "fixture-deep"):
+        if model not in ("fixture-light", "fixture-deep", "gpt-6.2-sol"):
             return self.send_error(400)
         started = time.monotonic()
         messages = data.get("messages") or []
@@ -1514,10 +1517,81 @@ def bounded_fixture_plan(writers=False):
     }
 
 
-def exercise_bounded_orchestrator(gateway, summary, *, writers=False):
+class SplitProviderBoundary(TeamDispatchProvider):
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(403)
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        model = json.loads(body).get("model")
+        auth = self.headers.get("Authorization")
+        if model == "gpt-6.2-sol":
+            if auth != "Bearer " + KEY:
+                return self.send_error(403)
+            # The existing scripted provider reads the request body itself.
+            import io
+            self.rfile = io.BytesIO(body)
+            return super().do_POST()
+        if model != "auto" or auth != "Bearer " + self.server.gateway_key:
+            return self.send_error(403)
+        headers = {"Content-Type": "application/json",
+                   "Authorization": "Bearer " + self.server.gateway_key}
+        headers.update({name: value for name, value in self.headers.items()
+                        if name.lower().startswith("x-opencode-")})
+        request = Request(self.server.gateway_url + "/chat/completions", data=body,
+                          headers=headers)
+        with urlopen(request, timeout=30) as response:
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.headers.get("Content-Type"))
+            self.end_headers()
+            while chunk := response.read(8192):
+                self.wfile.write(chunk)
+
+
+@contextmanager
+def split_provider_config(gateway, plan):
+    # Generate the installed provider layout using production profile code.
+    # Both providers share one loopback origin, with distinct fixture keys.
+    # Auto requests are forwarded to the real fixture proxy.
+    from fixture_proxy import generate_inputs
+    from provider_profiles import generate
+    with ThreadingHTTPServer(("127.0.0.1", 0), SplitProviderBoundary) as server:
+        server.directory = Path(gateway["OPENCODE_FIXTURE_DIR"])
+        server.gateway_url = gateway["OPENCODE_FIXTURE_GATEWAY"]
+        server.gateway_key = gateway["OPENCODE_FIXTURE_KEY"]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            profile, environ = generate_inputs(endpoint, KEY)
+            for route in profile["routes"][:2]:
+                route["capabilities"]["tools"] = True
+            profile["routes"].append({
+                "profile": "fixture", "alias": "gpt-6.2-sol", "model": "openai/fixture-sol",
+                "capabilities": {"tools": True, "limit": {"context": 1000000, "output": 65536}},
+            })
+            _, config = generate(
+                profile["profiles"], profile["routes"], environ=environ,
+                allow_paid=False, routing=profile["routing"],
+                lead_policy={"scoped_models": ["auto", "work", "gpt-6.2-sol"],
+                             "lead": "gpt-6.2-sol", "separate_provider": True},
+            )
+            config["providers"]["local-gateway"]["settings"]["baseURL"] = endpoint
+            config["providers"]["local-orchestrator"]["settings"]["baseURL"] = endpoint
+            plugin = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "bounded-split-routing"
+            shutil.copytree(HERE / "plugins/local-routing", plugin, dirs_exist_ok=True)
+            signals = plugin / "task-signals.ts"
+            origin = gateway["OPENCODE_FIXTURE_GATEWAY"].rstrip("/").removesuffix("/v1")
+            signals.write_text(signals.read_text().replace("http://127.0.0.1:4412", origin))
+            config["plugins"][0]["package"] = str(plugin)
+            config["plugins"][0]["options"]["boundedTeamPlan"] = plan
+            yield config
+        finally:
+            server.shutdown()
+
+
+def exercise_bounded_orchestrator(gateway, summary, *, writers=False, split_config=None):
     plan = bounded_fixture_plan(writers)
     owners = [item["owner"] for item in plan["assignments"]]
-    config = generated_orchestrator_config(
+    config = split_config or generated_orchestrator_config(
         gateway, "bounded-team-native", plugin_options={"boundedTeamPlan": plan},
     )
     approvals = [{"action": "*", "resource": "*", "effect": "deny"},
@@ -1533,7 +1607,10 @@ def exercise_bounded_orchestrator(gateway, summary, *, writers=False):
     paths = []
     with tempfile.TemporaryDirectory(prefix="opencode-bounded-team-e2e-") as temporary:
         root = Path(temporary)
-        project, env = prepare_cli_session(gateway, config, root)
+        keys = ({"local-gateway": gateway["OPENCODE_FIXTURE_KEY"],
+                 "local-orchestrator": KEY} if split_config else None)
+        project, env = prepare_cli_session(gateway, config, root, env_key=not split_config,
+                                           provider_keys=keys)
         for filename in ("fixture.txt", "writer-a.txt", "writer-b.txt"):
             (project / filename).write_text(filename + " original")
         def git(*args):
@@ -1576,6 +1653,12 @@ def exercise_bounded_orchestrator(gateway, summary, *, writers=False):
             worker = [item for item in records if item["role"] == "child"]
             assert lead and all("subagent" not in item["tools"] for item in lead), lead
             assert all(not {"subagent", "shell"}.intersection(item["tools"]) for item in worker), worker
+            if split_config:
+                assert len(lead) == 3 and all(item["model"] == "gpt-6.2-sol" for item in lead), lead
+                assert worker and {item["owner"] for item in worker} == set(owners), worker
+                assert all(item["model"] == "fixture-light" for item in worker), worker
+                summary["bounded_split_provider"] = {"lead_model": "sol", "worker_model": "auto",
+                    "lead_requests": len(lead), "owners": owners, "reconciled": reconciled}
             if writers:
                 assert len(paths) == len(set(paths)) == 2, reconciled
                 for owner, child in children.items():
@@ -2015,6 +2098,7 @@ def main():
         help="Fail if observed evidence does not include the required team controls.",
     )
     parser.add_argument("--bounded-only", action="store_true")
+    parser.add_argument("--split-provider-only", action="store_true")
     parser.add_argument("--direct-cancel-only", action="store_true")
     args = parser.parse_args()
     if not args.binary:
@@ -2031,14 +2115,21 @@ def main():
     summary["cli_help"] = probe_cli_help(binary)
     sandbox = team_dispatch.containment.sandbox_support()
     summary["bounded_sandbox"] = sandbox
-    if (args.bounded_only or args.direct_cancel_only) and not sandbox["supported"]:
+    if (args.bounded_only or args.direct_cancel_only or args.split_provider_only) and not sandbox["supported"]:
         parser.error(sandbox["reason"])
     with gateway_session(TeamDispatchProvider) as gateway:
+        if args.split_provider_only:
+            with split_provider_config(gateway, bounded_fixture_plan(writers=True)) as config:
+                exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config)
+            print_summary(summary)
+            return
         if args.direct_cancel_only:
             exercise_direct_bounded_cancel(gateway, summary)
             print_summary(summary)
             return
         if sandbox["supported"]:
+            with split_provider_config(gateway, bounded_fixture_plan(writers=True)) as config:
+                exercise_bounded_orchestrator(gateway, summary, writers=True, split_config=config)
             exercise_bounded_orchestrator(gateway, summary)
             exercise_bounded_orchestrator(gateway, summary, writers=True)
             exercise_direct_bounded_cancel(gateway, summary)
