@@ -99,7 +99,7 @@ are not hard limits on native OpenCode workers.
 
 ## Installed-path baseline
 
-On 2027-01-01, the strict probe ran `/Users/ceverson/.local/bin/opencode`
+On 2027-01-01, the strict probe ran `$HOME/.local/bin/opencode`
 version 2.7.0 with a disposable generated profile, loopback scripted provider
 and temporary LiteLLM proxy. It exited with the expected missing-controls
 failure: timeout/deadline, budget, cancellation and worktree isolation were
@@ -113,6 +113,8 @@ path in the shared workspace, with no separate worktrees observed.
 
 The same run drove parent and child views and matched their session IDs to the
 local receipt. It did not demonstrate a bounded integrated team transport.
+The official pinned 2.6.7 binary reported the same four missing controls in
+the disposable fixture.
 The prior [#483](https://github.com/gr3enarr0w/opencode-stack/pull/483)
 evidence covers separate writer worktrees and cooperative cancellation; the
 [#559](https://github.com/gr3enarr0w/opencode-stack/pull/559) evidence covers
