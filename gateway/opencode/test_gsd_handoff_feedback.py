@@ -57,14 +57,15 @@ class HandoffTests(unittest.TestCase):
                      "--remote", "acme/project", "--base", "main", "--title", "Fix app"]
         self.calls = []
 
-    def publish(self, payload, head):
+    def publish(self, payload, head, **kwargs):
         self.calls.append(payload)
         self.assertEqual(head, self.head)
         return {"number": 7, "url": "https://github.com/acme/project/pull/7"}
 
     def run_cli(self, answer=""):
         output = Terminal()
-        with patch("gsd_handoff._publish", side_effect=self.publish):
+        with patch("gsd_handoff._publish", side_effect=self.publish), \
+                patch("gsd_handoff._preflight", return_value=self.head):
             code = opencode_stack.main(self.args, stdin=Terminal(answer), stdout=output)
         return code, output.getvalue()
 
@@ -144,7 +145,7 @@ class HandoffTests(unittest.TestCase):
         with patch("gsd_handoff.subprocess.run") as run:
             run.return_value.stdout = "0" * 40 + "\n"
             with self.assertRaisesRegex(ValueError, "remote branch"):
-                gsd_handoff._publish(payload, self.head)
+                gsd_handoff._publish(payload, self.head, project=self.project, approved_paths=["app.txt"])
             self.assertEqual(run.call_count, 1)
 
     def test_post_create_mismatch_remains_in_flight_and_replay_creates_nothing(self):
@@ -163,7 +164,7 @@ class HandoffTests(unittest.TestCase):
             else:
                 output = json.dumps({"number": 7, "url": "https://github.com/acme/project/pull/7",
                     "title": "Fix app", "headRefName": "feature", "headRefOid": "0" * 40,
-                    "baseRefName": "main"})
+                    "baseRefName": "main", "baseRefOid": self.head})
             return subprocess.CompletedProcess(command, 0, output, "")
         with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
             output = Terminal()
@@ -183,12 +184,35 @@ class HandoffTests(unittest.TestCase):
         payload = {"remote": "acme/project", "head": "feature", "base": "main",
                    "title": "Fix app", "body": "fixture"}
         url = "https://github.com/acme/project/pull/7"
-        outputs = [self.head, url, json.dumps({"number": 7, "url": url, "title": "Fix app",
-                   "headRefName": "feature", "headRefOid": self.head, "baseRefName": "main"})]
+        outputs = [self.head, self.head, self.head, "", url,
+                   json.dumps({"number": 7, "url": url, "title": "Fix app",
+                   "headRefName": "feature", "headRefOid": self.head, "baseRefName": "main",
+                   "baseRefOid": self.head})]
         with patch("gsd_handoff.subprocess.run", side_effect=[
                 subprocess.CompletedProcess([], 0, output, "") for output in outputs]) as run:
-            self.assertEqual(gsd_handoff._publish(payload, self.head), {"number": 7, "url": url})
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(gsd_handoff._publish(payload, self.head, project=self.project,
+                                                  approved_paths=["app.txt"]), {"number": 7, "url": url})
+            self.assertEqual(run.call_count, 6)
+
+    def test_out_of_scope_pr_is_rejected_before_publication_claim(self):
+        self.review()
+        actual_run = subprocess.run
+        calls = []
+        def fake_run(command, **kwargs):
+            if command[0] == "gh":
+                calls.append(command)
+                return subprocess.CompletedProcess(command, 0, self.head + "\n", "")
+            if command[0] == "git" and "--name-only" in command:
+                return subprocess.CompletedProcess(command, 0, "unrelated.txt\0", "")
+            return actual_run(command, **kwargs)
+        with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
+            output = Terminal()
+            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
+        self.assertEqual(code, 2)
+        self.assertIn("outside the approved scope", output.getvalue())
+        self.assertFalse(any(command[1:3] == ["pr", "create"] for command in calls))
+        saved = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
+        self.assertEqual(saved["publication"]["state"], "pending_approval")
 
 
 if __name__ == "__main__":

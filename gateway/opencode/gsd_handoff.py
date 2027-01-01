@@ -22,8 +22,8 @@ import gsd_session
 import tracker_updates
 
 
-def _publish(payload, expected_head):
-    """Invoke gh only after the durable publication claim and host approval."""
+def _preflight(payload, expected_head, *, project, approved_paths):
+    """Check remote revisions and the complete PR file scope without writes."""
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     remote_head = subprocess.run(
         ["gh", "api", f"repos/{payload['remote']}/commits/{quote(payload['head'], safe='')}",
@@ -31,6 +31,35 @@ def _publish(payload, expected_head):
     ).stdout.strip()
     if remote_head != expected_head:
         raise ValueError("remote branch does not match the reviewed commit; reconcile the attempt")
+    base_head = subprocess.run(
+        ["gh", "api", f"repos/{payload['remote']}/commits/{quote(payload['base'], safe='')}",
+         "--jq", ".sha"], text=True, capture_output=True, check=True, timeout=30, env=env,
+    ).stdout.strip()
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_head):
+        raise ValueError("remote base revision is unavailable; reconcile the attempt")
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    merge_base = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-C", str(project), "merge-base", base_head, expected_head],
+        env=git_env, text=True, capture_output=True, check=True, timeout=30,
+    ).stdout.strip()
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merge_base):
+        raise ValueError("cannot verify the PR base; reconcile the attempt")
+    changes = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-C", str(project), "diff", "--no-ext-diff",
+         "--no-renames", "--name-only", "-z", merge_base, expected_head, "--"],
+        env=git_env, text=True, capture_output=True, check=True, timeout=30,
+    ).stdout.split("\0")
+    if set(filter(None, changes)) - set(approved_paths):
+        raise ValueError("PR includes files outside the approved scope")
+    return base_head
+
+
+def _publish(payload, expected_head, *, project, approved_paths):
+    """Recheck after approval, then create and verify the claimed PR."""
+    base_head = _preflight(payload, expected_head, project=project, approved_paths=approved_paths)
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     result = subprocess.run(
         ["gh", "pr", "create", "--repo", payload["remote"], "--head", payload["head"],
          "--base", payload["base"], "--title", payload["title"], "--body", payload["body"]],
@@ -43,7 +72,7 @@ def _publish(payload, expected_head):
     number = int(match.group(3))
     view = subprocess.run(
         ["gh", "pr", "view", str(number), "--repo", payload["remote"], "--json",
-         "number,url,title,headRefName,headRefOid,baseRefName"],
+         "number,url,title,headRefName,headRefOid,baseRefName,baseRefOid"],
         text=True, capture_output=True, check=True, timeout=30, env=env,
     )
     try:
@@ -52,7 +81,7 @@ def _publish(payload, expected_head):
         raise ValueError("published PR could not be verified; reconcile the attempt") from None
     expected = {"number": number, "url": url, "title": payload["title"],
                 "headRefName": payload["head"], "headRefOid": expected_head,
-                "baseRefName": payload["base"]}
+                "baseRefName": payload["base"], "baseRefOid": base_head}
     if not isinstance(observed, dict) or any(observed.get(key) != value for key, value in expected.items()):
         raise ValueError("published PR differs from the approved handoff; reconcile the attempt")
     return {"number": number, "url": url}
@@ -160,7 +189,8 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
             if not store.delivery_acceptance(args.delivery_id, owner=owner, authorized=True,
                                              branch=branch, head=head).accepted:
                 raise ValueError("delivery evidence changed before publication; reconcile the attempt")
-            return publisher(payload) if publisher is not None else _publish(payload, head)
+            return (publisher(payload) if publisher is not None else
+                    _publish(payload, head, project=project, approved_paths=delivery["approved_paths"]))
         common = dict(tracker=SimpleNamespace(repo=args.remote), project=project,
                       state_dir=args.state_dir, profile=args.profile,
                       delivery_id=args.delivery_id, owner=owner, authorized=True,
@@ -173,6 +203,12 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         saved = store.get_delivery(args.delivery_id, owner=owner, authorized=True)
         handoff = saved.get("handoff")
         if result.status == "approval_required":
+            # Refuse a known-invalid PR before creating the durable effect
+            # claim. The publisher repeats this check after approval to catch
+            # a branch move between preview and creation.
+            if publisher is None:
+                _preflight({"remote": args.remote, "head": branch, "base": args.base}, head,
+                           project=project, approved_paths=delivery["approved_paths"])
             print(f"Repository: {args.remote}\nHead: {branch} ({head})\nBase: {args.base}", file=stdout)
             print(f"Title: {handoff['title']}\n\n{handoff['body']}", file=stdout)
             print("Type publish to approve this exact PR once; anything else denies: ", end="", file=stdout, flush=True)
