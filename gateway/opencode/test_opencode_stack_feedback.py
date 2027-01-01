@@ -832,6 +832,21 @@ runpy.run_path(launcher, run_name="__main__")
     def test_tui_refuses_external_server_before_launch(self):
         self.run_entrypoint("--server", "http://127.0.0.1:1", attached=True, expected=2)
 
+    def test_native_tui_refuses_project_owned_global_profile(self):
+        worktree = self.root / "project"
+        (worktree / ".git").mkdir(parents=True)
+        (worktree / "src").mkdir()
+        config = worktree / "profile"
+        config.mkdir()
+        (config / "opencode").mkdir()
+        external_link = self.root / "config-link"
+        external_link.symlink_to(config, target_is_directory=True)
+
+        for config_location in (config, external_link):
+            with self.subTest(config_location=config_location):
+                self.run_entrypoint("./project/src", attached=True, expected=2,
+                                    env_updates={"XDG_CONFIG_HOME": str(config_location)})
+
     def test_tui_positional_directory_and_explicit_project_trust(self):
         result = self.run_entrypoint("./project", attached=True)
         self.assertEqual(result["args"], ["--standalone", "./project"])

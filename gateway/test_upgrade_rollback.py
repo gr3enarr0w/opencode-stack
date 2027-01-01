@@ -2037,6 +2037,62 @@ class UpgradeRollbackTests(unittest.TestCase):
             upgrade_rollback.installer_update(
                 directory, runtimes, action="preview", apply=False)
 
+    def test_repeated_installer_apply_rechecks_drift_without_mutating(self):
+        fixture = self.prepare_upgrade("repeat-installer", domain_base=3600)
+        hosts = fixture["hosts"]
+        directory = fixture["directory"]
+        health, calls = self.make_health(hosts)
+        runtimes = self.make_runtimes(hosts, fixture["stage_v2"], health=health)
+        first = upgrade_rollback.installer_update(
+            directory, runtimes, action="update", apply=True, health=health)
+        self.assertEqual(first["status"], "applied")
+        state = (directory / upgrade_rollback.STATE_NAME).read_bytes()
+        existing_calls = list(calls)
+
+        with mock.patch.object(upgrade_rollback, "_apply_migrations",
+                               wraps=upgrade_rollback._apply_migrations) as migrations, \
+             mock.patch.object(upgrade_rollback, "_finish_rollback") as restore, \
+             mock.patch.object(update_journal, "apply", wraps=update_journal.apply) as activation:
+            second = upgrade_rollback.installer_update(
+                directory, runtimes, action="update", apply=True, health=health)
+            self.assertEqual(second["status"], "noop")
+            migrations.assert_not_called()
+            restore.assert_not_called()
+            activation.assert_not_called()
+        self.assertEqual(calls, existing_calls)
+        self.assertEqual((directory / upgrade_rollback.STATE_NAME).read_bytes(), state)
+        self.write_fixture_file(hosts[0].home / ARTIFACT_CONFIG, "changed after apply")
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, "live drift"):
+            upgrade_rollback.installer_update(
+                directory, runtimes, action="update", apply=True, health=health)
+        self.assertEqual((directory / upgrade_rollback.STATE_NAME).read_bytes(), state)
+
+    def test_release_rejects_overlapping_rollback_before_checks_or_state_writes(self):
+        fixture = self.prepare_upgrade("overlapping-installer", domain_base=3650)
+        hosts = fixture["hosts"]
+        directory = fixture["directory"]
+        health, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(hosts, fixture["stage_v2"], health=health)
+        real_migrations = upgrade_rollback._apply_migrations
+        overlaps = []
+
+        def apply_migrations(*args):
+            state = (directory / upgrade_rollback.STATE_NAME).read_bytes()
+            with self.assertRaisesRegex(upgrade_rollback.UpgradeRollbackError,
+                                        "another release operation is in progress"):
+                upgrade_rollback.installer_update(
+                    directory, runtimes, action="rollback", apply=True, health=health)
+            self.assertEqual((directory / upgrade_rollback.STATE_NAME).read_bytes(), state)
+            overlaps.append(True)
+            return real_migrations(*args)
+
+        with mock.patch.object(upgrade_rollback, "_apply_migrations",
+                               side_effect=apply_migrations):
+            applied = upgrade_rollback.installer_update(
+                directory, runtimes, action="update", apply=True, health=health)
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(len(overlaps), len(hosts))
+
     def test_remote_release_never_reads_local_home_or_writes_backups(self):
         fixture = self.prepare_upgrade("remote-release-guard", domain_base=3200)
         hosts = fixture["hosts"]

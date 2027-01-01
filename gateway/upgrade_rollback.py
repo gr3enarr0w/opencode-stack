@@ -23,7 +23,8 @@ explicit ``apply=True``.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
+import fcntl
 from hashlib import sha256
 import inspect
 import ipaddress
@@ -674,6 +675,30 @@ def plan_id(plan):
 def _deployment_fd(stack, directory):
     path = Path(directory)
     return managed_jobs.absolute_directory(stack, path)
+
+
+@contextmanager
+def _release_lock(directory):
+    """Hold the release-level lock across backups, activation and recovery."""
+    with ExitStack() as stack:
+        directory_fd = _deployment_fd(stack, directory)
+        lock_fd = os.open(
+            "upgrade-release.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        stack.callback(os.close, lock_fd)
+        lock_info = os.fstat(lock_fd)
+        _require(stat.S_ISREG(lock_info.st_mode) and lock_info.st_nlink == 1
+                 and lock_info.st_uid == os.geteuid() and not lock_info.st_mode & 0o077,
+                 "invalid release operation lock")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise UpgradeRollbackError(
+                "another release operation is in progress") from exc
+        yield
 
 
 def _read_json_file(directory, name, limit=RECORD_LIMIT):
@@ -2587,6 +2612,11 @@ def preview(directory, hosts, *, health=None):
 
 def apply(directory, hosts, *, health=None):
     """Apply the release after compatibility, backup and health gates."""
+    with _release_lock(directory):
+        return _apply_locked(directory, hosts, health=health)
+
+
+def _apply_locked(directory, hosts, *, health):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
     hosts = _bind_remote_backups(plan, hosts)
@@ -2599,6 +2629,14 @@ def apply(directory, hosts, *, health=None):
             "installer stage failed; preserve the reported stage evidence and plan a new release")
     if state["phase"] == "rolled-back":
         raise UpgradeRollbackError("release was rolled back; plan a new release before applying")
+    if state["phase"] == "applied":
+        observation = update_journal.preview(directory, hosts)
+        _require(observation["status"] == "noop",
+                 "applied release does not match its completed update journal")
+        report = _report(directory, plan, state, "noop", observation["message"])
+        report["update"] = observation
+        report["compatibility"] = "verified"
+        return report
     _require_healthy_controls(plan, hosts, health, "apply")
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         _require(
@@ -2746,6 +2784,11 @@ _apply_release = apply
 
 def rollback(directory, hosts, *, health=None, apply=False):
     """Preview or apply rollback of an applied or failed release."""
+    with _release_lock(directory) if apply else nullcontext():
+        return _rollback_release(directory, hosts, health=health, apply=apply)
+
+
+def _rollback_release(directory, hosts, *, health, apply):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
     if apply:
@@ -2769,6 +2812,11 @@ def rollback(directory, hosts, *, health=None, apply=False):
 
 def resume(directory, hosts, *, health=None, apply=False):
     """Resume an interrupted upgrade or an incomplete rollback from observed state."""
+    with _release_lock(directory) if apply else nullcontext():
+        return _resume_release(directory, hosts, health=health, apply=apply)
+
+
+def _resume_release(directory, hosts, *, health, apply):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
     if apply:

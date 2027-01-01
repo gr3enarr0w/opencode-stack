@@ -352,6 +352,24 @@ def resolve_binary(env, script_path=Path(__file__)):
     )
 
 
+def _global_profile_outside_worktree(args, environment):
+    """Reject a project-owned path presented as a trusted global profile."""
+    try:
+        project = _project_directory(args).resolve()
+        worktree = next((directory for directory in (project, *project.parents)
+                         if (directory / ".git").exists()), None)
+        if worktree is None:
+            return True
+        home = Path(environment["HOME"]) if environment.get("HOME") else Path.home()
+        config_home = Path(environment.get("XDG_CONFIG_HOME") or home / ".config")
+        profile = config_home / "opencode"
+        candidates = (profile, profile / "opencode.json", profile / "opencode.jsonc",
+                      profile / "config.json")
+        return not any(path.resolve().is_relative_to(worktree) for path in candidates)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _project_config_control_available(binary, env):
     """Check that this binary keeps the global source and drops a project source."""
     try:
@@ -647,6 +665,11 @@ def main(argv=None, env=None, stdin=None, stdout=None):
         for name in _CONFIG_OVERRIDES:
             environment.pop(name, None)
         environment[PROJECT_CONFIG_SWITCH] = "1"
+        if not _global_profile_outside_worktree(args, environment):
+            print("opencode-stack: the global profile overlaps the selected worktree; "
+                  "use a trusted external profile or explicitly trust the project.",
+                  file=sys.stderr)
+            return 2
     if args and args[0] == "--protected-inplace-fixture":
         return _run_inplace_fixture(args[1:], environment, sys.stdout if stdout is None else stdout)
     input_stream = sys.stdin if stdin is None else stdin
