@@ -1578,10 +1578,10 @@ class RecoveryStore:
         risks = _lines(risks, "unresolved risks", allow_empty=True)
         links = _link_list(links)
         related = list(_issue_list(
-            (ISSUE, ROADMAP_ISSUE) if related_issues is None else related_issues,
+            (ROADMAP_ISSUE,) if related_issues is None else related_issues,
             "related issues",
         ))
-        related = [ISSUE, ROADMAP_ISSUE] + [
+        related = ([ISSUE] if ISSUE in related else []) + [ROADMAP_ISSUE] + [
             number for number in related if number not in (ISSUE, ROADMAP_ISSUE)
         ]
         rec_status = "required-after-merge"
@@ -1662,10 +1662,9 @@ class RecoveryStore:
             else:
                 body_lines.append("- None reported.")
             body_lines.extend(["", "## Links"])
-            body_lines.extend(f"- Closes #{number}" for number in related if number == ISSUE)
             body_lines.extend(f"- Roadmap #{number}" for number in related if number == ROADMAP_ISSUE)
             body_lines.extend(f"- Related issue #{number}" for number in related
-                              if number not in (ISSUE, ROADMAP_ISSUE))
+                              if number != ROADMAP_ISSUE)
             if rec_status == "recorded":
                 body_lines.append("- #91 tracker reconciliation recorded")
             else:

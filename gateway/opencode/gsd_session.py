@@ -61,3 +61,20 @@ def recovery_options(project, value):
     if delivery_id is not None:
         result["delivery_id"] = delivery_id
     return result
+
+
+def delivery_id(project, options, approved):
+    """Return the uniquely bound delivery ID without exposing claim tokens."""
+    import gsd_recovery
+
+    store = gsd_recovery.open_project_store(options["state_dir"], project, profile=options["profile"])
+    matches = []
+    for ident in store.list_deliveries(owner=options["owner"], authorized=True):
+        if options.get("delivery_id") is not None and ident != options["delivery_id"]:
+            continue
+        saved = store.get_delivery(ident, owner=options["owner"], authorized=True)
+        if saved["approved_paths"] == sorted(set(approved)):
+            matches.append(ident)
+    if len(matches) != 1:
+        raise ValueError("cannot identify a unique recovery delivery")
+    return matches[0]

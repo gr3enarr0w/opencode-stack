@@ -709,7 +709,10 @@ recovery = {}
 if 'recovery' in p:
     import gsd_session
     recovery = gsd_session.recovery_options(project, p['recovery'])
-raise SystemExit(dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=project, gateway_alias=p.get('gatewayAlias'), **recovery))`
+result = dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=project, gateway_alias=p.get('gatewayAlias'), **recovery)
+if recovery:
+    print('GSD recovery delivery: ' + gsd_session.delivery_id(project, recovery, p['approved']), flush=True)
+raise SystemExit(result)`
               const payload = JSON.stringify({
                 objective: plan.objective,
                 approved: plan.approved,

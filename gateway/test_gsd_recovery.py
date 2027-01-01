@@ -206,7 +206,8 @@ class RecoveryStoreTests(unittest.TestCase):
             self.assertIn("## Checks", handoff["body"])
             self.assertIn("## Unresolved risks", handoff["body"])
             self.assertIn("## Links", handoff["body"])
-            self.assertIn("#455", handoff["body"])
+            self.assertIn(OWNER_URL, handoff["body"])
+            self.assertNotIn("Closes #455", handoff["body"])
             self.assertIn("#19", handoff["body"])
             self.assertIn("#91", handoff["body"])
             self.assertEqual(handoff["reconciliation"]["tracker_issue"], 91)
@@ -1358,7 +1359,8 @@ class HandoffAndPublicationTests(unittest.TestCase):
         self.assertIn("- Fix src/app.py", handoff["body"])
         self.assertIn("regression passes", handoff["body"])
         self.assertIn("Rollback is a single revert", handoff["body"])
-        self.assertIn("- Closes #455", handoff["body"])
+        self.assertIn("- Related issue #455", handoff["body"])
+        self.assertNotIn("Closes #455", handoff["body"])
         self.assertIn("- Roadmap #19", handoff["body"])
         self.assertIn("#91 tracker reconciliation required after merge", handoff["body"])
         self.assertEqual(
@@ -1406,7 +1408,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         })
         self.assertEqual(len(published), 1)
         self.assertEqual(published[0]["head"], BRANCH)
-        self.assertIn("Closes #455", published[0]["body"])
+        self.assertIn("Related issue #455", published[0]["body"])
         records_before = len(broker.decision_records())
         replay = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,

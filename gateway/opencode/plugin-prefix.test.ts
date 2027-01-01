@@ -900,6 +900,8 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
 `)
     await writeFile(join(root, "gsd_session.py"), `def recovery_options(project, value):
     return {"state_dir": value["stateDir"], "profile": value["profile"], "authorized": True}
+def delivery_id(project, options, approved):
+    return "fixture-delivery"
 `)
     const plugin = (await import(pathToFileURL(join(root, "plugins/local-routing/index.ts")).href)).default
     const contexts: Array<(event: ContextEvent) => unknown> = []
@@ -928,6 +930,7 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
       await assert.rejects(() => first, (error: Error) => {
         assert.match(error.message, /accepted: alpha; denied: beta; verdict: accepted/)
         assert.match(error.message, /dependent task blocked/)
+        assert.match(error.message, /GSD recovery delivery: fixture-delivery/)
         return true
       })
       assert.deepEqual(JSON.parse(await readFile(join(root, "project", "received.json"), "utf8")),
