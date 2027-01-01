@@ -40,6 +40,7 @@ GATEWAY_FILES = {
     "code_mode.py", "test_code_mode.py",
     "compaction.py",
     "background_jobs.py", "test_background_jobs.py",
+    "native_job_controls.py", "test_native_job_controls.py",
     "steering.py", "test_steering.py",
     "credential_guard.py", "test_secrets.py",
     "extension_trust.py", "opencode/test_extension_trust_integration.py", "test_extension_trust.py",
