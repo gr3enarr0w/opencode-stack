@@ -910,7 +910,11 @@ def observe_tui_resume(command, env, cwd, args, expected, other, *, list_session
             before = {title for title in titles if title in client.rendered()}
             if matched:
                 client.submit("/sessions")
-                client.wait_rendered(lambda screen: all(title in screen for title in titles), 8)
+                picker_displayed = client.wait_rendered(
+                    lambda screen: "Search sessions" in screen and all(title in screen for title in titles), 8)
+            else:
+                picker_displayed = False
+            result["sessions_picker_displayed"] = picker_displayed
             after = {title for title in titles if title in client.rendered()}
             result["sessions_command_submitted"] = matched
             result["sessions_titles_seen"] = sorted(after)
@@ -921,6 +925,77 @@ def observe_tui_resume(command, env, cwd, args, expected, other, *, list_session
     finally:
         if client:
             client.close()
+
+
+def observe_interactive_fork(command, env, cwd, api, source, selected, scenario, prompt, reply):
+    """Select the older session and fork its full history through native TUI controls."""
+    result = {"attempted": False}
+    status, data = api("GET", "/api/session")
+    before = message_digest(api, source) if source else None
+    known = all_session_ids(data or {})
+    if status != 200 or not before or not source or not selected or source == selected:
+        return {**result, "reason": "distinct_fixture_sessions_unavailable"}
+    client = None
+    result["attempted"] = True
+    try:
+        client = PtyClient([*command, "--session", selected], cwd, env)
+        result["initial_history_displayed"] = client.wait_rendered(
+            lambda screen: scenario.selected_reply in screen, 15)
+        if result["initial_history_displayed"]:
+            client.submit("/sessions")
+            result["picker_displayed"] = client.wait_rendered(
+                lambda screen: "Search sessions" in screen and "Handoff source" in screen, 8)
+        if result.get("picker_displayed"):
+            os.write(client.master, b"Handoff source")
+            result["source_filter_displayed"] = client.wait_rendered(
+                lambda screen: screen.count("Handoff source") >= 2
+                and "Search sessions" not in screen
+                and not any("Handoff selected" in line for line in screen.splitlines()[10:20]), 8)
+        if result.get("source_filter_displayed"):
+            os.write(client.master, b"\r")
+            result["selected_source_history"] = client.wait_rendered(
+                lambda screen: (scenario.source_reply in screen or scenario.review_reply in screen)
+                and scenario.selected_reply not in screen, 12)
+        if result.get("selected_source_history"):
+            os.write(client.master, b"\x10")  # Ctrl+P command palette
+            result["palette_displayed"] = client.wait_rendered(
+                lambda screen: "Search commands" in screen, 8)
+        if result.get("palette_displayed"):
+            os.write(client.master, b"fork")
+            result["fork_action_displayed"] = client.wait_rendered(
+                lambda screen: "Fork session" in screen, 8)
+        if result.get("fork_action_displayed"):
+            os.write(client.master, b"\r")
+            result["fork_selector_displayed"] = client.wait_rendered(
+                lambda screen: "Full session" in screen, 8)
+        if result.get("fork_selector_displayed"):
+            os.write(client.master, b"\r")
+            def new_sessions():
+                code, rows = api("GET", "/api/session")
+                return all_session_ids(rows or {}) - known if code == 200 else set()
+            new = poll(new_sessions, 10)
+            result["new_session_count"] = len(new or ())
+            if new and len(new) == 1:
+                branch = next(iter(new))
+                result["inherited_source_history"] = bool(
+                    wait_session_message(api, branch, scenario.source_reply, 8))
+                if result["inherited_source_history"]:
+                    # Wait for the fork selector to close before sending the marker.
+                    result["branch_view_opened"] = client.wait_rendered(
+                        lambda screen: "Full session" not in screen
+                        and (scenario.source_reply in screen or scenario.review_reply in screen), 10)
+                    if result["branch_view_opened"]:
+                        client.submit(prompt)
+                        result["branch_opened"] = bool(
+                            client.wait_rendered(lambda screen: reply in screen, 15)
+                            and wait_session_message(api, branch, reply, 8))
+    except OSError as error:
+        result["error"] = type(error).__name__
+    finally:
+        if client:
+            client.close()
+    result["source_payload_unchanged"] = fork_source_preserved(before, message_digest(api, source))
+    return result
 
 
 def worktree_observation(git, git_env_values, project, worktree, root, worktree_provider,
@@ -1422,9 +1497,25 @@ def tui_control_checks(resume, fork):
         "/sessions fixture list": bool(
             explicit.get("sessions_command_submitted")
             and {"Handoff source", "Handoff selected"} <= set(explicit.get("sessions_titles_seen", []))
-            and "Handoff selected" in explicit.get("sessions_new_titles", [])),
+            and explicit.get("sessions_picker_displayed") is True),
         "--fork opens branch with source intact": all(fork.get(key) is True for key in (
             "branch_opened", "inherited_source_history", "source_payload_unchanged")),
+    }
+
+
+def interactive_fork_checks(observed):
+    """Distinguish a visible picker from actually opening an isolated branch."""
+    return {
+        "older session selected": all(observed.get(key) is True for key in (
+            "initial_history_displayed", "picker_displayed", "source_filter_displayed",
+            "selected_source_history")),
+        "full-session fork selected": all(observed.get(key) is True for key in (
+            "palette_displayed", "fork_action_displayed", "fork_selector_displayed")),
+        "branch opened with source intact": bool(
+            observed.get("new_session_count") == 1
+            and all(observed.get(key) is True for key in (
+                "branch_view_opened", "branch_opened", "inherited_source_history",
+                "source_payload_unchanged"))),
     }
 
 
@@ -1546,6 +1637,14 @@ def collect(binary):
                     "shared_loopback": (shared_command, shared_env),
                     "standalone": ([str(binary), "--standalone"], env),
                 }, project, source, selected, scenario)
+
+                interactive_fork = {}
+                for mode, command, client_env, prompt, reply in (
+                    ("shared_loopback", shared_command, shared_env, scenario.shared_fork_prompt, scenario.shared_fork_reply),
+                    ("standalone", [str(binary), "--standalone"], env, scenario.standalone_fork_prompt, scenario.standalone_fork_reply),
+                ):
+                    interactive_fork[mode] = observe_interactive_fork(
+                        command, client_env, project, api_b, source, selected, scenario, prompt, reply)
 
                 if source:
                     explicit = run_cli(
@@ -1819,6 +1918,7 @@ def collect(binary):
                 "background_job": {"before_disconnect": job_before, "after_reconnect": job_after},
                 "tui_sessions": tui_observation,
                 "tui_resume_by_mode": tui_resume,
+                "interactive_fork_by_mode": interactive_fork,
                 "tui_control_checks_by_mode": {
                     "shared_loopback": tui_control_checks(tui_resume["shared_loopback"], shared_fork),
                     "standalone": tui_control_checks(tui_resume["standalone"], standalone_fork),
@@ -1840,11 +1940,17 @@ def collect(binary):
             }
             open_verification = [
                 "Installed effective profile and managed shared service; --server uses only the loopback fixture.",
-                "Interactive /sessions row selection and any in-conversation fork action.",
+
                 "Product review/recap presentation across disconnect; only retained history and a scripted follow-up were probed.",
                 "Background job execution continuing after reconnect; only persisted session/tool state was probed.",
                 "Live-service recovery paths for the local lost-state summary; --suite covers only isolated loopback fixtures.",
             ]
+            observations["interactive_fork_checks_by_mode"] = {
+                mode: interactive_fork_checks(result) for mode, result in interactive_fork.items()}
+            for mode, checks in observations["interactive_fork_checks_by_mode"].items():
+                for control, passed in checks.items():
+                    if not passed:
+                        open_verification.append(f"{mode}: interactive {control}")
             for mode, checks in observations["tui_control_checks_by_mode"].items():
                 for control, passed in checks.items():
                     if not passed:

@@ -126,16 +126,21 @@ terminal bytes and credentials.
   selected session ID and that the scripted provider received the expected
   earlier history. The recap follow-up explicitly targets the retained review
   session. The TUI comparison opens the latest and older fixture transcripts
-  in both `--standalone` and `--server` modes, then checks that `/sessions`
-  reveals the other fixture title in the rendered screen. The attached client
+  in both `--standalone` and `--server` modes. It opens `/sessions`, filters
+  for the older title, waits for the filtered row, and selects it. The check
+  requires the selected conversation's distinct history on screen. The attached client
   has separate empty local state; it cannot recover the server's transcripts
   by accidentally opening a local database.
 - **Native fork discovery:** probes the loopback fork API separately from
   opening a branch. If help advertises `--fork`, the CLI probe requires a
   structured reply on a new session. In both TUI modes the probe looks for
   inherited history and requires a new reply to appear on screen and in the
-  new branch's transcript. Source history must remain readable and unchanged.
-  An API-created session alone does not prove that a client opened it. An
+  new branch's transcript. A separate interactive check opens the command
+  palette, chooses `Fork session` and then `Full session`; it requires exactly
+  one new session, inherited source history, a branch-only scripted reply and
+  an unchanged source payload in both modes. Source history must remain
+  readable and unchanged. An API-created session alone does not prove that a
+  client opened it. An
   absent flag or incomplete observation stays a gap.
 - **Worktree and pending work:** runs a scripted turn in a temporary Git
   worktree that writes `app.py` and `test_app.py`, runs the test through the
@@ -244,6 +249,20 @@ not that every control worked. The legacy `--strict` baseline is unchanged:
 it still expects native approval persistence. For a lost approval, use the
 separate `--suite` recovery assertions instead of interpreting its absence as
 a suite failure or retrying the gated action.
+
+### Isolated interactive TUI evidence
+
+The installed `/Applications/OpenCode.app/Contents/Resources/opencode-cli`
+reported **2.7.0**. In both standalone and shared loopback fixture modes, the
+`/sessions` picker opened the older conversation, and the command palette's
+`Fork session` → `Full session` created a distinct branch. The branch retained
+source history and received a scripted marker; the source payload stayed
+unchanged. The fixture used isolated HOME/XDG state, a loopback provider and no
+personal memory or provider credits. Root `--fork` was not advertised, so that
+startup path remains separately unverified. The managed shared service and
+installed effective profile were not used. Check the collector's
+`interactive_fork_checks_by_mode` for current results rather than treating
+completion of the collector as a pass.
 
 ### Manual TUI verification
 

@@ -1112,19 +1112,34 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         expected = {"expected_history_displayed": True, "other_history_displayed": False}
         explicit = {**expected, "sessions_command_submitted": True,
                     "sessions_titles_seen": ["Handoff source", "Handoff selected"],
-                    "sessions_new_titles": ["Handoff selected"]}
+                    "sessions_new_titles": ["Handoff selected"], "sessions_picker_displayed": True}
         resume = {"continue": expected, "explicit_session": explicit}
         fork = {"branch_opened": True, "inherited_source_history": True,
                 "source_payload_unchanged": True}
         self.assertTrue(all(integration.tui_control_checks(resume, fork).values()))
         gaps = integration.tui_control_checks({
             "continue": {**expected, "other_history_displayed": True},
-            "explicit_session": {**explicit, "sessions_new_titles": []},
+            "explicit_session": {**explicit, "sessions_picker_displayed": False},
         }, {**fork, "branch_opened": False})
         self.assertFalse(gaps["--continue latest history"])
         self.assertTrue(gaps["--session older history"])
         self.assertFalse(gaps["/sessions fixture list"])
         self.assertFalse(gaps["--fork opens branch with source intact"])
+
+    def test_interactive_fork_requires_selection_and_source_isolation(self):
+        integration = load_handoff_integration()
+        observed = {key: True for key in (
+            "initial_history_displayed", "picker_displayed", "source_filter_displayed",
+            "selected_source_history", "palette_displayed", "fork_action_displayed",
+            "fork_selector_displayed", "branch_view_opened", "branch_opened",
+            "inherited_source_history", "source_payload_unchanged")}
+        observed["new_session_count"] = 1
+        self.assertTrue(all(integration.interactive_fork_checks(observed).values()))
+        for key in ("selected_source_history", "fork_selector_displayed", "branch_opened",
+                    "source_payload_unchanged"):
+            self.assertFalse(all(integration.interactive_fork_checks({**observed, key: False}).values()))
+        self.assertFalse(integration.interactive_fork_checks(
+            {**observed, "new_session_count": 2})["branch opened with source intact"])
 
     def test_shared_service_restart_recall_requires_same_session_and_no_repeated_side_effect(self):
         integration = load_handoff_integration()
