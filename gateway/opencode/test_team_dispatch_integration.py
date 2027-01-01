@@ -1571,12 +1571,22 @@ def split_provider_config(gateway, plan):
                 "profile": "fixture", "alias": "gpt-6.2-sol", "model": "openai/fixture-sol",
                 "capabilities": {"tools": True, "limit": {"context": 1000000, "output": 65536}},
             })
+            profile["routes"].append({
+                "profile": "fixture", "alias": "gpt-6.3-astra", "model": "openai/fixture-astra",
+                "capabilities": {"tools": True, "limit": {"context": 1000000, "output": 65536}},
+            })
             _, config = generate(
                 profile["profiles"], profile["routes"], environ=environ,
                 allow_paid=False, routing=profile["routing"],
-                lead_policy={"scoped_models": ["auto", "work", "gpt-6.2-sol"],
-                             "lead": "gpt-6.2-sol", "separate_provider": True},
+                lead_policy={"scoped_models": ["auto", "work", "gpt-6.2-sol", "gpt-6.3-astra"],
+                             "lead": "gpt-6.2-sol", "adviser": "gpt-6.3-astra",
+                             "separate_provider": True},
             )
+            # Match the installed public inventory; metadata and keys remain synthetic.
+            worker_models = config["providers"]["local-gateway"]["models"]
+            config["providers"]["local-gateway"]["models"] = {"auto": worker_models["auto"]}
+            assert set(config["providers"]["local-orchestrator"]["models"]) == {
+                "gpt-6.2-sol", "gpt-6.3-astra"}
             config["providers"]["local-gateway"]["settings"]["baseURL"] = endpoint
             config["providers"]["local-orchestrator"]["settings"]["baseURL"] = endpoint
             plugin = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "bounded-split-routing"
