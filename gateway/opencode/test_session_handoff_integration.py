@@ -1533,6 +1533,203 @@ def write_report(path, report):
         stream.write("\n")
 
 
+MANAGED_MARKER = "managed-approval-marker.txt"
+MANAGED_COMMAND = f"printf 'approved\\n' >> {MANAGED_MARKER}"
+MANAGED_PROMPT = "Managed handoff approval fixture"
+MANAGED_REPLY = "Managed handoff fixture finished"
+
+
+class ManagedApprovalProvider(HandoffProvider):
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        if self.headers.get("Authorization") != "Bearer " + self.server.fake_key:
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = data.get("messages", [])
+        users = [user_text(row.get("content", "")) for row in messages if row.get("role") == "user"]
+        tools = {row["function"]["name"] for row in data.get("tools", [])}
+        if (users and MANAGED_PROMPT in users[-1] and "shell" in tools
+                and messages[-1].get("role") != "tool"):
+            with self.server.record_lock:
+                self.server.action_requests += 1
+            call = tool_call("shell", {
+                "command": MANAGED_COMMAND,
+                "workdir": str(self.server.workspace),
+            }, len(users))
+            return self.send_stream(data, {"role": "assistant", "tool_calls": [call]}, "tool_calls")
+        return self.send_stream(data, {"role": "assistant", "content": MANAGED_REPLY}, "stop")
+
+
+def managed_approval_scenario(binary):
+    """Restart the actual native managed service and resolve only a new approval."""
+    binary = binary.expanduser().resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise PrerequisiteError(f"not an executable OpenCode binary: {binary}")
+    with tempfile.TemporaryDirectory(prefix="opencode-managed-approval-") as temp:
+        root = Path(temp).resolve()
+        for name in ("home", "tmp", "config/opencode", "project", "data", "cache",
+                     "state", "summary-state", "job-state"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        project = root / "project"
+        marker = project / MANAGED_MARKER
+        with ThreadingHTTPServer(("127.0.0.1", 0), ManagedApprovalProvider) as provider:
+            provider.daemon_threads = True
+            provider.workspace = project
+            provider.fake_key = "fixture-" + secrets.token_hex(16)
+            provider.record_lock = threading.Lock()
+            provider.action_requests = 0
+            config = make_config(root, provider.server_port, provider.fake_key)
+            profile = json.loads(config.read_text())
+            profile["permissions"].append({"action": "shell", "resource": "*", "effect": "ask"})
+            config.write_text(json.dumps(profile))
+            env = base_env(root, config)
+            isolation = verify_isolation(root, env, config)
+            port = free_port()
+            endpoint = f"http://127.0.0.1:{port}"
+
+            def execute(command):
+                try:
+                    return subprocess.run(
+                        command, cwd=project, env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=25,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    raise PrerequisiteError("isolated managed service command timed out") from error
+
+            def service(*args):
+                result = execute([str(binary), "service", *args])
+                if result.returncode:
+                    raise PrerequisiteError(f"isolated managed service {args[0]} exited {result.returncode}")
+                return result.stdout.strip()
+
+            def service_state():
+                state = json.loads((root / "state/opencode/service.json").read_text())
+                if state.get("url") != endpoint or type(state.get("pid")) is not int or state["pid"] <= 0:
+                    raise PrerequisiteError("unexpected isolated managed service state")
+                return state
+
+            def api(method, path, body=None):
+                password = service_state()["password"]
+                auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+                return api_request(port, auth, method, path, body, timeout=4)
+
+            def handoff_cli(action, session):
+                result = execute([
+                    sys.executable, "-B", str(HERE.parent / "session_handoff.py"),
+                    "--state-dir", str(root / "summary-state"),
+                    "--job-state-dir", str(root / "job-state"),
+                    action, "--session", session, "--managed",
+                ])
+                if result.returncode:
+                    raise PrerequisiteError(f"managed session handoff {action} exited {result.returncode}")
+                return json.loads(result.stdout)
+
+            def require_pending(session):
+                def read():
+                    status, data = api("GET", f"/api/session/{session}/permission")
+                    if status == 200 and isinstance(data, dict):
+                        rows = data.get("data", [])
+                        if (len(rows) == 1 and rows[0].get("sessionID") == session
+                                and rows[0].get("action") == "shell"
+                                and rows[0].get("resources") == [MANAGED_COMMAND]):
+                            return rows[0]
+                row = poll(read, 20)
+                if not row:
+                    raise PrerequisiteError("expected native shell approval was not pending")
+                return row
+
+            version_result = execute([str(binary), "--version"])
+            version = require_baseline_version(
+                version_result.stdout + version_result.stderr, version_result.returncode)
+            thread = threading.Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            try:
+                service("set", "hostname", "127.0.0.1")
+                service("set", "port", str(port))
+                if service("status") != "stopped":
+                    raise PrerequisiteError("expected a new isolated managed service namespace")
+                try:
+                    if service("start") != endpoint or service("status") != endpoint:
+                        raise PrerequisiteError("isolated managed service did not start")
+                    pid = service_state()["pid"]
+                    _, session = api_session(api, "Managed approval recovery")
+                    if not session:
+                        raise PrerequisiteError("could not create the isolated approval session")
+                    session_path = f"/api/session/{session}"
+                    prompt_path = session_path + "/prompt"
+                    if api("POST", prompt_path, {"text": MANAGED_PROMPT})[0] != 200:
+                        raise PrerequisiteError("could not submit the original synthetic request")
+                    old = require_pending(session)
+                    zero_before_restart = not marker.exists()
+                    written = handoff_cli("write", session)["summary"]
+                    expected_witness = session_handoff.approval_witness([old], owner=session)
+                    capture_matches = written["lost_state"]["pending_approvals"] == expected_witness
+                    exact = handoff_cli("reconnect", session)["brief"]["approval_recovery"]
+                    if service("restart") != endpoint or service("status") != endpoint:
+                        raise PrerequisiteError("isolated managed service did not restart")
+                    restarted = service_state()["pid"] != pid
+                    zero_after_restart = not marker.exists()
+                    resumed = api("GET", session_path)
+                    brief = handoff_cli("reconnect", session)["brief"]
+                    recovery = brief["approval_recovery"]
+                    stale = api("GET", f"{session_path}/permission/{old['id']}")
+                    with provider.record_lock:
+                        no_retry = provider.action_requests == 1
+                    zero_after_reconnect = not marker.exists()
+                    client = PtyClient([str(binary), "--session", session], project, env)
+                    try:
+                        reopened = client.wait_rendered(lambda screen: MANAGED_PROMPT in screen, 15)
+                        if not reopened or api("POST", prompt_path, {"text": MANAGED_PROMPT + " fresh"})[0] != 200:
+                            raise PrerequisiteError("could not reopen the managed session and submit a fresh request")
+                        new = require_pending(session)
+                        shown = client.wait_rendered(
+                            lambda screen: all(label in screen for label in (
+                                "Permission required", "Allow once", "Reject", MANAGED_MARKER)), 15)
+                        zero_before_fresh_approval = not marker.exists()
+                        fresh = new["id"] != old["id"] and new["sessionID"] == old["sessionID"] == session
+                        if shown and fresh and zero_before_fresh_approval:
+                            os.write(client.master, b"\r")
+                        completed = shown and poll(marker.exists, 10) and wait_session_message(
+                            api, session, MANAGED_REPLY, timeout=8)
+                        marker_count = marker.read_text().splitlines() if marker.exists() else []
+                    finally:
+                        client.close()
+                    checks = {
+                        "managed process changed": restarted,
+                        "capture bound to the same native pending request": capture_matches
+                        and exact.get("status") == "exact_pending",
+                        "same session survived the restart": resumed[0] == 200
+                        and find_id(resumed[1], "ses_") == session and reopened,
+                        "old native permission was removed": stale[0] == 404 and isinstance(stale[1], dict)
+                        and stale[1].get("_tag") == "PermissionNotFoundError",
+                        "reconnect requires explicit fresh review": recovery.get("status") == "lost"
+                        and recovery.get("manual_fresh_approval_required") is True
+                        and brief["retry_blocked"] is True,
+                        "no retry or effect before a fresh approval": no_retry and zero_before_restart
+                        and zero_after_restart and zero_after_reconnect and zero_before_fresh_approval,
+                        "distinct fresh native approval in the same session": fresh and shown,
+                        "fresh one-shot native approval produced exactly one effect": bool(completed)
+                        and marker_count == ["approved"],
+                    }
+                finally:
+                    service("stop")
+                    if service("status") != "stopped":
+                        raise PrerequisiteError("isolated managed service did not stop")
+            finally:
+                provider.shutdown()
+                thread.join()
+    return {
+        "opencode_version": version,
+        "service": "native OpenCode service start/restart/stop",
+        "profile": "disposable managed profile with a loopback scripted provider",
+        "isolation": isolation,
+        "marker_writes_after_approval": len(marker_count),
+        "checks": checks,
+        "failures": [name for name, passed in checks.items() if not passed],
+    }
+
+
 def collect(binary):
     binary = binary.expanduser().resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -2700,7 +2897,11 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--suite", action="store_true",
-        help="Run the isolated local lost-state summary regression scenario",
+        help="Run the isolated lost-state summary and managed approval recovery regressions",
+    )
+    mode.add_argument(
+        "--managed-approval", action="store_true",
+        help="Require lost approval and fresh confirmation across an isolated managed service restart",
     )
     mode.add_argument(
         "--require-interactive-fork", action="store_true",
@@ -2708,8 +2909,21 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
+        if args.managed_approval:
+            report = managed_approval_scenario(Path(args.binary))
+            if args.output:
+                try:
+                    write_report(args.output, report)
+                except FileExistsError as error:
+                    raise PrerequisiteError("--output must name a new file") from error
+            print("SESSION_HANDOFF_MANAGED_APPROVAL " + json.dumps(
+                report, sort_keys=True, separators=(",", ":")))
+            return 1 if report["failures"] else 0
         if args.suite:
+            managed = managed_approval_scenario(Path(args.binary))
             report = summary_scenario(Path(args.binary).expanduser())
+            report["managed_approval"] = managed
+            report["failures"].extend(f"managed approval: {name}" for name in managed["failures"])
             failures = report["failures"]
             if args.output:
                 try:

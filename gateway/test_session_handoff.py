@@ -7,14 +7,16 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 try:
     import background_jobs
     import session_handoff
+    from opencode import managed_session
     from tooling_changes import affects_cli
 except ModuleNotFoundError:
     from gateway import background_jobs, session_handoff
+    from gateway.opencode import managed_session
     from gateway.tooling_changes import affects_cli
 
 SCRIPT = Path(__file__).with_name("session_handoff.py").resolve()
@@ -47,6 +49,74 @@ class SessionHandoffSummaryTests(unittest.TestCase):
                 background_jobs.cancel_job(self.jobs, owner, job, grace=0.2)
             except Exception:
                 pass
+
+    def test_native_permission_digest_tracks_gated_resources(self):
+        permission = {
+            "id": "per_fixture_permission",
+            "sessionID": self.owner,
+            "action": "shell",
+            "resources": ["write one marker"],
+            "save": ["write *"],
+            "source": {"type": "tool", "messageID": "msg_fixture", "id": "tool_fixture"},
+        }
+        original = session_handoff.approval_digest(permission, owner=self.owner)
+        for field, value in (
+            ("action", "edit"),
+            ("resources", ["write another marker"]),
+            ("save", []),
+            ("source", {**permission["source"], "id": "another_tool"}),
+        ):
+            with self.subTest(field=field):
+                changed = session_handoff.approval_digest(
+                    {**permission, field: value}, owner=self.owner)
+                self.assertNotEqual(changed, original)
+
+    def test_managed_approval_listing_requires_a_complete_same_service_snapshot(self):
+        state = self.root / "opencode/service.json"
+        state.parent.mkdir()
+        service = {"url": "http://127.0.0.1:43210", "password": "fixture-password", "pid": 101}
+        state.write_text(json.dumps(service))
+        state.chmod(0o600)
+        env = {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root)}
+        permission = {"id": "per_fixture", "sessionID": self.owner, "action": "shell",
+                      "resources": ["fixture-resource"]}
+
+        def response(data, status=200, *, restart=False):
+            result = MagicMock()
+            result.__enter__.return_value = result
+            result.status = status
+
+            def read(_limit):
+                if restart:
+                    state.write_text(json.dumps({**service, "pid": 102}))
+                return json.dumps(data).encode()
+
+            result.read.side_effect = read
+            return result
+
+        with patch.object(managed_session, "HTTPConnection") as connect:
+            get_response = connect.return_value.getresponse
+            get_response.side_effect = [response({"data": [permission]}), response({"data": []})]
+            self.assertEqual(managed_session.managed_pending_approvals(self.owner, env), [permission])
+            connect.assert_called_once_with("127.0.0.1", 43210, timeout=3)
+            self.assertEqual([item.args[:2] for item in connect.return_value.request.call_args_list], [
+                ("GET", f"/api/session/{self.owner}/permission"),
+                ("GET", f"/api/session/{self.owner}/form"),
+            ])
+            get_response.side_effect = [response({"data": []}), response({"data": []})]
+            self.assertEqual(managed_session.managed_pending_approvals(self.owner, env), [])
+            for permission_response, form_response in (
+                (response({"data": [{**permission, "sessionID": self.other}]}), response({"data": []})),
+                (response({"data": []}), response({}, 503)),
+                (response({"data": []}), response({"unexpected": []})),
+                (response({"data": []}), response({"data": []}, restart=True)),
+            ):
+                get_response.side_effect = [permission_response, form_response]
+                self.assertIsNone(managed_session.managed_pending_approvals(self.owner, env))
+            state.write_text(json.dumps({**service, "url": "http://192.0.2.1:43210"}))
+            connect.reset_mock()
+            self.assertIsNone(managed_session.managed_pending_approvals(self.owner, env))
+            connect.assert_not_called()
 
     def start_sleep_job(self, owner, label):
         row = background_jobs.start_job(

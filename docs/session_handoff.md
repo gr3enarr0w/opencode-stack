@@ -40,12 +40,32 @@ are preserved as-is and are never treated as approval to retry. Reports are priv
 The existing sprint-handoff Markdown under `opencode/sprint-handoffs/` is
 unchanged.
 
-**Acceptance audit (#451):** merged PR #478 at `2900be7` has reported passing
-combined regressions and two restart checks. Lost approvals require fresh
-manual approval. The Mac reload demonstrated continuity of an existing
-session, not selection of a different session, latest-session resolution, or
-fork behavior. The additional probes below are isolated fixture checks, not
-live managed-service or installed-profile evidence.
+## Recover an approval from the managed service
+
+While the approval is pending, capture its fingerprint from the local OpenCode
+background service. After reconnecting, inspect the same session again:
+
+```sh
+python3 -B gateway/session_handoff.py write --session "$SESSION_ID" --managed
+python3 -B gateway/session_handoff.py reconnect --session "$SESSION_ID" --managed
+```
+
+The commands read the local service descriptor under
+`${XDG_STATE_HOME:-~/.local/state}/opencode/service.json` and list the session's
+pending permissions and forms over IPv4 loopback. They store only owner-scoped
+digests. A native permission digest includes its request ID, action, resources,
+save scope and tool source. If capture finds no pending approval, it leaves the
+previous summary in place. If reconnect cannot read both listings from the same
+service instance, it reports the approval as unverified. An empty confirmed
+listing after restart reports the approval as lost and requires fresh manual
+approval in OpenCode.
+
+The managed restart check uses the installed OpenCode 2.7.0 binary and its native
+`service start`, `service restart` and `service stop` commands. The effective
+profile and model provider are disposable fixtures. The service PID changes
+while the same session survives. The old shell permission disappears and a
+reconnect reports the action blocked. The marker has zero writes until the TUI
+confirms **Allow once** on a distinct fresh approval, after which it has one write.
 
 ## Native capability evidence
 
@@ -64,8 +84,10 @@ Coordinated with #426 and the #442 background-job baseline.
   `opencode ` and `v` banner prefixes are normalized.
 - Python 3 with the standard library and `git` on `PATH`, for the temporary
   repository and worktree fixture.
-- No hosted credentials or real services. The check does not need LiteLLM,
-  Engram, launchd, Keychain, or a user OpenCode installation directory.
+- No hosted credentials. The managed approval scenario starts its own native
+  background service on a disposable loopback port. It requires permission to
+  run child processes and bind a loopback socket. LiteLLM, Engram, launchd,
+  Keychain and a user OpenCode configuration are unnecessary.
 
 The fixture creates a temporary `HOME`, `TMPDIR`, and `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME`. It writes a stripped
@@ -87,6 +109,9 @@ python3 -B gateway/opencode/test_session_handoff_integration.py \
   --suite --binary "$HOME/.local/bin/opencode"
 
 python3 -B gateway/opencode/test_session_handoff_integration.py \
+  --managed-approval --binary "$HOME/.local/bin/opencode"
+
+python3 -B gateway/opencode/test_session_handoff_integration.py \
   --require-interactive-fork --binary "$HOME/.local/bin/opencode"
 
 OPENCODE_TEST_BINARY="$HOME/.local/bin/opencode" ./test.sh --cli
@@ -103,7 +128,10 @@ Optional arguments:
   control or product behavior is missing, and records the gap in the report.
 - `--output NEW_FILE` writes the JSON report to a new private `0600` file and
   refuses to overwrite an existing file.
-- `--suite` runs the summary scenario and exits 1 if any fixture check fails.
+- `--suite` runs the summary and managed approval scenarios and exits 1 if any
+  fixture check fails.
+- `--managed-approval` runs the managed restart and fresh TUI approval check
+  alone and prints `SESSION_HANDOFF_MANAGED_APPROVAL`.
 - `--require-interactive-fork` exits 1 unless both isolated TUI modes select
   the older session, open one full-session fork, and preserve the source.
 
@@ -307,9 +335,8 @@ completion of the collector as a pass.
    as gaps. An API-created branch or seeing the source text alone is not a
    pass. Exit clients normally and stop only the disposable fixture server.
 
-The managed shared service and installed effective profile are not covered by
-loopback results; if a safe disposable equivalent of the installed profile
-cannot be prepared, leave that item blocked. Live job execution after a server
-restart also remains unverified: persisted tool state is not progress. See the
+The managed approval scenario covers the native service lifecycle with an
+isolated profile. The production effective profile and live job execution
+after a server restart remain unverified. See the
 [verification matrix](reference/verification.md) for separately authorized live
-checks. No live services need to be changed for this audit.
+checks.

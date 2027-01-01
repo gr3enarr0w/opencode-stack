@@ -1,4 +1,5 @@
-"""Build a bounded local OpenCode profile and keep gateway keys in the parent."""
+"""Use the managed OpenCode service and build bounded local launch profiles."""
+import base64
 from contextlib import ExitStack, contextmanager
 import fcntl
 from functools import partial
@@ -37,6 +38,10 @@ _REQUEST_HEADERS = ("X-OpenCode-Session-ID", "X-Local-Session", "X-Local-Task", 
                     "X-Local-Responsibility", "X-Local-Outcome", "X-Local-Outcome-ID",
                     "X-Local-Tool-Failures", "X-Local-Fallback")
 _RESPONSE_HEADERS = ("X-Local-Outcome-Ack", "Retry-After")
+_APPROVAL_LISTS = {
+    "permission": re.compile(r"per_[A-Za-z0-9_-]{1,128}"),
+    "form": re.compile(r"(?:form|frm)_[A-Za-z0-9_-]{1,128}"),
+}
 
 
 def _profile_file(path, *, limit, private=False):
@@ -52,6 +57,76 @@ def _profile_file(path, *, limit, private=False):
     if len(data) > limit:
         raise ValueError("protected profile input is too large")
     return data, mode
+
+
+def managed_pending_approvals(session, environment=None):
+    """Read one session's pending native approvals without starting the service."""
+    if not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,128}", session):
+        raise ValueError("invalid OpenCode session ID")
+    env = os.environ if environment is None else environment
+    default_state = Path(env.get("HOME") or str(Path.home())) / ".local/state"
+    state = Path(env.get("XDG_STATE_HOME") or default_state)
+    if not state.is_absolute():
+        return None
+    path = state / "opencode/service.json"
+    connection = None
+    try:
+        snapshot, _ = _profile_file(path, limit=16_384, private=True)
+        service = json.loads(snapshot)
+        if not isinstance(service, dict):
+            return None
+        url = service.get("url")
+        password = service.get("password")
+        if (not isinstance(url, str) or not isinstance(password, str)
+                or not 0 < len(password) <= 2048):
+            return None
+        endpoint = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", url)
+        if not endpoint or not 0 < int(endpoint[1]) <= 65535:
+            return None
+        token = base64.b64encode(("opencode:" + password).encode()).decode("ascii")
+        headers = {"Authorization": f"Basic {token}", "Accept": "application/json"}
+        connection = HTTPConnection("127.0.0.1", int(endpoint[1]), timeout=3)
+        rows = []
+        seen = set()
+        for kind, pattern in _APPROVAL_LISTS.items():
+            connection.request("GET", f"/api/session/{session}/{kind}", headers=headers)
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return None
+                data = response.read(_LIMIT + 1)
+            if len(data) > _LIMIT:
+                return None
+            result = json.loads(data)
+            if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                return None
+            for row in result["data"]:
+                if not isinstance(row, dict):
+                    return None
+                identifier = row.get("id")
+                if (not isinstance(identifier, str) or not pattern.fullmatch(identifier)
+                        or identifier in seen or row.get("sessionID", session) != session):
+                    return None
+                status = row.get("state")
+                if isinstance(status, dict):
+                    status = status.get("status")
+                if status not in (None, "pending"):
+                    return None
+                if kind == "permission" and (
+                    row.get("sessionID") != session or not isinstance(row.get("action"), str)
+                    or not isinstance(row.get("resources"), list)
+                    or not all(isinstance(resource, str) for resource in row["resources"])
+                ):
+                    return None
+                seen.add(identifier)
+                rows.append(row)
+        # If the process changed while reading, neither a positive match nor
+        # an empty listing can establish what the current service holds.
+        return rows if _profile_file(path, limit=16_384, private=True)[0] == snapshot else None
+    except (HTTPException, OSError, ValueError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def _selected_assets(profile, path, home):

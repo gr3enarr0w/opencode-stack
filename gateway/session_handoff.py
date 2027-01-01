@@ -43,6 +43,7 @@ APPROVAL_CONTENT_KEYS = (
     "title", "description", "question", "header", "label", "fields",
     "questions", "options", "schema", "content", "prompt", "text", "message",
 )
+NATIVE_PERMISSION_CONTENT_KEYS = ("action", "resources", "save", "source")
 APPROVAL_INSTRUCTIONS = {
     "exact_pending": (
         "The exact pending approval is still actionable in native OpenCode. Review it "
@@ -145,7 +146,10 @@ def _approval_payload(value):
             payload["id"] = _canonical_approval_value(value[key])
             break
     content = {}
-    for key in APPROVAL_CONTENT_KEYS:
+    content_keys = APPROVAL_CONTENT_KEYS
+    if isinstance(payload.get("id"), str) and payload["id"].startswith("per_"):
+        content_keys += NATIVE_PERMISSION_CONTENT_KEYS
+    for key in content_keys:
         if key in value and value[key] is not None:
             content[key] = _canonical_approval_value(value[key])
     if content:
@@ -1184,6 +1188,19 @@ def _print(value):
     print(json.dumps(value, sort_keys=True, ensure_ascii=False), flush=True)
 
 
+def _managed_approval_observation(session):
+    if __package__:
+        from .opencode.managed_session import managed_pending_approvals
+    else:
+        from opencode.managed_session import managed_pending_approvals
+
+    rows = managed_pending_approvals(session)
+    if rows is None:
+        return None
+    witness = approval_witness(rows, owner=session)
+    return {"pending": witness["present"], "pending_digests": witness["digests"]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path,
@@ -1197,10 +1214,13 @@ def main(argv=None):
     write.add_argument("--service", action="append", default=[], metavar="NAME=available|unavailable")
     write.add_argument("--unavailable-service", action="append", default=[])
     write.add_argument("--expect-job", action="append", default=[])
-    write.add_argument(
+    write_source = write.add_mutually_exclusive_group()
+    write_source.add_argument(
         "--approval-digest", action="append", default=[],
         help="Opaque sha256 digest of a pending native approval (never content)",
     )
+    write_source.add_argument("--managed", action="store_true",
+                              help="Capture pending approvals from the running managed OpenCode service")
 
     show = commands.add_parser("show", help="Read the persisted lost-state summary")
     show.add_argument("--session", required=True)
@@ -1212,6 +1232,8 @@ def main(argv=None):
     reconnect.add_argument("--session", required=True)
     reconnect.add_argument("--native", type=Path,
                            help="JSON file containing native observations")
+    reconnect.add_argument("--managed", action="store_true",
+                           help="Read current approvals from the running managed OpenCode service")
 
     args = parser.parse_args(argv)
     session = getattr(args, "session", None)
@@ -1225,6 +1247,11 @@ def main(argv=None):
                     raise ValueError(
                         "--approval-digest must be an opaque sha256 digest")
             approvals = args.approval_digest or None
+            if args.managed:
+                observation = _managed_approval_observation(session)
+                if not observation or not observation["pending"]:
+                    raise HandoffError("no pending approval confirmed in the managed OpenCode service")
+                approvals = observation["pending_digests"]
             summary = write_summary(
                 session, state_dir=args.state_dir, job_state_dir=args.job_state_dir,
                 services=services, expected_jobs=args.expect_job,
@@ -1252,6 +1279,10 @@ def main(argv=None):
                 except OSError as exc:
                     print(f"invalid: cannot read native observations: {exc}", file=sys.stderr)
                     return 2
+            if args.managed:
+                if not isinstance(native, dict):
+                    raise ValueError("native observations must be a JSON object")
+                native["open_approvals"] = _managed_approval_observation(session)
             summary = refresh_summary(
                 session, state_dir=args.state_dir, job_state_dir=args.job_state_dir)
             brief = reconnect_brief(
