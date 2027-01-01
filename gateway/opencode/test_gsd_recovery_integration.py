@@ -2,8 +2,8 @@
 
 The fixture provider only talks to the loopback LiteLLM proxy created by
 ``gateway_session``. Every HOME/XDG/config path is disposable, project files
-are local fixtures, and the personal-profile Forge publisher is a callback that
-returns a synthetic PR URL without any network call.
+are local fixtures, and the personal-profile Forge fixture checks both exact
+Git revisions and returns a synthetic PR result without any network call.
 """
 import argparse
 import json
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -460,7 +461,7 @@ def run(binary):
             )
             quick = work.create_delivery(
                 quick_plan(), ["src/app.py"], owner="operator", authorized=True,
-                branch="feature/work-quick", head="111111111111",
+                branch="feature/work-quick", head="1" * 40,
                 requires_review=False,
             )
             quick_id = quick["delivery_id"]
@@ -477,7 +478,7 @@ def run(binary):
             ).accepted
             report = work.revalidate(
                 quick_id, owner="operator", authorized=True,
-                branch="feature/work-quick", head="111111111111",
+                branch="feature/work-quick", head="1" * 40,
             )
             assert report.changed_files == () and report.invalidated == (), report
             assert report.preserved == ("fix",), report
@@ -511,7 +512,7 @@ def run(binary):
             multi = reopened.create_delivery(
                 multi_plan(), ["src/input.txt", "src/alpha.py", "src/beta.py"],
                 owner="operator", authorized=True, branch="feature/work-multi",
-                head="222222222222", requires_review=True,
+                head="2" * 40, requires_review=True,
             )
             multi_id = multi["delivery_id"]
             assert reopened.ready_tasks(
@@ -633,9 +634,10 @@ def run(binary):
             personal = gsd_recovery.open_project_store(
                 state_dir, personal_project, profile="personal"
             )
+            personal_head, base_oid = "3" * 40, "a" * 40
             personal_delivery = personal.create_delivery(
                 quick_plan(), ["src/app.py"], owner="operator", authorized=True,
-                branch="feature/personal-quick", head="333333333333",
+                branch="feature/personal-quick", head=personal_head,
                 requires_review=True,
             )
             personal_id = personal_delivery["delivery_id"]
@@ -666,15 +668,18 @@ def run(binary):
             )
             published = []
             def publish(payload):
+                assert (payload["head_oid"], payload["base_oid"]) == (personal_head, base_oid)
                 published.append(payload)
                 return {
                     "number": 11,
                     "url": "https://github.com/acme/personal/pull/11",
+                    "head_oid": personal_head, "base_oid": base_oid,
                 }
+            publisher = SimpleNamespace(create_if_revisions=publish)
             waiting = personal.publish_handoff(
                 personal_id, owner="operator", authorized=True, broker=broker,
                 session_id="personal-session", request_id="personal-publish",
-                forge=publish, remote="acme/personal",
+                forge=publisher, remote="acme/personal", base_oid=base_oid,
             )
             assert waiting.status == "approval_required", waiting
             resolved = broker.resolve(waiting.approval["decision_id"], "allow_once")
@@ -682,13 +687,13 @@ def run(binary):
             result = personal.publish_handoff(
                 personal_id, owner="operator", authorized=True, broker=broker,
                 session_id="personal-session", request_id="personal-publish",
-                forge=publish, remote="acme/personal",
+                forge=publisher, remote="acme/personal", base_oid=base_oid,
             )
             assert result.status == "published" and result.pr["number"] == 11, result
             replay = personal.publish_handoff(
                 personal_id, owner="operator", authorized=True, broker=broker,
                 session_id="personal-session", request_id="personal-publish-replay",
-                forge=publish, remote="acme/personal",
+                forge=publisher, remote="acme/personal", base_oid=base_oid,
             )
             assert replay.status == "already_published" and len(published) == 1
             personal = gsd_recovery.open_project_store(
@@ -715,9 +720,10 @@ def run(binary):
 
             # 4. Interrupted handoff publication is durable across a store
             #    restart and requires reconciliation before replay.
+            interrupted_head = "4" * 40
             interrupted = personal.create_delivery(
                 quick_plan(), ["src/app.py"], owner="operator", authorized=True,
-                branch="feature/personal-interrupted", head="444444444444",
+                branch="feature/personal-interrupted", head=interrupted_head,
                 requires_review=False,
             )
             interrupted_id = interrupted["delivery_id"]
@@ -743,6 +749,7 @@ def run(binary):
             )
             interrupted_calls = []
             def interrupted_publish(payload):
+                assert (payload["head_oid"], payload["base_oid"]) == (interrupted_head, base_oid)
                 interrupted_calls.append(payload)
                 raise RuntimeError("simulated interruption after publication")
             tracker = IsolatedTracker("c" * 40, 12)
@@ -750,10 +757,11 @@ def run(binary):
             recovery_args = dict(
                 tracker=tracker, project=personal_project, state_dir=state_dir,
                 profile="personal", delivery_id=interrupted_id, owner="operator",
-                authorized=True, branch="feature/personal-interrupted", head="444444444444",
+                authorized=True, branch="feature/personal-interrupted", head=interrupted_head,
                 title="Interrupted personal handoff", broker=allowed_broker,
                 session_id="interrupted-session", request_id="interrupted-publish",
-                forge=interrupted_publish, remote="acme/personal",
+                forge=SimpleNamespace(create_if_revisions=interrupted_publish),
+                remote="acme/personal", base_oid=base_oid,
             )
             try:
                 tracker_updates.resume_gsd_handoff(**recovery_args)
@@ -770,7 +778,10 @@ def run(binary):
             assert len(interrupted_calls) == 1
             recovered = tracker_updates.resume_gsd_handoff(
                 **recovery_args,
-                published_result={"number": 12, "url": "https://github.com/acme/personal/pull/12"},
+                published_result={
+                    "number": 12, "url": "https://github.com/acme/personal/pull/12",
+                    "head_oid": interrupted_head, "base_oid": base_oid,
+                },
             )
             assert recovered.status == "already_published", recovered
             personal = gsd_recovery.open_project_store(

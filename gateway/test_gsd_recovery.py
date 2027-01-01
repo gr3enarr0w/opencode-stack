@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,9 +28,20 @@ from reconcile_tracker import issue_snapshot
 
 OWNER = "operator"
 BRANCH = "feature/gsd-recovery"
-HEAD = "a1b2c3d4e5f6"
+HEAD = "a1b2c3d4e5f6" + "0" * 28
+BASE_OID = "b" * 40
 REMOTE = "acme/project"
 OWNER_URL = "https://github.com/gr3enarr0w/opencode-stack/issues/455"
+
+
+
+def fixture_publisher(publish):
+    def create_if_revisions(payload):
+        if (payload["head_oid"], payload["base_oid"]) != (HEAD, BASE_OID):
+            raise AssertionError("publisher received a different revision pair")
+        return publish(payload)
+
+    return SimpleNamespace(create_if_revisions=create_if_revisions)
 
 
 def quick_plan(path="src/app.py"):
@@ -853,6 +865,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.store = self.fixture.open("personal")
         self.owner = OWNER
         self.calls = []
+        self.publisher = fixture_publisher(self.publish)
 
     def accepted_handoff(self, *, with_review=True, prepare=True):
         delivery = self.store.create_delivery(
@@ -890,9 +903,10 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             [{"action": "shell", "resource": "gh pr create", "effect": "allow"}],
         )
 
-    def publisher(self, payload):
+    def publish(self, payload):
         self.calls.append(payload)
-        return {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+        return {"number": 21, "url": "https://github.com/acme/project/pull/21",
+                "head_oid": HEAD, "base_oid": BASE_OID}
 
     def test_tracker_entry_recovers_interrupted_publication_and_replay(self):
         delivery_id = self.accepted_handoff()
@@ -904,23 +918,34 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                     delivery_id=delivery_id, owner=self.owner, authorized=True,
                     branch=BRANCH, head=HEAD, title="Reviewed handoff",
                     broker=self.broker(), session_id="fixture", request_id="publish",
-                    remote=REMOTE)
+                    remote=REMOTE, base_oid=BASE_OID)
         def interrupt(payload):
             self.calls.append(payload)
             raise RuntimeError("connection lost after publication")
         with self.assertRaises(RuntimeError):
-            tracker_updates.resume_gsd_handoff(forge=interrupt, **args)
+            tracker_updates.resume_gsd_handoff(forge=fixture_publisher(interrupt), **args)
         blocked = tracker_updates.resume_gsd_handoff(forge=self.publisher, **args)
         self.assertEqual((blocked.status, blocked.reason),
                          ("blocked", "publication-in-flight-reconcile"))
         with self.assertRaises(ValueError):
             tracker_updates.resume_gsd_handoff(
                 forge=self.publisher,
-                published_result={"number": 21, "url": "https://github.com/other/repo/pull/21"},
+                published_result={"number": 21, "url": "https://github.com/other/repo/pull/21",
+                                  "head_oid": HEAD, "base_oid": BASE_OID},
                 **args)
         pr = {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+        published_result = dict(pr, head_oid=HEAD, base_oid=BASE_OID)
+        with self.assertRaises(gsd_recovery.RecoveryConflict):
+            tracker_updates.resume_gsd_handoff(
+                forge=self.publisher, published_result=published_result,
+                **dict(args, base_oid="f" * 40),
+            )
+        self.store = self.fixture.open("personal")
+        after_conflict = tracker_updates.resume_gsd_handoff(forge=self.publisher, **args)
+        self.assertEqual((after_conflict.status, after_conflict.reason, after_conflict.effect_token),
+                         (blocked.status, blocked.reason, blocked.effect_token))
         recovered = tracker_updates.resume_gsd_handoff(
-            forge=self.publisher, published_result=pr, **args)
+            forge=self.publisher, published_result=published_result, **args)
         self.assertEqual((recovered.status, recovered.pr), ("already_published", pr))
         replay = tracker_updates.resume_gsd_handoff(forge=self.publisher, **args)
         self.assertEqual((replay.status, replay.pr), ("already_published", pr))
@@ -967,7 +992,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                 self.store, delivery_id, owner=self.owner, authorized=True,
                 broker=self.broker(), session_id="stale-session",
                 request_id="stale-publish",
-                forge=self.publisher, remote=REMOTE,
+                forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
                 branch="feature/other", head=HEAD,
             ).reason,
             "delivery-not-accepted",
@@ -1004,7 +1029,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             broker=self.broker(), session_id="reopen-session",
             request_id="publish-reviewed",
-            forge=self.publisher, remote=REMOTE,
+            forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
             branch=BRANCH, head=HEAD,
         )
         self.assertEqual(published.status, "published")
@@ -1015,7 +1040,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             broker=self.broker(), session_id="replay-session",
             request_id="publish-reviewed-replay",
-            forge=self.publisher, remote=REMOTE,
+            forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
             branch=BRANCH, head=HEAD,
         )
         self.assertEqual(replay.status, "already_published")
@@ -1033,7 +1058,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                 self.store, delivery_id, owner=self.owner, authorized=True,
                 broker=self.broker(), session_id="other-session",
                 request_id="other-remote", forge=self.publisher,
-                remote="acme/other", branch=BRANCH, head=HEAD,
+                remote="acme/other", base_oid=BASE_OID, branch=BRANCH, head=HEAD,
             )
         self.assertEqual(len(self.calls), 1)
 
@@ -1074,7 +1099,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         offline = hosted_delivery_adapter.publish_reviewed_handoff(
             work, work_id, owner=self.owner, authorized=True,
             broker=self.broker(), session_id="work-session",
-            request_id="work-publish", forge=self.publisher, remote=REMOTE,
+            request_id="work-publish", forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(offline.status, "blocked")
         self.assertEqual(offline.reason, "forge-disabled-in-work-profile")
@@ -1105,8 +1130,8 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                 self.store, delivery_id, owner=self.owner, authorized=True,
                 branch=BRANCH, head=HEAD, title="Reviewed handoff",
                 broker=self.broker(), session_id="interrupt-session",
-                request_id="interrupt-publish", forge=interrupt,
-                remote=REMOTE,
+                request_id="interrupt-publish", forge=fixture_publisher(interrupt),
+                remote=REMOTE, base_oid=BASE_OID,
             )
         self.assertEqual(len(interrupted_calls), 1)
         self.assertEqual(self.calls, [])
@@ -1114,15 +1139,17 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.store = self.fixture.open("personal")
         replay_calls = []
 
-        def replay_forge(payload):
+        def replay_publish(payload):
             replay_calls.append(payload)
             raise AssertionError("interrupted publication must not rerun")
 
+        replay_forge = fixture_publisher(replay_publish)
         blocked = hosted_delivery_adapter.resume_reviewed_handoff(
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch=BRANCH, head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="recovery-session",
-            request_id="blocked-replay", forge=replay_forge, remote=REMOTE,
+            request_id="blocked-replay", forge=replay_forge,
+            remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(blocked.status, "blocked")
         self.assertEqual(blocked.reason, "publication-in-flight-reconcile")
@@ -1131,7 +1158,8 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
 
         self.store.reconcile_effect(
             delivery_id, "handoff:publish",
-            {"number": 34, "url": "https://github.com/acme/project/pull/34"},
+            {"number": 34, "url": "https://github.com/acme/project/pull/34",
+             "head_oid": HEAD, "base_oid": BASE_OID},
             owner=self.owner, authorized=True,
         )
         self.store = self.fixture.open("personal")
@@ -1139,7 +1167,8 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch=BRANCH, head="ffffffffffff", title="Reviewed handoff",
             broker=self.broker(), session_id="stale-head-session",
-            request_id="stale-head-publish", forge=replay_forge, remote=REMOTE,
+            request_id="stale-head-publish", forge=replay_forge,
+            remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(stale.status, "blocked")
         self.assertEqual(stale.reason, "branch-stale")
@@ -1151,7 +1180,8 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch=BRANCH, head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="recover-session",
-            request_id="recover-publish", forge=replay_forge, remote=REMOTE,
+            request_id="recover-publish", forge=replay_forge,
+            remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(recovered.status, "already_published")
         self.assertEqual(recovered.reason, "recorded-publication")
@@ -1165,7 +1195,8 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch=BRANCH, head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="duplicate-session",
-            request_id="duplicate-publish", forge=replay_forge, remote=REMOTE,
+            request_id="duplicate-publish", forge=replay_forge,
+            remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(duplicate.status, "already_published")
         self.assertEqual(replay_calls, [])
@@ -1184,19 +1215,17 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                 self.store, delivery_id, owner=self.owner, authorized=True,
                 branch=BRANCH, head=HEAD, title="Reviewed handoff",
                 broker=self.broker(), session_id="reconcile-session",
-                request_id="reconcile-publish", forge=interrupt_after_create,
-                remote=REMOTE,
+                request_id="reconcile-publish", forge=fixture_publisher(interrupt_after_create),
+                remote=REMOTE, base_oid=BASE_OID,
             )
         self.assertEqual(len(interrupted_calls), 1)
-        published_result = {
-            "number": 41,
-            "url": "https://github.com/acme/project/pull/41",
-        }
+        pr = {"number": 41, "url": "https://github.com/acme/project/pull/41"}
+        published_result = dict(pr, head_oid=HEAD, base_oid=BASE_OID)
         stale = hosted_delivery_adapter.resume_reviewed_handoff(
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch="feature/other", head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="stale-session",
-            request_id="stale-reconcile", forge=self.publisher, remote=REMOTE,
+            request_id="stale-reconcile", forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
             published_result=published_result,
         )
         self.assertEqual(stale.status, "blocked")
@@ -1212,12 +1241,12 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             self.store, delivery_id, owner=self.owner, authorized=True,
             branch=BRANCH, head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="reconcile-session",
-            request_id="reconcile-publish", forge=self.publisher, remote=REMOTE,
+            request_id="reconcile-publish", forge=self.publisher, remote=REMOTE, base_oid=BASE_OID,
             published_result=published_result,
         )
         self.assertEqual(reconciled.status, "already_published")
         self.assertEqual(reconciled.reason, "recorded-publication")
-        self.assertEqual(reconciled.pr, published_result)
+        self.assertEqual(reconciled.pr, pr)
         self.assertEqual(self.calls, [])
         self.assertEqual(len(interrupted_calls), 1)
         self.store = self.fixture.open("personal")
@@ -1226,10 +1255,10 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             branch=BRANCH, head=HEAD, title="Reviewed handoff",
             broker=self.broker(), session_id="duplicate-session",
             request_id="duplicate-reconcile", forge=self.publisher,
-            remote=REMOTE, published_result=published_result,
+            remote=REMOTE, base_oid=BASE_OID, published_result=published_result,
         )
         self.assertEqual(duplicate.status, "already_published")
-        self.assertEqual(duplicate.pr, published_result)
+        self.assertEqual(duplicate.pr, pr)
         self.assertEqual(self.calls, [])
         self.assertEqual(len(interrupted_calls), 1)
         self.assertEqual(
@@ -1244,10 +1273,11 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
                 branch=BRANCH, head=HEAD, title="Reviewed handoff",
                 broker=self.broker(), session_id="conflict-session",
                 request_id="conflict-reconcile", forge=self.publisher,
-                remote=REMOTE,
+                remote=REMOTE, base_oid=BASE_OID,
                 published_result={
                     "number": 42,
                     "url": "https://github.com/acme/project/pull/42",
+                    "head_oid": HEAD, "base_oid": BASE_OID,
                 },
             )
         self.assertEqual(self.calls, [])
@@ -1255,7 +1285,7 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
             delivery_id, owner=self.owner, authorized=True
         )
         self.assertEqual(stored["publication"]["state"], "published")
-        self.assertEqual(stored["publication"]["pr"], published_result)
+        self.assertEqual(stored["publication"]["pr"], pr)
 
 
 class IsolatedTracker:
@@ -1398,17 +1428,19 @@ class HandoffAndPublicationTests(unittest.TestCase):
         )
 
         published = []
-        def publisher(payload):
+        def publish(payload):
             published.append(payload)
             return {
                 "number": 7,
                 "url": "https://github.com/acme/project/pull/7",
+                "head_oid": HEAD, "base_oid": BASE_OID,
             }
+        publisher = fixture_publisher(publish)
         broker = self.broker()
         waiting = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="desktop-session", request_id="publish-once",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(waiting.status, "approval_required")
         self.assertEqual(published, [])
@@ -1421,7 +1453,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         result = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="desktop-session", request_id="publish-once",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(result.status, "published")
         self.assertEqual(result.approval["outcome"], "allow")
@@ -1437,7 +1469,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         replay = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="desktop-session", request_id="publish-replay",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(replay.status, "already_published")
         self.assertEqual(replay.pr, result.pr)
@@ -1452,7 +1484,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
             self.store.publish_handoff(
                 delivery_id, owner=self.owner, authorized=True, broker=broker,
                 session_id="desktop-session", request_id="publish-other-remote",
-                forge=publisher, remote="acme/other",
+                forge=publisher, remote="acme/other", base_oid=BASE_OID,
             )
 
     def test_client_restart_handoff_publishes_one_pr_and_hands_to_isolated_tracker(self):
@@ -1486,14 +1518,16 @@ class HandoffAndPublicationTests(unittest.TestCase):
 
         broker = self.broker()
         calls = []
-        def publisher(payload):
+        def publish(payload):
             calls.append(payload)
-            return {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+            return {"number": 21, "url": "https://github.com/acme/project/pull/21",
+                    "head_oid": HEAD, "base_oid": BASE_OID}
 
+        publisher = fixture_publisher(publish)
         waiting = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="restart-session", request_id="restart-publish",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(waiting.status, "approval_required")
         self.assertEqual(calls, [])
@@ -1502,7 +1536,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         again = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="restart-session", request_id="restart-publish",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(again.status, "approval_required")
         broker.resolve(waiting.approval["decision_id"], "allow_once")
@@ -1510,7 +1544,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         published = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="restart-session", request_id="restart-publish",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(published.status, "published")
         self.assertEqual(published.pr["number"], 21)
@@ -1519,7 +1553,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         replay = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="restart-replay", request_id="restart-replay",
-            forge=publisher, remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(replay.status, "already_published")
         self.assertEqual(len(calls), 1)
@@ -1594,10 +1628,11 @@ class HandoffAndPublicationTests(unittest.TestCase):
         )
         broker = self.broker()
         published = []
+        publisher = fixture_publisher(published.append)
         waiting = self.store.publish_handoff(
             denied_id, owner=self.owner, authorized=True, broker=broker,
             session_id="reject-session", request_id="reject-request",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(waiting.status, "approval_required")
         broker.resolve(waiting.approval["decision_id"], "reject")
@@ -1605,14 +1640,14 @@ class HandoffAndPublicationTests(unittest.TestCase):
         denied = self.store.publish_handoff(
             denied_id, owner=self.owner, authorized=True, broker=broker,
             session_id="reject-session", request_id="reject-request",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(denied.status, "denied")
         self.assertEqual(published, [])
         repeated = self.store.publish_handoff(
             denied_id, owner=self.owner, authorized=True, broker=broker,
             session_id="reject-session", request_id="reject-request-2",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(repeated.status, "denied")
         self.assertEqual(published, [])
@@ -1633,32 +1668,34 @@ class HandoffAndPublicationTests(unittest.TestCase):
         def crash_after_create(payload):
             calls.append(payload)
             raise RuntimeError("connection lost after the Forge accepted the PR")
+        crash_publisher = fixture_publisher(crash_after_create)
         with self.assertRaises(RuntimeError):
             self.store.publish_handoff(
                 crash_id, owner=self.owner, authorized=True, broker=allowed,
                 session_id="allow-session", request_id="crash-request",
-                forge=crash_after_create, remote=REMOTE,
+                forge=crash_publisher, remote=REMOTE, base_oid=BASE_OID,
             )
         self.assertEqual(len(calls), 1)
         self.store = self.fixture.open("personal")
         blocked = self.store.publish_handoff(
             crash_id, owner=self.owner, authorized=True, broker=allowed,
             session_id="allow-session", request_id="crash-request",
-            forge=crash_after_create, remote=REMOTE,
+            forge=crash_publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(blocked.status, "blocked")
         self.assertEqual(blocked.reason, "publication-in-flight-reconcile")
         self.assertEqual(len(calls), 1)
         self.store.reconcile_effect(
             crash_id, "handoff:publish",
-            {"number": 9, "url": "https://github.com/acme/project/pull/9"},
+            {"number": 9, "url": "https://github.com/acme/project/pull/9",
+             "head_oid": HEAD, "base_oid": BASE_OID},
             owner=self.owner, authorized=True,
         )
         self.store = self.fixture.open("personal")
         recovered = self.store.publish_handoff(
             crash_id, owner=self.owner, authorized=True, broker=allowed,
             session_id="allow-session", request_id="crash-replay",
-            forge=crash_after_create, remote=REMOTE,
+            forge=crash_publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(recovered.status, "already_published")
         self.assertEqual(recovered.pr, {
@@ -1677,10 +1714,11 @@ class HandoffAndPublicationTests(unittest.TestCase):
         )
         broker = self.broker()
         published = []
+        publisher = fixture_publisher(published.append)
         waiting = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="deny-session", request_id="deny-request",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(waiting.status, "approval_required")
         broker.resolve(waiting.approval["decision_id"], "reject")
@@ -1688,7 +1726,7 @@ class HandoffAndPublicationTests(unittest.TestCase):
         denied = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=broker,
             session_id="deny-session", request_id="deny-request",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(denied.status, "denied")
         self.assertEqual(published, [])
@@ -1697,11 +1735,34 @@ class HandoffAndPublicationTests(unittest.TestCase):
         replay = self.store.publish_handoff(
             delivery_id, owner=self.owner, authorized=True, broker=fresh_broker,
             session_id="after-restart", request_id="after-restart",
-            forge=lambda payload: published.append(payload), remote=REMOTE,
+            forge=publisher, remote=REMOTE, base_oid=BASE_OID,
         )
         self.assertEqual(replay.status, "denied")
         self.assertEqual(published, [])
         self.assertEqual(fresh_broker.decision_records(), [])
+
+    def test_new_publication_refuses_an_unbound_publisher_before_approval(self):
+        delivery_id = self.accepted_delivery(requires_review=False)
+        self.store.prepare_handoff(delivery_id, title="Fix app", owner=self.owner, authorized=True)
+        broker = self.broker()
+        calls = []
+        for publisher, base_oid in (
+            (calls.append, None),
+            (calls.append, BASE_OID),
+            (fixture_publisher(calls.append), None),
+        ):
+            with self.subTest(publisher=publisher, base_oid=base_oid):
+                result = self.store.publish_handoff(
+                    delivery_id, owner=self.owner, authorized=True, broker=broker,
+                    session_id="unbound-session", request_id="unbound-publish",
+                    forge=publisher, remote=REMOTE, base_oid=base_oid,
+                )
+                self.assertEqual((result.status, result.reason),
+                                 ("blocked", "revision-bound-publisher-required"))
+                self.assertFalse(broker.decision_records())
+                self.assertFalse(calls)
+                saved = self.store.get_delivery(delivery_id, owner=self.owner, authorized=True)
+                self.assertIsNone(saved["publication"])
 
     def test_validation_project_scope_and_tooling_registration(self):
         delivery_id = self.accepted_delivery("src/app.py", requires_review=False)
