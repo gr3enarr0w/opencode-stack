@@ -13,6 +13,9 @@ import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_
 import { nativeBehaviorSelected } from "./scope-offer.ts"
 import { createOrchestratorTurnGuard } from "./orchestrator-turn.ts"
 
+const shellCredentialName = /(?:^|_)(?:APIKEY|AUTH|AUTHORIZATION|COOKIES?|CREDENTIALS?|KEYS?|PASS|PASSWD|PASSWORD|SECRETS?|TOKENS?)(?:_|$)/i
+const shellConnectionName = /^(?:DATABASE_URL|PGPASSWORD|REDIS_URL)$/i
+
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
   const selected: Record<string, unknown> = {}
@@ -214,6 +217,13 @@ async function saveSprintCheckpoint(path: string, summary: string) {
 export default Plugin.define({
   id: "local-routing",
   async setup(ctx) {
+    await ctx.shell?.hook("create.before", ({ env }) => {
+      // Provider auth still uses the server environment. Keep shell-specific overrides.
+      for (const [name, value] of Object.entries(env)) {
+        const credential = shellCredentialName.test(name) || shellConnectionName.test(name)
+        if (credential && value !== undefined && process.env[name] === value) delete env[name]
+      }
+    })
     const pauseSocket = process.env.OPENCODE_RUN_PAUSE_SOCKET
     if (pauseSocket) {
       await ctx.session.hook("prompt", async (event) => {

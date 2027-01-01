@@ -33,6 +33,8 @@ class SignoffTests(unittest.TestCase):
         together = self.commands(workers=3, signoff=True, reverse_jobs=True)
         self.assertEqual(Counter(together), Counter(offline) | Counter(live))
         self.assertEqual(len(together), len(offline) + 1)
+        # The Go affinity probe is the first independent job. Only the
+        # shared-gateway bootstrap preceding it must keep serial order.
         first_job = next(i for i, (args, _) in enumerate(offline)
                          if args[2].endswith('forge/probe_go_affinity.py'))
         self.assertEqual(together[:first_job], offline[:first_job])

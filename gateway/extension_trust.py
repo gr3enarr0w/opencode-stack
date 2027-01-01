@@ -382,7 +382,7 @@ def classify_review_observation(events, invoked):
         or (decision_observed and prompt_observed and not marker_created))
     if rejected:
         decision = "rejected"
-    elif approved or marker_created:
+    elif approved:
         decision = "approved"
     elif decision_observed:
         decision = "decision_without_outcome"

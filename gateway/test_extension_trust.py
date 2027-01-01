@@ -1205,6 +1205,8 @@ class ReviewObservationTests(unittest.TestCase):
         self.assertTrue(missing["invoked"])
         self.assertTrue(missing["shell_marker_created"])
         self.assertFalse(missing["confirmation_observed"])
+        self.assertFalse(missing["decision_observed"])
+        self.assertEqual(missing["decision"], "not_observed")
 
     def test_review_sequence_records_source_then_confirmation_then_marker(self):
         observed = extension_trust.classify_review_observation([

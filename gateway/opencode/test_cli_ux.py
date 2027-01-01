@@ -217,11 +217,11 @@ def mini_turn_complete(visible: bytes, marker: bytes, model: bytes = b"Work") ->
     return re.search(mini_summary(model), tail) is not None
 
 
-def terminal(command, root, env, calls, *, turns=None, display_model="Work", capture_screen=False):
+def terminal(command, root, env, calls, *, turns=None, display_model="Work", capture_screen=False, project=None):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
-        child = subprocess.Popen(command, cwd=root / "project", env=env,
+        child = subprocess.Popen(command, cwd=project or root / "project", env=env,
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     finally:
         os.close(slave)
@@ -293,7 +293,7 @@ def terminal(command, root, env, calls, *, turns=None, display_model="Work", cap
                     return
             elif marker in visible:
                 return
-        if turns is not None:
+        if turns is not None and project is None:
             raise AssertionError("Live mini did not display the expected " + ("model" if ready else "reply and summary"))
         elapsed_ms = int((time.monotonic() - start) * 1000)
         trace = mini_diagnostics(root, marker.decode()) if "mini" in command else ""

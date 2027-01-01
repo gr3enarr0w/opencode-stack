@@ -17,7 +17,7 @@ type ContextEvent = {
   tools: Record<string, unknown>
 }
 
-test("sprint handoff context keeps the shared system prefix stable", async () => {
+test("local routing keeps shell credentials private and the system prefix stable", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "opencode-prefix-"))
   const previous = process.env.XDG_STATE_HOME
   try {
@@ -32,6 +32,7 @@ test("sprint handoff context keeps the shared system prefix stable", async () =>
 
     const plugin = (await import(pathToFileURL(join(root, "plugins", "local-routing", "index.ts")).href)).default
     const contexts: Array<(event: ContextEvent) => unknown> = []
+    const shellHooks: Array<(event: { env: Record<string, string | undefined> }) => unknown> = []
     const ctx = {
       options: {},
       location: { directory: join(root, "project") },
@@ -40,11 +41,39 @@ test("sprint handoff context keeps the shared system prefix stable", async () =>
           if (name === "context") contexts.push(handler)
         },
       },
+      shell: {
+        hook: async (name: string, handler: typeof shellHooks[number]) => {
+          if (name === "create.before") shellHooks.push(handler)
+        },
+      },
       tool: { hook: async () => {} },
       event: { subscribe: async function* () {} },
     }
     const dispose = await plugin.setup(ctx as never)
     try {
+      await t.test("shell hook removes inherited credential values without modifying the server", async () => {
+        const ambient = {
+          OPENCODE_GATEWAY_KEY: "fixture-gateway",
+          DATABASE_URL: "fixture-database",
+          CI_API_TOKEN: "fixture-unrelated",
+          OTHER_API_TOKEN: "fixture-overridden",
+          XDG_SESSION_TYPE: "tty",
+        }
+        await withEnv(ambient, async () => {
+          const event = { env: {
+            ...ambient,
+            OTHER_API_TOKEN: "fixture-explicit-shell-override",
+            SHELL_PLUGIN_TOKEN: "fixture-explicit-shell-only",
+          } }
+          for (const handler of shellHooks) await handler(event)
+          assert.deepEqual(event.env, {
+            XDG_SESSION_TYPE: "tty",
+            OTHER_API_TOKEN: "fixture-explicit-shell-override",
+            SHELL_PLUGIN_TOKEN: "fixture-explicit-shell-only",
+          })
+          for (const [name, value] of Object.entries(ambient)) assert.equal(process.env[name], value)
+        })
+      })
       assert.ok(contexts.length > 0, "local-routing must register a context hook")
       const applyContext = async (event: ContextEvent) => {
         for (const handler of contexts) await handler(event)
@@ -363,6 +392,26 @@ function makeHarness(root: string, options: Record<string, unknown>, behavior: S
     }),
   }
 }
+
+test("managed loopback honors native choice while other HTTP servers ignore it", async () => {
+  const { nativeBehaviorSelected } = await import("./plugins/local-routing/scope-offer.ts")
+  const env = {
+    OPENCODE_STACK_INTERACTIVE_SCOPE: "standalone-native",
+    OPENCODE_STACK_PRIVATE_SERVER_PORT: "45678",
+    OPENCODE_PASSWORD: "a".repeat(32),
+  }
+  const argv = ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "45678"]
+  assert.equal(nativeBehaviorSelected({ argv, env }), true)
+  assert.equal(nativeBehaviorSelected({
+    argv, env: { ...env, OPENCODE_STACK_PRIVATE_SERVER_PORT: "45679" },
+  }), false)
+  assert.equal(nativeBehaviorSelected({
+    argv: ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "45678"], env,
+  }), false)
+  assert.equal(nativeBehaviorSelected({
+    argv, env: { ...env, OPENCODE_PASSWORD: undefined },
+  }), false)
+})
 
 test("ordinary interactive Auto offers no form and keeps prior scoped behavior", async () => {
   const root = await mkdtemp(join(tmpdir(), "opencode-scope-offer-"))

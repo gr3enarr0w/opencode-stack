@@ -1,9 +1,8 @@
 # Credential boundaries for OpenCode tools
 
-This note records the credential-boundary inventory, the native controls that
-already exist, the opt-in safe execution wrapper, and the fixture checks for
-issue #438. No production permission, provider, plugin, live profile or
-environment default was changed.
+This note records the credential-boundary inventory, native controls, the
+routing plugin’s shell guard, the opt-in safe execution wrapper, and the
+fixture checks for issue #438. The fixture checks use disposable profiles.
 
 The diagnostics and opt-in wrapper live in
 [gateway/credential_guard.py](../gateway/credential_guard.py). The inventory and scan commands do
@@ -92,9 +91,27 @@ filtering.
 The CLI fixture verifies inheritance from the isolated launch environment into
 the OpenCode plugin process and a process spawned by that plugin. In the read
 boundary scenario, the required `OPENCODE_GATEWAY_KEY` and a non-credential
-fixture marker reach both; in the shell scenario an additional unrelated
-credential-like fixture variable is inherited by the shell tool. The fixture
-never prints any value. It checks variable names, exact reads and canary labels.
+fixture marker reach both. With bare native execution and the routing plugin
+absent, a permitted shell also inherits an unrelated credential-like fixture
+variable. The fixture reports variable names, read outcomes and canary labels.
+
+The tracked stack profile loads `local-routing`. The plugin registers OpenCode’s
+[`ctx.shell.hook("create.before")`](https://opencode.ai/docs/build/plugins/server#shell)
+at the start of setup. On installed CLI 2.7.0 the hook removes inherited
+credential-like environment entries, including the gateway and orchestrator keys
+and database connection settings, before the first observed native shell tool
+launch. Provider authentication still uses the server’s environment. Ordinary
+runtime variables and shell-specific overrides continue to reach the shell.
+The hook checks credential names and removes only values that match the server
+environment. It records no credential values.
+
+The guard applies once the plugin has registered in the server that creates the
+shell. Bare invocations and Desktop profiles that lack the plugin still use
+native inheritance. The CLI fixture does not cover the Desktop frontend, PTY
+terminals, shells created before plugin registration or arbitrary child processes
+spawned directly by trusted extensions. Shell permission still governs tool use,
+and an allowed shell can read accessible files and obtain credentials from other
+sources. Use the protected launcher for the separate OS-enforced boundary.
 
 Operator guidance:
 
@@ -246,14 +263,12 @@ canaries are absent from every traced non-environment surface, that no canary
 value appears in a report, and that the process environment contains the
 required gateway key plus only the intentionally seeded labels.
 
-The shell scenario intentionally records an exposed surface. With `shell`
-allowed, the shell tool inherits an unrelated credential-like environment
-variable and can read the same `.env` file that the `read` tool denied. The
-test records only the variable name and the byte count; it does not print the
-credential or the file contents. This confirms that read deny rules are not a
-process or shell sandbox. If credentials must stay out of tool execution, deny
-shell (and delegation/plugin access as appropriate) or isolate the process
-externally.
+The bare native shell scenario records an inherited credential-like environment
+variable and a byte count for the same `.env` file the `read` tool denied.
+The same scenario with `local-routing` verifies that the first permitted shell
+gets the runtime marker while inherited gateway credentials, the extra token,
+and the database URL are absent. The provider remains authenticated and shell
+permission behaves as configured. The fixture reports names and counts only.
 
 The safe-execution scenario then runs the same fixture through
 `gateway/credential_guard.py safe-run --protect-credentials`. The source profile allows
@@ -329,11 +344,10 @@ Observed or statically established gaps:
   launches;
 - read rules do not constrain shell execution, child processes, plugins,
   search tools, delegation or inherited environment variables;
-- there is no configured environment allowlist/filter in the inspected
-  configuration; `safe-run --protect-credentials` supplies a minimal child
-  environment, protected read/shell rules and default temporary state/log/cache
-  directories for opted-in local launches without changing native defaults or
-  the live profile;
+- the routing plugin filters recognized inherited credential names at shell
+  creation. `safe-run --protect-credentials` also supplies a minimal process
+  environment, protected read and shell rules, and default temporary state,
+  log, and cache directories for opted-in local launches;
 - explicit configured plugins and their hooks are host code: they receive the
   authorized credential, can spawn children that inherit it, and are not bound
   by the shell permission denial. `safe-run --protect-credentials` disables

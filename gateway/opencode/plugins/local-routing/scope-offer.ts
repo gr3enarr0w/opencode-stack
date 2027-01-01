@@ -35,6 +35,18 @@ export function isStandaloneServeProcess(argv: readonly string[]) {
   return command === "serve" && rest.includes("--stdio") && !rest.includes("--service")
 }
 
+function isManagedServeProcess(argv: readonly string[], env: Record<string, string | undefined>) {
+  const { command, rest } = commandArguments(cliArguments(argv))
+  const port = env.OPENCODE_STACK_PRIVATE_SERVER_PORT
+  const password = env.OPENCODE_PASSWORD
+  return command === "serve" && rest.length === 4
+    && rest[0] === "--hostname" && rest[1] === "127.0.0.1"
+    && rest[2] === "--port" && rest[3] === port
+    && typeof port === "string" && /^[0-9]{1,5}$/.test(port)
+    && Number(port) > 0 && Number(port) <= 65535
+    && typeof password === "string" && /^[A-Za-z0-9_-]{32}$/.test(password)
+}
+
 export function nativeBehaviorSelected(options: {
   argv?: readonly string[]
   env?: Record<string, string | undefined>
@@ -42,8 +54,8 @@ export function nativeBehaviorSelected(options: {
   const argv = options.argv ?? process.argv
   const env = options.env ?? process.env
   // The stack CLI marks an explicit terminal opt-out. Honor it only in the
-  // isolated standalone stdio serve process, never in a shared service process.
+  // isolated standalone stdio or authenticated managed loopback server.
   // Absent or unknown flags preserve the prior scoped Auto behavior.
   return env[INTERACTIVE_SCOPE_MARKER] === INTERACTIVE_SCOPE_NATIVE_VALUE
-    && isStandaloneServeProcess(argv)
+    && (isStandaloneServeProcess(argv) || isManagedServeProcess(argv, env))
 }
