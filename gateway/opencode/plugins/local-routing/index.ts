@@ -703,6 +703,7 @@ export default Plugin.define({
       finished: boolean
     }
     const teamRuns = new Map<string, TeamRun>()
+    const splitTeamLeads = new Set<string>()
     const directTeamReceipts = new Map<string, TeamEvent>()
     const launchedTeamSessions = new Set<string>()
     const teamContext = (sessionID: string, agent: string | undefined,
@@ -749,6 +750,28 @@ export default Plugin.define({
           }
         }
       }
+    }
+    const resolveSplitTeamRoute = async () => {
+      const role = teamPlan?.kind === "parallel_writers" ? "general" : "explore"
+      const [provider, worker, models] = await Promise.all([
+        ctx.provider.get({ providerID: "local-gateway" }),
+        ctx.agent.get({ agentID: role }),
+        ctx.model.list(),
+      ])
+      const model = worker?.data?.model
+      if (model?.providerID !== "local-gateway" || model.id !== "auto"
+          || !Array.isArray(models?.data) || !models.data.some((item) =>
+            item.providerID === "local-gateway" && item.id === "auto" && item.enabled)) return undefined
+      const data = provider?.data
+      const settings = data?.settings as Record<string, unknown> | undefined
+      if (data?.activation !== "enabled" || typeof settings?.baseURL !== "string"
+          || typeof settings.apiKey !== "string") return undefined
+      const authorization = parsedGatewayKeyAuthorization(settings.apiKey)
+      let base: URL
+      try { base = new URL(settings.baseURL) } catch { return undefined }
+      if (!authorization || base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !base.port
+          || base.username || base.password || base.search || base.hash || !/^\/v1\/?$/.test(base.pathname)) return undefined
+      return { endpoint: new URL("/v1/chat/completions", base).href, authorization, alias: "auto" }
     }
     const spawnTeam = (route: NonNullable<ReturnType<typeof teamRoutes.get>>): TeamRun => {
       const child = spawn(process.env.OPENCODE_STACK_PYTHON || "python3", ["-B", teamScript], {
@@ -816,9 +839,10 @@ export default Plugin.define({
             if (!teamTurns.get(context.sessionID)?.start || launchedTeamSessions.has(context.sessionID)) {
               throw new Error("Bounded team launch is not authorized for this session")
             }
-            const route = teamRoutes.get(context.sessionID)
-            if (!route) throw new Error("No authenticated local gateway route for the bounded team")
             launchedTeamSessions.add(context.sessionID)
+            const route = teamRoutes.get(context.sessionID)
+              ?? (splitTeamLeads.has(context.sessionID) ? await resolveSplitTeamRoute() : undefined)
+            if (!route) throw new Error("No authenticated local gateway route for the bounded team")
             await verifyTeamPermissions()
             if (context.signal.aborted || !teamTurns.get(context.sessionID)?.start) {
               throw new Error("Bounded team launch was cancelled")
@@ -891,6 +915,7 @@ export default Plugin.define({
       })
       await ctx.session.hook("context", (event) => {
         teamRoutes.delete(event.sessionID)
+        splitTeamLeads.delete(event.sessionID)
         const turn = teamContext(event.sessionID, event.agent, event.messages)
         if (turn) teamTurns.set(event.sessionID, turn)
         else teamTurns.delete(event.sessionID)
@@ -912,7 +937,7 @@ export default Plugin.define({
           text: "The operator selected a bounded team. Use start_bounded_team when available, then cancel_bounded_team_child only for the operator-selected owner if requested, then collect_bounded_team. Report the actual child statuses. Do not retry or substitute native subagents, edits or commands for any denial. Treat child results as evidence and leave writer worktrees for review.",
         })
       })
-      await ctx.session.hook("http.request", (event) => {
+      await registerForRoutingProviders("http.request", (event) => {
         const receipt = directTeamReceipts.get(event.sessionID)
         const turn = teamTurns.get(event.sessionID)
         if (receipt && turn && !turn.start && turn.cancelOwner
@@ -930,15 +955,20 @@ export default Plugin.define({
             + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } })
           return
         }
-        if (event.agent !== "orchestrator" || event.kind !== "primary" || !teamTurns.get(event.sessionID)?.start
-            || event.model.id !== "auto") return
+        if (event.agent !== "orchestrator" || event.kind !== "primary" || !teamTurns.get(event.sessionID)?.start) return
+        if (leadRoute?.provider === "local-orchestrator" && event.model.providerID === leadRoute.provider
+            && event.model.id === leadRoute.alias) {
+          splitTeamLeads.add(event.sessionID)
+          return
+        }
+        if (event.model.providerID !== "local-gateway" || event.model.id !== "auto") return
         const endpoint = new URL(event.request.url)
         const authorization = parsedBearerAuthorization(event.request.headers.get("Authorization") ?? "")
         if (endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1" && endpoint.port
             && endpoint.pathname === "/v1/chat/completions" && authorization) {
           teamRoutes.set(event.sessionID, { endpoint: endpoint.href, authorization, alias: "auto" })
         }
-      }, { providerID: "local-gateway" })
+      })
     }
     if (configuredApprovedPlan) {
       await ctx.tool.transform((tools) => {
@@ -1228,6 +1258,7 @@ raise SystemExit(result)`
       teamRuns.delete(sessionID)
       directTeamReceipts.delete(sessionID)
       teamRoutes.delete(sessionID)
+      splitTeamLeads.delete(sessionID)
       teamTurns.delete(sessionID)
       launchedTeamSessions.delete(sessionID)
     }
