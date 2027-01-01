@@ -435,13 +435,22 @@ class AcceptanceChecklistTests(unittest.TestCase):
             observed.append((item["id"], item.get("repair_observations")))
             return item, "synthetic scoped result"
 
+        def verify(project, item, criteria, alias):
+            return json.dumps({"checks": [
+                {"index": index, "status": "passed", "observation": "fixture confirmed " + criterion}
+                for index, criterion in enumerate(criteria)
+            ]})
+
         context = {"store": reopened, "delivery_id": delivery, "owner": OWNER,
                    "branch": BRANCH, "head": fixture.base}
         token = dispatch._GSD_RECOVERY.set(context)
         try:
-            with patch.object(dispatch, "_execute", side_effect=execute), patch.object(dispatch, "_accept"):
+            with patch.object(dispatch, "_execute", side_effect=execute), patch.object(
+                dispatch, "_verify", side_effect=verify,
+            ):
                 accepted = dispatch._dispatch(
-                    fixture.project, translate_plan(fixture.plan(), APPROVED), APPROVED, "auto", None,
+                    fixture.project, translate_plan(fixture.plan(), APPROVED), APPROVED, "auto",
+                    lambda item, observations: "accepted",
                 )
         finally:
             dispatch._GSD_RECOVERY.reset(token)
