@@ -1,7 +1,6 @@
 """Interactive, explicitly approved native GSD handoff through tracker #91."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -56,41 +55,20 @@ def _preflight(payload, expected_head, *, project, approved_paths):
     return base_head
 
 
-def _publish(payload, expected_head, *, project, approved_paths):
-    """Recheck after approval, then create and verify the claimed PR."""
-    try:
-        base_head = _preflight(payload, expected_head, project=project, approved_paths=approved_paths)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        raise ValueError("publication preflight changed; reconcile the in-flight attempt") from None
-    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_HOST="github.com")
-    result = subprocess.run(
-        ["gh", "pr", "create", "--repo", payload["remote"], "--head", payload["head"],
-         "--base", payload["base"], "--title", payload["title"], "--body", payload["body"]],
-        text=True, capture_output=True, check=True, timeout=120, env=env,
-    )
-    url = result.stdout.strip()
-    match = re.fullmatch(r"https://github\.com/([^/]+)/([^/]+)/pull/([1-9][0-9]*)", url)
-    if not match or f"{match.group(1)}/{match.group(2)}".casefold() != payload["remote"].casefold():
-        raise ValueError("publisher did not return a single PR URL; reconcile the attempt")
-    number = int(match.group(3))
-    view = subprocess.run(
-        ["gh", "pr", "view", str(number), "--repo", payload["remote"], "--json",
-         "number,url,title,headRefName,headRefOid,baseRefName,baseRefOid"],
-        text=True, capture_output=True, check=True, timeout=30, env=env,
-    )
-    try:
-        observed = json.loads(view.stdout)
-    except (TypeError, ValueError):
-        raise ValueError("published PR could not be verified; reconcile the attempt") from None
-    expected = {"number": number, "url": url, "title": payload["title"],
-                "headRefName": payload["head"], "headRefOid": expected_head,
-                "baseRefName": payload["base"], "baseRefOid": base_head}
-    if not isinstance(observed, dict) or any(observed.get(key) != value for key, value in expected.items()):
-        raise ValueError("published PR differs from the approved handoff; reconcile the attempt")
-    return {"number": number, "url": url}
+def _preview(handoff, *, remote, branch, head, base_branch, base_oid, stdout):
+    base = f"{base_branch} ({base_oid})" if base_oid is not None else base_branch
+    print(f"Repository: {remote}\nHead: {branch} ({head})\nBase: {base}", file=stdout)
+    print(f"Title: {handoff['title']}\n\n{handoff['body']}", file=stdout)
 
 
 def main(argv=None, *, stdin=None, stdout=None, publisher=None):
+    """Prepare a handoff or publish through a trusted conditional backend.
+
+    A publisher's create_if_revisions operation must atomically enforce the
+    head_oid and base_oid from the approved payload. GitHub's branch-name
+    creation endpoint has no such contract, so the installed CLI prepares
+    handoffs and replays recorded publications without opening new PRs.
+    """
     parser = argparse.ArgumentParser(prog="opencode-stack gsd-handoff")
     parser.add_argument("--project", default=os.getcwd())
     parser.add_argument("--state-dir", required=True)
@@ -107,6 +85,7 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         print("gsd-handoff: an interactive terminal is required", file=stdout)
         return 2
     try:
+        gsd_recovery.validate_publication_target(args.remote, args.base)
         project = Path(args.project).resolve(strict=True)
         binding = gsd_session.recovery_options(project, {
             "stateDir": args.state_dir, "profile": args.profile,
@@ -185,42 +164,54 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
                                   related_issues=existing["related_issues"])
         broker = approvals.ApprovalBroker(approvals.Containment(str(project)))
         session_id, request_id = str(uuid.uuid4()), str(uuid.uuid4())
+        publication = store.get_delivery(args.delivery_id, owner=owner, authorized=True)["publication"] or {}
+        replay = publication.get("state") in ("published", "publishing", "denied")
+        base_oid = publication.get("base_oid") if replay else None
+        create_if_revisions = getattr(publisher, "create_if_revisions", None)
+
         def publish(payload):
             current = gsd_session.recovery_options(project, {
-                "stateDir": args.state_dir, "profile": args.profile,
-                "deliveryId": args.delivery_id,
+                "stateDir": args.state_dir, "profile": args.profile, "deliveryId": args.delivery_id,
             })
             if (current["branch"], current["head"]) != (branch, head):
                 raise ValueError("Git revision changed before publication; reconcile the attempt")
             if not store.delivery_acceptance(args.delivery_id, owner=owner, authorized=True,
                                              branch=branch, head=head).accepted:
                 raise ValueError("delivery evidence changed before publication; reconcile the attempt")
-            return (publisher(payload) if publisher is not None else
-                    _publish(payload, head, project=project, approved_paths=delivery["approved_paths"]))
+            if not callable(create_if_revisions) or (payload.get("head_oid"), payload.get("base_oid")) != (head, base_oid):
+                raise ValueError("publication cannot enforce the approved Git revisions")
+            return create_if_revisions(payload)
+
         common = dict(tracker=SimpleNamespace(repo=args.remote), project=project,
                       state_dir=args.state_dir, profile=args.profile,
                       delivery_id=args.delivery_id, owner=owner, authorized=True,
                       branch=branch, head=head, title=args.title, broker=broker,
-                      session_id=session_id, request_id=request_id, forge=publish,
-                      remote=args.remote, base_branch=args.base)
+                      session_id=session_id, request_id=request_id, forge=publish if replay else None,
+                      remote=args.remote, base_branch=args.base, base_oid=base_oid)
         result = tracker_updates.resume_gsd_handoff(**common)
-        if result.status == "prepared":
+        if result.status == "prepared" or result.reason == "publication-inputs-required":
+            handoff = store.get_delivery(args.delivery_id, owner=owner, authorized=True)["handoff"]
+            preview = dict(remote=args.remote, branch=branch, head=head, base_branch=args.base, stdout=stdout)
+            if not store.forge_enabled or not callable(create_if_revisions):
+                _preview(handoff, base_oid=None, **preview)
+                reason = ("no publisher can enforce the exact reviewed revisions" if store.forge_enabled
+                          else "Forge publication is disabled in the work profile")
+                print(f"gsd-handoff: prepared; publication paused: {reason}", file=stdout)
+                return 2
+            target = {"remote": args.remote, "head": branch, "base": args.base}
+            base_oid = _preflight(target, head, project=project, approved_paths=delivery["approved_paths"])
+            common.update(forge=publish, base_oid=base_oid)
             result = tracker_updates.resume_gsd_handoff(**common)
-        saved = store.get_delivery(args.delivery_id, owner=owner, authorized=True)
-        handoff = saved.get("handoff")
-        if result.status == "approval_required":
-            # Refuse a known-invalid PR before creating the durable effect
-            # claim. The publisher repeats this check after approval to catch
-            # a branch move between preview and creation.
-            if publisher is None:
-                _preflight({"remote": args.remote, "head": branch, "base": args.base}, head,
-                           project=project, approved_paths=delivery["approved_paths"])
-            print(f"Repository: {args.remote}\nHead: {branch} ({head})\nBase: {args.base}", file=stdout)
-            print(f"Title: {handoff['title']}\n\n{handoff['body']}", file=stdout)
-            print("Type publish to approve this exact PR once; anything else denies: ", end="", file=stdout, flush=True)
-            choice = "allow_once" if stdin.readline().strip() == "publish" else "reject"
-            broker.resolve(result.approval["decision_id"], choice)
-            result = tracker_updates.resume_gsd_handoff(**common)
+            if result.status == "approval_required":
+                _preview(handoff, base_oid=base_oid, **preview)
+                print("Type publish to approve this exact PR once; anything else denies: ", end="", file=stdout, flush=True)
+                choice = "allow_once" if stdin.readline().strip() == "publish" else "reject"
+                if choice == "allow_once" and _preflight(
+                    target, head, project=project, approved_paths=delivery["approved_paths"],
+                ) != base_oid:
+                    raise ValueError("remote base changed after preview; request a fresh approval")
+                broker.resolve(result.approval["decision_id"], choice)
+                result = tracker_updates.resume_gsd_handoff(**common)
         print(f"gsd-handoff: {result.status}" + (f" ({result.reason})" if result.reason else ""), file=stdout)
         for gap in result.gaps:
             print(f"  {gap.name}: {gap.reason}", file=stdout)

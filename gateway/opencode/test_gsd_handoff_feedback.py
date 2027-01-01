@@ -7,12 +7,15 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import approvals
+import gsd_handoff
 import gsd_recovery
 import opencode_stack
 
@@ -56,18 +59,19 @@ class HandoffTests(unittest.TestCase):
         self.args = ["gsd-handoff", "--project", str(self.project), "--state-dir", str(self.state),
                      "--profile", "personal", "--delivery-id", self.delivery,
                      "--remote", "acme/project", "--base", "main", "--title", "Fix app"]
+        self.base_oid = "a" * len(self.head)
         self.calls = []
 
-    def publish(self, payload, head, **kwargs):
+    def publish(self, payload):
+        self.assertEqual((payload["head_oid"], payload["base_oid"]), (self.head, self.base_oid))
         self.calls.append(payload)
-        self.assertEqual(head, self.head)
         return {"number": 7, "url": "https://github.com/acme/project/pull/7"}
 
     def run_cli(self, answer=""):
         output = Terminal()
-        with patch("gsd_handoff._publish", side_effect=self.publish), \
-                patch("gsd_handoff._preflight", return_value=self.head):
-            code = opencode_stack.main(self.args, stdin=Terminal(answer), stdout=output)
+        publisher = SimpleNamespace(create_if_revisions=self.publish)
+        with patch("gsd_handoff._preflight", return_value=self.base_oid):
+            code = gsd_handoff.main(self.args[1:], stdin=Terminal(answer), stdout=output, publisher=publisher)
         return code, output.getvalue()
 
     def review(self):
@@ -89,6 +93,8 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.calls[0]["remote"], "acme/project")
         self.assertEqual(self.calls[0]["head"], "feature")
+        publication = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)["publication"]
+        self.assertEqual((publication["head_oid"], publication["base_oid"]), (self.head, self.base_oid))
         code, output = self.run_cli()
         self.assertEqual(code, 0, output)
         self.assertIn("already_published", output)
@@ -181,7 +187,6 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
 
     def test_publisher_rejects_remote_head_mismatch_without_creating_pr(self):
-        import gsd_handoff
         payload = {"remote": "acme/project", "head": "feature", "base": "main",
                    "title": "Fix app", "body": "fixture"}
         with patch("gsd_handoff.subprocess.run") as run:
@@ -190,51 +195,96 @@ class HandoffTests(unittest.TestCase):
                 gsd_handoff._preflight(payload, self.head, project=self.project, approved_paths=["app.txt"])
             self.assertEqual(run.call_count, 1)
 
-    def test_post_create_mismatch_remains_in_flight_and_replay_creates_nothing(self):
-        import gsd_handoff
+    def test_branch_move_at_create_boundary_cannot_open_a_pull_request(self):
         self.review()
         actual_run = subprocess.run
-        calls = []
+        created = []
+        moved_head = "0" * 40
+
         def fake_run(command, **kwargs):
             if command[0] != "gh":
                 return actual_run(command, **kwargs)
-            calls.append(command)
             if command[1] == "api":
                 output = self.head + "\n"
             elif command[2] == "create":
+                # A branch-name-only create sees the changed ref after the
+                # final read. The installed path must never issue this call.
+                created.append(moved_head)
                 output = "https://github.com/acme/project/pull/7\n"
             else:
                 output = json.dumps({"number": 7, "url": "https://github.com/acme/project/pull/7",
-                    "title": "Fix app", "headRefName": "feature", "headRefOid": "0" * 40,
+                    "title": "Fix app", "headRefName": "feature", "headRefOid": moved_head,
                     "baseRefName": "main", "baseRefOid": self.head})
             return subprocess.CompletedProcess(command, 0, output, "")
-        with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
-            output = Terminal()
-            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
-            self.assertEqual(code, 2)
-            self.assertIn("differs from the approved handoff", output.getvalue())
-            output = Terminal()
-            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
-            self.assertEqual(code, 2)
-            self.assertIn("publication-in-flight-reconcile", output.getvalue())
-        self.assertEqual(sum(command[1:3] == ["pr", "create"] for command in calls), 1)
-        self.assertEqual(self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
-                         ["publication"]["state"], "publishing")
 
-    def test_publisher_accepts_only_matching_verified_pr_metadata(self):
-        import gsd_handoff
-        payload = {"remote": "acme/project", "head": "feature", "base": "main",
-                   "title": "Fix app", "body": "fixture"}
-        url = "https://github.com/acme/project/pull/7"
-        outputs = [self.head, self.head, self.head, "", url,
-                   json.dumps({"number": 7, "url": url, "title": "Fix app",
-                   "headRefName": "feature", "headRefOid": self.head, "baseRefName": "main",
-                   "baseRefOid": self.head})]
-        with patch("gsd_handoff.subprocess.run", side_effect=[
-                subprocess.CompletedProcess([], 0, output, "") for output in outputs]) as run:
-            self.assertEqual(gsd_handoff._publish(payload, self.head, project=self.project,
-                                                  approved_paths=["app.txt"]), {"number": 7, "url": url})
-            self.assertEqual(run.call_count, 6)
+        output = Terminal()
+        with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
+            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
+        self.assertEqual(code, 2)
+        self.assertEqual(created, [])
+        self.assertIn("no publisher can enforce the exact reviewed revisions", output.getvalue())
+        self.assertIn("Title: Fix app", output.getvalue())
+        self.assertNotIn("Type publish", output.getvalue())
+        self.assertIsNone(self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)["publication"])
+
+    def test_base_move_after_approval_prompt_keeps_the_original_binding_and_creates_nothing(self):
+        self.review()
+        output = Terminal()
+        created = []
+        publisher = SimpleNamespace(create_if_revisions=created.append)
+        with patch("gsd_handoff._preflight", side_effect=[self.base_oid, "b" * len(self.head)]):
+            code = gsd_handoff.main(self.args[1:], stdin=Terminal("publish\n"), stdout=output, publisher=publisher)
+        self.assertEqual(code, 2)
+        self.assertEqual(created, [])
+        self.assertIn(f"Base: main ({self.base_oid})", output.getvalue())
+        self.assertIn("remote base changed after preview; request a fresh approval", output.getvalue())
+        publication = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)["publication"]
+        self.assertEqual((publication["state"], publication["head_oid"], publication["base_oid"]),
+                         ("pending_approval", self.head, self.base_oid))
+
+    def test_approval_cannot_be_reused_for_another_base_oid(self):
+        self.review()
+        self.store.prepare_handoff(self.delivery, title="Fix app", owner=self.owner, authorized=True)
+        broker = approvals.ApprovalBroker(approvals.Containment(str(self.project)))
+        options = dict(owner=self.owner, authorized=True, broker=broker, session_id="fixture-session",
+                       request_id="fixture-request", forge=self.publish, remote="acme/project")
+        first = self.store.publish_handoff(self.delivery, base_oid=self.base_oid, **options)
+        self.assertEqual(first.status, "approval_required")
+        broker.resolve(first.approval["decision_id"], "allow_once")
+        moved_base = "b" * len(self.head)
+        changed = self.store.publish_handoff(self.delivery, base_oid=moved_base, **options)
+        self.assertEqual(changed.status, "approval_required")
+        self.assertNotEqual(first.approval["decision_id"], changed.approval["decision_id"])
+        self.assertEqual(self.calls, [])
+
+    def test_conditional_backend_rejects_a_ref_move_after_approval_before_create(self):
+        self.review()
+        observed = []
+        created = []
+        remote = {"head": self.head, "base": self.base_oid}
+
+        def create_if_revisions(payload):
+            observed.append((payload["head_oid"], payload["base_oid"]))
+            # Emulate a concurrent update just before an atomic compare/create.
+            remote["head"] = "b" * len(self.head)
+            if observed[-1] != (remote["head"], remote["base"]):
+                raise ValueError("ref moved before conditional creation")
+            created.append(payload)
+            return {"number": 7, "url": "https://github.com/acme/project/pull/7"}
+
+        publisher = SimpleNamespace(create_if_revisions=create_if_revisions)
+        output = Terminal()
+        with patch("gsd_handoff._preflight", return_value=self.base_oid):
+            code = gsd_handoff.main(self.args[1:], stdin=Terminal("publish\n"), stdout=output, publisher=publisher)
+        self.assertEqual(code, 2)
+        self.assertIn("ref moved before conditional creation", output.getvalue())
+        self.assertEqual(observed, [(self.head, self.base_oid)])
+        self.assertEqual(created, [])
+        replay = Terminal()
+        self.assertEqual(opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=replay), 2)
+        self.assertIn("publication-in-flight-reconcile", replay.getvalue())
+        self.assertEqual(observed, [(self.head, self.base_oid)])
+        self.assertEqual(created, [])
 
     def test_out_of_scope_pr_is_rejected_before_publication_claim(self):
         self.review()
@@ -249,12 +299,13 @@ class HandoffTests(unittest.TestCase):
             return actual_run(command, **kwargs)
         with patch("gsd_handoff.subprocess.run", side_effect=fake_run):
             output = Terminal()
-            code = opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=output)
+            code = gsd_handoff.main(self.args[1:], stdin=Terminal("publish\n"), stdout=output,
+                                    publisher=SimpleNamespace(create_if_revisions=self.publish))
         self.assertEqual(code, 2)
         self.assertIn("outside the approved scope", output.getvalue())
         self.assertFalse(any(command[1:3] == ["pr", "create"] for command in calls))
         saved = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
-        self.assertEqual(saved["publication"]["state"], "pending_approval")
+        self.assertIsNone(saved["publication"])
 
 
 if __name__ == "__main__":

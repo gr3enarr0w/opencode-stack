@@ -171,7 +171,7 @@ def prepare_reviewed_handoff(store, delivery_id, *, owner, authorized,
 
 def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
                              broker, session_id, request_id, forge, remote,
-                             base_branch="main", branch=None, head=None):
+                             base_branch="main", branch=None, head=None, base_oid=None):
     """Publish only an accepted, prepared, non-stale handoff at most once."""
     status = _recovery_status(
         store, delivery_id, owner=owner, authorized=authorized,
@@ -192,7 +192,7 @@ def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
         return store.publish_handoff(
             delivery_id, owner=owner, authorized=authorized, broker=broker,
             session_id=session_id, request_id=request_id, forge=forge,
-            remote=remote, base_branch=base_branch, branch=branch, head=head,
+            remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
         )
     # Replaying a terminal or in-flight effect must not call the publisher
     # callback again. Branch identity was checked above, so the store can
@@ -201,7 +201,7 @@ def publish_reviewed_handoff(store, delivery_id, *, owner, authorized,
         delivery_id, owner=owner, authorized=authorized, broker=broker,
         session_id=session_id, request_id=request_id,
         forge=lambda payload: _no_publication(),
-        remote=remote, base_branch=base_branch, branch=branch, head=head,
+        remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
     )
 
 
@@ -209,7 +209,7 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
                             branch=None, head=None, changes=None, risks=None,
                             links=None, broker=None, session_id=None,
                             request_id=None, forge=None, remote=None,
-                            base_branch="main", published_result=None):
+                            base_branch="main", base_oid=None, published_result=None):
     """Resume a durable reviewed handoff using explicit recovery inputs.
 
     Status is read first so stale work and missing publication inputs fail
@@ -266,7 +266,7 @@ def resume_reviewed_handoff(store, delivery_id, *, owner, authorized, title,
     return publish_reviewed_handoff(
         store, delivery_id, owner=owner, authorized=authorized, broker=broker,
         session_id=session_id, request_id=request_id, forge=forge,
-        remote=remote, base_branch=base_branch, branch=branch, head=head,
+        remote=remote, base_branch=base_branch, branch=branch, head=head, base_oid=base_oid,
     )
 
 

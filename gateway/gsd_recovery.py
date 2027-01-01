@@ -82,6 +82,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
 _REVISION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}")
+_GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _PR_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)"
 )
@@ -368,6 +369,12 @@ def _safe_branch(value, label: str) -> str:
     ):
         raise ValueError(f"invalid {label}")
     return value
+
+
+def validate_publication_target(remote, base_branch):
+    if not isinstance(remote, str) or not _REPO.fullmatch(remote):
+        raise ValueError("remote must be owner/repository without credentials")
+    _safe_branch(base_branch, "base branch")
 
 
 def _issue_list(values, label: str) -> tuple[int, ...]:
@@ -1725,13 +1732,16 @@ class RecoveryStore:
                         broker, session_id: str, request_id: str,
                         forge: Callable[[object], object], remote: str,
                         base_branch: str = "main", branch: str | None = None,
-                        head: str | None = None) -> Publication:
+                        head: str | None = None, base_oid: str | None = None) -> Publication:
         """Publish once after a scoped host approval and accepted handoff.
 
         The work profile is disconnected from a Forge and returns ``blocked``.
         The personal profile may call the supplied publisher callback. The
         callback is invoked at most once for a handoff/remote binding; replay
         returns the recorded PR without calling it again.
+
+        A base OID binds both exact Git revisions into the approval and the
+        publisher payload. Its caller must enforce both OIDs at creation.
         """
         if not callable(forge):
             raise ValueError("forge publisher must be callable")
@@ -1739,9 +1749,9 @@ class RecoveryStore:
             raise ValueError("an approval broker is required")
         session_id = _text(session_id, "session id", limit=200)
         request_id = _text(request_id, "request id", limit=200)
-        if not isinstance(remote, str) or not _REPO.fullmatch(remote):
-            raise ValueError("remote must be owner/repository without credentials")
-        base_branch = _safe_branch(base_branch, "base branch")
+        validate_publication_target(remote, base_branch)
+        if base_oid is not None and (not isinstance(base_oid, str) or not _GIT_OID.fullmatch(base_oid)):
+            raise ValueError("the approved base must be an exact Git object ID")
         pending_action = None
         with self._tx() as conn:
             delivery = self._delivery_row(conn, delivery_id, owner, authorized)
@@ -1763,6 +1773,12 @@ class RecoveryStore:
                     approval=publication.get("approval"),
                     pr=publication.get("pr"),
                 )
+            revisions = {}
+            if base_oid is not None:
+                head_oid = delivery["head"]
+                if not _GIT_OID.fullmatch(head_oid) or len(head_oid) != len(base_oid):
+                    raise ValueError("the approved head must be an exact Git object ID")
+                revisions = {"head_oid": head_oid, "base_oid": base_oid}
             publish_payload = {
                 "operation": "gsd-handoff-publish",
                 "delivery_id": delivery_id,
@@ -1772,6 +1788,7 @@ class RecoveryStore:
                 "base": base_branch,
                 "title": handoff["title"],
                 "body_digest": hashlib.sha256(handoff["body"].encode("utf-8")).hexdigest(),
+                **revisions,
             }
             payload_digest = _digest(publish_payload)
             if (
@@ -1807,6 +1824,7 @@ class RecoveryStore:
                         "base": base_branch,
                         "pr": pr,
                         "approval": approval,
+                        **revisions,
                     }
                     conn.execute(
                         "UPDATE deliveries SET publication=?, updated_at=? WHERE delivery_id=?",
@@ -1881,6 +1899,7 @@ class RecoveryStore:
                             "payload_digest": payload_digest,
                             "reason": "operator-denied",
                             "approval": _approval_summary(resolved),
+                            **revisions,
                         }
                         conn.execute(
                             "UPDATE deliveries SET publication=?, updated_at=? "
@@ -1923,6 +1942,7 @@ class RecoveryStore:
                         "fingerprint": record.get("fingerprint"),
                         "decision_id": record.get("decision_id"),
                         "approval": approval,
+                        **revisions,
                     }
                     conn.execute(
                         "UPDATE deliveries SET publication=?, updated_at=? WHERE delivery_id=?",
@@ -1941,6 +1961,7 @@ class RecoveryStore:
                         "payload_digest": payload_digest,
                         "reason": reason,
                         "approval": approval,
+                        **revisions,
                     }
                     conn.execute(
                         "UPDATE deliveries SET publication=?, updated_at=? WHERE delivery_id=?",
@@ -1966,6 +1987,7 @@ class RecoveryStore:
                 "head": delivery["branch"],
                 "base": base_branch,
                 "approval": approved,
+                **revisions,
             }
             conn.execute(
                 "UPDATE deliveries SET publication=?, updated_at=? WHERE delivery_id=?",
@@ -1981,6 +2003,7 @@ class RecoveryStore:
                     "base": base_branch,
                     "title": handoff["title"],
                     "body": handoff["body"],
+                    **revisions,
                 },
                 "approval": approved,
             }
@@ -2009,6 +2032,7 @@ class RecoveryStore:
                 "base": base_branch,
                 "pr": pr,
                 "approval": pending_action["approval"],
+                **revisions,
             }
             conn.execute(
                 "UPDATE effects SET state='completed', result=?, updated_at=? "

@@ -515,39 +515,51 @@ def fixture_git(project, env, *args):
 
 
 def fixture_pr_publisher(root, env, base_head, feature_head):
-    """Install an isolated gh stand-in that can record a single test PR."""
+    """Use read-only GitHub fixture lookups and a conditional fake publisher."""
     executable_dir = root / "fixture-bin"
     executable_dir.mkdir()
     calls = root / "fixture-prs.jsonl"
+    refs = root / "fixture-refs.json"
+    refs.write_text(json.dumps({"gsd-fixture": feature_head, "main": base_head}), encoding="utf-8")
     executable = executable_dir / "gh"
     executable.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
-        "url = 'https://github.com/fixture/gsd/pull/7'\n"
-        f"heads = {{'gsd-fixture': {feature_head!r}, 'main': {base_head!r}}}\n"
-        "if args[:1] == ['api'] and args[1].startswith('repos/fixture/gsd/commits/'):\n"
-        "    print(heads[args[1].rsplit('/', 1)[-1]])\n"
-        "elif args[:2] == ['pr', 'create']:\n"
-        f"    with Path({str(calls)!r}).open('a') as output:\n"
-        "        print(json.dumps(args), file=output)\n"
-        "    print(url)\n"
-        "elif args[:2] == ['pr', 'view']:\n"
-        "    print(json.dumps({'headRefOid': heads['gsd-fixture'], 'headRefName': 'gsd-fixture', "
-        "'baseRefName': 'main', 'baseRefOid': heads['main'], 'url': url, 'number': 7, "
-        "'title': 'Verified fixture changes', 'isCrossRepository': False, 'state': 'OPEN'}))\n"
-        "else:\n"
-        "    raise SystemExit('unexpected fixture publisher invocation')\n",
+        "if args[:1] != ['api'] or not args[1].startswith('repos/fixture/gsd/commits/'):\n"
+        "    raise SystemExit('unexpected GitHub command in read-only fixture')\n"
+        f"heads = json.loads(Path({str(refs)!r}).read_text())\n"
+        "print(heads[args[1].rsplit('/', 1)[-1]])\n",
         encoding="utf-8",
     )
     executable.chmod(0o700)
     env["PATH"] = str(executable_dir) + os.pathsep + env["PATH"]
-    return calls
+    launcher = root / "fixture-handoff.py"
+    launcher.write_text(
+        "import fcntl, json, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import gsd_handoff\n"
+        "def create_if_revisions(payload):\n"
+        f"    with Path({str(refs)!r}).open() as ref_file:\n"
+        "        fcntl.flock(ref_file, fcntl.LOCK_EX)\n"
+        "        heads = json.load(ref_file)\n"
+        "        if (heads[payload['head']], heads[payload['base']]) != (payload['head_oid'], payload['base_oid']):\n"
+        "            raise ValueError('fixture refs changed before conditional creation')\n"
+        f"        with Path({str(calls)!r}).open('a') as output:\n"
+        "            print(json.dumps(payload), file=output)\n"
+        "        return {'number': 7, 'url': 'https://github.com/fixture/gsd/pull/7'}\n"
+        "raise SystemExit(gsd_handoff.main(sys.argv[2:], publisher=SimpleNamespace(create_if_revisions=create_if_revisions)))\n",
+        encoding="utf-8",
+    )
+    return calls, launcher
 
 
-def run_handoff(project, env, state_dir, delivery_id, interactions=()):
-    command = [sys.executable, "-B", str(HERE / "opencode_stack.py"), "gsd-handoff",
+def run_handoff(project, env, state_dir, delivery_id, interactions=(), *, publisher_launcher=None):
+    launcher = publisher_launcher or HERE / "opencode_stack.py"
+    command = [sys.executable, "-B", str(launcher), "gsd-handoff",
                "--project", str(project), "--state-dir", str(state_dir), "--profile", "personal",
                "--delivery-id", delivery_id, "--remote", "fixture/gsd", "--base", "main",
                "--title", "Verified fixture changes", "--reviewer", "fixture-independent-reviewer"]
@@ -643,22 +655,26 @@ def run_restart_scenario(binary, profile):
             fixture_git(project, env, "add", "--", *sorted(approved))
             fixture_git(project, env, "commit", "-m", "Verified fixture changes")
             feature_head = fixture_git(project, env, "rev-parse", "HEAD")
-            calls = fixture_pr_publisher(root, env, base_head, feature_head)
+            calls, publisher_launcher = fixture_pr_publisher(root, env, base_head, feature_head)
             code, output = run_handoff(project, env, state_dir, delivery_id, (("Type revalidate", "revalidate"),))
             assert code == 2 and "revalidated; rerun invalidated tasks" in output and not calls.exists(), output
 
             with orchestrator_server(binary, project, env, root / "post-commit.log") as (api, address):
                 assert len(submit_plan(api, address, session, 3)) == 4
 
-            code, output = run_handoff(project, env, state_dir, delivery_id, (
-                ("Type record-review", "record-review"), ("Type publish", "publish"),
-            ))
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type record-review", "record-review"),))
+            assert code == 2 and "no publisher can enforce the exact reviewed revisions" in output, output
+            assert not calls.exists(), "the installed GitHub path attempted publication"
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type publish", "publish"),),
+                                       publisher_launcher=publisher_launcher)
             assert code == 0 and "gsd-handoff: published" in output and "tracker reconciliation" in output, output
             assert "https://github.com/fixture/gsd/pull/7" in output, output
             code, output = run_handoff(project, env, state_dir, delivery_id)
             assert code == 0 and "already_published" in output, output
-            assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
-            print("Resumed native GSD delivery passed the approved #91 handoff with one simulated PR and zero duplicate publications.")
+            recorded, = calls.read_text(encoding="utf-8").splitlines()
+            revisions = json.loads(recorded)
+            assert (revisions["head_oid"], revisions["base_oid"]) == (feature_head, base_head)
+            print("Installed GitHub handoff stopped before PR creation. Conditional fixture publication bound both commits and replay created zero duplicates.")
 
 
 def run_scenario(binary):
