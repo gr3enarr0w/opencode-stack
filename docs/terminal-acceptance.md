@@ -28,20 +28,18 @@ export OPENCODE_TEST_BINARY=/Applications/OpenCode.app/Contents/Resources/openco
 
 For focused reruns, use the [split-provider team probe](team_dispatch.md#verify-the-sol-led-split-provider-profile), the [session handoff probes](session_handoff.md#run), and the [GSD recovery and handoff probes](gsd_recovery.md#verification). At the reviewed revision, the changed suite and the independently run full CLI suite passed. A concurrent run hit the existing five-second Auto-led fixture deadline and the standalone rerun passed at the same revision.
 
-## Tracked acceptance checklist (#560)
+## Orchestrator pause and acceptance checklist
 
-The acceptance workflow reuses the GSD scheduling, recovery and conditional
-handoff evidence for #456 above. Run the
-[installed checklist probe](../gateway/opencode/test_acceptance_checklist_integration.py)
-with `--binary B` and the
-[focused checklist tests](../gateway/test_acceptance_checklist.py).
+The baseline for [#507](https://github.com/gr3enarr0w/opencode-stack/issues/507) and [#560](https://github.com/gr3enarr0w/opencode-stack/issues/560) was `0b8a41e3d97bda93950fc8a2c1a55751f6a3a011`. The #443 receipt supplies the split-provider and selective-cancellation baseline. The #451 receipt supplies the session restart and fresh-approval baseline. The #456 receipt supplies the installed GSD scheduling, scoped recovery and replay baseline. The two issues add their own observed checks.
 
-On OpenCode **2.7.0**, the disposable TUI showed the original criterion
-results, marked missing Desktop evidence `unverified` and refused a changed
-issue body. The synthetic tracker tests cover denied writes, lost write
-responses, invalidated evidence, a fresh same-revision deposit before tracker
-intent, and zero duplicate writes on replay. Those checks use a scripted
-model, a disposable Git repository and a synthetic tracker.
+Use installed OpenCode **2.7.0** or later and an isolated server and Git project. The probes used `/Applications/OpenCode.app/Contents/Resources/opencode-cli` (`opencode v2.7.0`, SHA-256 `4a5e35841728093127d165ec5c8a4224e6fc88e770b230a87f0b73691a8809f4`). The Desktop check used `/Applications/OpenCode.app/Contents/MacOS/OpenCode` (app and embedded runtime **2.7.0**, app executable SHA-256 `b62a512a433a47ab6f51134266a3405badb04dd0fc873d2ac81999a66707a407`).
+
+| Issue | Installed check | Evidence boundary |
+| --- | --- | --- |
+| #507 | Run [the pause integration suite](../gateway/opencode/test_run_pause_integration.py) with `--binary B`. The baseline reproduced wall-time expiry at native worker and verifier dispatch while their child process was suspended. Installed CLI help and the TUI command palette did not expose owned-run pause. The local server API exposed background job list/cancel and automation pause/resume. | The suite uses a real TUI and synthetic provider, a controllable clock for overnight expiry, and local process groups and restart fixtures. Check native Desktop separately with the [owned-run controls](run_pause.md#native-orchestrator-controls). |
+| #560 | Run [the checklist integration probe](../gateway/opencode/test_acceptance_checklist_integration.py) with `--binary B`. Require the native TUI to display the frozen criterion results, missing Desktop evidence as `unverified`, and a changed-issue refusal. Run [the focused checklist tests](../gateway/test_acceptance_checklist.py) to verify scoped repair and #91 denial and replay. | The installed model and tracker endpoints are synthetic. The probe verifies the missing-Desktop decision. A criterion requiring real Desktop still needs its own GUI observation. |
+
+For #507, connect the TUI with `--server` and Desktop through Settings → Server to the same isolated loopback server. Use separate control sessions for the disposable project. In the rerun, Desktop started the approved GSD plan, paused `run-4` at revision 2 and displayed 161.922 seconds remaining. The TUI saw the same state, refused stale revision 1, resumed at revision 2 and paused all owned runs. Desktop observed revision 4 and the held scope, then resumed the run and saw the hold release. The two native approval forms led to `Fixture orchestration complete`. The tool recorded both tasks accepted, with one worker and one verifier launch per assignment and zero control prompts forwarded to the fixture provider. The disposable connection was removed afterward. This establishes shared control at a settled verification checkpoint. Independent confirmation by a production provider remains open.
 
 ## Evidence lanes
 

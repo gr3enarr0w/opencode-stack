@@ -223,8 +223,9 @@ class OwnedProcess:
     OBSERVE_SECONDS = 2.0
 
     def __init__(self, pid, pgid, *, expected_start=None, owner_id=None,
-                 remote_send=None, remote_status=None):
+                 remote_send=None, remote_status=None, provider_idle=None):
         self._remote_status = remote_status
+        self._provider_idle = provider_idle
         if type(pid) is not int or type(pgid) is not int:
             raise ValueError("pid and pgid must be integers")
         if pid <= 1 or pgid <= 1 or pid != pgid:
@@ -298,13 +299,13 @@ class OwnedProcess:
             return "stopped"
         return "running"
 
-    def _members(self):
+    def _snapshot_group(self):
         rows = self._rows()
         if rows is None or self.pgid not in rows:
             return None
         if self.pid not in rows:
             return None
-        leader_group, _, leader_uid = rows[self.pid]
+        leader_group, leader_state, leader_uid = rows[self.pid]
         if (leader_group != self.pgid or leader_uid != os.geteuid()
                 or self._identity(self.pid) != self.expected_start):
             return None
@@ -315,7 +316,17 @@ class OwnedProcess:
             if group == self.pgid and not state.startswith("Z") and "X" not in state
             and uid == leader_uid
         ]
-        return members or None
+        return leader_state, members
+
+    def _members(self):
+        snapshot = self._snapshot_group()
+        return (snapshot[1] or None) if snapshot is not None else None
+
+    def drained(self):
+        """Confirm an exited, unreaped group leader and no live group members."""
+        snapshot = self._snapshot_group()
+        return (snapshot is not None and not snapshot[1]
+                and (snapshot[0].startswith("Z") or "X" in snapshot[0]))
 
     def _signal(self, name):
         members = self._members()
@@ -420,6 +431,15 @@ class OwnedProcess:
         except Exception:
             return False
 
+    def provider_idle(self, owner_id):
+        """Independent positive evidence that no remote operation is outstanding."""
+        if owner_id != self.owner_id or not callable(self._provider_idle):
+            return False
+        try:
+            return self._provider_idle(self.pid, self.expected_start, owner_id) is True
+        except Exception:
+            return False
+
     def send_remote(self, action, owner_id=None):
         """Send one ownership-bound remote request; missing ack is not retried."""
         if action not in ("pause", "resume"):
@@ -449,6 +469,13 @@ class _Run:
         self.evidence = None
         self.process_identity = None
         self.recovery = None
+        self.phase = None
+        self.approval_expires = None
+        self.approval_expired = False
+
+
+class ScopePaused(ValueError):
+    """All-owned pause temporarily holds new dispatch in this scope."""
 
 
 class RunSupervisor:
@@ -457,12 +484,15 @@ class RunSupervisor:
     SUMMARY_FIELDS = ("run_id", "state", "remaining", "revision", "completed_steps")
 
     def __init__(self, clock, local_stop, local_resume=None, *, expiry_clock=None,
-                 inspect_scope=None, authorize=None, checkpoint_directory=None):
+                 inspect_scope=None, authorize=None, checkpoint_directory=None,
+                 hold_scope_on_pause=False):
         self._lock = RLock()
         self._expiry_clock = expiry_clock
         self._inspect_scope = inspect_scope
         self._authorize = authorize
         self._checkpoint_directory = checkpoint_directory
+        self._hold_scope_on_pause = hold_scope_on_pause
+        self._held = {}
         if not callable(local_stop):
             raise ValueError("local_stop must be callable")
         if local_resume is not None and not callable(local_resume):
@@ -532,7 +562,7 @@ class RunSupervisor:
 
     @_serialized
     def start_process(self, owner, project, run_id, command, remote_send=None,
-                      *, remote_status=None, cwd=None, env=None, stdin=None, stdout=None,
+                      *, remote_status=None, provider_idle=None, cwd=None, env=None, stdin=None, stdout=None,
                       stderr=None):
         """Start and bind a supervised child group without caller-supplied PIDs."""
         run = self._get(owner, project, run_id)
@@ -548,40 +578,62 @@ class RunSupervisor:
             env=env, stdin=stdin, stdout=stdout, stderr=stderr,
         )
         process._remote_status = remote_status
+        process._provider_idle = provider_idle
         self._bindings[key] = process_handle
         self.bind_process(owner, project, run_id, process)
         self._persist(run)
         return process_handle
 
     @_serialized
-    def close_process(self, owner, project, run_id, timeout=5):
-        """Stop and reap a child started by this supervisor."""
+    def process_drained(self, owner, project, run_id):
+        process = self._processes.get((owner, project, run_id))
+        return process is not None and process.drained()
+
+    @_serialized
+    def close_process(self, owner, project, run_id, timeout=5, *, force=False):
+        """Confirm the process group is drained before reaping its leader."""
         key = (owner, project, run_id)
-        handle = self._bindings.pop(key, None)
-        self._processes.pop(key, None)
+        handle = self._bindings.get(key)
+        process = self._processes.get(key)
         if handle is None:
             return False
-        if handle.poll() is None:
-            try:
-                os.killpg(handle.pid, signal.SIGTERM)
-                # Pending SIGTERM can now be delivered to stopped descendants.
-                os.killpg(handle.pid, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
-            try:
-                handle.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(handle.pid, signal.SIGKILL)
-                handle.wait(timeout=timeout)
+        if process is None or handle.returncode is not None:
+            raise ValueError("cannot verify the owned process group before reaping")
+
+        def wait_drained():
+            deadline = time.monotonic() + timeout
+            while not process.drained():
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+            return True
+
+        # Keep the leader unreaped as the identity anchor while descendants
+        # run, even if the leader has already returned its command status.
+        if not process.drained():
+            process._signal("SIGKILL" if force else "SIGTERM")
+            if not force:
+                process._signal("SIGCONT")
+            if not wait_drained():
+                if not force:
+                    process._signal("SIGKILL")
+                if not wait_drained():
+                    raise ValueError("could not confirm the owned process group drained")
+        handle.wait(timeout=timeout)
+        del self._bindings[key]
+        del self._processes[key]
         return True
 
     CHECKPOINT_KEYS = frozenset(("version", "owner", "project", "runs"))
+    HELD_CHECKPOINT_KEYS = CHECKPOINT_KEYS | {"hold"}
     RUN_KEYS = frozenset((
         "run_id", "owner", "project", "budget", "permissions", "remote",
         "revision", "completed_steps", "local_stopped",
     ))
     LEGACY_RUN_KEYS = RUN_KEYS - frozenset(("local_stopped",))
     SCOPED_RUN_KEYS = RUN_KEYS | {"evidence", "operations", "process_identity"}
+    MANAGED_RUN_KEYS = SCOPED_RUN_KEYS | {"phase", "recovery"}
+    FORM_RUN_KEYS = MANAGED_RUN_KEYS | {"approval_expires", "approval_expired"}
     BUDGET_KEYS = frozenset((
         "limit", "used", "lease_expires", "state", "authorization",
     ))
@@ -643,12 +695,20 @@ class RunSupervisor:
                 "operations": run.operations,
                 "process_identity": run.process_identity,
             })
+            if run.phase is not None:
+                runs[-1].update(phase=run.phase, recovery=run.recovery)
+            if run.approval_expires is not None:
+                runs[-1].update(approval_expires=run.approval_expires,
+                                approval_expired=run.approval_expired)
         payload = {
             "version": 1,
             "owner": owner,
             "project": project,
             "runs": runs,
         }
+        hold = self._held.get((owner, project))
+        if hold is not None:
+            payload["hold"] = hold
         data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         fd, temp_path = tempfile.mkstemp(prefix=".checkpoint-", dir=directory)
         try:
@@ -679,11 +739,13 @@ class RunSupervisor:
             raise ValueError("checkpoint not found") from None
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ValueError("checkpoint must be a regular file")
-        if info.st_mode & 0o077:
+        if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise ValueError("checkpoint permissions are too broad")
         with open(path, "rb") as handle:
             payload = json.loads(handle.read().decode("utf-8"))
-        if not isinstance(payload, dict) or set(payload) != self.CHECKPOINT_KEYS:
+        if not isinstance(payload, dict) or set(payload) not in (
+            self.CHECKPOINT_KEYS, self.HELD_CHECKPOINT_KEYS,
+        ):
             raise ValueError("invalid checkpoint fields")
         if payload["version"] != 1:
             raise ValueError("unsupported checkpoint version")
@@ -698,6 +760,7 @@ class RunSupervisor:
         for item in payload["runs"]:
             if not isinstance(item, dict) or set(item) not in (
                 self.RUN_KEYS, self.LEGACY_RUN_KEYS, self.SCOPED_RUN_KEYS,
+                self.MANAGED_RUN_KEYS, self.FORM_RUN_KEYS,
             ):
                 raise ValueError("invalid run checkpoint fields")
 
@@ -764,6 +827,22 @@ class RunSupervisor:
             ):
                 raise ValueError("invalid process identity")
             run.process_identity = identity
+            phase = item.get("phase")
+            recovery = item.get("recovery")
+            if phase is not None:
+                if (phase not in ("worker", "verification", "approval")
+                        or recovery not in (None, "reconcile_provider", "scope_changed",
+                                           "restore_process_binding", "reconcile_operation",
+                                           "verify_remote_stop", "verify_local_stop",
+                                           "scope_inspector_missing", "authorization_expired")):
+                    raise ValueError("invalid managed run metadata")
+                run.phase = phase
+                run.recovery = recovery
+            if "approval_expires" in item:
+                if phase != "approval" or type(item["approval_expired"]) is not bool:
+                    raise ValueError("invalid approval checkpoint")
+                run.approval_expires = _finite_number(item["approval_expires"], "approval expiry")
+                run.approval_expired = item["approval_expired"]
             operations = item.get("operations", {})
             if not isinstance(operations, dict):
                 raise ValueError("invalid operations")
@@ -777,6 +856,16 @@ class RunSupervisor:
             run.operations = operations
         if expected_revisions is not None and set(expected_revisions) != seen:
             raise ValueError("checkpoint revision scope mismatch")
+        hold = payload.get("hold")
+        if hold is not None:
+            if (not isinstance(hold, dict) or set(hold) != {"revision", "held", "pending"}
+                    or type(hold["revision"]) is not int or hold["revision"] < 1
+                    or type(hold["held"]) is not bool or not isinstance(hold["pending"], list)
+                    or any(not isinstance(ident, str) or ident not in seen for ident in hold["pending"])
+                    or len(set(hold["pending"])) != len(hold["pending"])
+                    or (not hold["held"] and hold["pending"])):
+                raise ValueError("invalid scope hold checkpoint")
+            self._held[(owner, project)] = hold
         for run in staged:
             existing = self._runs.get(run.run_id)
             if existing is None:
@@ -787,7 +876,36 @@ class RunSupervisor:
         return [run.run_id for run in staged]
 
     @_serialized
-    def add(self, owner, project, budget, permissions=(), remote=False, *, evidence=None):
+    def scope_held(self, owner, project):
+        hold = self._held.get((owner, project))
+        return hold is not None and hold["held"]
+
+    def _write_hold(self, owner, project, *, held, pending):
+        key = owner, project
+        prior = self._held.get(key, {"revision": 0})
+        self._held[key] = {"revision": prior["revision"] + 1, "held": held, "pending": pending}
+        if self._checkpoint_directory is not None:
+            self.save_checkpoint(self._checkpoint_directory, owner, project)
+
+    @_serialized
+    def resume_scope(self, owner, project, revision, *, authorized):
+        hold = self._held.get((owner, project))
+        if (authorized is not True or not hold or not hold["held"]
+                or type(revision) is not int or revision != hold["revision"]):
+            return False
+        for ident in hold["pending"]:
+            run = self._get(owner, project, ident)
+            run.budget._sync()
+            if run.budget.state not in FINAL:
+                return False
+        self._write_hold(owner, project, held=False, pending=[])
+        return True
+
+    @_serialized
+    def add(self, owner, project, budget, permissions=(), remote=False, *, evidence=None,
+            phase=None):
+        if self.scope_held(owner, project):
+            raise ScopePaused("owned dispatch is paused")
         if evidence is not None:
             evidence = self._scope_record(evidence)
         if not isinstance(budget, RunBudget):
@@ -800,6 +918,7 @@ class RunSupervisor:
         )
         run = self._runs[run_id]
         run.evidence = evidence
+        run.phase = phase
         self._persist(run)
         return run_id
 
@@ -822,6 +941,10 @@ class RunSupervisor:
             if run.budget.state == ACTIVE and run.budget.request_pause() == PAUSE_REQUESTED:
                 run.revision += 1
                 requested.append(run)
+        if self._hold_scope_on_pause and run_id is None and not self.scope_held(owner, project):
+            self._write_hold(owner, project, held=True, pending=[
+                run.run_id for run in runs if run.budget.state not in FINAL
+            ])
         for run in requested:
             process = self._processes.get((owner, project, run.run_id))
             self._persist(run)
@@ -833,8 +956,9 @@ class RunSupervisor:
                 stopped = False
             run.local_stopped = stopped and (process is not None or self._local_resume is not None)
             remote_stopped = not run.remote or (process is not None
-                and process.send_remote("pause", owner)
-                and process.observed_remote("stopped", owner))
+                and (process.provider_idle(owner) or (
+                    process.send_remote("pause", owner)
+                    and process.observed_remote("stopped", owner))))
             if stopped and remote_stopped and not self._pending(run):
                 run.budget.stop_ack()
             elif run.remote or self._pending(run):
@@ -859,7 +983,9 @@ class RunSupervisor:
                 run.recovery = "verify_local_stop" if process else "restore_process_binding"
                 return False
             run.local_stopped = True
-        if run.remote and (process is None or not process.observed_remote("stopped", owner)):
+        if run.remote and (process is None or not (
+            process.provider_idle(owner) or process.observed_remote("stopped", owner)
+        )):
             run.recovery = "verify_remote_stop"
             return False
         resolved = {}
@@ -909,8 +1035,9 @@ class RunSupervisor:
         run.revision += 1
         self._persist(run)
         try:
-            ack = not run.remote or (process.send_remote("resume", owner)
-                                     and process.observed_remote("running", owner))
+            ack = not run.remote or process.provider_idle(owner) or (
+                process.send_remote("resume", owner) and process.observed_remote("running", owner)
+            )
             if ack and run.local_stopped:
                 ack = (process.resume() if process is not None else self._local_resume(run_id)) is True
         except Exception:
@@ -920,6 +1047,10 @@ class RunSupervisor:
         else:
             run.local_stopped = False
             run.recovery = None
+            hold = self._held.get((owner, project))
+            if hold and run_id in hold["pending"]:
+                pending = [ident for ident in hold["pending"] if ident != run_id]
+                self._write_hold(owner, project, held=bool(pending), pending=pending)
         self._persist(run)
         return ack
 
@@ -964,6 +1095,77 @@ class RunSupervisor:
         return True
 
     @_serialized
+    def approval_checkpoint(self, owner, project, evidence):
+        """Find a process-free approval, distinguishing absence from changed scope."""
+        evidence = self._scope_record(evidence)
+        matches = [
+            run for run in self._runs.values()
+            if run.owner == owner and run.project == project and run.phase == "approval"
+            and run.evidence is not None and run.evidence["task"] == evidence["task"]
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("no unique verified owned approval checkpoint")
+        run = matches[0]
+        if (run.evidence != evidence or run.process_identity is not None
+                or run.remote or self._pending(run)):
+            raise ValueError("verified owned approval scope changed or requires reconciliation")
+        if run.budget.state == COMPLETED and "verified" not in run.completed_steps:
+            raise ValueError("completed approval has no verified result")
+        return run.run_id, run.budget.state
+
+    @_serialized
+    def approval_form(self, owner, project, run_id, *, expires=None):
+        """Persist a pending form's wall-clock deadline or its observed expiry."""
+        run = self._get(owner, project, run_id)
+        if run is None or run.phase != "approval":
+            raise ValueError("approval ownership mismatch")
+        if expires is None:
+            if run.approval_expires is None:
+                raise ValueError("an approval form has not opened")
+            run.approval_expired = True
+        else:
+            self._check_dispatch(run)
+            run.approval_expires = _finite_number(expires, "approval expiry")
+            run.approval_expired = False
+        self._persist(run)
+
+    @_serialized
+    def observe(self, owner, project, run_id):
+        """Read the active-time and wall-clock state of a single owned run."""
+        run = self._get(owner, project, run_id)
+        if run is None:
+            raise ValueError("run ownership mismatch")
+        run.budget._sync()
+        return run.budget.state, run.budget.remaining(), run.budget.lease_expires
+
+    @_serialized
+    def interrupt(self, owner, project, run_id, *, recovery):
+        run = self._get(owner, project, run_id)
+        if run is None:
+            raise ValueError("run ownership mismatch")
+        if run.budget.mark_resume_uncertain():
+            run.revision += 1
+        run.recovery = recovery
+        self._persist(run)
+
+    @_serialized
+    def finish(self, owner, project, run_id, *, step=None, cancelled=False,
+               recovery=None):
+        """Record one terminal local result without changing a final disposition."""
+        run = self._get(owner, project, run_id)
+        if run is None:
+            raise ValueError("run ownership mismatch")
+        state = run.budget.cancel() if cancelled else run.budget.complete()
+        if state == COMPLETED and step is not None:
+            run.completed_steps.add(step)
+        if recovery is not None:
+            run.recovery = recovery
+        self._persist(run)
+        return state
+
+    @_serialized
     def summary(self, owner, project):
         counts = {}
         runs = []
@@ -983,17 +1185,46 @@ class RunSupervisor:
             runs.append({key: values[key] for key in self.SUMMARY_FIELDS})
         return {"runs": runs, "counts": dict(sorted(counts.items()))}
 
+    @_serialized
+    def control_summary(self, owner, project):
+        summary = self.summary(owner, project)
+        hold = self._held.get((owner, project))
+        if hold is not None:
+            summary["hold"] = dict(hold)
+        for row in summary["runs"]:
+            run = self._get(owner, project, row["run_id"])
+            recovery = run.recovery
+            if run.budget.state not in FINAL and recovery is None:
+                if run.process_identity and (owner, project, run.run_id) not in self._processes:
+                    recovery = "restore_process_binding"
+                elif run.budget.state in (UNCERTAIN, PAUSE_REQUESTED) or not run.budget._reconciled:
+                    recovery = "reconcile"
+                elif run.budget.state == PAUSED:
+                    recovery = "resume"
+            row["recovery"] = recovery
+            if run.phase is not None:
+                row["phase"] = run.phase
+            if run.approval_expires is not None and run.budget.state not in (COMPLETED, CANCELLED):
+                expired = (run.approval_expired
+                           or run.approval_expires <= run.budget._expiry_clock())
+                row["approval"] = {"state": "expired" if expired else "pending",
+                                   "expires_at": run.approval_expires}
+        return summary
+
     def run_permissions(self, owner, project, run_id):
         run = self._get(owner, project, run_id)
         return None if run is None else sorted(run.permissions)
 
 
-def serve_control(supervisor, directory, owner, project, grant):
+def serve_control(supervisor, directory, owner, project, grant, *, scope_grant=None, prepare=None):
     """Return a context manager serving one fixed owner/project on a private socket.
 
     grant(run_id) returns live (permissions, generation, expiry), never client input.
     """
     from contextlib import contextmanager
+    import errno
+    import fcntl
+    import socket
     import socketserver
     from threading import Thread
 
@@ -1018,20 +1249,19 @@ def serve_control(supervisor, directory, owner, project, grant):
                             owner, project, run_id, request.get("revision"), *authorization,
                         ):
                             raise ValueError("resume rejected")
+                    elif action == "resume-all":
+                        if run_id is not None or not supervisor.resume_scope(
+                            owner, project, request.get("revision"),
+                            authorized=scope_grant is not None and scope_grant() is True,
+                        ):
+                            raise ValueError("scope resume rejected")
+                    elif action == "reconcile":
+                        if supervisor._get(owner, project, run_id) is None:
+                            raise ValueError("run ownership mismatch")
+                        supervisor.reconcile(owner, project, run_id)
                     elif action != "status":
                         raise ValueError("invalid control action")
-                    summary = supervisor.summary(owner, project)
-                    for row in summary["runs"]:
-                        run = supervisor._get(owner, project, row["run_id"])
-                        recovery = run.recovery
-                        if run.budget.state not in FINAL and recovery is None:
-                            if run.process_identity and (owner, project, run.run_id) not in supervisor._processes:
-                                recovery = "restore_process_binding"
-                            elif run.budget.state in (UNCERTAIN, PAUSE_REQUESTED) or not run.budget._reconciled:
-                                recovery = "reconcile"
-                            elif run.budget.state == PAUSED:
-                                recovery = "resume"
-                        row["recovery"] = recovery
+                    summary = supervisor.control_summary(owner, project)
                 reply = {"summary": summary}
             except ValueError as error:
                 reply = {"error": str(error)}
@@ -1043,18 +1273,42 @@ def serve_control(supervisor, directory, owner, project, grant):
     def listen():
         supervisor._ensure_private_directory(directory, create=True)
         path = os.path.join(directory, "run-pause.sock")
-        with socketserver.UnixStreamServer(path, Handler) as server:
-            thread = Thread(target=server.serve_forever, daemon=True)
+        lock_path = os.path.join(directory, "run-pause.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            lock = os.fstat(fd)
+            if (not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid()
+                    or lock.st_nlink != 1 or lock.st_mode & 0o077):
+                raise ValueError("invalid owned run control lock")
             try:
-                os.chmod(path, 0o600)
-                thread.start()
-                try:
-                    yield path
-                finally:
-                    server.shutdown()
-                    thread.join()
-            finally:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("owned run control already has a supervisor") from None
+            if os.path.lexists(path):
+                previous = os.lstat(path)
+                if not stat.S_ISSOCK(previous.st_mode) or previous.st_uid != os.geteuid():
+                    raise ValueError("invalid owned run control socket")
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.settimeout(0.2)
+                    if probe.connect_ex(path) != errno.ECONNREFUSED:
+                        raise ValueError("owned run control socket is already in use")
                 os.unlink(path)
+            if prepare is not None:
+                prepare()
+            with socketserver.UnixStreamServer(path, Handler) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                try:
+                    os.chmod(path, 0o600)
+                    thread.start()
+                    try:
+                        yield path
+                    finally:
+                        server.shutdown()
+                        thread.join()
+                finally:
+                    os.unlink(path)
+        finally:
+            os.close(fd)
     return listen()
 
 
@@ -1069,6 +1323,7 @@ def _run_pause_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None,
     parser.add_argument("--directory", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--project", required=True)
+    parser.add_argument("--managed-status", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status")
     pause_parser = sub.add_parser("pause")
@@ -1091,19 +1346,24 @@ def _run_pause_cli(argv, clock=None, local_stop=None, stdout=None, stderr=None,
         raise ValueError("clock and local_stop must be callable")
     if local_resume is not None and not callable(local_resume):
         raise ValueError("local_resume must be callable")
-    supervisor = RunSupervisor(clock, local_stop, local_resume)
+    if args.managed_status and args.command != "status":
+        parser.error("--managed-status is read-only")
+    supervisor = RunSupervisor(clock, local_stop, local_resume,
+                               expiry_clock=time.time if args.managed_status else None)
     try:
         # Control never dispatches run steps, so it can inspect and pause a
         # checkpointed active run without first treating it as interrupted.
         supervisor.load_checkpoint(
             args.directory, args.owner, args.project,
-            preserve_running_states=True,
+            preserve_running_states=not args.managed_status,
         )
     except ValueError as error:
         print(str(error), file=err)
         return 1
     if args.command == "status":
-        print(json.dumps(supervisor.summary(args.owner, args.project), sort_keys=True), file=out)
+        report = ({"summary": supervisor.control_summary(args.owner, args.project)}
+                  if args.managed_status else supervisor.summary(args.owner, args.project))
+        print(json.dumps(report, sort_keys=True), file=out)
         return 0
     if args.command == "pause":
         result = supervisor.pause(args.owner, args.project, args.run_id)

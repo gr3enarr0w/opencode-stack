@@ -30,11 +30,11 @@ def verification_criteria(item):
     return tuple(dict.fromkeys([item["expected_result"], *item["criteria"]]))
 
 
-def verify_assignment(project, item, raw, review, gate, *, feedback=None):
+def verify_assignment(project, item, raw, review, gate, *, feedback=None, checkpoint=None):
     owner = "stack-delivery" if item["writes"] else "stack-reviewer"
     if not isinstance(raw, str) or not raw.strip():
         return Acceptance("blocked", owner, (Gap("delivery", "missing"),))
-    return _verify_result(project, item, raw, review, gate, feedback)
+    return _verify_result(project, item, raw, review, gate, feedback, checkpoint=checkpoint)
 
 
 def verify_recovered_completion(project, item, review, gate, *, feedback):
@@ -42,7 +42,7 @@ def verify_recovered_completion(project, item, review, gate, *, feedback):
                           review, gate, feedback)
 
 
-def _verify_result(project, item, raw, review, gate, feedback):
+def _verify_result(project, item, raw, review, gate, feedback, *, checkpoint=None):
     owner = "stack-delivery" if item["writes"] else "stack-reviewer"
     paths = sorted(set(item["reads"] + item["writes"]))
     criteria = verification_criteria(item)
@@ -64,6 +64,8 @@ def _verify_result(project, item, raw, review, gate, feedback):
     observations = "\n".join(f"{name}: {rows[i]['observation']}" for i, name in enumerate(criteria))
     if feedback is not None:
         feedback.require_completion()
+    if checkpoint is not None:
+        checkpoint(candidate)
     verdict = gate(item, raw + "\n" + observations)
     if not isinstance(verdict, str) or verdict.strip().lower() != "accepted":
         if feedback is not None:

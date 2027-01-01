@@ -162,6 +162,37 @@ class RecoveryStoreTests(unittest.TestCase):
             delivery_id, task_id, owner=self.owner, authorized=True
         )
 
+    def test_task_completion_never_records_checks_against_changed_bytes(self):
+        owner = {"owner": self.owner, "authorized": True}
+        path = "src/app.py"
+        ident = self.store.create_delivery(
+            quick_plan(path), [path], branch=BRANCH, head=HEAD, **owner,
+        )["delivery_id"]
+        token = self.store.claim_task(ident, "fix", **owner)
+        source = self.fixture.project / path
+        source.write_text("verified")
+        verified = gsd_recovery.derive_delivery_binding(self.fixture.project, [path])
+        binding = verified.scope_digest, verified.revision_digest
+        snapshots = self.store._task_path_revisions
+
+        def changed_between_observations(root, task):
+            source.write_text("changed during completion")
+            return snapshots(root, task)
+
+        outcome = {"status": "completed", "checks": {"regression passes": "passed"}}
+        with patch.object(self.store, "_task_path_revisions", side_effect=changed_between_observations):
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "verified files changed"):
+                self.store.complete_task(ident, "fix", token, outcome, verified_binding=binding, **owner)
+        saved = self.store.get_delivery(ident, **owner)["tasks"][0]
+        self.assertEqual(saved["status"], "active")
+        self.assertIsNone(saved["result_revision"])
+        source.write_text("verified")
+        saved = self.store.complete_task(
+            ident, "fix", token, outcome, verified_binding=binding, **owner,
+        )["tasks"][0]
+        self.assertEqual(saved["result_revision"], verified.revision_digest)
+        self.assertTrue(self.store.accept_task(ident, "fix", **owner).accepted)
+
     def test_revalidate_require_inactive_rechecks_claim_in_write_transaction(self):
         delivery = self.store.create_delivery(
             quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,

@@ -29,12 +29,15 @@ from delivery_recovery import Journal, RecoveryConflict
 from delivery_revision import derive_delivery_binding
 from dispatch_planning import consultation_answer, run_assignment
 from dispatch_evidence import verify_assignment, verify_recovered_completion
+from managed_dispatch import DispatchCancelled, DispatchUncertain, ManagedDispatch
 
 PLANNER = "plan-readonly"
 DELIVERY = "stack-delivery"
 RESOURCES = ("id", "reads", "writes", "depends_on")
 _RECOVERY_TYPE = "account_recovery_required"
 _GSD_RECOVERY = ContextVar("_GSD_RECOVERY", default=None)
+_MANAGED_DISPATCH = ContextVar("_MANAGED_DISPATCH", default=None)
+_MANAGED_ITEM = ContextVar("_MANAGED_ITEM", default=None)
 _CLAUDE_ALIASES = frozenset(claude_sdk.MODELS.values())
 _NATIVE_READ_DATA = (
     " Current contents of every assigned approved file are supplied in the JSON prompt's"
@@ -149,6 +152,8 @@ def _native_query(project, model, system, prompt, paths, *, allow_missing=False)
 def _scoped_run(run, alias, stage, build_native, *, tier=None):
     model = _choose(alias, stage, tier=tier, fallback=False)
     if model is not None:
+        if _MANAGED_DISPATCH.get() is not None:
+            raise DispatchCancelled("owned dispatch cannot supervise this direct provider route")
         return build_native(model)
     try:
         return run()
@@ -156,6 +161,8 @@ def _scoped_run(run, alias, stage, build_native, *, tier=None):
         model = _choose(alias, stage, tier=tier, fallback=True)
         if model is None:
             raise
+        if _MANAGED_DISPATCH.get() is not None:
+            raise DispatchCancelled("owned dispatch cannot supervise this direct provider fallback")
         return build_native(model)
 
 
@@ -228,12 +235,25 @@ def _run(project, agent, prompt, config, timeout):
         command = [env.get("OPENCODE_TEST_BINARY") or "opencode", "run",
                    "--standalone", "--format", "json", "--agent", agent, "--title", "dispatch",
                    prompt]
+        managed = _MANAGED_DISPATCH.get()
+        item = _MANAGED_ITEM.get()
+        if managed is not None and item is not None:
+            phase = "verification" if agent in ("stack-tester", "stack-verifier") else "worker"
+            return managed.run(
+                item, phase, command, project, env, timeout,
+                lambda result: _parse_run(project, agent, prompt, result),
+                known_errors=(AccountRecoveryRequired, CommandDenied),
+            )
         try:
             completed = subprocess.run(command, cwd=project, env=env, text=True,
                                        capture_output=True, stdin=subprocess.DEVNULL,
                                        timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError(f"opencode run failed for {agent}") from exc
+    return _parse_run(project, agent, prompt, completed)
+
+
+def _parse_run(project, agent, prompt, completed):
     final = None
     errors = []
     event_types = []
@@ -513,6 +533,8 @@ def _deliver(project, item, gateway_alias, approved):
 
 
 def _consult_native(model, tier, event):
+    if _MANAGED_DISPATCH.get() is not None:
+        raise DispatchCancelled("owned dispatch cannot supervise this direct provider consultation")
     if model == claude_sdk.MODELS.get(tier):
         return claude_sdk.consult(tier, event)
     for mapped, candidate in claude_sdk.MODELS.items():
@@ -653,7 +675,8 @@ def _verification_request(paths, criteria, alias):
     return hashlib.sha256(request.encode()).hexdigest()
 
 
-def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *, feedback=None):
+def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *,
+            feedback=None, checkpoint=None):
     def review(current, criteria):
         if feedback is None:
             return _verify(project, current, criteria, gateway_alias)
@@ -672,10 +695,14 @@ def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *
 
     for attempt in range(2):
         options = {"feedback": feedback} if feedback is not None else {}
+        if checkpoint is not None:
+            options["checkpoint"] = checkpoint
         result = verify_assignment(project, item, raw, review, gate, **options)
         print(f"[{item['id']}] attempt={attempt + 1} status={result.status}", flush=True)
         if result.accepted:
             return
+        if result.status == "cancelled" and _MANAGED_DISPATCH.get() is not None:
+            raise DispatchCancelled("owned verification was cancelled")
         if feedback is not None:
             raise RecoveryConflict("journaled delivery was not accepted")
         gaps = [{"name": gap.name, "reason": gap.reason} for gap in result.gaps]
@@ -693,6 +720,9 @@ def _gate(item, raw):
         print(payload, flush=True)
         reply = sys.stdin.readline()
         if not reply:
+            managed = _MANAGED_DISPATCH.get()
+            if managed is not None:
+                return "cancelled" if managed.cancelled.is_set() else "unavailable"
             return "rejected"
         return reply.strip()
     print(text, flush=True)
@@ -807,7 +837,59 @@ def _validate_recovery_binding(store, delivery, approved, plan, branch, head):
             )
 
 
-def _dispatch_recovery_state(context, approved, plan):
+def _recovery_options(context):
+    return {
+        "owner": context["owner"], "authorized": True,
+        "branch": context["branch"], "head": context["head"],
+    }
+
+
+def _complete_accepted_task(context, item, token, verified_binding):
+    if verified_binding is None:
+        raise gsd_recovery.RecoveryConflict("task completion requires verified scope and revision")
+    store = context["store"]
+    delivery_id = context["delivery_id"]
+    options = _recovery_options(context)
+    store.complete_task(
+        delivery_id, item["id"], token,
+        {"status": "completed", "checks": {check: "passed" for check in item["checks"]}},
+        verified_binding=verified_binding, **options,
+    )
+    result = store.accept_task(delivery_id, item["id"], **options)
+    if not result.accepted:
+        detail = ", ".join(f"{gap.name}:{gap.reason}" for gap in result.gaps)
+        raise gsd_recovery.RecoveryConflict(f"task acceptance failed: {item['id']}: {detail}")
+
+
+def _restore_owned_approvals(context, delivery, plan, managed, gate):
+    store = context["store"]
+    delivery_id = context["delivery_id"]
+    options = _recovery_options(context)
+    plan_tasks = {item["id"]: item for item in plan}
+    for row in delivery["tasks"]:
+        if row["status"] != "active":
+            continue
+        task_id, token = row["id"], row["claim_token"]
+        saved = store.approval_checkpoint(delivery_id, task_id, token, **options)
+        if saved is None:
+            continue
+        item = plan_tasks[task_id]
+        observations = (
+            "Restored verification at file revision " + saved["revision"] + ".\n"
+            "Inspect the current diff before approving these previously verified checks:\n"
+            + "\n".join("- " + check for check in saved["checks"])
+        )
+        binding = {"delivery": delivery_id, "claim": token, "verified": saved}
+        verdict = managed.approval(
+            item, observations, lambda: gate(item, observations), binding=binding, restoring=True,
+        )
+        if not isinstance(verdict, str) or verdict.strip().lower() != "accepted":
+            _record_recovery_failure(context, task_id, token, status="cancelled")
+            raise DispatchCancelled("restored approval was cancelled")
+        _complete_accepted_task(context, item, token, (saved["scope"], saved["revision"]))
+
+
+def _dispatch_recovery_state(context, approved, plan, *, managed=None, gate=None):
     """Verify the durable binding and return tasks already safe to reuse."""
     store = context["store"]
     delivery_id = context["delivery_id"]
@@ -815,6 +897,11 @@ def _dispatch_recovery_state(context, approved, plan):
     branch, head = context["branch"], context["head"]
     delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
     _validate_recovery_binding(store, delivery, approved, plan, branch, head)
+    if managed is not None:
+        _restore_owned_approvals(context, delivery, plan, managed, gate)
+        managed.require_reconciled()
+        store.revalidate(delivery_id, **_recovery_options(context), require_inactive=True)
+        delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
     accepted = set()
     for row in delivery["tasks"]:
         status = row["status"]
@@ -863,14 +950,34 @@ def _record_recovery_failure(context, task_id, token, *, status="failed", checks
 
 
 def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, owner=None):
+    socket_path = os.environ.get("OPENCODE_RUN_PAUSE_SOCKET")
+    if not socket_path:
+        return _dispatch_plan(project, plan, approved, gateway_alias, gate, journal=journal, owner=owner)
+    if gate is None:
+        raise ValueError("owned dispatch requires the existing operator approval gate")
+    with ManagedDispatch(project, socket_path).listen(
+        restore_approvals=_GSD_RECOVERY.get() is not None,
+    ) as managed:
+        token = _MANAGED_DISPATCH.set(managed)
+        try:
+            return _dispatch_plan(project, plan, approved, gateway_alias, gate,
+                                  journal=journal, owner=owner)
+        finally:
+            _MANAGED_DISPATCH.reset(token)
+
+
+def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None, owner=None):
     _decomposition(plan, approved)
+    managed = _MANAGED_DISPATCH.get()
     recovery = _GSD_RECOVERY.get()
     if recovery is None:
         accepted = set()
     else:
-        accepted = _dispatch_recovery_state(recovery, approved, plan)
+        accepted = _dispatch_recovery_state(recovery, approved, plan, managed=managed, gate=gate)
     preflighted = False
     while True:
+        if managed is not None:
+            managed.wait_dispatch()
         pending = [item for item in _project(plan) if item["id"] not in accepted]
         if not pending:
             return accepted
@@ -903,6 +1010,8 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
 
         def execute(item):
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
+            managed_token = _MANAGED_DISPATCH.set(managed)
+            item_token = _MANAGED_ITEM.set(item)
             try:
                 resolved, raw = _execute(
                     project, item, plan, approved, accepted, gateway_alias, **options,
@@ -910,6 +1019,9 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
                 return resolved, raw, None
             except (CommandDenied, ValueError) as exc:
                 return item, None, exc
+            finally:
+                _MANAGED_ITEM.reset(item_token)
+                _MANAGED_DISPATCH.reset(managed_token)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(execute, wave))
@@ -921,22 +1033,57 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
         wave_failure = None
         for item, raw, execution_error in results:
             if execution_error is not None:
-                status = "denied" if isinstance(execution_error, CommandDenied) else "failed"
+                status = ("denied" if isinstance(execution_error, CommandDenied)
+                          else "cancelled" if isinstance(execution_error, DispatchCancelled)
+                          else "blocked" if isinstance(execution_error, DispatchUncertain)
+                          else "failed")
                 outcomes[item["id"]] = {"status": status, "reason": str(execution_error)}
-                if recovery is not None:
+                if recovery is not None and not isinstance(execution_error, DispatchUncertain):
                     _record_recovery_failure(
                         recovery, item["id"], recovery_tokens[item["id"]], status=status,
                     )
                 wave_failure = wave_failure or execution_error
                 continue
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
+            approval_gate = gate
+            binding = None
+            verified_binding = None
+            if managed is not None:
+                def approval_gate(current, observations):
+                    return managed.approval(
+                        current, observations, lambda: gate(current, observations), binding=binding,
+                    )
+
+            if recovery is not None:
+                def save_checkpoint(candidate):
+                    nonlocal binding, verified_binding
+                    verified_binding = candidate.approved_scope_digest, candidate.current_revision_digest
+                    if managed is not None:
+                        token = recovery_tokens[item["id"]]
+                        saved = recovery["store"].approval_checkpoint(
+                            recovery["delivery_id"], item["id"], token,
+                            verified_binding=verified_binding, **_recovery_options(recovery),
+                        )
+                        binding = {"delivery": recovery["delivery_id"], "claim": token, "verified": saved}
+
+                options["checkpoint"] = save_checkpoint
+            item_token = _MANAGED_ITEM.set(item)
             try:
-                _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, **options)
+                _accept(project, item, raw, gateway_alias, approved, approval_gate, plan, accepted, **options)
             except CommandDenied as exc:
                 outcomes[item["id"]] = {"status": "denied", "reason": str(exc)}
                 if recovery is not None:
                     _record_recovery_failure(
                         recovery, item["id"], recovery_tokens[item["id"]], status="denied",
+                    )
+                wave_failure = wave_failure or exc
+                continue
+            except (DispatchCancelled, DispatchUncertain) as exc:
+                status = "cancelled" if isinstance(exc, DispatchCancelled) else "blocked"
+                outcomes[item["id"]] = {"status": status, "reason": str(exc)}
+                if recovery is not None and status == "cancelled":
+                    _record_recovery_failure(
+                        recovery, item["id"], recovery_tokens[item["id"]], status=status,
                     )
                 wave_failure = wave_failure or exc
                 continue
@@ -948,29 +1095,10 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
                     )
                 wave_failure = wave_failure or exc
                 continue
+            finally:
+                _MANAGED_ITEM.reset(item_token)
             if recovery is not None:
-                store = recovery["store"]
-                delivery_id = recovery["delivery_id"]
-                store.complete_task(
-                    delivery_id, item["id"], recovery_tokens[item["id"]],
-                    {
-                        "status": "completed",
-                        "checks": {check: "passed" for check in item["checks"]},
-                    },
-                    owner=recovery["owner"], authorized=True,
-                    branch=recovery["branch"], head=recovery["head"],
-                )
-                task_acceptance = store.accept_task(
-                    delivery_id, item["id"], owner=recovery["owner"], authorized=True,
-                    branch=recovery["branch"], head=recovery["head"],
-                )
-                if not task_acceptance.accepted:
-                    detail = ", ".join(
-                        f"{gap.name}:{gap.reason}" for gap in task_acceptance.gaps
-                    )
-                    raise gsd_recovery.RecoveryConflict(
-                        f"task acceptance failed: {item['id']}: {detail}"
-                    )
+                _complete_accepted_task(recovery, item, recovery_tokens[item["id"]], verified_binding)
             accepted.add(item["id"])
             outcomes[item["id"]] = {"status": "accepted"}
         if wave_failure is not None:
@@ -1178,10 +1306,15 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
             store, existing, approved,
             _gsd_waves_module().translate_plan(plan, set(approved)), branch, head,
         )
-        store.revalidate(
-            delivery_id, owner=owner, authorized=True, branch=branch, head=head,
-            require_inactive=True,
-        )
+        # The owning supervisor must acquire its lock before reconciling
+        # active claims. Unmanaged delivery retains the original refusal.
+        if not os.environ.get("OPENCODE_RUN_PAUSE_SOCKET") or not any(
+            row["status"] == "active" for row in existing["tasks"]
+        ):
+            store.revalidate(
+                delivery_id, owner=owner, authorized=True, branch=branch, head=head,
+                require_inactive=True,
+            )
     status = gsd_recovery.resumable_handoff_status(
         store, delivery_id, owner=owner, authorized=True,
         branch=branch, head=head,

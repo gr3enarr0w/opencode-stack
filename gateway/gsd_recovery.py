@@ -1206,7 +1206,7 @@ class RecoveryStore:
 
     def complete_task(self, delivery_id: str, task_id: str, token: str, outcome: Mapping, *,
                       owner: str, authorized: bool, branch: str | None = None,
-                      head: str | None = None) -> dict:
+                      head: str | None = None, verified_binding=None) -> dict:
         normalized = _normalize_outcome(outcome)
         with self._counted_tx(delivery_id) as conn:
             delivery = self._delivery_row(conn, delivery_id, owner, authorized)
@@ -1224,6 +1224,13 @@ class RecoveryStore:
             task = self._task(row)
             binding = self._task_binding(self._root, task)
             path_revisions = self._task_path_revisions(self._root, task)
+            if verified_binding is not None:
+                observed = (binding.scope_digest, binding.revision_digest)
+                current = self._task_binding(self._root, task)
+                if (verified_binding != observed or current.workspace != (
+                    delivery["workspace_dev"], delivery["workspace_ino"]
+                ) or verified_binding != (current.scope_digest, current.revision_digest)):
+                    raise RecoveryConflict("verified files changed before task completion")
             now = _now()
             changed = conn.execute(
                 "UPDATE tasks SET status=?, claim_token=NULL, result_revision=?, "
@@ -1267,6 +1274,52 @@ class RecoveryStore:
             (delivery["delivery_id"], task_id, criterion, task_id, delivery["owner"],
              scope_digest, revision_digest, status, now),
         )
+
+    def approval_checkpoint(self, delivery_id, task_id, token, *, owner, authorized,
+                            branch, head, verified_binding=None):
+        """Read or save the verified task checkpoint for its exact active claim."""
+        key = self._effect_key("verified-approval:" + str(token))
+        with self._tx(write=verified_binding is not None) as conn:
+            delivery = self._delivery_row(conn, delivery_id, owner, authorized)
+            self._check_branch(delivery, branch, head)
+            row = self._task_row(conn, delivery_id, task_id)
+            if row["status"] != "active" or row["claim_token"] != token:
+                raise RecoveryConflict("verification checkpoint requires the active task claim")
+            task = self._task(row)
+            binding = self._task_binding(self._root, task)
+            if binding.workspace != (delivery["workspace_dev"], delivery["workspace_ino"]):
+                raise RecoveryConflict("approval checkpoint project identity changed")
+            if verified_binding is not None and verified_binding != (
+                binding.scope_digest, binding.revision_digest
+            ):
+                raise RecoveryConflict("verified files changed before saving the approval checkpoint")
+            for dep in task["depends_on"]:
+                dep_row = self._task_row(conn, delivery_id, dep)
+                if (dep_row["status"] != "accepted" or dep_row["result_revision"]
+                        != self._task_binding(self._root, self._task(dep_row)).revision_digest):
+                    raise RecoveryConflict("verification checkpoint depends on changed work")
+            expected = {
+                "task": task_id,
+                "scope": binding.scope_digest,
+                "revision": binding.revision_digest,
+                "checks": list(dict.fromkeys([task["expected_result"], *task["checks"]])),
+            }
+            prior = conn.execute(
+                "SELECT result FROM effects WHERE delivery_id=? AND effect_key=? AND state='completed'",
+                (delivery_id, key),
+            ).fetchone()
+            if prior is not None:
+                if json.loads(prior["result"]) != expected:
+                    raise RecoveryConflict("verified approval checkpoint no longer matches its revision")
+                return expected
+            if verified_binding is None:
+                return None
+            conn.execute(
+                "INSERT INTO effects (delivery_id, effect_key, payload_digest, state, token, result, updated_at) "
+                "VALUES (?, ?, ?, 'completed', NULL, ?, ?)",
+                (delivery_id, key, _digest(expected), _canonical(expected), _now()),
+            )
+            return expected
 
     def record_evidence(self, delivery_id: str, task_id: str, criterion: str, status: str, *,
                         owner: str, authorized: bool, branch: str | None = None,

@@ -8,7 +8,7 @@ import unittest
 
 from gateway.run_pause import (
     ACTIVE, CANCELLED, COMPLETED, PAUSED, PAUSE_REQUESTED, TIMED_OUT, UNCERTAIN,
-    RunBudget, RunSupervisor, OwnedProcess,
+    RunBudget, RunSupervisor, OwnedProcess, ScopePaused,
 )
 
 
@@ -44,6 +44,47 @@ class Clock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+class OwnedScopeHoldTests(unittest.TestCase):
+    def test_empty_all_owned_hold_survives_restart_until_authorized_release(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory:
+            def supervisor():
+                return RunSupervisor(clock, lambda _: False, checkpoint_directory=directory,
+                                     hold_scope_on_pause=True)
+
+            owned = supervisor()
+            self.assertEqual(owned.pause("alice", "p"), {})
+            hold = owned.control_summary("alice", "p")["hold"]
+            self.assertTrue(hold["held"])
+            self.assertEqual(hold["pending"], [])
+
+            restored = supervisor()
+            self.assertEqual(restored.load_checkpoint(directory, "alice", "p"), [])
+            with self.assertRaises(ScopePaused):
+                restored.add("alice", "p", RunBudget(10, clock, 80))
+            restored.add("bob", "p", RunBudget(10, clock, 80))
+            self.assertFalse(restored.resume_scope("bob", "p", hold["revision"], authorized=True))
+            self.assertFalse(restored.resume_scope("alice", "p", hold["revision"], authorized=False))
+            self.assertFalse(restored.resume_scope("alice", "p", hold["revision"] - 1, authorized=True))
+            self.assertTrue(restored.resume_scope("alice", "p", hold["revision"], authorized=True))
+            self.assertFalse(restored.resume_scope("alice", "p", hold["revision"], authorized=True))
+            restored.add("alice", "p", RunBudget(10, clock, 80))
+
+    def test_uncertain_terminal_run_does_not_release_an_all_owned_hold(self):
+        clock = Clock()
+        supervisor = RunSupervisor(clock, lambda _: True, hold_scope_on_pause=True)
+        run = supervisor.add("alice", "p", RunBudget(10, clock, 80), remote=True)
+        self.assertEqual(supervisor.pause("alice", "p"), {run: UNCERTAIN})
+        revision = supervisor.control_summary("alice", "p")["hold"]["revision"]
+        self.assertFalse(supervisor.resume_scope("alice", "p", revision, authorized=True))
+        clock.advance(20)
+        self.assertEqual(supervisor.observe("alice", "p", run)[0], TIMED_OUT)
+        with self.assertRaises(ScopePaused):
+            supervisor.add("alice", "p", RunBudget(10, clock, 80))
+        self.assertTrue(supervisor.resume_scope("alice", "p", revision, authorized=True))
+        supervisor.add("alice", "p", RunBudget(10, clock, 80))
 
 
 class RunBudgetTests(unittest.TestCase):
@@ -1028,9 +1069,13 @@ class OwnedProcessTests(unittest.TestCase):
         supervisor = RunSupervisor(self.clock, lambda _: False)
         run_id = supervisor.add("alice", "p", RunBudget(100, self.clock, 500))
         closed = []
+        owned.drained = lambda: True
+
         class Handle:
+            returncode = None
+
             def poll(self):
-                return 0
+                raise AssertionError("the group leader must remain unreaped until the group drains")
             def wait(self, timeout=None):
                 closed.append(timeout)
         with patch.object(
@@ -1058,7 +1103,7 @@ class OwnedProcessTests(unittest.TestCase):
             self.assertTrue(supervisor.close_process("alice", "p", run_id))
             self.assertFalse(supervisor.close_process("alice", "p", run_id))
             self.assertIsNotNone(handle)
-            self.assertEqual(closed, [])
+            self.assertEqual(closed, [5])
         with self.assertRaises(ValueError):
             self.OwnedProcess.start_group(["fixture"], stdout=subprocess.PIPE)
 
