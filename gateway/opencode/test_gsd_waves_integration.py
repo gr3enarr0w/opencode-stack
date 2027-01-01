@@ -506,6 +506,64 @@ def run_orchestrator_scenario(binary):
                 assert (project / path).read_text(encoding="utf-8") == expected, path
 
 
+def fixture_git(project, env, *args):
+    result = subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+        cwd=project, env=env, check=True, capture_output=True, text=True, timeout=15,
+    )
+    return result.stdout.strip()
+
+
+def fixture_pr_publisher(root, env, base_head, feature_head):
+    """Install an isolated gh stand-in that can record a single test PR."""
+    executable_dir = root / "fixture-bin"
+    executable_dir.mkdir()
+    calls = root / "fixture-prs.jsonl"
+    executable = executable_dir / "gh"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "url = 'https://github.com/fixture/gsd/pull/7'\n"
+        f"heads = {{'gsd-fixture': {feature_head!r}, 'main': {base_head!r}}}\n"
+        "if args[:1] == ['api'] and args[1].startswith('repos/fixture/gsd/commits/'):\n"
+        "    print(heads[args[1].rsplit('/', 1)[-1]])\n"
+        "elif args[:2] == ['pr', 'create']:\n"
+        f"    with Path({str(calls)!r}).open('a') as output:\n"
+        "        print(json.dumps(args), file=output)\n"
+        "    print(url)\n"
+        "elif args[:2] == ['pr', 'view']:\n"
+        "    print(json.dumps({'headRefOid': heads['gsd-fixture'], 'headRefName': 'gsd-fixture', "
+        "'baseRefName': 'main', 'baseRefOid': heads['main'], 'url': url, 'number': 7, "
+        "'title': 'Verified fixture changes', 'isCrossRepository': False, 'state': 'OPEN'}))\n"
+        "else:\n"
+        "    raise SystemExit('unexpected fixture publisher invocation')\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    env["PATH"] = str(executable_dir) + os.pathsep + env["PATH"]
+    return calls
+
+
+def run_handoff(project, env, state_dir, delivery_id, interactions=()):
+    command = [sys.executable, "-B", str(HERE / "opencode_stack.py"), "gsd-handoff",
+               "--project", str(project), "--state-dir", str(state_dir), "--profile", "personal",
+               "--delivery-id", delivery_id, "--remote", "fixture/gsd", "--base", "main",
+               "--title", "Verified fixture changes", "--reviewer", "fixture-independent-reviewer"]
+    client = PtyClient(command, project, env)
+    try:
+        for prompt, answer in interactions:
+            assert client.wait(lambda output: prompt in output, 12), client.visible()
+            client.submit(answer)
+        assert client.wait(lambda _: client.process.poll() is not None, 20), client.visible()
+        while client.pump(.1):
+            pass
+        return client.process.returncode, client.visible()
+    finally:
+        client.close()
+
+
 def run_restart_scenario(binary, profile):
     """Resume the same native TUI session with a verified scoped edit invalidated."""
     reset_provider()
@@ -519,10 +577,11 @@ def run_restart_scenario(binary, profile):
         project, env, _ = prepare_fixture(fixture, root, binary)
         env.update(TERM="xterm-256color", LANG="en_US.UTF-8", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-        for args in (["init", "-b", "main"], ["add", "src/input.txt", "tests/denied.py"],
-                     ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                      "commit", "-m", "GSD restart fixture"]):
-            subprocess.run(["git", *args], cwd=project, env=env, check=True, capture_output=True, timeout=15)
+        fixture_git(project, env, "init", "-b", "main")
+        fixture_git(project, env, "add", "src/input.txt", "tests/denied.py")
+        fixture_git(project, env, "commit", "-m", "GSD restart fixture")
+        base_head = fixture_git(project, env, "rev-parse", "HEAD")
+        fixture_git(project, env, "switch", "-c", "gsd-fixture")
         state_dir = root / "recovery"
         configure_orchestrator(fixture, root, env, {
             "objective": APPROVED_PROMPT, "approved": sorted(approved), "plan": plan,
@@ -553,6 +612,7 @@ def run_restart_scenario(binary, profile):
 
         store = gsd_recovery.open_project_store(state_dir, project, profile=profile)
         delivery_id, = store.list_deliveries(owner=owner, authorized=True)
+        assert f"GSD recovery delivery: {delivery_id}" in GSDWaveProvider.orchestrator_result
         initial = store.get_delivery(delivery_id, owner=owner, authorized=True)
         assert all(task["status"] == "accepted" for task in initial["tasks"]), initial["tasks"]
         assert Counter(GSDWaveProvider.delivery_calls) == Counter({
@@ -577,7 +637,28 @@ def run_restart_scenario(binary, profile):
         assert all(task["status"] == "accepted" for task in final["tasks"]), final["tasks"]
         assert final["forge_enabled"] == (profile == "personal"), final
         assert not final["publication_allowed"] and "review" in {gap.name for gap in final["gaps"]}, final
-    print(f"Installed GSD TUI recovered the {profile} delivery after restart, reran only stale work and preserved the unrelated edit.")
+        print(f"Installed GSD TUI recovered the {profile} delivery after restart, reran only stale work and preserved the unrelated edit.")
+
+        if profile == "personal":
+            fixture_git(project, env, "add", "--", *sorted(approved))
+            fixture_git(project, env, "commit", "-m", "Verified fixture changes")
+            feature_head = fixture_git(project, env, "rev-parse", "HEAD")
+            calls = fixture_pr_publisher(root, env, base_head, feature_head)
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type revalidate", "revalidate"),))
+            assert code == 2 and "revalidated; rerun invalidated tasks" in output and not calls.exists(), output
+
+            with orchestrator_server(binary, project, env, root / "post-commit.log") as (api, address):
+                assert len(submit_plan(api, address, session, 3)) == 4
+
+            code, output = run_handoff(project, env, state_dir, delivery_id, (
+                ("Type record-review", "record-review"), ("Type publish", "publish"),
+            ))
+            assert code == 0 and "gsd-handoff: published" in output and "tracker reconciliation" in output, output
+            assert "https://github.com/fixture/gsd/pull/7" in output, output
+            code, output = run_handoff(project, env, state_dir, delivery_id)
+            assert code == 0 and "already_published" in output, output
+            assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+            print("Resumed native GSD delivery passed the approved #91 handoff with one simulated PR and zero duplicate publications.")
 
 
 def run_scenario(binary):

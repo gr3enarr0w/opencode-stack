@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 GATEWAY_FILES = {
+    "tooling_changes.py", "test_tooling_changes.py",
     "test_parallel_signoff.py",
     "outage_recovery.py", "opencode/test_outage_recovery_integration.py",
     "desktop_parity.py", "test_desktop_parity.py",

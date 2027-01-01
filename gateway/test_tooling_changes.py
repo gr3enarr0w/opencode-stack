@@ -4,6 +4,12 @@ from tooling_changes import affects_cli
 
 class ToolingChangeTests(unittest.TestCase):
 
+    def test_gsd_recovery_and_handoff_select_cli_regressions(self):
+        for path in ("gateway/opencode/gsd_session.py", "gateway/opencode/gsd_handoff.py",
+                     "gateway/opencode/test_gsd_handoff_feedback.py", "gateway/tooling_changes.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_remote_update_selects_cli_regressions(self):
         for path in ("gateway/installer_ssh.py", "gateway/remote_linux_runtime.py",
                      "gateway/test_remote_linux_runtime.py",
