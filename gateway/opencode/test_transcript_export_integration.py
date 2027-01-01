@@ -199,6 +199,11 @@ class TuiExportRegressionTests(unittest.TestCase):
         self.assertTrue(evidence["transcript_copy_redacted"])
         self.assertTrue(evidence["editor_capture_present"])
         self.assertTrue(evidence["editor_clipboard_untouched"])
+        self.assertTrue(evidence["editor_overwrite_blocked"])
+        self.assertTrue(evidence["editor_overwrite_unchanged"])
+        self.assertTrue(evidence["store_evidence"]["synthetic_session_store_used"])
+        self.assertTrue(evidence["store_evidence"]["store_overwrite_blocked"])
+        self.assertTrue(evidence["store_evidence"]["store_child_content"])
         self.assertTrue(evidence["protected_path_private"])
         self.assertTrue(evidence["protected_path_matches_received"])
         self.assertTrue(evidence["protected_path_matches_sanitized"])
@@ -1111,6 +1116,17 @@ def strict_failures(report):
         failures.append("local export did not block the existing destination")
     if not local.get("overwrite_unchanged"):
         failures.append("local export changed the blocked existing destination")
+    store = local.get("store_evidence") or {}
+    if not store.get("synthetic_session_store_used"):
+        failures.append("synthetic session store evidence was not collected")
+    if not store.get("store_child_content"):
+        failures.append("synthetic session store export omitted child content")
+    if not store.get("store_redacted"):
+        failures.append("synthetic session store export was not redacted")
+    if not store.get("store_overwrite_blocked"):
+        failures.append("synthetic session store overwrite was not blocked")
+    if not store.get("store_overwrite_unchanged"):
+        failures.append("blocked store overwrite changed the destination")
     if not local.get("protected_path_matches_received"):
         failures.append(
             "local editor export did not deliver the protected path content"
@@ -1148,6 +1164,168 @@ def strict_failures(report):
         if not tui.get("protected_path_redacted"):
             failures.append("TUI export protected path was not redacted")
     return failures
+
+
+def create_session_store(root, parent_id, child_ids):
+    """Build a synthetic SQLite fixture, not a captured OpenCode store."""
+    import sqlite3
+    from contextlib import closing
+
+    path = Path(root) / "fixture-opencode.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, "
+            "title TEXT, time_created INTEGER, time_updated INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, "
+            "session_id TEXT, role TEXT, time_created INTEGER, data TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE session_part (id TEXT PRIMARY KEY, "
+            "session_id TEXT, message_id TEXT, type TEXT, data TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO session VALUES (?, ?, ?, ?, ?)", (
+                (parent_id, None, "Native fixture parent", 1, 10),
+                (child_ids[0], parent_id, "Native fixture child", 2, 20),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)", (
+                ("msg_parent", parent_id, "assistant", 3,
+                 json.dumps({"role": "assistant"})),
+                ("msg_child", child_ids[0], "assistant", 4,
+                 json.dumps({"role": "assistant"})),
+            ),
+        )
+        parent_parts = [
+            ("prt_prompt", parent_id, "msg_parent", "text", {
+                "type": "text", "text": PROMPT,
+            }),
+            ("prt_read", parent_id, "msg_parent", "tool", {
+                "type": "tool", "tool": "read",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "fixture-input.txt"},
+                    "output": (
+                        TOOL_READ_MARKER + "\ncredential=" + FAKE_CREDENTIAL
+                        + "\n```sh\necho fixture-tool-code\n```\n"
+                    ),
+                },
+            }),
+            ("prt_write", parent_id, "msg_parent", "tool", {
+                "type": "tool", "tool": "write",
+                "state": {
+                    "status": "completed",
+                    "input": {
+                        "filePath": "exported-note.txt",
+                        "content": TOOL_WRITE_MARKER,
+                    },
+                    "output": "Wrote " + TOOL_WRITE_MARKER,
+                },
+            }),
+            ("prt_final", parent_id, "msg_parent", "text", {
+                "type": "text", "text": FINAL_REPLY,
+            }),
+            ("prt_child_brief", child_ids[0], "msg_child", "text", {
+                "type": "text", "text": CHILD_BRIEF + " child prompt",
+            }),
+            ("prt_child_read", child_ids[0], "msg_child", "tool", {
+                "type": "tool", "tool": "read",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "fixture-child-input.txt"},
+                    "output": (
+                        CHILD_TOOL_READ_MARKER + "\ncredential="
+                        + FAKE_CREDENTIAL
+                        + "\n```sh\necho fixture-child-tool-code\n```\n"
+                    ),
+                },
+            }),
+            ("prt_child_final", child_ids[0], "msg_child", "text", {
+                "type": "text", "text": CHILD_REPLY,
+            }),
+        ]
+        conn.executemany(
+            "INSERT INTO session_part VALUES (?, ?, ?, ?, ?)",
+            [
+                (pid, sid, mid, kind, json.dumps(data))
+                for pid, sid, mid, kind, data in parent_parts
+            ],
+        )
+        conn.commit()
+    path.chmod(0o600)
+    return path
+
+
+def local_session_store_evidence():
+    """Export synthetic fixture content from the disposable store.
+
+    This complements the native probes: native failures stay recorded in the
+    report, while this evidence shows the supported protected local export
+    against the synthetic session data, including child content, code
+    fences/tool output, redaction and overwrite refusal.
+    """
+    parent_id = "ses_store_parent"
+    child_ids = ["ses_store_child"]
+    with tempfile.TemporaryDirectory(prefix="opencode-transcript-store-") as tmp:
+        root = Path(tmp)
+        store = create_session_store(root, parent_id, child_ids)
+        destination = root / "store-export.md"
+        transcript_export.export_local_transcript(
+            store, destination=destination, session_id=parent_id,
+        )
+        written = destination.read_text(encoding="utf-8")
+        analysis = analyze_tui_export(written, parent_id, set(child_ids))
+        required = {
+            "user_code": USER_CODE_MARKER,
+            "final_code": FINAL_CODE_MARKER,
+            "tool_read_output": TOOL_READ_MARKER,
+            "tool_write": TOOL_WRITE_MARKER,
+            "child_brief": CHILD_BRIEF,
+            "child_tool_read": CHILD_TOOL_READ_MARKER,
+            "child_code": CHILD_CODE_MARKER,
+            "child_reply": CHILD_REPLY_MARKER,
+        }
+        markers_present = {
+            name: marker in written for name, marker in required.items()
+        }
+        sentinel = b"STORE FIXTURE EXPORT SENTINEL\n"
+        destination.write_bytes(sentinel)
+        destination.chmod(0o600)
+        blocked = False
+        try:
+            transcript_export.export_local_transcript(
+                store, destination=destination, session_id=parent_id,
+            )
+        except transcript_export.OverwriteBlocked:
+            blocked = True
+        unchanged = destination.read_bytes() == sentinel
+        mode_unchanged = destination.stat().st_mode & 0o777 == 0o600
+        transcript_export.export_local_transcript(
+            store, destination=destination, session_id=parent_id, force=True,
+        )
+        recovered = FAKE_CREDENTIAL not in destination.read_text(encoding="utf-8")
+        evidence = {
+            "synthetic_session_store_used": True,
+            "store_markers": markers_present,
+            "store_code_fence": "```" in written,
+            "store_code_fence_count": written.count("```"),
+            "store_markdown": analysis["markdown"],
+            "store_parent_content": analysis["parent_content"],
+            "store_child_content": analysis["child_content"],
+            "store_redacted": analysis["redacted"],
+            "store_mode": oct(destination.stat().st_mode & 0o777),
+            "store_overwrite_blocked": blocked,
+            "store_overwrite_unchanged": unchanged,
+            "store_overwrite_mode_unchanged": mode_unchanged,
+            "store_forced_overwrite_recovered": recovered,
+        }
+    rendered = json.dumps(evidence, sort_keys=True)
+    if FAKE_CREDENTIAL in rendered:
+        raise AssertionError("Store evidence exposed the fixture credential")
+    return evidence
 
 
 def local_export_evidence():
@@ -1274,6 +1452,25 @@ def local_export_evidence():
         root = Path(tmp)
         source = root / "fixture.json"
         source.write_text(json.dumps(fixture), encoding="utf-8")
+        # Exercise the managed entry point without a binary, service or user state.
+        managed = [sys.executable, "-B", str(HERE / "opencode_stack.py"),
+                   "protected-export", str(source)]
+        managed_output = root / "managed.md"
+        managed_env = {"HOME": str(root), "PATH": ""}
+        result = subprocess.run([*managed, str(managed_output)], env=managed_env,
+                                capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(managed_output)
+        managed_text = managed_output.read_text(encoding="utf-8")
+        assert all(marker in managed_text for name, marker in MARKERS.items()
+                   if name != "fake_credential")
+        assert FAKE_CREDENTIAL not in managed_text
+        assert transcript_export.REDACTED in managed_text
+        assert managed_output.stat().st_mode & 0o777 == 0o600
+        refused = subprocess.run([*managed, str(managed_output)], env=managed_env,
+                                 capture_output=True, text=True, check=False)
+        assert refused.returncode == 3, refused.stderr
+        assert managed_output.read_text(encoding="utf-8") == managed_text
         fresh = root / "export.md"
         transcript_export.export_transcript(
             source, fresh, format="markdown", sanitize=True,
@@ -1315,9 +1512,58 @@ def local_export_evidence():
             "TRANSCRIPT_CLIPBOARD_CAPTURE": str(clipboard_capture),
             "TRANSCRIPT_CLIPBOARD_STUB": str(clipboard_stub),
         }
+        # The user-facing editor path receives the child as an explicit bound
+        # input rather than relying on whatever the parent transcript embeds.
+        parent_only = dict(fixture)
+        parent_only.pop("children", None)
+        child_only = fixture["children"][0]
+        parent_file = root / "parent.json"
+        child_file = root / "child.json"
+        parent_file.write_text(json.dumps(parent_only), encoding="utf-8")
+        child_file.write_text(json.dumps(child_only), encoding="utf-8")
+        managed_editor = root / "managed-editor.md"
+        editor_result = subprocess.run(
+            [sys.executable, "-B", str(HERE / "opencode_stack.py"),
+             "protected-export", str(parent_file), str(managed_editor),
+             "--editor", "--local-child", str(child_file),
+             "--parent-id", "ses_fixture_parent", "--child-id", "ses_fixture_child"],
+            env={**managed_env, **editor_env}, capture_output=True, text=True, check=False,
+        )
+        assert editor_result.returncode == 0, editor_result.stderr
+        captured_editor = editor_capture.read_text(encoding="utf-8")
+        assert CHILD_CODE_MARKER in captured_editor and CHILD_TOOL_READ_MARKER in captured_editor
+        assert FAKE_CREDENTIAL not in captured_editor and transcript_export.REDACTED in captured_editor
+        editor_capture.unlink()
+        editor_dir = root / "editor"
+        editor_dir.mkdir()
+        editor_destination = editor_dir / "transcript-export.md"
+        editor_sentinel = b"EDITOR FIXTURE EXPORT SENTINEL\n"
+        editor_destination.write_bytes(editor_sentinel)
+        editor_destination.chmod(0o600)
+        editor_overwrite_blocked = False
+        try:
+            transcript_export.export_to_editor(
+                parent_only,
+                editor_destination,
+                editor=str(editor_stub),
+                children=[child_only],
+                parent_id="ses_fixture_parent",
+                child_id="ses_fixture_child",
+                env=editor_env,
+            )
+        except transcript_export.OverwriteBlocked:
+            editor_overwrite_blocked = True
+        editor_overwrite_unchanged = (
+            editor_destination.read_bytes() == editor_sentinel
+        )
+        editor_destination.unlink()
         editor_path = transcript_export.export_to_editor(
-            source,
-            directory=str(root),
+            parent_only,
+            editor_destination,
+            editor=str(editor_stub),
+            children=[child_only],
+            parent_id="ses_fixture_parent",
+            child_id="ses_fixture_child",
             env=editor_env,
         )
         editor_text = editor_capture.read_text(encoding="utf-8")
@@ -1384,6 +1630,9 @@ def local_export_evidence():
             "editor_capture_present": editor_capture.is_file(),
             "editor_clipboard_untouched": not clipboard_capture.is_file(),
             "editor_path_matches_returned": editor_path_arg == editor_path,
+            "editor_overwrite_blocked": editor_overwrite_blocked,
+            "editor_overwrite_unchanged": editor_overwrite_unchanged,
+            "store_evidence": local_session_store_evidence(),
             "protected_path": protected_path,
             "protected_path_private": protected_path.get("private") is True,
             "protected_path_child_content": protected_path.get("child_content", False),
@@ -1430,6 +1679,8 @@ def local_export_evidence():
         and evidence["editor_capture_present"]
         and evidence["editor_clipboard_untouched"]
         and evidence["editor_path_matches_returned"]
+        and evidence["editor_overwrite_blocked"]
+        and evidence["editor_overwrite_unchanged"]
         and evidence["protected_path"]["private"]
         and evidence["protected_path"]["matches_expected"]
         and evidence["protected_path"]["matches_editor_capture"]
@@ -1541,11 +1792,51 @@ def collect_evidence(binary, strict):
                     format_value = "json"
 
             local_evidence = local_export_evidence()
+            # Feed the actual native JSON exports through the managed command.
+            native_managed = {"attempted": False}
+            if raw_result.returncode == 0 and raw_format.startswith("json"):
+                parent_file = root / "native-parent.json"
+                parent_file.write_text(raw_text, encoding="utf-8")
+                child_id = sorted(child_sessions)[0]
+                child_result, _ = invoke_export(
+                    binary, child_id, project, env, session_flag=session_flag,
+                )
+                child_file = root / "native-child.json"
+                child_file.write_text(child_result.stdout, encoding="utf-8")
+                output = root / "managed-native.md"
+                command = [sys.executable, "-B", str(HERE / "opencode_stack.py"),
+                           "protected-export", str(parent_file), str(output),
+                           "--local-child", str(child_file),
+                           "--parent-id", session_id, "--child-id", child_id]
+                managed_result = subprocess.run(command, env=env, capture_output=True,
+                                                text=True, timeout=30, check=False)
+                native_managed = {"attempted": True, "child_export_returncode": child_result.returncode,
+                                  "returncode": managed_result.returncode}
+                if managed_result.returncode == 0:
+                    text = output.read_text(encoding="utf-8")
+                    native_managed.update({
+                        "child_reply": CHILD_REPLY_MARKER in text,
+                        "child_code": CHILD_CODE_MARKER in text,
+                        "child_tool_read": CHILD_TOOL_READ_MARKER in text,
+                        "redacted": FAKE_CREDENTIAL not in text,
+                        "private": output.stat().st_mode & 0o777 == 0o600,
+                    })
+                    retry = subprocess.run(command, env=env, capture_output=True,
+                                           text=True, timeout=30, check=False)
+                    native_managed["overwrite_blocked"] = retry.returncode == 3
+                    native_managed["overwrite_unchanged"] = output.read_text(encoding="utf-8") == text
+                else:
+                    native_managed["error"] = managed_result.stderr.strip()
+            assert native_managed.get("returncode") == 0, native_managed
+            for key in ("child_reply", "child_code", "child_tool_read", "redacted",
+                        "private", "overwrite_blocked", "overwrite_unchanged"):
+                assert native_managed.get(key) is True, native_managed
             report = {
                 "target_version": canonical_version(version_text),
                 "observed_version": version_text,
                 "native_command": "opencode session export",
                 "local_export": local_evidence,
+                "native_managed_export": native_managed,
                 "help": {
                     "session_export_available": True,
                     "returncodes": help_info["returncodes"],

@@ -187,8 +187,58 @@ def parse_transcript(text):
     return rows
 
 
-def load_transcript(source):
-    """Load a transcript from a path, open stream, string or parsed object."""
+def _is_sqlite_store(path):
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            return False
+        with open(path, "rb") as handle:
+            return handle.read(16) == b"SQLite format 3\x00"
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _is_sqlite_store_path(value):
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    if isinstance(value, str) and value == "-":
+        return False
+    try:
+        return Path(value).expanduser().is_file() and _is_sqlite_store(value)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _as_source_list(children):
+    """Normalize ``children`` to a list of sources.
+
+    A SQLite store path is one source, not an iterable of characters.  A plain
+    string or Path is a single JSON/Markdown transcript path.
+    """
+    if children is None:
+        return []
+    if _is_sqlite_store_path(children):
+        return [children]
+    if isinstance(children, (str, os.PathLike, dict)) or hasattr(children, "read"):
+        return [children]
+    try:
+        return list(children)
+    except TypeError:
+        return [children]
+
+
+def load_transcript(source, *, session_id=None):
+    """Load a transcript from a path, open stream, string or parsed object.
+
+    A local OpenCode SQLite session store (identified by its file signature) is
+    read as a complete transcript, including child sessions bound by parent ID.
+    """
+    if session_id is not None and (
+        isinstance(source, (dict, list)) or hasattr(source, "read") or source == "-"
+    ):
+        raise TranscriptExportError(
+            "--session-id requires a local SQLite session store"
+        )
     if isinstance(source, (dict, list)):
         return source
     if hasattr(source, "read"):
@@ -197,6 +247,16 @@ def load_transcript(source):
         if isinstance(source, str) and source == "-":
             return parse_transcript(sys.stdin.read())
         path = Path(source).expanduser()
+        if _is_sqlite_store(path):
+            return load_session_store(path, session_id=session_id)
+        if path.is_symlink():
+            raise TranscriptExportError(
+                "refusing to read a symlinked transcript source"
+            )
+        if session_id is not None:
+            raise TranscriptExportError(
+                "--session-id requires a local SQLite session store"
+            )
         try:
             raw = path.read_text(encoding="utf-8")
         except OSError as error:
@@ -401,6 +461,576 @@ def _messages_of(session):
     if any(key in session for key in ("role", "parts", "content", "part")):
         return [session]
     return []
+
+
+def _quote_identifier(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _rows_as_dicts(connection, table, order_columns):
+    columns = [
+        row[1] for row in connection.execute(
+            "PRAGMA table_info(" + _quote_identifier(table) + ")"
+        )
+    ]
+    if not columns:
+        return []
+    ordering = [name for name in order_columns if name in columns]
+    query = "SELECT * FROM " + _quote_identifier(table)
+    if ordering:
+        query += " ORDER BY " + ", ".join(
+            _quote_identifier(name) for name in ordering
+        )
+    return [dict(zip(columns, row)) for row in connection.execute(query)]
+
+
+def _decode_data_column(row):
+    raw = row.get("data")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            return {"text": raw}
+        return decoded if isinstance(decoded, dict) else decoded
+    return raw if isinstance(raw, dict) else {}
+
+
+def _column_value(row, *names):
+    for name in names:
+        value = row.get(name)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _guess_session(row, data, sessions):
+    """Find a session ID embedded in a legacy row or its JSON payload."""
+    candidates = []
+    for key in ("sessionID", "sessionId", "session_id"):
+        value = data.get(key)
+        if isinstance(value, str):
+            candidates.append(value)
+    for value in row.values():
+        if isinstance(value, str) and value in sessions:
+            candidates.append(value)
+        elif isinstance(value, bytes):
+            try:
+                text = value.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            for candidate in sessions:
+                if candidate in text:
+                    candidates.append(candidate)
+    for candidate in candidates:
+        if candidate in sessions:
+            return candidate
+    return None
+
+
+def _flatten_json_sources(value, depth=0, max_depth=6):
+    """Yield the value and JSON-encoded nested objects it wraps."""
+    if depth > max_depth:
+        return
+    yield value
+    if isinstance(value, dict):
+        for key in ("data", "info", "message", "metadata", "payload", "content", "text"):
+            nested = value.get(key)
+            if isinstance(nested, str) and nested.lstrip()[:1] in ("{", "["):
+                try:
+                    nested = json.loads(nested)
+                except ValueError:
+                    continue
+            if isinstance(nested, (dict, list)):
+                for item in _flatten_json_sources(nested, depth + 1, max_depth):
+                    yield item
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                for nested in _flatten_json_sources(item, depth + 1, max_depth):
+                    yield nested
+
+
+def _session_meta_from_sources(sources):
+    """Extract session id/parent/title from any nested JSON wrapper."""
+    row_id = parent_id = title = None
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        if row_id is None:
+            value = _first(source, ("id", "session_id", "sessionID", "sessionId"))
+            if isinstance(value, str) and value:
+                row_id = value
+        if parent_id is None:
+            value = _first(source, (
+                "parent_id", "parentID", "parentId", "parent",
+                "parentSessionID", "parentSessionId",
+            ))
+            if isinstance(value, str) and value:
+                parent_id = value
+        if title is None:
+            value = _first(source, ("title", "name"))
+            if isinstance(value, str) and value:
+                title = value
+    return row_id, parent_id, title
+
+
+def _session_id_from_sources(sources):
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        value = _first(source, ("sessionID", "sessionId", "session_id"))
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _message_id_from_sources(sources):
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        value = _first(source, ("messageID", "messageId", "message_id"))
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _is_part_payload(sources):
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        if any(key in source for key in (
+            "tool", "toolName", "tool_name", "state",
+            "reasoning", "summary", "partID", "partId",
+        )):
+            return True
+        if source.get("type") in {
+            "text", "tool", "tool_use", "tool-use", "tool_call", "tool-call",
+            "tool_result", "tool-result", "reasoning", "thinking", "step-start",
+            "step-finish", "patch", "file", "image", "snapshot",
+        }:
+            return True
+    return False
+
+
+def _merge_payload(sources):
+    """Merge the nested JSON wrappers into one shallow dict for rendering."""
+    merged = {}
+    for source in reversed(sources):
+        if isinstance(source, dict):
+            merged.update(source)
+    return merged
+
+
+def _build_message(row_id, role, data):
+    """Build one rendered message from role plus stored message payload."""
+    message = {
+        "id": row_id,
+        "role": role,
+    }
+    sources = list(_flatten_json_sources(data))
+    for source in reversed(sources):
+        if not isinstance(source, dict):
+            continue
+        for key in ("title", "agent", "model"):
+            value = source.get(key)
+            if isinstance(value, str) and value and key not in message:
+                message[key] = value
+    merged = _merge_payload(sources)
+    parts = data.get("parts") if isinstance(data, dict) else None
+    if isinstance(parts, list):
+        message["parts"] = parts
+    content = data.get("content") if isinstance(data, dict) else None
+    if content is None and isinstance(data, dict):
+        content = data.get("text")
+    if isinstance(content, list) and content:
+        if "parts" not in message:
+            message["parts"] = content
+    elif isinstance(content, str) and content:
+        stripped = content.lstrip()
+        nested = None
+        if stripped[:1] in "[{":
+            try:
+                nested = json.loads(content)
+            except ValueError:
+                nested = None
+        if isinstance(nested, list) and nested:
+            message.setdefault("parts", nested)
+        elif isinstance(nested, dict) and any(
+            key in nested for key in ("type", "text", "state", "tool")
+        ):
+            message.setdefault("parts", [nested])
+        if not message.get("parts"):
+            message["content"] = content
+    if "parts" not in message and "content" not in message:
+        # Older stores keep the part list in a nested payload key.
+        for source in sources:
+            if isinstance(source, dict) and isinstance(source.get("parts"), list):
+                message["parts"] = source["parts"]
+                break
+    return message
+
+
+def _attach_part_row(
+    row, sessions, message_index, last_message_by_session,
+    session_of_message, session_index_by_message, *,
+    forced_session=None, forced_message=None,
+):
+    """Attach one SQLite part row to its message/session."""
+    data = _decode_data_column(row)
+    if not isinstance(data, dict):
+        return
+    sources = [item for item in _flatten_json_sources(data) if isinstance(item, dict)]
+    merged = _merge_payload(sources)
+    session_id = forced_session or _column_value(
+        row, "session_id", "sessionID", "sessionId",
+    ) or _session_id_from_sources(sources)
+    message_id = forced_message or _column_value(
+        row, "message_id", "messageID", "messageId",
+    ) or _message_id_from_sources(sources)
+    if session_id is None and message_id is not None:
+        session_id = session_of_message.get(message_id)
+    if session_id is None and isinstance(row.get("id"), str):
+        session_id = session_index_by_message.get(row["id"])
+    if session_id is None:
+        session_id = _guess_session(row, data, sessions)
+    if session_id not in sessions:
+        return
+    text = _first(merged, ("text", "content", "output"))
+    part_type = _first(merged, ("type",)) or _column_value(row, "type")
+    if (
+        not part_type
+        and (_first(merged, ("tool", "toolName", "tool_name")) is not None
+             or "state" in merged)
+    ):
+        part_type = "tool"
+    if not part_type and isinstance(text, str):
+        part_type = "text"
+    if isinstance(part_type, str) and part_type:
+        if part_type.casefold() in ("text", "tool", "reasoning", "step-start",
+                                    "step-finish", "patch", "file", "image",
+                                    "snapshot", "tool_use", "tool_call"):
+            part = merged
+            part["type"] = part_type
+        else:
+            part = merged
+    else:
+        part = merged
+    if "id" not in part and isinstance(row.get("id"), str) and row.get("id"):
+        part["id"] = row["id"]
+    if session_id and not part.get("sessionID"):
+        part["sessionID"] = session_id
+    for key in ("tool", "state", "text", "content", "output", "input",
+                "arguments", "reasoning", "summary"):
+        value = row.get(key)
+        if key not in part and value not in (None, ""):
+            part[key] = value
+    if not part:
+        return
+
+    message = None
+    if message_id is not None:
+        entry = message_index.get(message_id)
+        if entry is not None:
+            message = entry[1]
+    if message is None:
+        message = last_message_by_session.get(session_id)
+    if message is not None:
+        parts = message.setdefault("parts", [])
+        if isinstance(parts, list):
+            parts.append(part)
+        return
+    message = {
+        "id": row.get("id") or ("synthetic-" + str(len(sessions[session_id]["messages"]))),
+        "role": "assistant",
+        "parts": [part],
+    }
+    sessions[session_id]["messages"].append(message)
+    last_message_by_session[session_id] = message
+    if isinstance(message["id"], str):
+        message_index[message["id"]] = (session_id, message)
+        session_index_by_message[message["id"]] = session_id
+
+
+def load_session_store(database, session_id=None):
+    """Build a transcript from a local OpenCode SQLite session store.
+
+    Reads the store read-only (``mode=ro``), never follows a symlink, and
+    reconstructs every session, its ordered messages and its parts so explicit
+    child transcripts can be bound by session ID.  Returns the root session
+    dict, with related sessions nested under ``children``.
+    """
+    path = Path(database).expanduser()
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise TranscriptExportError(
+            "could not read session store: " + (error.strerror or str(error))
+        ) from error
+    if stat.S_ISLNK(info.st_mode):
+        raise TranscriptExportError("refusing to read a symlinked session store")
+    if not stat.S_ISREG(info.st_mode):
+        raise TranscriptExportError("session store is not a regular file")
+    import sqlite3
+    from contextlib import closing
+    try:
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5,
+        )
+    except sqlite3.Error as error:
+        raise TranscriptExportError(
+            "could not open session store: " + str(error)
+        ) from error
+    try:
+        with closing(connection):
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            candidates = [
+                name for name in ("session", "session_v2") if name in tables
+            ]
+            session_table = None
+            for name in candidates:
+                try:
+                    count = connection.execute(
+                        "SELECT count(*) FROM " + _quote_identifier(name)
+                    ).fetchone()[0]
+                except sqlite3.Error:
+                    count = 0
+                if count:
+                    session_table = name
+                    break
+            if session_table is None and candidates:
+                session_table = candidates[0]
+            if session_table is None or not ({"session_message", "message"} & tables):
+                raise TranscriptExportError(
+                    "session store is missing session tables"
+                )
+            session_rows = _rows_as_dicts(
+                connection, session_table, ("time_created", "id"),
+            )
+            message_table = "session_message" if "session_message" in tables else "message"
+            message_rows = _rows_as_dicts(
+                connection, message_table,
+                ("time_created", "seq", "id"),
+            )
+            part_rows = (
+                _rows_as_dicts(connection, "session_part", ())
+                if "session_part" in tables else []
+            )
+            # Older stores keep message/part rows in tables other than the v2
+            # pair; collect them read-only while the connection is open.
+            extra_rows = []
+            for table in sorted(tables):
+                if table in {
+                    session_table, message_table, "session_message", "session_part",
+                    "session", "sqlite_sequence",
+                }:
+                    continue
+                if not table.startswith(("message", "part")):
+                    continue
+                try:
+                    columns = [
+                        row[1] for row in connection.execute(
+                            "PRAGMA table_info(" + _quote_identifier(table) + ")"
+                        )
+                    ]
+                    if "data" not in columns and not any(
+                        name in columns for name in ("text", "content", "output")
+                    ):
+                        continue
+                    for row in _rows_as_dicts(
+                        connection, table, ("time_created", "id")
+                    ):
+                        if "data" not in row:
+                            payload = {
+                                key: value for key, value in row.items()
+                                if key not in {"id", "session_id"}
+                            }
+                            row["data"] = json.dumps(payload)
+                        extra_rows.append(row)
+                except sqlite3.Error:
+                    continue
+    except sqlite3.Error as error:
+        raise TranscriptExportError(
+            "could not read session store: " + str(error)
+        ) from error
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+    sessions = {}
+    order = []
+    for row in session_rows:
+        sources = list(_flatten_json_sources(_decode_data_column(row)))
+        if row.get("data") is not None and not isinstance(row.get("data"), (str, bytes)):
+            sources.extend(
+                ({"value": row.get("data")},)
+            )
+        sources.append(row)
+        row_id, parent_id, title = _session_meta_from_sources(sources)
+        if not row_id:
+            meta_columns = {
+                key: value for key, value in row.items()
+                if key not in {"data"} and value not in (None, "")
+            }
+            if not isinstance(row.get("data"), (dict, list)):
+                meta_columns["extra"] = row.get("data")
+            row_id, parent_id, title = _session_meta_from_sources(
+                [meta_columns]
+            )
+        if not row_id:
+            continue
+        sessions[row_id] = {
+            "id": row_id,
+            "parentID": parent_id,
+            "title": title,
+            "messages": [],
+        }
+        order.append(row_id)
+
+    # Order every row chronologically before grouping, so NAT-traversal
+    # insertion order (SQLite rowid) cannot place children before parents.
+    message_rows = sorted(
+        message_rows,
+        key=lambda row: (
+            row.get("time_created") if isinstance(row.get("time_created"), (int, float)) else 0,
+            str(row.get("id") or ""),
+        ),
+    )
+    last_message_by_session = {}
+    message_index = {}
+    _session_of_message = {}
+    session_index_by_message = {}
+    pending_extra = []
+
+    def _tables_are_session_v2():
+        return "session_v2" in tables and "session_message" in tables
+
+    for row in message_rows:
+        row_id = _column_value(row, "id")
+        data = _decode_data_column(row)
+        if not isinstance(data, dict):
+            data = {}
+        sources = list(_flatten_json_sources(data))
+        row_session_id = _column_value(
+            row, "session_id", "sessionID", "sessionId",
+        ) or _session_id_from_sources(sources)
+        role = _column_value(row, "role", "type")
+        if not role:
+            role = _first(data, ("role",))
+        role_value = role.casefold() if isinstance(role, str) else ""
+        if role_value in ("user", "assistant", "system") or (
+            role_value == "tool" and not _tables_are_session_v2()
+        ):
+            message = _build_message(row_id, role, data)
+            if row_session_id in sessions:
+                sessions[row_session_id]["messages"].append(message)
+                last_message_by_session[row_session_id] = message
+            if isinstance(row_id, str):
+                message_index[row_id] = (row_session_id, message)
+                _session_of_message[row_id] = row_session_id
+                session_index_by_message[row_id] = row_session_id
+            continue
+        # Part-shaped row inside the message table (v2 stores type='tool' or
+        # part rows here).
+        pending_extra.append((row, row_session_id, row_id))
+
+    for row in sorted(part_rows, key=lambda r: str(r.get("id") or "")):
+        _attach_part_row(
+            row, sessions, message_index, last_message_by_session,
+            _session_of_message, session_index_by_message,
+        )
+
+    for row in sorted(extra_rows, key=lambda r: str(r.get("time_created") or "")):
+        data = _decode_data_column(row)
+        if not isinstance(data, dict):
+            continue
+        sources = list(_flatten_json_sources(data))
+        row_session_id = _column_value(
+            row, "session_id", "sessionID", "sessionId",
+        ) or _session_id_from_sources(sources)
+        message_id = _column_value(
+            row, "message_id", "messageID", "messageId",
+        ) or _message_id_from_sources(sources)
+        if row_session_id is None and message_id is not None:
+            row_session_id = _session_of_message.get(message_id)
+        if row_session_id is None:
+            row_session_id = _guess_session(row, data, sessions)
+        if row_session_id not in sessions:
+            continue
+        role = _column_value(row, "role")
+        if not role:
+            role = _first(data, ("role",))
+        role_value = role.casefold() if isinstance(role, str) else ""
+        if role_value in ("user", "assistant", "system") or (
+            role_value == "tool" and not _tables_are_session_v2()
+        ):
+            message = _build_message(row.get("id"), role, data)
+            sessions[row_session_id]["messages"].append(message)
+            last_message_by_session[row_session_id] = message
+            if isinstance(row.get("id"), str):
+                message_index[row["id"]] = (row_session_id, message)
+                _session_of_message[row["id"]] = row_session_id
+                session_index_by_message[row["id"]] = row_session_id
+            continue
+        _attach_part_row(
+            row, sessions, message_index, last_message_by_session,
+            _session_of_message, session_index_by_message,
+            forced_session=row_session_id, forced_message=message_id,
+        )
+
+    for row, row_session_id, row_id in pending_extra:
+        _attach_part_row(
+            row, sessions, message_index, last_message_by_session,
+            _session_of_message, session_index_by_message,
+            forced_session=row_session_id, forced_message=row_id,
+        )
+
+    # v2 stores can keep roleless message rows (type='tool') whose parts arrive
+    # through session_part; make sure their chronologically stored content is
+    # not silently dropped.
+    for store_session_id, session in sessions.items():
+        messages = session["messages"]
+        if messages:
+            last_message_by_session[store_session_id] = messages[-1]
+        if not messages and session.get("extra_messages"):
+            session["messages"] = session["extra_messages"]
+
+    children_by_parent = {}
+    for store_session_id in order:
+        parent_id = sessions[store_session_id].get("parentID")
+        if parent_id:
+            children_by_parent.setdefault(parent_id, []).append(
+                sessions[store_session_id]
+            )
+
+    def attach(session_id, seen):
+        session = sessions[session_id]
+        session["children"] = [
+            attach(child["id"], seen | {session_id})
+            for child in children_by_parent.get(session_id, [])
+            if child["id"] not in seen and child["id"] != session_id
+        ]
+        return session
+
+    if session_id is not None:
+        if str(session_id) not in sessions:
+            raise TranscriptExportError(
+                "requested session is not present in the session store"
+            )
+        return attach(str(session_id), set())
+    roots = [sessions[sid] for sid in order if not sessions[sid].get("parentID")]
+    if len(roots) != 1:
+        raise TranscriptExportError(
+            "session store must identify the parent session"
+        )
+    return attach(roots[0]["id"], set())
 
 
 def _session_meta(session):
@@ -698,13 +1328,15 @@ def export_transcript(
     force=False,
     confirm=False,
     mode=DEFAULT_MODE,
+    session_id=None,
 ):
     """Load, render and optionally write a transcript export.
 
     With no destination (or ``-``) the rendered text is returned.  Otherwise
-    the destination path is written and returned.
+    the destination path is written and returned.  A local SQLite session store
+    is accepted as ``source``; ``session_id`` selects its root session.
     """
-    data = load_transcript(source)
+    data = load_transcript(source, session_id=session_id)
     fmt = _normalize_format(format)
     text = render(data, format=fmt, sanitize=sanitize)
     if destination is None or str(destination) == "-":
@@ -714,10 +1346,13 @@ def export_transcript(
     )
 
 
-def export_markdown(source, destination=None, *, sanitize=False, force=False, confirm=False):
+def export_markdown(
+    source, destination=None, *, sanitize=False, force=False, confirm=False,
+    session_id=None,
+):
     return export_transcript(
         source, destination, format="markdown", sanitize=sanitize,
-        force=force, confirm=confirm,
+        force=force, confirm=confirm, session_id=session_id,
     )
 
 
@@ -760,6 +1395,30 @@ def _validate_child_binding(parent_data, child_data, *, parent_id=None, child_id
         raise TranscriptExportError(
             "child transcript must be a distinct session from its parent"
         )
+    for label, data in (("parent", parent_data), ("child", child_data)):
+        messages = _messages_of(data)
+        def has_rendered_content(message):
+            if not isinstance(message, dict):
+                return False
+            # Native lifecycle parts are bookkeeping, not transcript content.
+            message = copy.deepcopy(message)
+            def lifecycle(part):
+                return (isinstance(part, dict) and part.get("type") in
+                        ("step-start", "step-finish", "snapshot"))
+
+            for key in ("parts", "content"):
+                if isinstance(message.get(key), list):
+                    message[key] = [part for part in message[key] if not lifecycle(part)]
+            if lifecycle(message.get("part")):
+                message.pop("part")
+            rendered = []
+            _render_message(message, rendered, 3)
+            return any(str(item).strip() for item in rendered[1:])
+
+        if not messages or not any(has_rendered_content(message) for message in messages):
+            raise TranscriptExportError(
+                label + " transcript has no message content; refusing incomplete binding"
+            )
     return str(actual_parent), str(actual_child)
 
 
@@ -797,6 +1456,47 @@ def bind_child_transcript(
     return root
 
 
+def _load_bound_transcript(
+    parent_source, *, child_source=None, children=None, parent_id=None,
+    child_id=None, session_id=None,
+):
+    """Load a parent transcript and bind any explicitly supplied children."""
+    data = load_transcript(parent_source, session_id=session_id)
+    if session_id is not None:
+        actual_root = _session_identifier(data)
+        if actual_root is not None and str(actual_root) != str(session_id):
+            raise TranscriptExportError(
+                "session store root does not match the requested session"
+            )
+    explicit_sources = []
+    if child_source is not None:
+        explicit_sources.append(child_source)
+    explicit_sources.extend(_as_source_list(children))
+    if (parent_id is not None or child_id is not None) and not explicit_sources:
+        raise TranscriptExportError(
+            "binding IDs require at least one explicit child transcript"
+        )
+    if child_id is not None and len(explicit_sources) != 1:
+        raise TranscriptExportError("a child ID requires exactly one child transcript")
+    if explicit_sources:
+        roots, _ = _session_list(data)
+        root_parent_id = _session_identifier(roots[0]) if len(roots) == 1 else None
+        if parent_id is None:
+            parent_id = root_parent_id
+        for source in explicit_sources:
+            if _is_sqlite_store_path(source) and child_id is not None:
+                child_data = load_transcript(source, session_id=child_id)
+            else:
+                child_data = load_transcript(source)
+            data = bind_child_transcript(
+                data,
+                child_data,
+                parent_id=parent_id,
+                child_id=child_id,
+            )
+    return data
+
+
 def export_local_transcript(
     parent_source,
     child_source=None,
@@ -805,6 +1505,7 @@ def export_local_transcript(
     children=None,
     parent_id=None,
     child_id=None,
+    session_id=None,
     format="markdown",
     sanitize=True,
     force=False,
@@ -815,34 +1516,20 @@ def export_local_transcript(
 
     Unlike the raw native export path, a child transcript ignored or reduced by
     native export can be supplied explicitly.  Each explicit child is bound to
-    the parent session and its own session ID before rendering.  Sanitization
-    is enabled by default for this local path, code blocks are preserved by the
-    Markdown renderer, and writes use the private, overwrite-blocking writer.
+    the parent session and its own session ID before rendering.  A local
+    SQLite OpenCode session store can be the parent and/or an explicit child
+    source.  Sanitization is enabled by default for this local path, code
+    blocks are preserved by the Markdown renderer, and writes use the private,
+    overwrite-blocking writer.
     """
-    data = load_transcript(parent_source)
-    explicit_sources = []
-    if child_source is not None:
-        explicit_sources.append(child_source)
-    if children is not None:
-        if isinstance(children, (str, os.PathLike, dict)) or hasattr(children, "read"):
-            explicit_sources.append(children)
-        else:
-            explicit_sources.extend(children)
-    if child_id is not None and len(explicit_sources) != 1:
-        raise TranscriptExportError("a child ID requires exactly one child transcript")
-    if explicit_sources:
-        roots, _ = _session_list(data)
-        root_parent_id = _session_identifier(roots[0]) if len(roots) == 1 else None
-        if parent_id is None:
-            parent_id = root_parent_id
-        for source in explicit_sources:
-            child_data = load_transcript(source)
-            data = bind_child_transcript(
-                data,
-                child_data,
-                parent_id=parent_id,
-                child_id=child_id,
-            )
+    data = _load_bound_transcript(
+        parent_source,
+        child_source=child_source,
+        children=children,
+        parent_id=parent_id,
+        child_id=child_id,
+        session_id=session_id,
+    )
     fmt = _normalize_format(format)
     text = render(data, format=fmt, sanitize=sanitize)
     if destination is None or str(destination) == "-":
@@ -855,10 +1542,13 @@ def export_local_transcript(
 export_local = export_local_transcript
 
 
-def export_json(source, destination=None, *, sanitize=False, force=False, confirm=False):
+def export_json(
+    source, destination=None, *, sanitize=False, force=False, confirm=False,
+    session_id=None,
+):
     return export_transcript(
         source, destination, format="json", sanitize=sanitize,
-        force=force, confirm=confirm,
+        force=force, confirm=confirm, session_id=session_id,
     )
 
 
@@ -868,19 +1558,36 @@ def export_to_editor(
     *,
     editor=None,
     directory=None,
+    child_source=None,
+    children=None,
+    parent_id=None,
+    child_id=None,
+    session_id=None,
     format="markdown",
     sanitize=True,
     force=False,
     confirm=False,
+    mode=DEFAULT_MODE,
     env=None,
 ):
-    """Write a sanitized local export and open it in the configured editor.
+    """Write a sanitized protected local export and open it in the editor.
 
-    The editor is launched directly with the private export path as its only
-    argument.  No clipboard command is consulted or invoked, and an existing
-    destination still requires explicit ``force``/``confirm`` confirmation.
+    Explicit child transcripts are bound by session ID (``parent_id`` and
+    ``child_id`` are enforced when given) and included with their code and tool
+    output.  A local SQLite OpenCode session store can be read directly.  The
+    editor is launched directly with the private export path as its only
+    argument and the supplied environment (the real clipboard is never read or
+    written).  An existing destination is refused before the editor starts
+    unless explicit ``force``/``confirm`` confirmation is supplied.
     """
-    data = load_transcript(source)
+    data = _load_bound_transcript(
+        source,
+        child_source=child_source,
+        children=children,
+        parent_id=parent_id,
+        child_id=child_id,
+        session_id=session_id,
+    )
     fmt = _normalize_format(format)
     text = render(data, format=fmt, sanitize=sanitize)
     effective_env = os.environ if env is None else env
@@ -896,7 +1603,7 @@ def export_to_editor(
         suffix = ".json" if fmt == "json" else ".md"
         destination = base / ("transcript-export" + suffix)
     path = write_export(
-        destination, text, force=force, confirm=confirm,
+        destination, text, force=force, confirm=confirm, mode=mode,
     )
     run_env = dict(os.environ if env is None else env)
     try:
@@ -951,7 +1658,10 @@ def main(argv=None):
     )
     parser.add_argument(
         "--editor", action="store_true",
-        help="Open the sanitized local export in $EDITOR (no clipboard access)",
+        help=(
+            "Open the sanitized local export in $EDITOR (no clipboard access); "
+            "combines with --local-child/--parent-id/--child-id"
+        ),
     )
     parser.add_argument(
         "--local-child", action="append", default=None,
@@ -965,6 +1675,10 @@ def main(argv=None):
         "--child-id",
         help="Expected child session ID when binding one explicit local child transcript",
     )
+    parser.add_argument(
+        "--session-id",
+        help="Root session ID to export from a local SQLite OpenCode session store",
+    )
     args = parser.parse_args(arguments)
     destination = args.output_option or args.destination
     try:
@@ -974,13 +1688,32 @@ def main(argv=None):
             raise TranscriptExportError(
                 "--parent-id/--child-id require --local-child"
             )
-        if args.local_child is not None:
+        if args.session_id is not None and args.local_child is not None:
+            raise TranscriptExportError(
+                "--session-id selects a root session and cannot be combined "
+                "with --local-child"
+            )
+        if args.local_child is not None and args.editor:
+            text = export_to_editor(
+                args.source,
+                destination,
+                children=args.local_child,
+                parent_id=args.parent_id,
+                child_id=args.child_id,
+                session_id=args.session_id,
+                format=args.format,
+                sanitize=not args.unsafe_raw,
+                force=args.force,
+                confirm=args.confirm,
+            )
+        elif args.local_child is not None:
             text = export_local_transcript(
                 args.source,
                 destination=destination,
                 children=args.local_child,
                 parent_id=args.parent_id,
                 child_id=args.child_id,
+                session_id=args.session_id,
                 format=args.format,
                 sanitize=not args.unsafe_raw,
                 force=args.force,
@@ -990,6 +1723,7 @@ def main(argv=None):
             text = export_to_editor(
                 args.source,
                 destination,
+                session_id=args.session_id,
                 format=args.format,
                 sanitize=not args.unsafe_raw,
                 force=args.force,
@@ -999,6 +1733,7 @@ def main(argv=None):
             text = export_transcript(
                 args.source,
                 destination,
+                session_id=args.session_id,
                 format=args.format,
                 sanitize=not args.unsafe_raw,
                 force=args.force,

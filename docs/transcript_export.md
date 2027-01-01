@@ -20,6 +20,12 @@ The standalone probe below collects the CLI facts and keeps observed capability 
 
 `gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, child-session sections, and recursively nested child sessions. Structured nested parts are rendered as Markdown rather than JSON-escaped. Nested fences use a longer fence delimiter so tool output is not cut off.
 
+The stack entry point exposes the same local exporter as
+`python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py protected-export session-export.json transcript.md`. Use
+`python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py protected-export --help` for options, including `--editor` and
+explicit child binding. This command reads supplied local exports; it does not
+automatically collect the current TUI session or modify native `/export`.
+
 ```sh
 python3 -B gateway/transcript_export.py session-export.json transcript.md
 python3 -B gateway/transcript_export.py session-export.json --format json --sanitize --output transcript.json
@@ -30,6 +36,10 @@ python3 -B gateway/transcript_export.py session-export.json --editor
 With no destination, or with `-`, the rendered result is printed to standard output. New files are created privately with mode `0600`.
 
 `--editor` (or `export_to_editor(...)` from Python) writes the sanitized export to a private local file and launches `$EDITOR`/`$VISUAL` directly with that path. It does not use or invoke the system clipboard. Existing destinations still require `--force`/`--confirm`, and the editor is not launched if the destination is refused.
+
+`--session-id` selects a root in a local SQLite session store. It is rejected for JSON, Markdown, stdin and in-memory inputs so a requested session cannot be silently ignored.
+
+When binding an explicit child, both the parent and child must contain renderable message content as well as matching session IDs; placeholder-only and native lifecycle-only parts are refused. An incomplete source is refused before writing or opening an editor; retry with a complete native JSON export or session store. If no complete child source is available, export the parent alone and treat child coverage as unverified. This check cannot prove that a nonempty source contains every message.
 
 ### Sensitive data
 

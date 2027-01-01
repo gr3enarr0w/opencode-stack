@@ -382,6 +382,12 @@ def gateway_environment(environment):
 
 def main(argv=None, env=None, stdin=None, stdout=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "protected-export":
+        # The managed gateway installation keeps the exporter next to this
+        # directory. It operates locally and does not require OpenCode to run.
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import transcript_export
+        return transcript_export.main(args[1:])
     environment = dict(os.environ if env is None else env)
     input_stream = sys.stdin if stdin is None else stdin
     output_stream = sys.stdout if stdout is None else stdout
