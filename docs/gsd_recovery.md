@@ -11,6 +11,8 @@ This module is a persistence and coordination contract, not a model loop, shell 
 - The module, unit tests and documentation are registered in [`gateway/tooling_changes.py`](../gateway/tooling_changes.py); the integration path is selected by the existing `gateway/opencode/` prefix.
 - The scenario uses the installed OpenCode binary with isolated fixture projects, state directories and a loopback fixture provider. It does not contact a real Forge or hosted provider and makes no live-service claim.
 - This branch provides the persistence/coordination module and isolated probes, not a TUI or desktop plugin/command that invokes it. Real TUI/desktop host wiring and live host observation remain manual verification items below.
+- The default protected launcher currently rejects the `approvedPhasedPlan` routing option before starting OpenCode. Its isolated profile stages the routing plugin but not the Python dispatcher it references; the sandbox also needs a bounded, persistent recovery store and access to the selected OpenCode executable for child workers. The direct adapter and standalone fixtures do not establish this installed path. A regression in `test_opencode_stack_feedback.py` keeps the protected launch fail-closed until these pieces are integrated.
+- The tracker-facing handoff is a Python entry point with a caller-supplied approval broker and publisher. An installed client approval and publication flow, including a supported client restart and replay, remains unverified. No live PR or tracker write is implied by simulated publication.
 
 ## State and profiles
 
