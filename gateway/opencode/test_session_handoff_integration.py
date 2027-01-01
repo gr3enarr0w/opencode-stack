@@ -1519,6 +1519,13 @@ def interactive_fork_checks(observed):
     }
 
 
+def interactive_fork_failures(results):
+    return [f"{mode}: interactive {name}"
+            for mode in ("shared_loopback", "standalone")
+            for name, passed in interactive_fork_checks(results.get(mode, {})).items()
+            if not passed]
+
+
 def write_report(path, report):
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
@@ -2690,9 +2697,14 @@ def main(argv=None):
         "--output", type=Path,
         help="Write the JSON report to a new private (0600) file; refuses to overwrite",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--suite", action="store_true",
         help="Run the isolated local lost-state summary regression scenario",
+    )
+    mode.add_argument(
+        "--require-interactive-fork", action="store_true",
+        help="Require selection and a source-preserving interactive fork in both isolated TUI modes",
     )
     args = parser.parse_args(argv)
     try:
@@ -2717,6 +2729,8 @@ def main(argv=None):
             return 1 if failures else 0
         report = collect(Path(args.binary).expanduser())
         failures = strict_failures(report["observations"]) if args.strict else []
+        if args.require_interactive_fork:
+            failures.extend(interactive_fork_failures(report["observations"].get("interactive_fork_by_mode", {})))
         if failures:
             report["strict_failures"] = failures
         if args.output:
@@ -2726,9 +2740,10 @@ def main(argv=None):
                 raise PrerequisiteError("--output must name a new file") from error
         print("SESSION_HANDOFF_EVIDENCE " + json.dumps(
             report, sort_keys=True, separators=(",", ":")))
+        failure_label = "required checks failed" if args.require_interactive_fork else "baseline gaps"
         print(
             f"Native session handoff capability evidence: OpenCode {report['opencode_version']}; "
-            f"baseline gaps={len(failures)}; open verification={len(report['open_verification'])}"
+            f"{failure_label}={len(failures)}; open verification={len(report['open_verification'])}"
         )
         return 1 if failures else 0
     except PrerequisiteError as error:

@@ -86,12 +86,15 @@ python3 -B gateway/opencode/test_session_handoff_integration.py \
 python3 -B gateway/opencode/test_session_handoff_integration.py \
   --suite --binary "$HOME/.local/bin/opencode"
 
+python3 -B gateway/opencode/test_session_handoff_integration.py \
+  --require-interactive-fork --binary "$HOME/.local/bin/opencode"
+
 OPENCODE_TEST_BINARY="$HOME/.local/bin/opencode" ./test.sh --cli
 OPENCODE_TEST_BINARY="$HOME/.local/bin/opencode" ./test.sh --changed main
 ```
 
-The first command collects native capability evidence. The `--suite` command
-runs the isolated lost-state summary scenario used by `./test.sh --cli`.
+The first command collects native capability evidence. The standard CLI
+suite runs both the lost-state summary and the interactive fork requirement.
 
 Optional arguments:
 
@@ -101,10 +104,11 @@ Optional arguments:
 - `--output NEW_FILE` writes the JSON report to a new private `0600` file and
   refuses to overwrite an existing file.
 - `--suite` runs the summary scenario and exits 1 if any fixture check fails.
+- `--require-interactive-fork` exits 1 unless both isolated TUI modes select
+  the older session, open one full-session fork, and preserve the source.
 
-Exit 1 means a strict baseline observation or `--suite` check is missing. Exit
-2 means a prerequisite or usage violation, such as a wrong binary version or an
-invalid isolated fixture. The evidence script prints one
+Exit 1 means a required observation or summary check is missing. Exit 2 means
+the binary version, arguments or isolated fixture failed a prerequisite. The evidence script prints one
 `SESSION_HANDOFF_EVIDENCE {...}` JSON line followed by a short summary. The
 suite prints one `SESSION_HANDOFF_SUMMARY {...}` line. Reports contain only
 fixture titles, capability booleans, sanitized statuses, changed fixture file

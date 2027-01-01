@@ -1141,6 +1141,22 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         self.assertFalse(integration.interactive_fork_checks(
             {**observed, "new_session_count": 2})["branch opened with source intact"])
 
+        report = {
+            "opencode_version": "opencode v2.7.0", "open_verification": [],
+            "observations": {"interactive_fork_by_mode": {
+                "standalone": observed, "shared_loopback": observed,
+            }},
+        }
+        with patch.object(integration, "collect", return_value=report), patch("builtins.print"):
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 0)
+            report["observations"]["interactive_fork_by_mode"]["shared_loopback"] = {
+                **observed, "source_payload_unchanged": False,
+            }
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 1)
+            self.assertEqual(report["strict_failures"], ["shared_loopback: interactive branch opened with source intact"])
+            del report["observations"]["interactive_fork_by_mode"]["shared_loopback"]
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 1)
+
     def test_shared_service_restart_recall_requires_same_session_and_no_repeated_side_effect(self):
         integration = load_handoff_integration()
         observed = {
