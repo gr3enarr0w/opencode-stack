@@ -6,6 +6,8 @@ launchd or user state is touched.
 """
 
 import json
+import io
+from contextlib import redirect_stdout, redirect_stderr
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -14,9 +16,12 @@ import stat
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
+import installer_ssh
 import managed_jobs
 import provision_runtime
+import provision_mac
 import service_lifecycle
 import setup_service
 import tooling_changes
@@ -1104,6 +1109,12 @@ class UpgradeRollbackTests(unittest.TestCase):
             fixture["directory"], runtimes, health=controls, apply=False)
         self.assertEqual(preview["status"], "preview")
         self.assertIn("host-one", preview["message"])
+        mutations_before_retry = [list(host.launchctl.mutations()) for host in hosts]
+        retry = upgrade_rollback.resume(
+            fixture["directory"], runtimes, health=controls, apply=True)
+        self.assertEqual(retry["status"], "rollback-incomplete")
+        self.assertEqual(
+            [host.launchctl.mutations() for host in hosts], mutations_before_retry)
         evidence = upgrade_rollback.read_evidence(fixture["directory"])
         self.assertTrue(any(
             entry["check"] == "reachability" and not entry["ok"]
@@ -1147,6 +1158,13 @@ class UpgradeRollbackTests(unittest.TestCase):
         for host_name in ("host-one", "host-two"):
             for check in upgrade_rollback.HEALTH_CHECKS:
                 self.assertIn((host_name, check, "release-1"), calls)
+        mutations_after_restore = [list(host.launchctl.mutations()) for host in hosts]
+        self.assertEqual(upgrade_rollback.resume(
+            fixture["directory"], runtimes, health=controls, apply=True)["status"], "noop")
+        self.assertEqual(upgrade_rollback.rollback(
+            fixture["directory"], runtimes, health=controls, apply=True)["status"], "noop")
+        self.assertEqual(
+            [host.launchctl.mutations() for host in hosts], mutations_after_restore)
 
     def test_failed_probe_callbacks_roll_back_and_wrong_client_version_fails(self):
         for case_index, failing in enumerate(
@@ -1210,6 +1228,30 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertEqual(before, [host.launchctl.mutations() for host in hosts])
         for host in hosts:
             self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+
+    def test_discovery_waits_for_startup_but_refuses_authentication_failure(self):
+        from urllib.error import HTTPError, URLError
+
+        url = "http://127.0.0.1:4412/v1/models"
+        runtime = {"discovery_url": url, "discovery_token": "test-token"}
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.geturl.return_value = url
+        response.read.return_value = b'{"data":[{"id":"auto"}]}'
+        opener = mock.Mock()
+        with mock.patch.object(upgrade_rollback.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(upgrade_rollback.time, "sleep") as sleep:
+            opener.open.side_effect = [URLError(ConnectionRefusedError()), response]
+            self.assertTrue(upgrade_rollback._default_discovery_probe(runtime, home=self.root, env={})["ok"])
+            self.assertEqual(opener.open.call_count, 2)
+            sleep.assert_called_once()
+            opener.reset_mock()
+            sleep.reset_mock()
+            opener.open.side_effect = HTTPError(url, 401, "unauthorized", None, None)
+            self.assertFalse(upgrade_rollback._default_discovery_probe(runtime, home=self.root, env={})["ok"])
+            opener.open.assert_called_once()
+            sleep.assert_not_called()
 
     def test_default_probes_pinned_loopback_and_persistent_bad_binary_recovery(self):
         allowed = "upgrade-rollback-fixture-scoped-token"
@@ -1626,6 +1668,497 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertTrue(any(
             entry["host"] == "host-two" and entry["operation"] == "activate"
             and not entry["ok"] for entry in evidence))
+
+    def test_isolated_rollback_acceptance_runs_with_fake_manager(self):
+        from test_update_journal import LinuxFakeManager
+
+        manager = LinuxFakeManager()
+        work_parent = self.root / "acceptance-work"
+        work_parent.mkdir(mode=0o700)
+        report = upgrade_rollback.run_acceptance(
+            manager, work_parent=work_parent, token="0123456789abcdef")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["kind"], "linux_services")
+        self.assertEqual(set(report["scenarios"]), {
+            "initially_unmanaged",
+            "existing_operator_service",
+            "failed_health",
+            "loss_of_contact",
+        })
+        for scenario in report["scenarios"].values():
+            self.assertEqual(scenario["rollback_status"], "rolled-back")
+            self.assertTrue(scenario["operator_files_preserved"])
+        self.assertTrue(
+            report["scenarios"]["existing_operator_service"][
+                "existing_service_preserved"])
+        self.assertTrue(report["temporary_root_removed"])
+        self.assertEqual(list(work_parent.iterdir()), [])
+        self.assertTrue(manager.mutations())
+        self.assertEqual(manager.state("operator-existing.service"), "active")
+        for name in (
+                "opencode-stack-storage.service",
+                "opencode-stack-litellm.service",
+                "opencode-stack-classification.service"):
+            self.assertEqual(manager.state(name), "inactive")
+
+    def test_rollback_acceptance_refuses_non_disposable_targets(self):
+        # The runner's temporary root can live below the real home, which would
+        # trip the dedicated overlap guard before the marker/name checks.
+        home_patch = mock.patch.object(
+            upgrade_rollback.Path, "home", return_value=self.root / "isolated-home")
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        target = (
+            self.root
+            / "opencode-stack-rollback-acceptance-0123456789abcdef-fixture"
+        )
+        target.mkdir(mode=0o700)
+        with self.assertRaisesRegex(
+                upgrade_rollback.AcceptanceTargetError,
+                "specific disposable marker"):
+            upgrade_rollback._prepare_acceptance_root(
+                None, target, "0123456789abcdef")
+        marker = target / upgrade_rollback.ACCEPTANCE_MARKER
+        marker.write_text("disposable\n", encoding="ascii")
+        marker.chmod(0o600)
+        (target / "home").mkdir(mode=0o700)
+        with self.assertRaisesRegex(
+                upgrade_rollback.AcceptanceTargetError,
+                "only the disposable marker"):
+            upgrade_rollback._prepare_acceptance_root(
+                None, target, "0123456789abcdef")
+        (target / "home").rmdir()
+        marker.write_text("not-the-marker\n", encoding="ascii")
+        with self.assertRaisesRegex(
+                upgrade_rollback.AcceptanceTargetError,
+                "specific disposable marker"):
+            upgrade_rollback._prepare_acceptance_root(
+                None, target, "0123456789abcdef")
+        marker.write_text("disposable\n", encoding="ascii")
+        self.assertEqual(
+            upgrade_rollback._prepare_acceptance_root(
+                None, target, "0123456789abcdef"),
+            target.resolve(),
+        )
+        wrong = self.root / "not-disposable"
+        wrong.mkdir(mode=0o700)
+        marker2 = wrong / upgrade_rollback.ACCEPTANCE_MARKER
+        marker2.write_text("disposable\n", encoding="ascii")
+        marker2.chmod(0o600)
+        with self.assertRaisesRegex(
+                upgrade_rollback.AcceptanceTargetError,
+                "must include the disposable prefix"):
+            upgrade_rollback._prepare_acceptance_root(
+                None, wrong, "0123456789abcdef")
+        with self.assertRaisesRegex(
+                upgrade_rollback.AcceptanceTargetError,
+                "prefix, run token and suffix"):
+            upgrade_rollback._prepare_acceptance_root(
+                None,
+                self.root / "opencode-stack-rollback-acceptance-0123456789abcdef-",
+                "0123456789abcdef",
+            )
+        home_parent = self.root / "home-overlap-parent"
+        home_parent.mkdir(mode=0o700)
+        overlap = (
+            home_parent
+            / "opencode-stack-rollback-acceptance-0123456789abcdef-fixture"
+        )
+        overlap.mkdir(mode=0o700)
+        overlap_marker = overlap / upgrade_rollback.ACCEPTANCE_MARKER
+        overlap_marker.write_text("disposable\n", encoding="ascii")
+        overlap_marker.chmod(0o600)
+        with mock.patch.object(
+                upgrade_rollback.Path, "home", return_value=home_parent):
+            with self.assertRaisesRegex(
+                    upgrade_rollback.AcceptanceTargetError,
+                    "overlap the home directory"):
+                upgrade_rollback._prepare_acceptance_root(
+                    None, overlap, "0123456789abcdef")
+
+    def test_acceptance_write_never_chmods_ancestors_and_rejects_escape(self):
+        home = self.root / "disposable-home"
+        home.mkdir(mode=0o700)
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        with mock.patch.object(
+                upgrade_rollback.os, "chmod",
+                side_effect=AssertionError("chmod must not touch ancestors")):
+            upgrade_rollback._acceptance_write(
+                home, "notes.txt", b"operator note\n")
+            upgrade_rollback._acceptance_write(
+                home, ".config/opencode/opencode.json", b"{}\n")
+            self.assertEqual((home / "notes.txt").read_bytes(), b"operator note\n")
+            self.assertEqual(
+                stat.S_IMODE((home / "notes.txt").stat().st_mode), 0o600)
+            escape = home / ".config" / "escape"
+            escape.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(
+                    upgrade_rollback.AcceptanceTargetError,
+                    "symlink|escape|safely"):
+                upgrade_rollback._acceptance_write(
+                    home, ".config/escape/file.txt", b"escaped\n")
+            with self.assertRaisesRegex(
+                    upgrade_rollback.AcceptanceTargetError,
+                    "contained in the disposable home"):
+                upgrade_rollback._acceptance_write(
+                    home, "../outside/file.txt", b"escaped\n")
+            with self.assertRaisesRegex(
+                    upgrade_rollback.AcceptanceTargetError,
+                    "contained in the disposable home"):
+                upgrade_rollback._acceptance_write(
+                    home, "/absolute.txt", b"escaped\n")
+
+    def test_rollback_acceptance_main_requires_opt_in_and_platform(self):
+        manager = object()
+        with self.assertRaises(SystemExit) as caught:
+            upgrade_rollback.main(
+                [], platform="linux", uid=1000, euid=1000,
+                manager_factory=lambda: manager)
+        self.assertEqual(caught.exception.code, 2)
+        with self.assertRaises(SystemExit) as caught:
+            upgrade_rollback.main(
+                ["--opt-in-live"], platform="darwin", uid=501, euid=501,
+                manager_factory=lambda: manager)
+        self.assertEqual(caught.exception.code, 2)
+        with self.assertRaises(SystemExit) as caught:
+            upgrade_rollback.main(
+                ["--opt-in-live"], platform="linux", uid=0, euid=0,
+                manager_factory=lambda: manager)
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_installer_cli_release_failed_health_and_unreachable(self):
+        revision = "a" * 40
+        original_specs = self.host_specs
+        with mock.patch.object(self, "host_specs",
+                side_effect=lambda hosts, stage: original_specs(hosts, stage, desired=revision)):
+            fixture = self.prepare_upgrade("installer-cli", domain_base=3220)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts, fail_host="host-two", fail_revision="release-2")
+        runtimes_file = self.root / "installer-cli-runtimes.json"
+        runtimes_file.write_text(json.dumps({
+            host.name: {"home": str(host.home), "stage": str(fixture["stage_v2"])}
+            for host in hosts
+        }), encoding="utf-8")
+        by_domain = {host.launchctl.domain: host.launchctl for host in hosts}
+        args = ["--update-release", "--update-deployment", str(fixture["directory"]),
+                "--update-runtimes", str(runtimes_file), "--update-revision", revision,
+                "--apply"]
+        def bind(domain, host_name):
+            return by_domain[domain]
+        def run():
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                code = provision_mac.main(args)
+            return code, output.getvalue(), errors.getvalue()
+        with mock.patch.object(update_journal, "_local_launchctl", side_effect=bind), \
+             mock.patch.object(provision_mac, "_git_revision", return_value=revision), \
+             mock.patch.object(upgrade_rollback, "_resolve_health_controls",
+                               side_effect=lambda host, runtime, health: controls[host]):
+            with mock.patch.object(upgrade_rollback, "_host_reachable", return_value=False):
+                code, output, errors = run()
+            self.assertEqual(code, 1)
+            self.assertFalse((fixture["directory"] / upgrade_rollback.BACKUP_NAME).exists())
+            code, output, errors = run()
+        self.assertEqual(code, 1, errors)
+        self.assertEqual(json.loads(output)["status"], "rolled-back")
+        for host in hosts:
+            self.assert_stage_applied(host, fixture["stage_v1"], fixture["artifacts_v1"])
+
+    def test_installer_forge_system_release_failed_discovery_reconnect_and_restore(self):
+        from test_forge_system_service import ForgeFixture
+        from test_update_journal import split_placement
+
+        fixture = self.prepare_upgrade("forge-system", domain_base=3240)
+        mac, linux = fixture["hosts"]
+        remote = ForgeFixture(self.root / "forge-system-target")
+        directory = fixture["directory"]
+        stage = self.root / "forge-approval.json"
+        self.write_fixture_file(stage, remote.approval_file.read_bytes())
+        mac_component = self.host_specs(
+            [mac], fixture["stage_v2"], desired=remote.release_revision)[mac.name]
+        plan = upgrade_rollback.build_plan(
+            "deployment-forge-system", {mac.name: mac_component, linux.name: {
+                "domain": "linux/system", "components": {"linux_services": {
+                    "previous": remote.previous_revision, "desired": remote.release_revision,
+                    "integrity": update_journal.stage_integrity(stage, system_service=True),
+                }},
+            }}, fixture["plan"]["releases"], compatibility=fixture["plan"]["compatibility"],
+        )
+        (directory / upgrade_rollback.PLAN_NAME).unlink()
+        (directory / update_journal.PLAN_NAME).unlink()
+        upgrade_rollback.write_plan(directory, plan)
+
+        token = "forge-discovery-fixture"
+        key_file = self.root / "discovery-key"
+        self.write_fixture_file(key_file, token)
+        discovery = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                verified = self.headers.get("Authorization") == f"Bearer {token}"
+                discovery.append((self.path, verified))
+                failed = (len(discovery) == 2 and remote.contents() == remote.desired)
+                if failed:
+                    remote.online = False
+                self.send_response(200 if verified and not failed else 401)
+                self.end_headers()
+                if verified and not failed:
+                    self.wfile.write(b'{"data":[{"id":"auto"}]}')
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(server.shutdown)
+
+        launches = self.root / "launches"
+        clients = {}
+        for check in ("terminal", "desktop"):
+            binary = self.root / check
+            self.write_fixture_file(
+                binary,
+                f'#!/bin/sh\nprintf "%s\\n" {check} >> "{launches}"\n'
+                f'if /usr/bin/cmp -s "{remote.live / "gateway.py"}" '
+                f'"{remote.approval_dir / "gateway.py"}"; then\n'
+                '  echo 1.1.0\nelse\n  echo 1.0.0\nfi\n', mode=0o700)
+            clients[check] = str(binary)
+        verification = {
+            "discovery_url": f"http://127.0.0.1:{server.server_port}/v1/models",
+            "discovery_token_file": str(key_file), "client_binaries": clients,
+        }
+        runtimes_file = self.root / "forge-runtimes.json"
+        self.write_fixture_file(runtimes_file, json.dumps({
+            mac.name: {"home": str(mac.home), "stage": str(fixture["stage_v2"]),
+                       "verification": verification},
+            linux.name: {"kind": "linux_services", "home": "/home/deploy",
+                         "stage": str(stage), "placement": split_placement(), "verification": verification},
+        }))
+        known = self.root / "known_hosts"
+        self.write_fixture_file(known, "fixture host key")
+        binding = self.root / "forge-binding.json"
+        self.write_fixture_file(binding, json.dumps({
+            "host": linux.name, "placement_host": "forge", "destination": remote.destination,
+            "port": remote.port, "known_hosts": str(known), "remote_root": "/var/lib/unused-stage",
+            "expected_hostname": remote.hostname, "system_service": "forge-litellm.service",
+        }))
+        args = ["--update-release", "--update-deployment", str(directory),
+                "--update-runtimes", str(runtimes_file), "--update-ssh-binding", str(binding)]
+
+        def run(extra):
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                code = provision_mac.main([*args, *extra])
+            self.assertTrue(output.getvalue(), errors.getvalue())
+            return code, json.loads(output.getvalue())
+
+        real_bind = installer_ssh.bind
+        with mock.patch.object(update_journal, "_local_launchctl", return_value=mac.launchctl), \
+             mock.patch.object(provision_mac, "_git_revision", return_value=remote.release_revision), \
+             mock.patch.object(installer_ssh, "bind", side_effect=lambda *a: real_bind(
+                 *a, runner_factory=lambda *_a, **_kw: remote)):
+            code, preview = run([])
+            self.assertEqual((code, preview["status"]), (0, "preview"))
+            self.assertFalse(list((remote.store / "backups").iterdir()))
+            code, failed = run(["--update-revision", remote.release_revision, "--apply"])
+            self.assertEqual((code, failed["status"]), (1, "rollback-incomplete"))
+            self.assertEqual(remote.contents(), remote.desired)
+            self.assert_stage_applied(mac, fixture["stage_v2"], fixture["artifacts_v2"])
+            remote.online = True
+            code, restored = run(["--update-resume", "--apply"])
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"))
+        self.assert_stage_applied(mac, fixture["stage_v1"], fixture["artifacts_v1"])
+        self.assert_registered(mac)
+        self.assertEqual(remote.contents(), remote.previous)
+        self.assertEqual(remote.restarts, 2)
+        self.assertEqual(discovery, [("/v1/models", True)] * 4)
+        self.assertEqual(launches.read_text().splitlines(), ["terminal", "desktop"] * 3)
+        self.assertLess(remote.operations.index("backup_owned"), remote.operations.index("activate"))
+        self.assertIn("verify_owned", remote.operations)
+        controller_record = (directory / upgrade_rollback.STATE_NAME).read_text()
+        for content in (*remote.previous.values(), *remote.desired.values()):
+            self.assertNotIn(content.decode(), controller_record)
+
+    def test_installer_adapter_gates_compatibility_and_routes_update(self):
+        fixture = self.prepare_upgrade("installer-adapter", domain_base=3080)
+        hosts = fixture["hosts"]
+        directory = fixture["directory"]
+        controls, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(hosts, fixture["stage_v2"], health=controls)
+
+        with self.assertRaises(upgrade_rollback.UpgradeRollbackError):
+            upgrade_rollback.installer_update(
+                directory, runtimes, action="unknown", apply=True)
+        with self.assertRaises(upgrade_rollback.UpgradeRollbackError):
+            upgrade_rollback.installer_update(
+                directory, runtimes, action="preview", apply=True)
+
+        previewed = upgrade_rollback.installer_update(
+            directory, runtimes, action="update", apply=False, health=controls)
+        self.assertEqual(previewed["status"], "preview")
+        self.assertEqual(previewed["mode"], "update")
+        self.assertFalse(previewed["apply"])
+        self.assertFalse((directory / upgrade_rollback.BACKUP_NAME).exists())
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+
+        applied = upgrade_rollback.installer_update(
+            directory, runtimes, action="update", apply=True, health=controls)
+        self.assertEqual(applied["status"], "applied")
+        self.assertTrue(applied["apply"])
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v2"], fixture["artifacts_v2"])
+
+        rolled_preview = upgrade_rollback.installer_update(
+            directory, runtimes, action="rollback", apply=False, health=controls)
+        self.assertEqual(rolled_preview["status"], "preview")
+        rolled = upgrade_rollback.installer_update(
+            directory, runtimes, action="rollback", apply=True, health=controls)
+        self.assertEqual(rolled["status"], "rolled-back")
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v1"], fixture["artifacts_v1"])
+
+        tampered = json.loads(
+            (directory / upgrade_rollback.PLAN_NAME).read_text(encoding="utf-8"))
+        tampered["compatibility"] = [
+            ({**rule, "compatible": False}
+             if rule["component"] == "plugin" else rule)
+            for rule in tampered["compatibility"]
+        ]
+        (directory / upgrade_rollback.PLAN_NAME).write_text(
+            json.dumps(tampered), encoding="utf-8")
+        with self.assertRaisesRegex(
+                upgrade_rollback.CompatibilityError, "incompatible"):
+            upgrade_rollback.installer_update(
+                directory, runtimes, action="preview", apply=False)
+
+    def test_remote_release_never_reads_local_home_or_writes_backups(self):
+        fixture = self.prepare_upgrade("remote-release-guard", domain_base=3200)
+        hosts = fixture["hosts"]
+        controls, _ = self.make_health(hosts)
+        runtimes = self.make_runtimes(hosts, fixture["stage_v2"], health=controls)
+        runtimes["host-one"]["kind"] = "linux_services"
+        runtimes["host-one"]["manager"] = object()
+        runtimes["host-one"]["placement"] = {}
+        runtimes["host-one"]["ssh"] = {"destination": "fixture.invalid"}
+        with mock.patch.object(upgrade_rollback.linux_services, "status") as local_status, \
+             mock.patch.object(update_journal, "preview", return_value={}):
+            with self.assertRaises(upgrade_rollback.UpgradeRollbackError):
+                upgrade_rollback.installer_update(
+                    fixture["directory"], runtimes, action="update", apply=True, health=controls)
+            local_status.assert_not_called()
+        self.assertFalse((fixture["directory"] / upgrade_rollback.BACKUP_NAME).exists())
+        self.assertFalse((fixture["directory"] / upgrade_rollback.STATE_NAME).exists())
+
+    def test_remote_owned_rollback_resumes_after_reconnect_and_preserves_edits(self):
+        fixture = self.prepare_upgrade("remote-owned", domain_base=3400)
+        remote, mac = fixture["hosts"]
+        directory = fixture["directory"]
+        profile = ".config/opencode/opencode.json"
+        marker = ".config/opencode/.opencode-stack-migration.json"
+        self.write_fixture_file(remote.home / profile, "prior Forge profile")
+        self.write_fixture_file(remote.home / marker, "prior Forge marker")
+        self.write_fixture_file(mac.home / profile, "prior Mac profile")
+        simulated = {"reachable": True, "generation": "before"}
+        operations = []
+        snapshot = {"release_revision": "a" * 40}
+
+        def lifecycle(operation, *, snapshot=None, owned=None, **options):
+            operations.append(operation)
+            if not simulated["reachable"]:
+                raise OSError("synthetic SSH disconnect")
+            self.assertEqual(snapshot, {"release_revision": "a" * 40})
+            if operation in managed_jobs.OWNED_OPERATIONS:
+                return managed_jobs.linux_owned_rollback(remote.home, operation, owned)
+            self.assertEqual(operation, "observe")
+            return {"linux": {"status": "active", "blocked": False,
+                              "active": True, "healthy": True,
+                              "managed": {"phase": "applied",
+                                          "plan_digest": simulated["generation"]},
+                              "units": {}}, "files": {}}
+
+        lifecycle.supports_owned_rollback = True
+
+        def disconnect(_context):
+            self.write_fixture_file(remote.home / marker, "later Forge edit")
+            simulated["reachable"] = False
+
+        controls, _ = self.make_health(fixture["hosts"], fail_host=remote.name,
+                                       fail_revision="release-2", fail_hook=disconnect)
+        hosts = self.make_runtimes(fixture["hosts"], fixture["stage_v2"], health=controls)
+        hosts[remote.name].update(kind="linux_services", home="/controller-must-not-use-this-home",
+                                  manager=object(), placement={}, ssh={"destination": "synthetic"},
+                                  remote_lifecycle=lifecycle)
+
+        def update(*args, **kwargs):
+            simulated["generation"] = "after"
+            self.write_fixture_file(remote.home / profile, "new Forge profile")
+            self.write_fixture_file(remote.home / marker, "new Forge marker")
+            self.write_fixture_file(mac.home / profile, "new Mac profile")
+            return {"status": "applied"}
+
+        def rollback(*args, **kwargs):
+            simulated["generation"] = "before"
+            return {"status": "rolled-back"}
+
+        with mock.patch.object(update_journal, "_validate_runtimes", return_value=hosts), \
+             mock.patch.object(update_journal, "_verify_stages", return_value={remote.name: snapshot}), \
+             mock.patch.object(update_journal, "preview", return_value={}), \
+             mock.patch.object(update_journal, "apply", side_effect=update), \
+             mock.patch.object(update_journal, "status", return_value={"phase": "applied"}), \
+             mock.patch.object(update_journal, "rollback", side_effect=rollback) as roll:
+            result = upgrade_rollback.apply(directory, hosts, health=controls)
+            self.assertEqual(result["status"], "rollback-incomplete")
+            roll.assert_not_called()
+            self.assertEqual((mac.home / profile).read_text(), "new Mac profile")
+            self.assertEqual((remote.home / profile).read_text(), "new Forge profile")
+            simulated["reachable"] = True
+            result = upgrade_rollback.resume(directory, hosts, health=controls, apply=True)
+            self.assertEqual(result["status"], "rolled-back")
+            roll.assert_called_once()
+            self.assertEqual((mac.home / profile).read_text(), "prior Mac profile")
+            self.assertEqual((remote.home / profile).read_text(), "prior Forge profile")
+            self.assertEqual((remote.home / marker).read_text(), "later Forge edit")
+
+        persisted = (directory / upgrade_rollback.STATE_NAME).read_text()
+        for content in ("prior Forge profile", "new Forge profile", "later Forge edit"):
+            self.assertNotIn(content, persisted)
+        self.assertIn("backup_owned", operations)
+        self.assertIn("restore_owned", operations)
+        self.assertIn("verify_owned", operations)
+
+    def test_installer_adapter_blocks_unreachable_and_health_rolls_back(self):
+        fixture = self.prepare_upgrade(
+            "installer-adapter-health", domain_base=3100)
+        hosts = fixture["hosts"]
+        directory = fixture["directory"]
+        controls, _ = self.make_health(
+            hosts, fail_host="host-two", fail_revision="release-2")
+        runtimes = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls)
+        unreachable = self.make_runtimes(
+            hosts, fixture["stage_v2"], health=controls,
+            reachable={"host-one": True, "host-two": False})
+        with self.assertRaises(upgrade_rollback.HostUnreachable):
+            upgrade_rollback.installer_update(
+                directory, unreachable, action="update", apply=True,
+                health=controls)
+        self.assertFalse((directory / upgrade_rollback.BACKUP_NAME).exists())
+        self.assertFalse((directory / upgrade_rollback.STATE_NAME).exists())
+
+        result = upgrade_rollback.installer_update(
+            directory, runtimes, action="update", apply=True, health=controls)
+        self.assertEqual(result["status"], "rolled-back")
+        self.assertTrue(result["complete"])
+        for host in hosts:
+            self.assert_stage_applied(
+                host, fixture["stage_v1"], fixture["artifacts_v1"])
+            self.assert_registered(host)
 
     def test_tooling_changes_registers_upgrade_rollback_paths(self):
         self.assertTrue(tooling_changes.affects_cli("gateway/upgrade_rollback.py"))

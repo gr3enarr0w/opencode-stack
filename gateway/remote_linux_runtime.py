@@ -7,6 +7,7 @@ import os
 import re
 
 import ssh_stage
+from managed_jobs import OWNED_OPERATIONS
 
 
 def make_lifecycle(runtime):
@@ -48,18 +49,21 @@ def make_lifecycle(runtime):
             or not isinstance(plan, dict)):
         raise ValueError("remote lifecycle requires explicit stage and placement")
     ssh_stage._validate_remote_root(remote_root)
+    if "system_service" in config:
+        return _system_lifecycle(config["system_service"], runner, destination, port,
+                                 expected_hostname, expected_user)
 
     def lifecycle(operation, *, snapshot=None, file_paths=(), upgrade=False,
-                  release_revision=None, allow_plan_change=False):
+                  release_revision=None, allow_plan_change=False, owned=None):
         import hashlib
         import json
         nonlocal pinned_snapshot
-        if operation not in {"observe", "preview", "activate", "recover", "restore"}:
+        if operation not in {"observe", "preview", "activate", "recover", "restore", *OWNED_OPERATIONS}:
             raise ValueError("unsupported remote lifecycle operation")
         if isinstance(snapshot, dict) and "lifecycle_files" in snapshot:
             metadata = snapshot.get("lifecycle_files")
             files = snapshot.get("ssh_stage_files")
-            expected = {"lifecycle/" + name + ".py" for name in BUNDLE_MODULES}
+            expected = {"lifecycle/" + name for name in BUNDLE_FILES}
             if (not isinstance(metadata, dict) or set(metadata) != expected
                     or not isinstance(files, dict)
                     or any(files.get(path) != value for path, value in metadata.items())):
@@ -67,7 +71,7 @@ def make_lifecycle(runtime):
             pinned_snapshot = json.loads(json.dumps(snapshot))
         paths = ([".config/systemd/user/" + name for name in sorted(snapshot["linux_units"])]
                  if isinstance(snapshot, dict) and "linux_units" in snapshot else sorted(file_paths))
-        if operation in ("observe", "preview") and pinned_snapshot is not None:
+        if operation in ("observe", "preview", *OWNED_OPERATIONS) and pinned_snapshot is not None:
             import base64
             metadata = pinned_snapshot["lifecycle_files"]
             names = sorted(metadata)
@@ -83,8 +87,11 @@ def make_lifecycle(runtime):
             request = {"expected_hostname": expected_hostname, "expected_user": expected_user,
                        "home": home, "stage_snapshot": pinned_snapshot, "bundle_digest": pin,
                        "file_paths": paths, "plan": plan}
-            result = runner.call("observe_installed", request,
-                                 json.dumps(encoded, sort_keys=True).encode("ascii"))
+            input_bytes = json.dumps(encoded, sort_keys=True).encode("ascii")
+            if operation in OWNED_OPERATIONS:
+                request.update(owned_operation=operation, owned=owned)
+                return runner.call("owned_lifecycle", request, input_bytes)
+            result = runner.call("observe_installed", request, input_bytes)
             if (not isinstance(result, dict) or set(result) != {"linux", "files"}
                     or not isinstance(result["linux"], dict)
                     or not isinstance(result["files"], dict) or set(result["files"]) != set(paths)):
@@ -96,18 +103,19 @@ def make_lifecycle(runtime):
             request["read_only_operation"] = "check_ports"
             ports = runner.call("observe_installed", request,
                                 json.dumps(encoded, sort_keys=True).encode("ascii"))
-            if (not isinstance(ports, dict) or not isinstance(ports.get("ports"), list)
+            expected_ports = sorted(set(pinned_snapshot["unit_ports"].values()))
+            if (not isinstance(ports, dict) or ports.get("ports") != expected_ports
                     or ports.get("status") not in ("available", "blocked")):
                 raise ValueError("remote port preflight failed")
             if ports["status"] == "blocked":
                 port = ports.get("unavailable")
-                if type(port) is not int or port not in (4412, 4413, 4414):
+                if type(port) is not int or port not in pinned_snapshot["unit_ports"].values():
                     raise ValueError("remote port preflight failed")
                 raise ValueError(f"Forge loopback port {port} is occupied or unavailable")
             return {"status": "not-staged", "blocked": False, "applied": False,
                     "message": "Remote activation requires verified staging."}
-        if operation == "preview":
-            raise ValueError("preview requires a pinned lifecycle snapshot")
+        if operation in ("preview", *OWNED_OPERATIONS):
+            raise ValueError("operation requires a pinned lifecycle snapshot")
         if pinned_snapshot is not None:
             metadata = pinned_snapshot["lifecycle_files"]
             hashes = {path.removeprefix("lifecycle/"): spec["sha256"]
@@ -153,11 +161,47 @@ def make_lifecycle(runtime):
     lifecycle.ssh_runner = runner
     lifecycle.expected_hostname = expected_hostname
     lifecycle.requires_bundle = True
+    lifecycle.supports_owned_rollback = True
     return lifecycle
+
+def _system_lifecycle(unit, runner, destination, port, hostname, account):
+    """Use the fixed, installed root helper. Only approval metadata crosses SSH."""
+    import forge_system_service as forge
+
+    if unit != forge.UNIT:
+        raise ValueError("unsupported Forge system service")
+    approval_id = None
+
+    def lifecycle(operation, *, snapshot=None, file_paths=(), upgrade=False,
+                  release_revision=None, allow_plan_change=False, owned=None):
+        nonlocal approval_id
+        if snapshot is not None and "system_service" in snapshot:
+            approval = forge.validate_approval(snapshot["system_service"])
+            if approval["hostname"] != hostname or approval["account"] != account:
+                raise ValueError("Forge release approval differs from SSH identity")
+            current = forge.digest(approval)
+            if approval_id is not None and approval_id != current:
+                raise ValueError("cannot rebind a Forge system lifecycle to another release")
+            approval_id = current
+        if operation not in forge.OPERATIONS or approval_id is None:
+            raise ValueError("Forge system lifecycle requires a pinned approval and operation")
+        request = {"operation": operation, "approval": approval_id}
+        if operation in ("check_owned", "restore_owned", "verify_owned"):
+            request["receipt"] = owned["receipt"]
+        return runner.call("forge_system_release", {}, forge.encode(request))
+
+    lifecycle.ssh_destination = destination
+    lifecycle.effective_port = port
+    lifecycle.ssh_runner = runner
+    lifecycle.expected_hostname = hostname
+    lifecycle.supports_owned_rollback = True
+    return lifecycle
+
 
 # The independently pinned digest covers exactly this fixed dependency closure.
 BUNDLE_MODULES = ("install_inventory", "managed_jobs", "service_lifecycle",
                   "preview_install", "install_plan", "linux_services")
+BUNDLE_FILES = tuple(name + ".py" for name in BUNDLE_MODULES) + ("run-service.sh",)
 
 
 def build_bundle(gateway_dir):
@@ -168,7 +212,7 @@ def build_bundle(gateway_dir):
     root = Path(gateway_dir)
     if not root.is_absolute():
         raise ValueError("bundle source must be absolute")
-    names = [name + ".py" for name in BUNDLE_MODULES]
+    names = list(BUNDLE_FILES)
     payload = ssh_stage._build_payload(root, names)
     files = {name: bytes(payload["data"][name]) for name in names}
     hashes = {name: hashlib.sha256(files[name]).hexdigest() for name in names}
@@ -182,7 +226,7 @@ def verify_bundle(files, expected_digest):
     import hashlib
     import hmac
     import json
-    names = {name + ".py" for name in BUNDLE_MODULES}
+    names = set(BUNDLE_FILES)
     if (not isinstance(files, dict) or set(files) != names
             or not isinstance(expected_digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
@@ -203,7 +247,7 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
                             home, operation, plan, stage=None, snapshot=None,
                             file_paths=(), upgrade=False, release_revision=None,
                             allow_plan_change=False, manager=None,
-                            credential_check=None):
+                            credential_check=None, owned=None):
     """Run fixed lifecycle operations in a dedicated verified remote process."""
     import hashlib
     import pwd
@@ -215,7 +259,8 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
     from contextlib import ExitStack
     from pathlib import Path
 
-    if operation not in {"observe", "check_ports", "preview", "activate", "recover", "restore"}:
+    if operation not in {"observe", "check_ports", "preview", "activate", "recover", "restore",
+                         *OWNED_OPERATIONS}:
         raise ValueError("unsupported lifecycle operation")
     if (sys.platform != "linux" or os.getuid() != os.geteuid()
             or socket.gethostname() != expected_hostname
@@ -237,15 +282,23 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
             modules[name] = module
         linux = modules["linux_services"]
         managed = modules["managed_jobs"]
+        if operation in OWNED_OPERATIONS:
+            return managed.linux_owned_rollback(home, operation, owned)
         manager = manager if manager is not None else linux.Systemctl(command=("/usr/bin/systemctl",))
         def check_ports():
             fixed = {"opencode-stack-storage.service": 4414,
-                     "opencode-stack-litellm.service": 4412,
+                     "opencode-stack-litellm.service": None,
                      "opencode-stack-classification.service": 4413}
             units = snapshot.get("linux_units") if isinstance(snapshot, dict) else None
-            if not isinstance(units, dict) or not units or not set(units) <= set(fixed):
-                raise ValueError("invalid pinned unit set for port preflight")
-            ports = sorted({fixed[name] for name in units})
+            actual = snapshot.get("unit_ports") if isinstance(snapshot, dict) else None
+            if (not isinstance(units, dict) or not units or not set(units) <= set(fixed)
+                    or not isinstance(actual, dict) or set(actual) != set(units)
+                    or len(set(actual.values())) != len(actual)
+                    or any(type(port) is not int or not 1 <= port <= 65535
+                           or (fixed[name] is not None and fixed[name] != port)
+                           for name, port in actual.items())):
+                raise ValueError("invalid pinned unit ports for preflight")
+            ports = sorted(set(actual.values()))
             for port in ports:
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -268,6 +321,9 @@ def execute_verified_bundle(*, files, expected_digest, expected_hostname, expect
                     or {name: hashlib.sha256(data).hexdigest()
                         for name, data in payloads.items()} != snapshot["linux_units"]):
                 raise ValueError("staged lifecycle snapshot changed")
+            if ({name: linux.unit_listen_port(name, data) for name, data in payloads.items()} != snapshot["unit_ports"]
+                    or {name: linux.unit_launcher_path(data) for name, data in payloads.items()} != snapshot["unit_launchers"]):
+                raise ValueError("staged unit launch settings differ from pinned snapshot")
             ports = check_ports()
             if ports["status"] == "blocked":
                 raise ValueError(f"required shipped loopback port is unavailable: {ports['unavailable']}")

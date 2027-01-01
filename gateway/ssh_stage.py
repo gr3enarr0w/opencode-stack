@@ -346,14 +346,21 @@ class SSHRunner:
         self.timeout = timeout
 
     def remote_command(self, operation, arguments):
-        if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "linux_lifecycle", "prepare", "put", "commit"}:
+        if operation == "forge_system_release":
+            if arguments:
+                raise StageError("invalid_operation", "Forge release accepts input only on stdin.")
+            from forge_system_service import HELPER
+            return "/usr/bin/sudo -n -- " + HELPER
+        if operation not in {"inspect", "observe_release", "observe_services", "observe_absent_baseline", "observe_installed", "owned_lifecycle", "linux_lifecycle", "prepare", "put", "commit"}:
             raise StageError("invalid_operation", "Unsupported staging operation.")
         payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         helper = REMOTE_HELPER
-        if operation in ("linux_lifecycle", "observe_installed"):
+        if operation in ("linux_lifecycle", "observe_installed", "owned_lifecycle"):
             import inspect
             import remote_linux_runtime
             bootstrap = ("import re\nBUNDLE_MODULES = " + repr(remote_linux_runtime.BUNDLE_MODULES)
+                         + "\nOWNED_OPERATIONS = " + repr(remote_linux_runtime.OWNED_OPERATIONS)
+                         + "\nBUNDLE_FILES = " + repr(remote_linux_runtime.BUNDLE_FILES)
                          + "\n" + inspect.getsource(remote_linux_runtime.verify_bundle)
                          + "\n" + inspect.getsource(remote_linux_runtime.execute_verified_bundle) + "\n")
             helper = helper.replace("def main():\n    try:", bootstrap + "def main():\n    try:", 1)
@@ -1867,7 +1874,116 @@ def observe_absent_baseline(args):
             "files": {path: None for path in paths}}
 
 
-def observe_installed(args):
+def verify_launcher(snapshot):
+    launchers = snapshot.get("unit_launchers")
+    units = snapshot.get("linux_units")
+    metadata = snapshot.get("lifecycle_files")
+    if (not isinstance(units, dict) or not isinstance(launchers, dict)
+            or set(launchers) != set(units) or not isinstance(metadata, dict)
+            or not isinstance(metadata.get("lifecycle/run-service.sh"), dict)):
+        fail("invalid_payload", "Pinned launcher metadata is missing.")
+    expected = metadata["lifecycle/run-service.sh"]
+    for path in sorted(set(launchers.values())):
+        if (not isinstance(path, str) or not path.startswith("/")
+                or os.path.normpath(path) != path or os.path.basename(path) != "run-service.sh"):
+            fail("invalid_path", "Invalid approved launcher path.")
+        parts = path.split("/")[1:]
+        fd = os.open("/", DIR_FLAGS)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                if not ancestor_ok(os.fstat(fd)):
+                    fail("unsafe_directory", "Launcher directory is unsafe.")
+            file_fd = os.open(parts[-1], FILE_FLAGS, dir_fd=fd)
+            try:
+                info = os.fstat(file_fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o022
+                        or info.st_size != expected["size"]):
+                    fail("launcher_mismatch", "Installed launcher differs from approved release.")
+                digest = hashlib.sha256()
+                size = 0
+                while True:
+                    data = os.read(file_fd, 65536)
+                    if not data:
+                        break
+                    size += len(data)
+                    if size > expected["size"]:
+                        fail("launcher_mismatch", "Installed launcher differs from approved release.")
+                    digest.update(data)
+                after = os.fstat(file_fd)
+                if (size != expected["size"] or digest.hexdigest() != expected["sha256"]
+                        or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                    fail("launcher_mismatch", "Installed launcher differs from approved release.")
+            finally:
+                os.close(file_fd)
+        except OSError:
+            fail("launcher_mismatch", "Approved launcher is missing or unsafe.")
+        finally:
+            os.close(fd)
+
+
+def verify_vendor_timeout_dropin(path):
+    expected_path = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+    if path != expected_path:
+        return False
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        parts = path.split("/")[1:]
+        for part in parts[:-1]:
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        file_fd = os.open(parts[-1], FILE_FLAGS, dir_fd=fd)
+        try:
+            info = os.fstat(file_fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022 or info.st_size > 4096):
+                return False
+            with os.fdopen(os.dup(file_fd), "rb") as stream:
+                content = stream.read(4097)
+            if len(content) > 4096:
+                return False
+            settings = [line.strip() for line in content.splitlines()
+                        if line.strip() and not line.lstrip().startswith((b"#", b";"))]
+            return settings == [b"[Service]", b"TimeoutStopFailureMode=abort"]
+        finally:
+            os.close(file_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def verify_no_dropins(snapshot):
+    import subprocess
+    units = snapshot.get("linux_units")
+    allowed = {"opencode-stack-storage.service", "opencode-stack-litellm.service",
+               "opencode-stack-classification.service"}
+    if not isinstance(units, dict) or not units or not set(units) <= allowed:
+        fail("invalid_payload", "Invalid managed unit set.")
+    for name in sorted(units):
+        try:
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "--user", "show", "--property=DropInPaths",
+                 "--value", "--", name], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            fail("service_unavailable", "Cannot inspect effective unit overrides.")
+        if result.returncode != 0 or len(result.stdout) > 16384:
+            fail("unit_override", "Managed unit has overrides or cannot be inspected.")
+        paths = result.stdout.decode("ascii", errors="replace").split()
+        if paths and (len(paths) != 1 or not verify_vendor_timeout_dropin(paths[0])):
+            fail("unit_override", "Managed unit has overrides or cannot be inspected.")
+
+
+def observe_installed(args, *, owned=False):
     import base64
     ident = identity()
     if (ident["hostname"] != args.get("expected_hostname")
@@ -1881,14 +1997,15 @@ def observe_installed(args):
     if not isinstance(snapshot, dict):
         fail("invalid_payload", "Pinned lifecycle snapshot is required.")
     metadata = snapshot.get("lifecycle_files")
-    if not isinstance(metadata, dict) or set(metadata) != {"lifecycle/" + name + ".py" for name in names}:
+    artifacts = tuple(name + ".py" for name in names) + ("run-service.sh",)
+    if not isinstance(metadata, dict) or set(metadata) != {"lifecycle/" + name for name in artifacts}:
         fail("invalid_payload", "Invalid pinned lifecycle metadata.")
     raw = sys.stdin.buffer.read(8000001)
     if len(raw) > 8000000:
         fail("invalid_payload", "Lifecycle input exceeds limit.")
     try:
         encoded = json.loads(raw.decode("ascii"))
-        if not isinstance(encoded, dict) or set(encoded) != {name + ".py" for name in names}:
+        if not isinstance(encoded, dict) or set(encoded) != set(artifacts):
             fail("invalid_payload", "Invalid lifecycle input.")
         bundle = {name: base64.b64decode(value, validate=True) for name, value in encoded.items()}
         for name, data in bundle.items():
@@ -1897,17 +2014,23 @@ def observe_installed(args):
                     or spec.get("size") != len(data)
                     or spec.get("sha256") != hashlib.sha256(data).hexdigest()):
                 fail("invalid_payload", "Lifecycle input differs from pinned manifest.")
-        read_only_operation = args.get("read_only_operation", "observe")
-        if read_only_operation not in ("observe", "check_ports"):
-            fail("invalid_operation", "Unsupported read-only operation.")
+        operation = args.get("owned_operation") if owned else args.get("read_only_operation", "observe")
+        if operation not in (OWNED_OPERATIONS if owned else ("observe", "check_ports")):
+            fail("invalid_operation", "Unsupported operation on the verified lifecycle channel.")
+        if operation == "check_ports":
+            verify_launcher(snapshot)
+            verify_no_dropins(snapshot)
         return execute_verified_bundle(
             files=bundle, expected_digest=args["bundle_digest"],
             expected_hostname=args["expected_hostname"], expected_user=args["expected_user"],
-            home=args["home"], operation=read_only_operation, plan=args["plan"],
-            snapshot=snapshot, file_paths=args.get("file_paths", []))
+            home=args["home"], operation=operation, plan=args["plan"],
+            snapshot=snapshot, file_paths=args.get("file_paths", []),
+            owned=args.get("owned") if owned else None)
     except Fail:
         raise
     except Exception:
+        if owned:
+            fail("owned_lifecycle_failed", "Cannot verify or recover the remote owned snapshot.")
         fail("observation_failed", "Cannot verify remote installed baseline.")
 
 
@@ -1930,9 +2053,12 @@ def linux_lifecycle(args):
     names = ("install_inventory", "managed_jobs", "service_lifecycle",
              "preview_install", "install_plan", "linux_services")
     if (not isinstance(metadata, dict)
-            or set(metadata) != {"lifecycle/" + name + ".py" for name in names}
+            or set(metadata) != ({"lifecycle/" + name + ".py" for name in names} | {"lifecycle/run-service.sh"})
             or any(files.get(path) != spec for path, spec in metadata.items())):
         fail("invalid_payload", "Lifecycle bundle differs from pinned snapshot.")
+    if operation != "observe":
+        verify_launcher(snapshot)
+        verify_no_dropins(snapshot)
     root_fd = open_root(args["root"])
     releases = release = bundle_fd = None
     try:
@@ -1942,8 +2068,7 @@ def linux_lifecycle(args):
         if bundle_fd is None:
             fail("release_mismatch", "Lifecycle bundle is missing.")
         bundle = {}
-        for name in names:
-            filename = name + ".py"
+        for filename in tuple(name + ".py" for name in names) + ("run-service.sh",):
             spec = metadata["lifecycle/" + filename]
             if check_file(bundle_fd, filename, spec) != "match":
                 fail("release_mismatch", "Lifecycle bundle differs from manifest.")
@@ -1999,6 +2124,8 @@ def main():
             result = linux_lifecycle(args)
         elif operation == "observe_installed":
             result = observe_installed(args)
+        elif operation == "owned_lifecycle":
+            result = observe_installed(args, owned=True)
         elif operation == "prepare":
             result = prepare(args)
         elif operation == "put":
