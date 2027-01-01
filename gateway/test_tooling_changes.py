@@ -3,6 +3,14 @@ from tooling_changes import affects_cli
 
 
 class ToolingChangeTests(unittest.TestCase):
+
+    def test_remote_update_selects_cli_regressions(self):
+        for path in ("gateway/installer_ssh.py", "gateway/remote_linux_runtime.py",
+                     "gateway/test_remote_linux_runtime.py",
+                     "gateway/opencode/test_update_journal_integration.py"):
+            with self.subTest(path=path):
+                self.assertTrue(affects_cli(path))
+
     def test_forge_relay_selects_cli_regressions(self):
         for name in ("subscription_routes.py", "scoped_auto.py", "test_attempt_scope.py"):
             self.assertTrue(affects_cli("gateway/forge/" + name))

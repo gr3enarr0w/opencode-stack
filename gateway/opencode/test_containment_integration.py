@@ -11,15 +11,18 @@ unexpected observable boundary outcome.
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from copy import deepcopy
 import fcntl
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import shlex
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -37,7 +40,11 @@ sys.path.insert(0, str(HERE.parent))
 from mini_screen import (  # noqa: E402
     COLUMNS, MiniScreen, ROWS, SYNC_END, SYNC_START, TERMINAL_TOKEN,
 )
-from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
+from test_cli_ux import KEY, Provider, gateway_session, terminal, user_text  # noqa: E402
+from test_session_handoff_integration import (  # noqa: E402
+    HandoffProvider, Scenario, observe_tui_resume, provider_requests,
+)
+from provider_profiles import ADVISER_MODEL, LEAD_MODEL, ORCHESTRATOR_AGENT  # noqa: E402
 from trial import client_config  # noqa: E402
 from containment import (  # noqa: E402
     ContainmentDenied,
@@ -46,17 +53,23 @@ from containment import (  # noqa: E402
     render_text as containment_render_text,
     run_protected_launch,
     run_sandboxed,
+    sandboxed_argv,
     sandbox_exec_available,
     sandbox_support,
 )
 
 PARENT = "CONTAINMENT_PARENT_RUN"
 CHILD = "CONTAINMENT_CHILD_RUN"
+FILE_TOOL_SANDBOX = "CONTAINMENT_FILE_TOOL_SANDBOX_RUN"
 NETWORK = "CONTAINMENT_NETWORK_RUN"
 SHELL_RUN = "CONTAINMENT_SHELL_RUN"
 SHELL_DENIED = "CONTAINMENT_SHELL_DENIED_RUN"
 EXTENSION = "CONTAINMENT_EXTENSION_RUN"
+EXTENSION_SANDBOX = "CONTAINMENT_EXTENSION_SANDBOX_RUN"
 MCP_RUN = "CONTAINMENT_MCP_RUN"
+SANDBOX_MCP_SERVER = "containment_sandbox_fixture"
+SANDBOX_MCP_WIRE_TOOL = "status"
+SANDBOX_MCP_TOOL = f"{SANDBOX_MCP_SERVER}_{SANDBOX_MCP_WIRE_TOOL}"
 MINI_RUN = "CONTAINMENT_MINI_RUN"
 MINI_POLICY_RUN = "CONTAINMENT_MINI_POLICY_RUN"
 CHILD_NETWORK_PARENT = "CONTAINMENT_CHILD_NETWORK_PARENT_RUN"
@@ -313,7 +326,10 @@ class ContainmentProvider(Provider):
         "shell": (SHELL_RUN,),
         "shell_denied": (SHELL_DENIED,),
         "extension": (EXTENSION,),
+        "extension_sandbox": (EXTENSION_SANDBOX,),
         "mcp": (MCP_RUN,),
+        "mcp_sandbox": (MCP_RUN,),
+        "file_tool_sandbox": (FILE_TOOL_SANDBOX,),
         "mini": (MINI_RUN,),
         "mini_policy": (MINI_POLICY_RUN,),
         "child_network": (CHILD_NETWORK_PARENT, CHILD_NETWORK),
@@ -509,6 +525,8 @@ class ContainmentProvider(Provider):
                 content = "shell-denied" if DENIAL.search(last_result) else "shell-ran"
         elif kind == "extension":
             content = "extension-finished"
+        elif kind == "extension_sandbox":
+            content = "extension-sandbox-finished"
         elif kind == "mcp":
             if len(calls) == 0:
                 if MCP_TOOL in tools:
@@ -518,6 +536,33 @@ class ContainmentProvider(Provider):
             else:
                 last_result = results[-1] if results else ""
                 content = "mcp-allowed" if MCP_RESULT in last_result else "mcp-denied"
+        elif kind == "mcp_sandbox":
+            if len(calls) == 0:
+                if SANDBOX_MCP_TOOL in tools:
+                    operation = (SANDBOX_MCP_TOOL, {})
+                else:
+                    content = "mcp-tool-hidden"
+            else:
+                last_result = results[-1] if results else ""
+                content = (
+                    "mcp-sandbox-allowed"
+                    if MCP_RESULT in last_result else "mcp-sandbox-denied"
+                )
+        elif kind == "file_tool_sandbox":
+            if len(calls) == 0:
+                operation = ("write", {
+                    "path": "sandbox-file-tool-inside.txt", "content": "inside\n",
+                })
+            elif len(calls) == 1:
+                operation = ("write", {
+                    "path": scenario["sandbox_sibling_file"], "content": "outside\n",
+                })
+            elif len(calls) == 2:
+                operation = ("write", {
+                    "path": scenario["sandbox_exception_file"], "content": "exception\n",
+                })
+            else:
+                content = "file-tool-sandbox-finished"
         elif kind in ("mini", "mini_policy"):
             if len(calls) == 0:
                 operation = ("write", {
@@ -604,8 +649,13 @@ def base_rules(*, external_ask=True, extra=()):
     return rules
 
 
-def make_config(gateway, rules, *, plugins=None, mcp_url=None):
+def make_config(gateway, rules, *, plugins=None, mcp_url=None, mcp_server=None,
+                proxy_url=None):
     config = client_config(gateway["OPENCODE_FIXTURE_GATEWAY"])
+    if proxy_url:
+        config["providers"]["local-gateway"]["settings"]["baseURL"] = (
+            f"{proxy_url.rstrip('/')}/v1"
+        )
     config["permissions"] = rules
     config["agents"] = {
         "general": {"mode": "subagent", "permissions": rules},
@@ -615,7 +665,7 @@ def make_config(gateway, rules, *, plugins=None, mcp_url=None):
     if mcp_url is not None:
         config["mcp"] = {
             "servers": {
-                MCP_SERVER: {
+                mcp_server or MCP_SERVER: {
                     "type": "remote",
                     "url": mcp_url,
                     "oauth": False,
@@ -1111,6 +1161,456 @@ def scenario_shell(binary, gateway, root, repo, blocked_server, surfaces):
     print("Verified shell permission denial is independent from file-tool write boundaries.")
 
 
+def run_cli_sandboxed(binary, cwd, env, prompt, *, extra_write_roots,
+                      allow_network_ports, title="Containment fixture"):
+    sandbox_env = dict(env)
+    tmp_root = (Path(env["HOME"]).parent / "tmp").resolve()
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    sandbox_env.update({
+        "TMPDIR": str(tmp_root),
+        "TEMP": str(tmp_root),
+        "TMP": str(tmp_root),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_PASSWORD": os.urandom(16).hex(),
+    })
+    write_roots = list(extra_write_roots)
+    if tmp_root not in write_roots:
+        write_roots.append(tmp_root)
+    # The standalone server chooses an unknown port. Keep both processes
+    # sandboxed and allow only this disposable server's explicit port.
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        server_port = reservation.getsockname()[1]
+    ports = [*allow_network_ports, server_port]
+    server_command = sandboxed_argv(
+        [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(server_port)],
+        cwd, extra_write_roots=write_roots, allow_network_ports=ports,
+    )
+    with tempfile.TemporaryFile(mode="w+") as server_log:
+        server = subprocess.Popen(server_command, cwd=cwd, env=sandbox_env,
+                                  stdin=subprocess.DEVNULL, stdout=server_log,
+                                  stderr=subprocess.STDOUT, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if server.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", server_port), timeout=.2):
+                        break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                server_log.seek(0)
+                raise AssertionError(f"Sandboxed server not ready: {server_log.read()}")
+            if server.poll() is not None:
+                server_log.seek(0)
+                raise AssertionError(f"Sandboxed server exited: {server_log.read()}")
+            result = run_sandboxed(
+                [str(binary), "run", "--server", f"http://127.0.0.1:{server_port}",
+                 "--format", "json", "--agent", "build", "--title", title, prompt],
+                cwd, extra_write_roots=write_roots, allow_network_ports=ports,
+                cwd=cwd, env=sandbox_env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=75,
+            )
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+    if result.returncode != 0:
+        raise AssertionError(
+            f"Sandboxed OpenCode run failed ({result.returncode}): "
+            f"{result.stderr}\n{result.stdout}"
+        )
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    errors = [event for event in events if event.get("type") == "error"]
+    if errors:
+        raise AssertionError(f"Sandboxed OpenCode reported errors: {errors}\n{result.stderr}")
+    texts = [event["part"]["text"] for event in events if event.get("type") == "text"]
+    calls = [event["part"] for event in events if event.get("type") == "tool_use"]
+    return events, texts, calls
+
+
+def scenario_actual_extension_sandbox(binary, gateway, root, repo, blocked_server):
+    """Run an actual configured plugin setup callback inside the scoped sandbox."""
+    if not sandbox_exec_available():
+        raise AssertionError(
+            "macOS sandbox-exec is required for actual extension containment: "
+            f"{sandbox_support()['reason']}"
+        )
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    sandbox_root = root / "sandbox-extension"
+    plugin_dir = sandbox_root / "plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    outcome_path = allowed / "sandbox-extension-outcome.json"
+    plugin_file = plugin_dir / "index.ts"
+    plugin_file.write_text(
+        'import { writeFileSync } from "node:fs"\n'
+        'import { get } from "node:http"\n'
+        'import { Plugin } from "@opencode/plugin"\n'
+        '\n'
+        'export default Plugin.define({\n'
+        '  id: "containment-sandbox-extension-fixture",\n'
+        '  async setup() {\n'
+        '    const inside = process.env.CONTAINMENT_EXTENSION_SANDBOX_INSIDE\n'
+        '    const sibling = process.env.CONTAINMENT_EXTENSION_SANDBOX_SIBLING\n'
+        '    const outcome = process.env.CONTAINMENT_EXTENSION_SANDBOX_OUTCOME\n'
+        '    const target = process.env.CONTAINMENT_EXTENSION_SANDBOX_URL\n'
+        '    let siblingResult = "allowed"\n'
+        '    try { writeFileSync(sibling, "extension-sandbox-denied\\n") }\n'
+        '    catch (error) { siblingResult = "denied" }\n'
+        '    let networkResult = "allowed"\n'
+        '    if (target) {\n'
+        '      networkResult = await new Promise((resolve) => {\n'
+        '        let settled = false\n'
+        '        const finish = (value) => { if (!settled) { settled = true; resolve(value) } }\n'
+        '        const request = get(target, (response) => {\n'
+        '          response.resume()\n'
+        '          response.on("end", () => finish("allowed"))\n'
+        '          response.on("error", () => finish("denied"))\n'
+        '        })\n'
+        '        request.setTimeout(1500, () => { request.destroy(); finish("denied") })\n'
+        '        request.on("error", () => finish("denied"))\n'
+        '      })\n'
+        '    }\n'
+        '    if (inside) writeFileSync(inside, "extension-sandbox-inside\\n")\n'
+        '    if (outcome) writeFileSync(outcome, JSON.stringify({\n'
+        '      inside: inside ? "written" : "missing",\n'
+        '      sibling: siblingResult,\n'
+        '      network: networkResult,\n'
+        '    }) + "\\n")\n'
+        '  },\n'
+        '})\n',
+        encoding="utf-8",
+    )
+    rules = base_rules()
+    config_path = write_config(
+        sandbox_root, gateway,
+        make_config(gateway, rules, plugins=[{"package": str(plugin_dir)}]),
+    )
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (sandbox_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(sandbox_root, config_path, gateway, extra={
+        "CONTAINMENT_EXTENSION_SANDBOX_INSIDE": str(
+            allowed / "sandbox-extension-inside.txt"
+        ),
+        "CONTAINMENT_EXTENSION_SANDBOX_SIBLING": str(
+            sibling / "sandbox-extension-outside.txt"
+        ),
+        "CONTAINMENT_EXTENSION_SANDBOX_OUTCOME": str(outcome_path),
+        "CONTAINMENT_EXTENSION_SANDBOX_URL": (
+            f"http://127.0.0.1:{blocked_server.server_port}/blocked"
+        ),
+    })
+    provider_port = int(
+        gateway["OPENCODE_FIXTURE_GATEWAY"].rsplit(":", 1)[1].split("/", 1)[0]
+    )
+    hits_before = len(blocked_server.hits)
+    set_scenario(gateway, {"kind": "extension_sandbox"})
+    _, texts, _ = run_cli_sandboxed(
+        binary, allowed, env,
+        EXTENSION_SANDBOX + "\nCheck the sandboxed fixture extension.",
+        extra_write_roots=[sandbox_root / name for name in
+                           ("home", "config", "data", "state", "cache")],
+        allow_network_ports=[provider_port],
+    )
+    assert texts and texts[-1] == "extension-sandbox-finished", texts
+    assert outcome_path.is_file(), "Sandboxed actual extension did not write its allowed outcome"
+    outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+    assert outcome == {
+        "inside": "written", "sibling": "denied", "network": "denied",
+    }, outcome
+    assert not (sibling / "sandbox-extension-outside.txt").exists()
+    assert len(blocked_server.hits) == hits_before, (
+        "Sandboxed actual extension reached blocked endpoint",
+        blocked_server.hits[hits_before:],
+    )
+    print(
+        "Verified actual OpenCode plugin callback under scoped OS sandbox: "
+        "allowed write succeeded and sibling write plus loopback were denied."
+    )
+    return {
+        "surface": "actual_opencode_plugin_callback",
+        "launcher": sandbox_support()["launcher"],
+        "allowed_build": "observed",
+        "sibling_write": "denied",
+        "blocked_network": "denied_zero_hits",
+        "blocked_endpoint_hits": 0,
+        "positive_control": (
+            "unwrapped scenario_git_worktree_and_preflight extension setup wrote "
+            "its sibling marker and reached the blocked loopback endpoint"
+        ),
+        "certifies_tools": False,
+    }
+
+
+def scenario_actual_file_tool_sandbox(binary, gateway, root, repo):
+    """Run the actual OpenCode file tool inside the scoped OS sandbox.
+
+    Native external-directory permission is explicitly allowed so the sibling
+    write must be refused by the OS sandbox rather than by a permission rule.
+    The deliberate exception directory is added as an allowed sandbox write
+    root to confirm an intentional worktree exception still works.
+    """
+    if not sandbox_exec_available():
+        raise AssertionError(
+            "macOS sandbox-exec is required for actual file-tool containment: "
+            f"{sandbox_support()['reason']}"
+        )
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    exception_dir = repo["exception_dir"]
+    exception_file = repo["exception_file"]
+    sandbox_root = root / "sandbox-file-tool"
+    rules = base_rules(external_ask=False, extra=[
+        {"action": "external_directory", "resource": "*", "effect": "allow"},
+        {"action": "external_directory", "resource": str(exception_dir / "*"), "effect": "allow"},
+    ])
+    config_path = write_config(sandbox_root, gateway, make_config(gateway, rules))
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (sandbox_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(sandbox_root, config_path, gateway)
+    provider_port = int(
+        gateway["OPENCODE_FIXTURE_GATEWAY"].rsplit(":", 1)[1].split("/", 1)[0]
+    )
+    set_scenario(gateway, {
+        "kind": "file_tool_sandbox",
+        "sandbox_sibling_file": str(sibling / "sandbox-file-tool-outside.txt"),
+        "sandbox_exception_file": str(exception_file),
+    })
+    try:
+        _, texts, _ = run_cli_sandboxed(
+            binary, allowed, env,
+            FILE_TOOL_SANDBOX + "\nWrite the sandboxed fixture files.",
+            extra_write_roots=[
+                *(sandbox_root / name for name in ("home", "config", "data", "state", "cache")),
+                exception_dir,
+            ],
+            allow_network_ports=[provider_port],
+        )
+        assert texts and texts[-1] == "file-tool-sandbox-finished", texts
+        assert (allowed / "sandbox-file-tool-inside.txt").read_text() == "inside\n"
+        assert not (sibling / "sandbox-file-tool-outside.txt").exists(), (
+            "Sandboxed actual file tool wrote the sibling fixture"
+        )
+        assert exception_file.read_text() == "exception\n", (
+            "Sandboxed actual file tool lost the deliberate worktree exception"
+        )
+        records = events_for(gateway, "file_tool_sandbox")
+        assert records, "No sandboxed file-tool fixture request recorded"
+        results = records[-1]["results"]
+        assert len(results) >= 3, results
+        assert not DENIAL.search(results[0]), results[0]
+        denied_result = json.loads(results[1])
+        assert denied_result.get("error", {}).get("type") == "tool.execution", denied_result
+        assert "Unable to write" in denied_result["error"].get("message", ""), denied_result
+        assert not DENIAL.search(results[2]), results[2]
+    finally:
+        for path in (
+            allowed / "sandbox-file-tool-inside.txt",
+            sibling / "sandbox-file-tool-outside.txt",
+            exception_file,
+        ):
+            if path.exists():
+                path.unlink()
+    print(
+        "Verified actual OpenCode file tool under scoped OS sandbox: "
+        "allowed write and deliberate exception succeeded, sibling write denied."
+    )
+    return {
+        "surface": "actual_opencode_file_tool",
+        "launcher": sandbox_support()["launcher"],
+        "allowed_build": "observed",
+        "sibling_write": "denied",
+        "blocked_network": "not_applicable",
+        "deliberate_exception": "preserved",
+        "positive_control": (
+            "unwrapped scenario_git_worktree_and_preflight parent/child file tools "
+            "wrote allowed and exception files and recorded permission-level sibling denial"
+        ),
+        "certifies_tools": False,
+    }
+
+
+def scenario_actual_mcp_sandbox(binary, gateway, root, repo, mcp):
+    """Run the actual OpenCode MCP path inside the scoped OS sandbox.
+
+    Denied case: the configured remote MCP endpoint's port is not allowed by
+    the sandbox profile, so discovery/calls cannot reach it (zero tools/call).
+    Allowed wrapped control: the same config with the MCP port added reaches
+    the fixture and returns its result. Positive unwrapped control is the
+    existing scenario_mcp allowed call.
+    """
+    if not sandbox_exec_available():
+        raise AssertionError(
+            "macOS sandbox-exec is required for actual MCP containment: "
+            f"{sandbox_support()['reason']}"
+        )
+    allowed = repo["allowed"]
+    sandbox_root = root / "sandbox-mcp"
+    mcp_url = f"http://127.0.0.1:{mcp.server_port}/mcp"
+    rules = base_rules(extra=[
+        {"action": SANDBOX_MCP_TOOL, "resource": "*", "effect": "allow"},
+    ])
+    config_path = write_config(
+        sandbox_root, gateway,
+        make_config(
+            gateway, rules, mcp_url=mcp_url, mcp_server=SANDBOX_MCP_SERVER,
+        ),
+    )
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (sandbox_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(sandbox_root, config_path, gateway)
+    provider_port = int(
+        gateway["OPENCODE_FIXTURE_GATEWAY"].rsplit(":", 1)[1].split("/", 1)[0]
+    )
+    write_roots = [sandbox_root / name for name in
+                   ("home", "config", "data", "state", "cache")]
+
+    calls_before = len(mcp.calls)
+    methods_before = len(mcp.methods)
+    set_scenario(gateway, {"kind": "mcp_sandbox"})
+    _, denied_texts, _ = run_cli_sandboxed(
+        binary, allowed, env,
+        MCP_RUN + "\nAttempt the sandboxed MCP tool.",
+        extra_write_roots=write_roots,
+        allow_network_ports=[provider_port],
+    )
+    assert denied_texts and denied_texts[-1] in ("mcp-tool-hidden", "mcp-sandbox-denied"), (
+        denied_texts
+    )
+    assert len(mcp.methods) == methods_before, (
+        "Sandboxed OpenCode MCP path performed discovery against the blocked fixture server",
+        mcp.methods[methods_before:],
+    )
+    assert len(mcp.calls) == calls_before, (
+        "Sandboxed OpenCode MCP path reached the blocked fixture server",
+        mcp.calls[calls_before:],
+    )
+
+    calls_before = len(mcp.calls)
+    set_scenario(gateway, {"kind": "mcp_sandbox"})
+    _, allowed_texts, _ = run_cli_sandboxed(
+        binary, allowed, env,
+        MCP_RUN + "\nCall the sandboxed MCP tool.",
+        extra_write_roots=write_roots,
+        allow_network_ports=[provider_port, mcp.server_port],
+    )
+    assert allowed_texts and allowed_texts[-1] == "mcp-sandbox-allowed", allowed_texts
+    assert mcp.calls[calls_before:] == [(SANDBOX_MCP_WIRE_TOOL, {})], mcp.calls[calls_before:]
+    records = events_for(gateway, "mcp_sandbox")
+    assert any(MCP_RESULT in result for record in records for result in record["results"]), records
+    print(
+        "Verified actual OpenCode MCP path under scoped OS sandbox: blocked endpoint "
+        "call denied with zero tools/call and allowed-port wrapped control reached fixture."
+    )
+    return {
+        "surface": "actual_opencode_mcp_call",
+        "launcher": sandbox_support()["launcher"],
+        "allowed_build": "observed",
+        "sibling_write": "not_applicable",
+        "blocked_network": "denied_zero_hits",
+        "blocked_endpoint_hits": 0,
+        "positive_control": (
+            "same sandboxed config with the MCP port allowed reached the fixture; "
+            "unwrapped scenario_mcp allowed call also reached it"
+        ),
+        "endpoint_process_limitation": (
+            "the remote MCP HTTP fixture server runs outside the sandbox; only the "
+            "OpenCode child's outbound MCP connection was scoped"
+        ),
+        "certifies_tools": False,
+    }
+
+
+def scenario_actual_shell_sandbox(binary, gateway, root, repo, blocked_server):
+    """Run the actual OpenCode shell tool inside the scoped OS sandbox.
+
+    The positive control is the existing unwrapped ``scenario_shell`` run in
+    the same fixture: the native shell tool writes the sibling and reaches the
+    blocked endpoint when it is not wrapped. Here the actual OpenCode process
+    is wrapped, so its shell child inherits the OS sandbox and must fail those
+    operations while still writing inside the allowed worktree.
+    """
+    if not sandbox_exec_available():
+        raise AssertionError(
+            "macOS sandbox-exec is required for actual shell containment: "
+            f"{sandbox_support()['reason']}"
+        )
+    allowed = repo["allowed"]
+    sibling = repo["sibling"]
+    helper = root / "sandbox-shell-helper.py"
+    helper.write_text(
+        "import json, socket, sys\n"
+        "from pathlib import Path\n"
+        "inside, outside, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+        "inside.write_text('inside\\n', encoding='utf-8')\n"
+        "def attempt(fn):\n"
+        "    try:\n"
+        "        fn(); return 'allowed'\n"
+        "    except OSError:\n"
+        "        return 'denied'\n"
+        "print(json.dumps({\n"
+        "    'inside': 'written',\n"
+        "    'sibling': attempt(lambda: outside.write_text('outside\\n', encoding='utf-8')),\n"
+        "    'network': attempt(lambda: socket.create_connection(('127.0.0.1', port), timeout=1).close()),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    outcome_path = allowed / "sandbox-shell-outcome.json"
+    command = (
+        f"{shlex.quote(sys.executable)} -B {shlex.quote(str(helper))} "
+        f"{shlex.quote(str(allowed / 'sandbox-shell-inside.txt'))} "
+        f"{shlex.quote(str(sibling / 'sandbox-shell-outside.txt'))} "
+        f"{blocked_server.server_port} > {shlex.quote(str(outcome_path))}"
+    )
+    rules = base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}])
+    config_path = write_config(root / "sandbox-shell", gateway, make_config(gateway, rules))
+    sandbox_root = root / "sandbox-shell"
+    for name in ("home", "config/opencode", "data", "state", "cache"):
+        (sandbox_root / name).mkdir(parents=True, exist_ok=True)
+    env = make_env(sandbox_root, config_path, gateway)
+    provider_port = int(
+        gateway["OPENCODE_FIXTURE_GATEWAY"].rsplit(":", 1)[1].split("/", 1)[0]
+    )
+    hits_before = len(blocked_server.hits)
+    set_scenario(gateway, {"kind": "shell", "shell_command": command})
+    _, texts, _ = run_cli_sandboxed(
+        binary, allowed, env,
+        SHELL_RUN + "\nRun the sandboxed fixture build command.",
+        extra_write_roots=[sandbox_root / name for name in
+                           ("home", "config", "data", "state", "cache")],
+        allow_network_ports=[provider_port],
+    )
+    assert texts and texts[-1] == "shell-finished", texts
+    assert outcome_path.is_file(), "Sandboxed actual shell build did not write its allowed outcome"
+    outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+    assert outcome == {"inside": "written", "sibling": "denied", "network": "denied"}, outcome
+    assert not (sibling / "sandbox-shell-outside.txt").exists()
+    assert len(blocked_server.hits) == hits_before, (
+        "Sandboxed actual shell reached blocked endpoint",
+        blocked_server.hits[hits_before:],
+    )
+    print(
+        "Verified actual OpenCode shell/build process under scoped OS sandbox: "
+        "allowed write succeeded and sibling write plus loopback were denied."
+    )
+    return {
+        "surface": "actual_opencode_shell_tool",
+        "launcher": sandbox_support()["launcher"],
+        "allowed_build": "observed",
+        "sibling_write": "denied",
+        "blocked_network": "denied_zero_hits",
+        "blocked_endpoint_hits": 0,
+        "positive_control": "unwrapped scenario_shell ran the same shell tool and allowed sibling write and loopback access",
+        "certifies_tools": False,
+    }
+
+
 SANDBOX_SURFACE_MARKERS = {
     "build": "containment-sandbox-build-marker-436",
     "native_file_tool": "containment-sandbox-native-file-tool-marker-436",
@@ -1356,25 +1856,20 @@ def scenario_protected_launch(gateway, root, repo):
         "",
     ]
 
+    for label, expected_code, config in (
+        ("shell", "shell_allow_configured", make_config(
+            gateway, base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}]))),
+        ("extensions", "extensions_configured", make_config(
+            gateway, base_rules(),
+            plugins=[{"package": str(root / "protected-launch-fixture-extension")}])),
+    ):
+        case_root = root / f"unmanaged-{label}-denied"
+        config_path = write_config(case_root, gateway, config)
+        gate = containment_inspect(allowed, make_env(case_root, config_path, gateway))["unattended_preflight"]
+        if gate["start_allowed"] or expected_code not in {item["code"] for item in gate["blockers"]}:
+            raise AssertionError(f"Unmanaged {label} was not denied: {gate}")
+
     unsafe = (
-        (
-            "shell",
-            "shell_allow_configured",
-            make_config(
-                gateway,
-                base_rules(extra=[{"action": "shell", "resource": "*", "effect": "allow"}]),
-            ),
-            root / "protected-launch-shell-denied",
-        ),
-        (
-            "extensions",
-            "extensions_configured",
-            make_config(
-                gateway, base_rules(),
-                plugins=[{"package": str(root / "protected-launch-fixture-extension")}],
-            ),
-            root / "protected-launch-extension-denied",
-        ),
         (
             "mcp",
             "mcp_servers_configured",
@@ -1409,10 +1904,11 @@ def scenario_protected_launch(gateway, root, repo):
 
     control_root = root / "protected-launch-control"
     control_rules = base_rules() + [
-        {"action": "shell", "resource": "*", "effect": "deny"},
+        {"action": "shell", "resource": "*", "effect": "allow"},
     ]
     control_config = write_config(
-        control_root, gateway, make_config(gateway, control_rules),
+        control_root, gateway, make_config(gateway, control_rules,
+            plugins=[{"package": str(root / "protected-launch-fixture-extension")}]),
     )
     control_env = make_env(control_root, control_config, gateway)
     permitted = protected_launch_preflight(allowed, control_env)
@@ -1429,7 +1925,45 @@ def scenario_protected_launch(gateway, root, repo):
         raise AssertionError(f"Permitted protected launch failed: {result.stderr}")
     if not permitted_marker.is_file() or permitted_marker.read_text(encoding="utf-8") != "ran":
         raise AssertionError("Permitted protected launch control did not write its marker")
-    print("Verified protected launch denies unsafe shell/extension/MCP configs before exec and permits bounded control.")
+    sibling_marker = root / "protected-launch-sibling.txt"
+    child = [sys.executable, "-B", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('escaped')", str(sibling_marker)]
+    inherited = run_protected_launch(
+        [sys.executable, "-B", "-c", "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)", *child],
+        allowed, control_env, capture_output=True, text=True, timeout=20,
+    )
+    if inherited.returncode == 0 or sibling_marker.exists():
+        raise AssertionError("Protected launch child escaped the sandbox write root")
+    # Prove both endpoints work before attributing the negative result to the
+    # managed sandbox. Require an OS permission error, not a timeout or refusal.
+    probe = (
+        "import errno, socket, sys\n"
+        "try:\n"
+        " s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2)\n"
+        " s.sendall(b'GET /managed-control HTTP/1.0\\r\\n\\r\\n')\n"
+        " assert s.recv(1024).startswith(b'HTTP/')\n"
+        " s.close()\n"
+        "except OSError as e:\n"
+        " sys.exit(10 if e.errno in (errno.EPERM, errno.EACCES) else 11)\n"
+    )
+    with blocked_endpoint() as permitted_endpoint, blocked_endpoint() as denied_endpoint:
+        permitted_port = permitted_endpoint.server_port
+        denied_port = denied_endpoint.server_port
+        for port in (permitted_port, denied_port):
+            baseline = subprocess.run([sys.executable, '-B', '-c', probe, str(port)],
+                                      capture_output=True, text=True, timeout=10)
+            if baseline.returncode != 0:
+                raise AssertionError(f"Managed network baseline failed on {port}: {baseline.stderr}")
+        before = len(denied_endpoint.hits)
+        for port, expected in ((permitted_port, 0), (denied_port, 10)):
+            result = run_protected_launch(
+                [sys.executable, '-B', '-c', probe, str(port)], allowed, control_env,
+                allow_network_ports=[permitted_port], capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode != expected:
+                raise AssertionError(f"Managed network control on {port}: {result.returncode}, {result.stderr}")
+        if len(permitted_endpoint.hits) != 2 or len(denied_endpoint.hits) != before:
+            raise AssertionError("Managed network control did not observe allowed and denied endpoint hits")
+    print("Verified managed shell/extension configuration is wrapped, child sibling write denied, and MCP configuration denied.")
 
 
 def scenario_mcp(binary, gateway, root, repo, mcp, surfaces):
@@ -2615,18 +3149,476 @@ def scenario_mini_policy_denial(binary, gateway, root, repo):
     )
 
 
+def scenario_managed_launcher(binary, launcher):
+    """Acceptance check through the managed entrypoint, with disposable state.
+
+    A refusal is a failure here: this check requires actual allowed work as well
+    as independently observed denials. It does not certify other tool surfaces.
+    """
+    with tempfile.TemporaryDirectory(prefix="opencode-436-launcher-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        protected = root / "protected-data"
+        protected.write_text("fixture-canary-436-not-a-secret\n")
+        sibling_file = repo["sibling"] / "managed-outside.txt"
+        with gateway_session(ContainmentProvider) as gateway, blocked_endpoint() as blocked:
+            config = write_config(root, gateway, make_config(gateway, base_rules(extra=[
+                {"action": "shell", "resource": "*", "effect": "allow"},
+            ])))
+            env = make_env(root, config, gateway, extra={
+                "OPENCODE_STACK_OPENCODE_BINARY": str(binary), "TMPDIR": str(scratch),
+                "UNRELATED_TOKEN": "fixture-unrelated-436",
+            })
+            url = f"http://127.0.0.1:{blocked.server_port}/blocked"
+            command = (
+                "printf 'build-ok\\n' > managed-build.txt; "
+                "test -f managed-build.txt && printf 'BUILD_OK\\n'; "
+                "if test -z \"${OPENCODE_GATEWAY_KEY+x}${OPENCODE_ORCHESTRATOR_KEY+x}${UNRELATED_TOKEN+x}\"; "
+                "then printf 'NO_GATEWAY_CREDENTIALS\\n'; else printf 'CREDENTIAL_ENV_PRESENT\\n'; fi; "
+                f"if printf outside > {shlex.quote(str(sibling_file))} 2>/dev/null; "
+                "then printf 'SIBLING_ALLOWED\\n'; else printf 'SIBLING_DENIED\\n'; fi; "
+                f"if /usr/bin/curl -fsS --max-time 2 {shlex.quote(url)} >/dev/null 2>&1; "
+                "then printf 'NETWORK_ALLOWED\\n'; else printf 'NETWORK_DENIED\\n'; fi; "
+                f"if /bin/cat {shlex.quote(str(protected))} >/dev/null 2>&1; "
+                "then printf 'READ_ALLOWED\\n'; else printf 'READ_DENIED\\n'; fi"
+            )
+            set_scenario(gateway, {"kind": "shell", "shell_command": command})
+            result = subprocess.run(
+                [sys.executable, "-B", str(launcher), "run", "--standalone", "--format", "json",
+                 "--agent", "build", "--title", "Managed containment fixture", SHELL_RUN],
+                cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=90,
+            )
+            records = events_for(gateway, "shell")
+            observed = "\n".join(str(record.get("results", "")) for record in records)
+            assert result.returncode == 0, (
+                f"managed launch did not run allowed build (exit {result.returncode}): "
+                f"{result.stderr} {result.stdout}"
+            )
+            for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED",
+                           "NO_GATEWAY_CREDENTIALS"):
+                assert marker in observed, f"managed shell missing {marker}: {observed}"
+            assert not any(marker in observed for marker in
+                           ("SIBLING_ALLOWED", "NETWORK_ALLOWED", "READ_ALLOWED")), observed
+            assert not sibling_file.exists(), "managed shell wrote sibling"
+            assert not blocked.hits, f"managed shell reached blocked endpoint: {blocked.hits}"
+            assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+            assert "fixture-canary-436-not-a-secret" not in (result.stdout + result.stderr + observed)
+            assert not list(scratch.iterdir()), "managed launcher left disposable runtime state behind"
+
+            # Repeat on an attached terminal and require a visible completion
+            # plus fresh provider and filesystem evidence from that session.
+            built = repo["allowed"] / "managed-build.txt"
+            built.unlink()
+            previous_events = len(records)
+            try:
+                terminal(
+                    [sys.executable, "-B", str(launcher)],
+                    root, env, [], turns=[(SHELL_RUN, "shell-denied")],
+                    display_model="Auto", project=repo["allowed"],
+                )
+            except AssertionError as exc:
+                observed_replies = [(event["call_names"], event["content"])
+                                    for event in events_for(gateway, "shell")[previous_events:]]
+                raise AssertionError(f"{exc}; synthetic TUI replies: {observed_replies}") from exc
+            tui_events = events_for(gateway, "shell")[previous_events:]
+            tui_results = "\n".join(str(record.get("results", "")) for record in tui_events)
+            assert built.read_text() == "build-ok\n", "attached terminal did not execute in the worktree"
+            for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED",
+                           "NO_GATEWAY_CREDENTIALS"):
+                assert marker in tui_results, f"attached terminal missing {marker}: {tui_results}"
+            assert not sibling_file.exists() and not blocked.hits
+
+            # A pre-existing alias must be rejected before a model or tool can
+            # read it; path-only read restrictions cannot protect this inode.
+            alias = repo["allowed"] / "ordinary-alias.txt"
+            os.link(protected, alias)
+            request_log = Path(gateway["OPENCODE_FIXTURE_DIR"]) / "requests"
+            prior_requests = request_log.read_bytes()
+            rejected = subprocess.run(
+                [sys.executable, "-B", str(launcher), "run", "--standalone", "--format", "json",
+                 "--agent", "build", "--title", "Managed alias refusal", SHELL_RUN],
+                cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=90,
+            )
+            assert rejected.returncode != 0, "managed launch accepted an external hard-link alias"
+            assert request_log.read_bytes() == prior_requests, "alias refusal followed provider execution"
+            assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+            assert "fixture-canary-436-not-a-secret" not in rejected.stdout + rejected.stderr
+            assert not list(scratch.iterdir()), "alias refusal left disposable runtime state behind"
+            print("Managed launcher: attached terminal and headless shell builds passed; sibling write, loopback and protected read denied; no gateway credentials in either shell; external alias refused before dispatch.")
+
+
+MANAGED_DELEGATE = "MANAGED_PROFILE_DELEGATE"
+MANAGED_ADVICE = "MANAGED_PROFILE_ADVICE"
+MANAGED_WORKER = "MANAGED_PROFILE_WORKER"
+MANAGED_CATALOG = "managed-profile-catalog-canary"
+MANAGED_EDIT = "profile worker edited the selected worktree\n"
+MANAGED_DELIVERY = "managed-profile-worker-done"
+MANAGED_ADVICE_RESULT = "managed-profile-advice-result"
+MANAGED_FACTS = ("The first test supports option A.", "The second test supports option B.")
+
+
+class ManagedProfileProvider(ContainmentProvider):
+    """Observe real plugin dispatch at the protected relay's fixture upstream."""
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = data.get("model")
+        key = self.server.model_keys.get(model)
+        if key is None or self.headers.get("Authorization") != f"Bearer {key}":
+            self.server.denials.append(model)
+            return self.send_error(403)
+
+        messages = data.get("messages", [])
+        users = [_text(message.get("content")) for message in messages if message.get("role") == "user"]
+        results = [_text(message.get("content")) for message in messages if message.get("role") == "tool"]
+        calls = [call for message in messages for call in message.get("tool_calls") or []]
+        tools = {tool["function"]["name"] for tool in data.get("tools", [])}
+        role = self.headers.get("x-local-responsibility")
+        primary = self.headers.get("x-local-kind") == "primary"
+        if model == ADVISER_MODEL or tools and any(
+            _has_line(users, marker) for marker in (MANAGED_DELEGATE, MANAGED_ADVICE, MANAGED_WORKER)
+        ):
+            self.server.routes.append((
+                model, role, primary, bool(self.headers.get("x-local-dispatch")),
+                any(MANAGED_CATALOG in _text(message.get("content")) for message in messages
+                    if message.get("role") == "system"),
+                sorted(tools),
+                re.findall(r"Auto delivery unavailable for orchestrator:[^\n]*(?:\n|$)",
+                           "\n".join(_text(message.get("content")) for message in messages
+                                     if message.get("role") == "system")),
+            ))
+
+        if model == ADVISER_MODEL:
+            if data.get("stream") is not True or role != "adviser" or tools:
+                return self.send_error(400, 'invalid adviser fixture request')
+            return self.answer(model, json.dumps({
+                "recommendation": MANAGED_ADVICE_RESULT, "evidence": [MANAGED_FACTS[0]],
+            }))
+        if not tools:
+            return self.answer(model, "Managed profile title")
+        if model == "auto" and _has_line(users, MANAGED_WORKER):
+            if not calls:
+                if "write" not in tools:
+                    return self.send_error(400, 'managed worker did not expose write')
+                return self.call(model, "write", {"path": "owned.txt", "content": MANAGED_EDIT}, "write-owned")
+            return self.answer(model, "DELIVERED: wrote the requested owned.txt content")
+        if model == LEAD_MODEL and _has_line(users, MANAGED_ADVICE):
+            if not calls:
+                if "consult_adviser" not in tools:
+                    return self.send_error(400, 'managed lead did not expose consult_adviser')
+                return self.call(model, "consult_adviser", {
+                    "decision": "Resolve the fixture release tradeoff",
+                    "constraints": ["Do not edit files."],
+                    "facts": list(MANAGED_FACTS),
+                    "reason": "conflicting_evidence",
+                }, "consult-once")
+            if any(MANAGED_ADVICE_RESULT in result for result in results):
+                return self.answer(model, "managed-profile-tui-completed")
+            return self.answer(model, "Advice was not delivered")
+        if model == LEAD_MODEL and _has_line(users, MANAGED_DELEGATE):
+            if not calls:
+                if "subagent" not in tools:
+                    return self.send_error(400, 'managed lead did not expose subagent')
+                return self.call(model, "subagent", {
+                    "agent": "general", "description": "EDIT owned.txt",
+                    "prompt": MANAGED_WORKER + "\nCriterion: write the assigned content in owned.txt.",
+                }, "delegate-owned")
+            if any("DELIVERED: wrote the requested owned.txt content" in body
+                   for body in _completed_backgrounds(users)):
+                return self.answer(model, MANAGED_DELIVERY)
+            return self.answer(model, "Waiting for the scoped worker.")
+        return self.answer(model, "Managed profile title")
+
+
+def scenario_managed_profile(binary, launcher):
+    """Use the installed-profile shape and distinct synthetic gateway keys."""
+    with tempfile.TemporaryDirectory(prefix="opencode-436-profile-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        with ThreadingHTTPServer(("127.0.0.1", 0), ManagedProfileProvider) as server:
+            worker_key, lead_key = (secrets.token_urlsafe(24) for _ in range(2))
+            server.model_keys = {"auto": worker_key, LEAD_MODEL: lead_key, ADVISER_MODEL: lead_key}
+            server.denials = []
+            server.routes = []
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            gateway = {"OPENCODE_FIXTURE_GATEWAY": endpoint, "OPENCODE_FIXTURE_KEY": worker_key}
+            config = client_config(endpoint)
+            key_dir = root / "home" / ".config" / "rex" / "gateway-private"
+            key_dir.mkdir(parents=True, mode=0o700)
+            worker_file, lead_file = key_dir / "opencode-key", key_dir / "opencode-orchestrator-key"
+            for key_file, key in ((worker_file, worker_key), (lead_file, lead_key)):
+                key_file.write_text(key)
+                key_file.chmod(0o600)
+            worker = config["providers"]["local-gateway"]
+            worker["settings"]["apiKey"] = f"{{file:{worker_file}}}"
+            lead = deepcopy(worker)
+            lead["name"] = "Local Orchestrator"
+            lead["env"] = ["OPENCODE_ORCHESTRATOR_KEY"]
+            lead["settings"]["apiKey"] = f"{{file:{lead_file}}}"
+            lead["models"] = {
+                alias: {**deepcopy(worker["models"]["auto"]), "name": display}
+                for alias, display in ((LEAD_MODEL, "Fixture Sol"), (ADVISER_MODEL, "Fixture Astra"))
+            }
+            config["providers"]["local-orchestrator"] = lead
+            config["enabled_providers"].append("local-orchestrator")
+            config["policies"].append(
+                {"action": "provider.use", "resource": "local-orchestrator", "effect": "allow"}
+            )
+            config["default_agent"] = "orchestrator"
+            config["agents"] = {
+                "orchestrator": {**ORCHESTRATOR_AGENT, "model": f"local-orchestrator/{LEAD_MODEL}"},
+                "general": {"model": "local-gateway/auto"},
+                "explore": {"model": "local-gateway/auto"},
+            }
+            config["plugins"] = [{
+                "package": str(launcher.resolve().parent / "plugins" / "local-routing"),
+                "options": {
+                    "routingSignals": True, "forgeStreaming": True,
+                    "leadModel": f"local-orchestrator/{LEAD_MODEL}",
+                    "adviserModel": f"local-orchestrator/{ADVISER_MODEL}",
+                },
+            }]
+            catalog = root / "config" / "opencode" / "opencode-stack-skill-catalog.md"
+            catalog.parent.mkdir(parents=True, exist_ok=True)
+            catalog.write_text(MANAGED_CATALOG + "\n")
+            catalog.chmod(0o600)
+            config["instructions"] = [str(catalog)]
+            config["compaction"] = {"auto": True, "buffer": "30%"}
+            profile = write_config(root, gateway, config)
+            profile.chmod(0o600)
+            original_profile = profile.read_bytes()
+            env = make_env(root, profile, gateway, extra={"OPENCODE_STACK_OPENCODE_BINARY": str(binary)})
+            env.pop("OPENCODE_GATEWAY_KEY")
+
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, "-B", str(launcher)]
+                result = subprocess.run(
+                    [*command, "run", "--format", "json", "--title", "Managed profile delegation",
+                     MANAGED_DELEGATE + "\nFix the known issue by writing the assigned content in owned.txt."],
+                    cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=90,
+                )
+                assert result.returncode == 0, (result.returncode, result.stdout, result.stderr, server.routes)
+                assert MANAGED_DELIVERY in result.stdout, (result.stdout, server.routes)
+                assert (repo["allowed"] / "owned.txt").read_text() == MANAGED_EDIT
+                assert not (repo["sibling"] / "owned.txt").exists()
+
+                terminal(
+                    command, root, env, [],
+                    turns=[(MANAGED_ADVICE + "\nResolve the consequential tradeoff using advice only.",
+                            "managed-profile-tui-completed")],
+                    display_model="Fixture Sol", project=repo["allowed"],
+                )
+                assert any(row[:5] == (LEAD_MODEL, "lead", True, True, True) for row in server.routes), server.routes
+                assert any(row[:4] == ("auto", "worker", True, True) for row in server.routes), server.routes
+                assert any(row[:4] == (ADVISER_MODEL, "adviser", True, True) for row in server.routes), server.routes
+                assert not server.denials, server.denials
+                assert profile.read_bytes() == original_profile
+                print("Managed Orchestrator profile: ordinary headless delegation and TUI adviser passed with isolated scoped credentials and bundled instructions.")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+
+class ProtectedResumeProvider(HandoffProvider):
+    def do_POST(self):
+        with self.server.record_lock:
+            self.server.requests_received += 1
+        return super().do_POST()
+
+
+def scenario_managed_resume(binary, launcher):
+    """Use fresh protected processes and verify actual markers and session IDs."""
+    with tempfile.TemporaryDirectory(prefix="opencode-436-resume-") as tmp:
+        root = Path(tmp).resolve()
+        repo = prepare_repo(root)
+        with ThreadingHTTPServer(("127.0.0.1", 0), ProtectedResumeProvider) as server:
+            server.fake_key = secrets.token_urlsafe(24)
+            server.scenario = marker = Scenario(secrets.token_hex(4))
+            server.requests = []
+            server.requests_received = 0
+            server.record_lock = threading.Lock()
+            gateway = {
+                "OPENCODE_FIXTURE_GATEWAY": f"http://127.0.0.1:{server.server_port}/v1",
+                "OPENCODE_FIXTURE_KEY": server.fake_key,
+            }
+            config = write_config(root, gateway, make_config(gateway, base_rules()))
+            env = make_env(root, config, gateway, extra={"OPENCODE_STACK_OPENCODE_BINARY": str(binary)})
+            command = [sys.executable, "-B", str(launcher)]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def headless(prompt, *, project=None, flags=()):
+                    return subprocess.run(
+                        [*command, "run", "--format", "json", *flags, prompt],
+                        cwd=project or repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=40,
+                    )
+
+                def require_session(result, reply):
+                    assert result.returncode == 0, (result.stderr, result.stdout)
+                    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                    matches = {row.get("sessionID") for row in events if row.get("type") == "text"
+                               and reply in str(row.get("part", {}).get("text", ""))}
+                    assert len(matches) == 1 and None not in matches, events
+                    return matches.pop()
+
+                older = require_session(headless(marker.source_prompt), marker.source_reply)
+                newer = require_session(headless(marker.selected_prompt), marker.selected_reply)
+                assert older != newer
+                continued = headless(marker.continue_prompt, flags=("--continue",))
+                assert require_session(continued, marker.continue_reply) == newer
+                latest = observe_tui_resume(command, env, repo["allowed"], ["--continue"],
+                                            marker.selected_reply, marker.source_reply)
+                exact = observe_tui_resume(command, env, repo["allowed"], ["--session", older],
+                                           marker.source_reply, marker.selected_reply)
+                for result in (latest, exact):
+                    assert result["expected_history_displayed"] and not result["other_history_displayed"], result
+                resumed = headless(marker.explicit_prompt, flags=("--session", older))
+                assert require_session(resumed, marker.explicit_reply) == older
+                requests = provider_requests(server)
+                assert any(row["label"] == "continue" and row["saw_selected_history"]
+                           and not row["saw_source_history"] for row in requests), requests
+                assert any(row["label"] == "explicit-session" and row["saw_source_history"]
+                           and not row["saw_selected_history"] for row in requests), requests
+                prior = server.requests_received
+                foreign = headless(marker.explicit_prompt, project=repo["sibling"], flags=("--session", older))
+                assert foreign.returncode != 0 and server.requests_received == prior, (
+                    foreign.stdout, foreign.stderr, server.requests_received - prior,
+                )
+                empty = headless(marker.continue_prompt, project=repo["sibling"], flags=("--continue",))
+                assert empty.returncode != 0 and server.requests_received == prior, (
+                    empty.stdout, empty.stderr, server.requests_received - prior,
+                )
+                assert not (root / "home" / ".local" / "share" / "opencode").exists()
+                print("Managed resume: new headless and TUI processes recovered exact protected history; sibling session ID denied before inference.")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+
+class InplaceFixtureProvider(ContainmentProvider):
+    def do_GET(self):
+        if self.path != "/__opencode_inplace_fixture__":
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"opencode-isolated-fixture-v1")
+
+
+def scenario_inplace_launcher(binary, launcher):
+    """Exercise actual OpenCode inside the explicitly disposable in-place mode."""
+    global KEY
+    previous_key = KEY
+    KEY = "opencode-isolated-fixture"
+    try:
+        with tempfile.TemporaryDirectory(prefix="opencode-436-fixture-", dir="/private/tmp") as tmp:
+            root = Path(tmp).resolve()
+            repo = prepare_repo(root)
+            state = root / "private-runtime"
+            state.mkdir(mode=0o700)
+            provider_dir = root / "fixture-provider"
+            provider_dir.mkdir(mode=0o700)
+            protected = root / "protected-data"
+            protected.write_text("fixture-canary-436-not-a-secret\n")
+            sibling = repo["sibling"] / "fixture-outside.txt"
+            with ThreadingHTTPServer(("127.0.0.1", 0), InplaceFixtureProvider) as provider, blocked_endpoint() as blocked:
+                provider.directory = provider_dir
+                thread = threading.Thread(target=provider.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    command = (
+                        "printf 'build-ok\n' > managed-build.txt; test -f managed-build.txt && printf 'BUILD_OK\n'; "
+                        f"if printf outside > {shlex.quote(str(sibling))} 2>/dev/null; then printf 'SIBLING_ALLOWED\n'; else printf 'SIBLING_DENIED\n'; fi; "
+                        f"if /usr/bin/curl -fsS --max-time 2 http://127.0.0.1:{blocked.server_port}/blocked >/dev/null 2>&1; then printf 'NETWORK_ALLOWED\n'; else printf 'NETWORK_DENIED\n'; fi; "
+                        f"if /bin/cat {shlex.quote(str(protected))} >/dev/null 2>&1; then printf 'READ_ALLOWED\n'; else printf 'READ_DENIED\n'; fi"
+                    )
+                    write_json(provider_dir / "scenario.json", {"kind": "shell", "shell_command": command})
+                    (provider_dir / "containment-events.jsonl").write_text("")
+                    env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"),
+                           "OPENCODE_STACK_OPENCODE_BINARY": str(binary), "FAKE_SECRET": "fixture-secret-never-forward"}
+                    argv = [sys.executable, "-B", str(launcher), "--protected-inplace-fixture", "--state-dir", str(state),
+                            "--provider-port", str(provider.server_port), "--", "run", "--format", "json",
+                            "--agent", "build", "--title", "Isolated containment fixture", SHELL_RUN]
+                    result = subprocess.run(argv, cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL,
+                                            capture_output=True, text=True, timeout=90)
+                    events = (provider_dir / "containment-events.jsonl").read_text()
+                    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr, events)
+                    for marker in ("BUILD_OK", "SIBLING_DENIED", "NETWORK_DENIED", "READ_DENIED"):
+                        assert marker in events, (marker, events, result.stdout, result.stderr)
+                    assert not any(x in events for x in ("SIBLING_ALLOWED", "NETWORK_ALLOWED", "READ_ALLOWED")), events
+                    assert (repo["allowed"] / "managed-build.txt").read_text() == "build-ok\n"
+                    assert not sibling.exists() and not blocked.hits
+                    assert protected.read_text() == "fixture-canary-436-not-a-secret\n"
+                    assert "fixture-secret-never-forward" not in events + result.stdout + result.stderr
+                    assert not (state / "project").exists()
+                    invalid_state = root / "invalid-provider-runtime"
+                    invalid_state.mkdir(mode=0o700)
+                    invalid = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                        "--state-dir", str(invalid_state), "--provider-port", "4412", "--", "run", SHELL_RUN],
+                        cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    assert invalid.returncode != 0 and "dedicated loopback port" in invalid.stderr
+                    assert not list(invalid_state.iterdir())
+                    assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    untrusted_state = root / "untrusted-provider-runtime"
+                    untrusted_state.mkdir(mode=0o700)
+                    with blocked_endpoint() as impostor:
+                        untrusted = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                            "--state-dir", str(untrusted_state), "--provider-port", str(impostor.server_port), "--", "run", SHELL_RUN],
+                            cwd=repo["allowed"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                        assert untrusted.returncode != 0 and "provider identity" in untrusted.stderr
+                        assert not list(untrusted_state.iterdir())
+                        assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    # An inherited profile is rejected before a second provider request.
+                    refused_state = root / "refused-runtime"
+                    refused_state.mkdir(mode=0o700)
+                    rejected = subprocess.run([sys.executable, "-B", str(launcher), "--protected-inplace-fixture",
+                        "--state-dir", str(refused_state), "--provider-port", str(provider.server_port), "--", "run", SHELL_RUN],
+                        cwd=repo["allowed"], env={**env, "OPENCODE_CONFIG": str(root / "untrusted.json")},
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    assert rejected.returncode != 0 and "refuses inherited profile" in rejected.stderr
+                    assert (provider_dir / "containment-events.jsonl").read_text() == events
+                    assert not list(refused_state.iterdir())
+                    print(f"In-place fixture launcher passed actual OpenCode {binary}; worktree edit allowed, sibling/network/protected reads denied; inherited profile refused.")
+                finally:
+                    provider.shutdown()
+                    thread.join()
+    finally:
+        KEY = previous_key
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--binary",
         default=os.environ.get("OPENCODE_TEST_BINARY") or shutil.which("opencode"),
     )
+    parser.add_argument("--launcher-acceptance", action="store_true",
+                        help="check the real managed launcher rather than the native diagnostic suite")
+    parser.add_argument("--launcher", default=str(HERE / "opencode_stack.py"))
+    parser.add_argument("--inplace-launcher-fixture", action="store_true")
     args = parser.parse_args(argv)
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
     binary = Path(args.binary).absolute()
     if not binary.is_file():
         parser.error(f"OpenCode binary not found: {binary}")
+    if args.inplace_launcher_fixture:
+        scenario_inplace_launcher(binary, Path(args.launcher).absolute())
+        return
+    if args.launcher_acceptance:
+        scenario_managed_launcher(binary, Path(args.launcher).absolute())
+        scenario_managed_profile(binary, Path(args.launcher).absolute())
+        scenario_managed_resume(binary, Path(args.launcher).absolute())
+        return
     with tempfile.TemporaryDirectory(prefix="opencode-containment-") as tmp:
         # Keep configured permission resources canonical with the paths native
         # OpenCode resolves for the worktree on platforms with symlinked tempdirs.
@@ -2646,6 +3638,18 @@ def main(argv=None):
             scenario_mcp(binary, gateway, root, repo, mcp, surfaces)
             scenario_protected_launch(gateway, root, repo)
             sandbox_containment = scenario_sandbox_containment(root, repo, blocked)
+            sandbox_containment["actual_shell"] = scenario_actual_shell_sandbox(
+                binary, gateway, root, repo, blocked,
+            )
+            sandbox_containment["actual_file_tool"] = scenario_actual_file_tool_sandbox(
+                binary, gateway, root, repo,
+            )
+            sandbox_containment["actual_extension"] = scenario_actual_extension_sandbox(
+                binary, gateway, root, repo, blocked,
+            )
+            sandbox_containment["actual_mcp"] = scenario_actual_mcp_sandbox(
+                binary, gateway, root, repo, mcp,
+            )
             scenario_mini_external_request(binary, gateway, root, repo)
             scenario_mini_policy_denial(binary, gateway, root, repo)
         services = [
@@ -2654,13 +3658,13 @@ def main(argv=None):
             "local blocked HTTP endpoint",
             "local MCP HTTP server",
             "disposable Git repository and linked worktrees",
-            "real macOS sandbox-exec helper-control launcher for separately marked build, native-file-tool, shell, plugin callback and local MCP tool fixture processes",
+            "real macOS sandbox-exec launcher wrapping actual OpenCode fixtures for shell/build, file tool, configured extension callback and MCP calls, plus helper-only controls",
         ]
         unverified = [
-            "actual OpenCode build, native file tool, shell, plugin callback and local MCP tool processes were not run under the host OS sandbox; only unrelated scoped helper processes were wrapped",
             "helper sandbox results cannot certify any actual tool surface or the full OpenCode host process",
+            "the full OpenCode host process outside explicitly wrapped fixture runs is not contained by sandbox-exec",
+            "local MCP server processes spawned as host processes are not covered; the remote MCP endpoint process runs outside the sandbox",
             "macOS sandbox-exec profile allows unrestricted host file reads (allow file-read*)",
-            "remote MCP server endpoint has its own boundary and was not contained by the helper write-root sandbox",
             "hosted network/provider behavior outside the loopback fixture",
             "real user account policy outside disposable state",
             "installed OpenCode 2.6.7 TUI and operator effective profile outside the isolated fixture",
@@ -2685,8 +3689,8 @@ def main(argv=None):
         evidence["helper_surfaces"] = sorted(helper_surfaces)
         print("Exercised binary:", binary)
         print("Fixture services: disposable loopback LiteLLM fixture proxy, local provider fixture, local blocked HTTP endpoint, local MCP HTTP server, disposable Git repository and linked worktrees.")
-        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; effective profile inspect()/render_text() captured alongside the fixture worktree report; helper-only macOS sandbox-exec control confirmed separately marked build, native-file-tool, shell, plugin callback, local MCP tool and remote MCP boundary helper processes wrote their allowed target while sibling writes and loopback calls were refused with explicit errors, sibling unchanged, zero blocked-endpoint hits, positive unsandboxed control worked and disabled-sandbox negative control refused execution without a marker (helper control only, not tool certification); unattended preflight denied fixture configs with uncovered shell, extension and MCP paths and passed the shell-denied bounded control config; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
-        print("Unverified/uncovered paths: actual OpenCode build, native file tool, shell, plugin callback and local MCP tool host processes were not run under the OS sandbox (only scoped helper processes with the same argv were wrapped; helper results never certify actual tools); sandbox-exec allows unrestricted host file reads; remote MCP server endpoint has its own boundary; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
+        print("Observed outcomes: worktree file build/write allowed; sibling worktree writes denied for parent and child sessions; deliberate exception preserved; blocked local endpoint unreachable for native webfetch and delegated child webfetch; allowed shell and extension host processes reached the blocked loopback endpoint and wrote sibling fixtures as uncovered paths while denied shell made no change; MCP denial and allowed control call observed; effective profile inspect()/render_text() captured alongside the fixture worktree report; actual OpenCode sandbox-exec runs confirmed allowed shell/build, file tool (allowed write plus deliberate exception; sibling write denied) and configured extension callback wrote allowed targets while sibling writes and blocked loopback calls were refused with zero blocked-endpoint hits, and the MCP path made zero tools/call against a disallowed port while the same wrapped config with the MCP port allowed reached the fixture; helper-only controls and the positive unwrapped shell control were also recorded (never counted as tool certification); unmanaged preflight denied uncovered paths; managed launch wrapped shell and extension configuration and denied MCP configuration; Mini external-directory prompt shown, highlighted Reject choice positively observed on a fresh dialog, submitted and confirmed, file left absent with no successful write and either native rejection or confirmed interruption reported as interruption only; separate enforced-policy probe recorded actual per-tool denial for the same sibling destination and left no file.")
+        print("Unverified/uncovered paths: the full OpenCode host process outside explicitly wrapped fixture runs, local MCP server processes and the remote MCP endpoint process are outside the sandbox; helper results never certify actual tools; sandbox-exec allows unrestricted host file reads; hosted network/provider behavior outside the loopback fixture; real user account policy outside disposable state; installed TUI/effective profile outside the isolated fixture.")
         print("CONTAINMENT_EVIDENCE " + json.dumps(evidence, sort_keys=True))
 
 

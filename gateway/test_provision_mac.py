@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gsd_install, managed_jobs, migrate_profile, provision_mac, service_lifecycle, setup_mac, setup_service, update_journal
+import installer_ssh, ssh_stage
 from test_gsd_install import integrity_for, make_tar
 
 SECRET = 'provision-mac-fixture-provider-secret-41'
@@ -147,6 +148,29 @@ class ProvisionMacTest(unittest.TestCase):
                 sleep=lambda interval: None)
         self.assertEqual(applied['status'], 'applied', applied.get('error'))
         return applied
+
+    def test_release_route_requires_bindings_and_calls_adapter(self):
+        import upgrade_rollback
+        plan = {"journal_plan": {"hosts": {"host": {"components": {
+            "gateway": {"desired": "a" * 40}}}}}}
+        deployment = self.root / "release"
+        runtimes = self.root / "runtimes.json"
+        hosts = {"host": {"home": str(self.home)}}
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "load_installer_runtimes", return_value=hosts), \
+             patch.object(upgrade_rollback, "installer_update", return_value={"status": "preview"}) as adapter:
+            result = provision_mac.release_update_command(
+                self.source, deployment, runtimes, "preview")
+            self.assertEqual(result["status"], "preview")
+            adapter.assert_called_once_with(deployment, hosts, action="preview",
+                                            apply=False, health=None)
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "load_installer_runtimes",
+                          side_effect=update_journal.UpdateJournalError("missing binding")), \
+             patch.object(upgrade_rollback, "installer_update") as adapter:
+            with self.assertRaises(provision_mac.ProvisionError):
+                provision_mac.release_update_command(self.source, deployment, runtimes, "preview")
+            adapter.assert_not_called()
 
     def test_cli_preview_is_read_only_and_reports_plan(self):
         with patch.object(provision_mac.setup_preflight, 'inspect', return_value=([], 0)):
@@ -347,6 +371,142 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('cannot combine --update-resume and --update-revision', err.getvalue())
 
+    def test_release_route_retains_verified_ssh_lifecycle_and_refuses_conflicts(self):
+        import installer_ssh
+        import upgrade_rollback
+        plan = {"journal_plan": {"hosts": {"forge": {"domain": "linux/123",
+                                                        "components": {}}}}}
+        runner = object()
+        lifecycle = object()
+        hosts = {"forge": {"kind": "linux_services", "home": str(self.home),
+                            "placement": {}, "manager": object()}}
+        def attach(values, host, config, bound_runner, *, allow_system_service=False):
+            self.assertIs(bound_runner, runner)
+            values[host]["ssh"] = {"fixture": True}
+            values[host]["remote_lifecycle"] = lifecycle
+        with patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(installer_ssh, "bind", return_value=("forge", {}, runner)) as bind, \
+             patch.object(installer_ssh, "attach", side_effect=attach), \
+             patch.object(update_journal, "bind_manager_factory", return_value=object()), \
+             patch.object(update_journal, "load_installer_runtimes", return_value=hosts), \
+             patch.object(update_journal, "_validate_runtimes", side_effect=lambda plan, values, **kw: values), \
+             patch.object(upgrade_rollback, "installer_update", return_value={"status": "preview"}) as adapter:
+            result = provision_mac.release_update_command(
+                self.source, self.root / "release", self.root / "runtime.json",
+                "preview", ssh_binding=self.root / "ssh.json")
+            self.assertEqual(result["status"], "preview")
+            self.assertIs(adapter.call_args.args[1]["forge"]["remote_lifecycle"], lifecycle)
+            adapter.reset_mock()
+            with self.assertRaises(provision_mac.ProvisionError):
+                provision_mac.release_update_command(
+                    self.source, self.root / "release", self.root / "runtime.json",
+                    "preview", ssh_binding=self.root / "ssh.json", local_linux_host="forge")
+            adapter.assert_not_called()
+            self.assertEqual(bind.call_count, 1)
+
+    def test_release_cli_binds_only_explicit_local_linux_user(self):
+        import upgrade_rollback
+        host = "local"
+        plan = {"journal_plan": {"hosts": {host: {
+            "domain": f"linux/{os.getuid()}", "components": {}}}}}
+        runtimes = self.root / "local-linux.json"
+        runtimes.write_text(json.dumps({host: {
+            "kind": "linux_services", "home": str(self.home),
+            "stage": str(self.root / "stage"), "placement": {}}}))
+        manager = object()
+        args = ["--update-release", "--update-local-linux-host", host,
+                "--update-deployment", str(self.root / "release"),
+                "--update-runtimes", str(runtimes)]
+        with patch.object(provision_mac.sys, "platform", "linux"), \
+             patch.object(Path, "home", return_value=self.home), \
+             patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "_systemd_manager", return_value=manager), \
+             patch.object(upgrade_rollback, "installer_update",
+                          return_value={"status": "preview"}) as adapter, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(provision_mac.main(args), 0)
+            self.assertIs(adapter.call_args.args[1][host]["manager"], manager)
+            adapter.reset_mock()
+            runtimes.write_text(json.dumps({host: {
+                "kind": "linux_services", "home": str(self.root / "other"),
+                "stage": str(self.root / "stage"), "placement": {}}}))
+            self.assertEqual(provision_mac.main(args), 1)
+            adapter.assert_not_called()
+            self.assertEqual(provision_mac.main([a for a in args if a not in
+                ("--update-local-linux-host", host)]), 1)
+            adapter.assert_not_called()
+
+    def test_release_cli_binds_scoped_verification_for_mutation(self):
+        import upgrade_rollback
+        host = "local"
+        plan = {"journal_plan": {"hosts": {host: {
+            "domain": f"linux/{os.getuid()}", "components": {}}}}}
+        key = self.home / "discovery-key"
+        key.write_text("fixture-discovery-token\n")
+        key.chmod(0o600)
+        install_dir = self.root / "installed"
+        install_dir.mkdir(mode=0o700)
+        binary = install_dir / "client"
+        binary.write_text("#!/bin/sh\nprintf 'opencode v2.7.0\\n'\n")
+        binary.chmod(0o700)
+        bindir = self.root / "bin"
+        bindir.mkdir(mode=0o700)
+        (bindir / "managed").symlink_to("../installed/client")
+        alias = bindir / "opencode"
+        alias.symlink_to("managed")
+        verification = {
+            "discovery_url": "http://127.0.0.1:16412/v1/models",
+            "discovery_token_file": str(key),
+            "client_binaries": {"desktop": str(binary), "terminal": str(alias)},
+        }
+        runtime = {"kind": "linux_services", "home": str(self.home),
+                   "stage": str(self.root / "stage"), "placement": {},
+                   "verification": verification}
+        runtimes = self.root / "local-release.json"
+        runtimes.write_text(json.dumps({host: runtime}))
+        args = ["--update-release", "--update-local-linux-host", host,
+                "--update-deployment", str(self.root / "release"),
+                "--update-runtimes", str(runtimes), "--update-resume", "--apply"]
+        with patch.object(provision_mac.sys, "platform", "linux"), \
+             patch.object(Path, "home", return_value=self.home), \
+             patch.object(upgrade_rollback, "read_plan", return_value=plan), \
+             patch.object(update_journal, "_systemd_manager", return_value=object()), \
+             patch.object(upgrade_rollback, "installer_update",
+                          return_value={"status": "applied"}) as adapter, \
+             redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(provision_mac.main(args), 0)
+            verified = adapter.call_args.args[1][host]
+            self.assertEqual(verified["discovery_token"], "fixture-discovery-token")
+            self.assertEqual(verified["discovery_url"], verification["discovery_url"])
+            self.assertEqual(verified["client_binaries"],
+                             {"desktop": str(binary), "terminal": str(binary)})
+            self.assertNotIn("fixture-discovery-token", output.getvalue())
+            adapter.reset_mock()
+            key.chmod(0o644)
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertNotIn("fixture-discovery-token", err.getvalue())
+            adapter.assert_not_called()
+            key.chmod(0o600)
+            with patch.object(provision_mac, "private_file") as read_key:
+                runtimes.chmod(0o666)
+                self.assertEqual(provision_mac.main(args), 1)
+                runtimes.chmod(0o644)
+                hardlink = runtimes.with_name("runtime-hardlink.json")
+                hardlink.hardlink_to(runtimes)
+                self.assertEqual(provision_mac.main(args), 1)
+                hardlink.unlink()
+                binary.chmod(0o722)
+                self.assertEqual(provision_mac.main(args), 1)
+                binary.chmod(0o700)
+                bindir.chmod(0o777)
+                self.assertEqual(provision_mac.main(args), 1)
+                bindir.chmod(0o700)
+                install_dir.chmod(0o777)
+                self.assertEqual(provision_mac.main(args), 1)
+                read_key.assert_not_called()
+                adapter.assert_not_called()
+            self.assertNotIn("fixture-discovery-token", err.getvalue())
+
     def test_mixed_installer_route_requires_bound_factory_and_invokes_preview(self):
         (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
         (self.source / 'update_journal.py').chmod(0o600)
@@ -403,6 +563,200 @@ class ProvisionMacTest(unittest.TestCase):
         self.assertEqual(call_deployment, deployment)
         self.assertIs(call_hosts['linux']['manager'], manager)
         self.assertNotIn('manager', call_hosts['mac'])
+
+    def test_cli_ssh_binding_parsing_and_wrong_host_refusal(self):
+        (self.source / 'update_journal.py').write_text('# fixture\n', encoding='utf-8')
+        deployment = self.root / 'ssh-deployment'
+        deployment.mkdir(mode=0o700)
+        plan = update_journal.build_plan('ssh-installer', {'linux': {
+            'domain': 'linux/1', 'components': {'linux_services': {
+                'previous': 'absent', 'desired': 'v1', 'integrity': 'b' * 64}}}})
+        update_journal.write_plan(deployment, plan)
+        runtimes = self.root / 'ssh-runtimes.json'
+        runtimes.write_text(json.dumps({'linux': {
+            'kind': 'linux_services', 'home': str(self.home),
+            'stage': str(self.root / 'stage'), 'placement': {'hosts': [
+                {'id': 'forge', 'kind': 'remote', 'address': 'forge.example'}]}}}))
+        known = self.root / 'known_hosts'
+        known.write_text('fixture\n')
+        binding = self.root / 'binding.json'
+        spec = {'host': 'linux', 'placement_host': 'forge',
+                'destination': 'deploy@forge.example', 'known_hosts': str(known),
+                'remote_root': '/srv/stage', 'expected_hostname': 'forge'}
+        binding.write_text(json.dumps(spec))
+        calls = []
+
+        class FakeRunner:
+            def __init__(self, destination, *, port, known_hosts):
+                self.destination, self.port, self.known_hosts = destination, port, known_hosts
+            def call(self, operation, arguments, input_bytes=b''):
+                calls.append(operation)
+                return {'hostname': 'wrong-host'}
+
+        def lifecycle(runtime):
+            def observe(operation, **kwargs):
+                ssh = runtime['ssh']
+                return ssh_stage.observe_release(
+                    runner=ssh['runner'], destination=ssh['destination'], port=22,
+                    remote_root=ssh['remote_root'], expected_hostname=ssh['expected_hostname'],
+                    files={}, release_revision='a' * 40)
+            observe.ssh_runner = runtime['ssh']['runner']
+            observe.ssh_destination = runtime['ssh']['destination']
+            observe.effective_port = 22
+            observe.expected_hostname = runtime['ssh']['expected_hostname']
+            return observe
+
+        fake_module = types.SimpleNamespace(make_lifecycle=lifecycle)
+        def fake_bind(path, plan, journal):
+            return original_bind(path, plan, journal, runner_factory=FakeRunner)
+        original_bind = installer_ssh.bind
+        args = ['--update-deployment', str(deployment), '--update-runtimes', str(runtimes),
+                '--update-ssh-binding', str(binding)]
+        def remote_preview(deployment, hosts):
+            hosts['linux']['remote_lifecycle']('observe')
+        with patch.dict('sys.modules', {'remote_linux_runtime': fake_module}), \
+                patch.object(installer_ssh, 'bind', side_effect=fake_bind), \
+                patch.object(update_journal, 'preview', return_value={'status': 'preview'}) as preview, \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(provision_mac.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue())['status'], 'preview')
+            remote = preview.call_args.args[1]['linux']
+            self.assertEqual(remote['ssh']['destination'], spec['destination'])
+            self.assertEqual(remote['ssh']['known_hosts'], str(known))
+            self.assertIs(remote['remote_lifecycle'].ssh_runner, remote['ssh']['runner'])
+        with patch.dict('sys.modules', {'remote_linux_runtime': fake_module}), \
+                patch.object(installer_ssh, 'bind', side_effect=fake_bind), \
+                patch.object(update_journal, 'preview', side_effect=remote_preview), \
+                redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertIn('refused or failed', errors.getvalue())
+            self.assertEqual(calls, ['observe_release'])
+            calls.clear()
+            spec['destination'] = 'deploy@other.example'
+            binding.write_text(json.dumps(spec))
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertEqual(calls, [])
+            spec['destination'] = 'deploy@forge.example'
+            spec['executable'] = '/tmp/evil'
+            binding.write_text(json.dumps(spec))
+            self.assertEqual(provision_mac.main(args), 1)
+            self.assertEqual(calls, [])
+
+    def test_release_cli_binds_distinct_transport_and_linux_placements(self):
+        import socket
+        import linux_services
+        import upgrade_rollback
+        from test_update_journal import (
+            LocalHelperRunner, linux_placement, make_git_bundle_source, split_placement,
+        )
+
+        lifecycle = linux_placement()
+        for name in ('storage', 'classification'):
+            lifecycle['services'][name].update(ownership='unmanaged', adopt=True)
+        for name in ('client', 'litellm'):
+            lifecycle['services'][name]['endpoint'] = 'http://127.0.0.1:24412/v1'
+
+        gateway, revision = make_git_bundle_source(self.root)
+        stage_root = self.root / 'stage-root'
+        stage_root.mkdir(mode=0o700)
+        stage = stage_root / 'forge-stage'
+        staged = linux_services.stage(
+            lifecycle, self.home, stage, gateway=gateway,
+            credential_check=lambda _: True, check_local=False)
+        self.assertEqual(staged['status'], 'staged', staged['conflicts'])
+        self.assertEqual(set(staged['staged_units']), {'opencode-stack-litellm.service'})
+        update_journal.prepare_ssh_lifecycle(stage, gateway, revision)
+        deployment = self.root / 'release'
+        deployment.mkdir(mode=0o700)
+        previous = 'a' * 40
+        components = {'client': '1', 'gateway': '1', 'plugin': '1',
+                      'configuration': '1', 'data': '1'}
+        plan = upgrade_rollback.build_plan('ssh-split-placement', {'forge': {
+            'domain': 'linux/1001',
+            'components': {'linux_services': {
+                'previous': 'absent', 'desired': revision, 'integrity':
+                    update_journal.stage_integrity(stage, revision, ssh_lifecycle=True),
+            }},
+        }}, [{'revision': version, 'components': components} for version in (previous, revision)])
+        upgrade_rollback.write_plan(deployment, plan)
+        remote_home = '/home/disposable-forge'
+        runtime_path = self.root / 'runtimes.json'
+        runtime_path.write_text(json.dumps({'forge': {
+            'kind': 'linux_services', 'home': remote_home, 'stage': str(stage),
+            'placement': lifecycle, 'check_local': False,
+        }}))
+        runtime_path.chmod(0o600)
+        known = self.root / 'known_hosts'
+        known.write_text('unused in fixture')
+        remote_stage = self.root / 'remote-stage'
+        binding_path = self.root / 'binding.json'
+        binding = {
+            'host': 'forge', 'destination': 'deploy@forge.internal',
+            'expected_hostname': socket.gethostname(), 'remote_root': str(remote_stage),
+            'known_hosts': str(known), 'transport_placement': split_placement(),
+            'transport_home': str(self.home),
+        }
+
+        helper = LocalHelperRunner()
+        lifecycle_operations = []
+        def call(runner, operation, arguments, input_bytes=b''):
+            self.assertEqual(runner.destination, 'deploy@forge.internal')
+            if operation != 'observe_installed':
+                return helper.call(operation, arguments, input_bytes)
+            self.assertEqual(arguments['home'], remote_home)
+            self.assertEqual(arguments['plan'], lifecycle)
+            if arguments.get('read_only_operation') == 'check_ports':
+                lifecycle_operations.append('check_ports')
+                return {'status': 'available', 'ports': [24412]}
+            lifecycle_operations.append('observe')
+            return {'linux': {
+                'status': 'absent', 'blocked': False, 'conflict_codes': [],
+                'active': False, 'healthy': False, 'managed': None, 'units': {},
+            }, 'files': dict.fromkeys(arguments['file_paths'])}
+
+        def invoke():
+            binding_path.write_text(json.dumps(binding))
+            binding_path.chmod(0o600)
+            args = ['--update-release', '--update-deployment', str(deployment),
+                    '--update-runtimes', str(runtime_path),
+                    '--update-ssh-binding', str(binding_path)]
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(ssh_stage.SSHRunner, 'call', new=call), \
+                    redirect_stdout(out), redirect_stderr(err):
+                code = provision_mac.main(args)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = invoke()
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['status'], 'preview')
+        self.assertEqual(helper.operations(), ['inspect'])
+        self.assertEqual(lifecycle_operations, ['observe', 'observe', 'check_ports'])
+        self.assertFalse(remote_stage.exists())
+        self.assertFalse((deployment / update_journal.JOURNAL_NAME).exists())
+
+        for invalid in (
+                {'transport_home': remote_home},
+                {'transport_home': str(self.root / '..')},
+                {'transport_placement': lifecycle},
+                {'destination': 'deploy@other.example'}):
+            with self.subTest(invalid=invalid):
+                previous_binding = binding.copy()
+                binding.update(invalid)
+                helper.calls.clear()
+                lifecycle_operations.clear()
+                self.assertEqual(invoke()[0], 1)
+                self.assertEqual(helper.operations(), [])
+                self.assertEqual(lifecycle_operations, [])
+                binding = previous_binding
+
+    def test_journal_runtime_retains_lifecycle(self):
+        lifecycle = lambda *a, **k: None
+        checked = update_journal._validate_runtimes(
+            {'hosts': {'linux': {}}}, {'linux': {
+                'kind': 'linux_services', 'home': str(self.home), 'stage': str(self.root / 'stage'),
+                'placement': {}, 'manager': object(), 'remote_lifecycle': lifecycle}},
+            require_stage=True)
+        self.assertIs(checked['linux']['remote_lifecycle'], lifecycle)
 
     def test_missing_prerequisites_block_apply_without_activation(self):
         findings = ['ERROR: macOS is required by the documented installation.',

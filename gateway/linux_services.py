@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -39,7 +40,7 @@ MANIFEST_NAME = 'manifest.json'
 STATE_NAME = 'state.json'
 RECORD_LIMIT = 1024 * 1024
 UNIT_LIMIT = 64 * 1024
-PHASES = ('ready', 'applied', 'rollback', 'rolled-back')
+PHASES = ('ready', 'upgrading', 'applied', 'rollback', 'rolled-back')
 UNIT_ORDER = ('storage', 'litellm', 'classification')
 UNITS = {
     'storage': {'name': 'opencode-stack-storage.service', 'mode': 'postgres'},
@@ -401,6 +402,44 @@ def _safe_relative_path(value):
     )
 
 
+def _unit_command(data):
+    """Parse a fixed launcher command without shell or systemd expansions."""
+    try:
+        lines = bytes(data).decode("utf-8").splitlines()
+        commands = [line[len("ExecStart="):] for line in lines if line.startswith("ExecStart=")]
+        require(len(commands) == 1, "invalid managed unit command")
+        parts = shlex.split(commands[0])
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("invalid managed unit command") from None
+    require(len(parts) in (3, 4) and parts[0] == "/bin/sh"
+            and parts[2] in ("postgres", "litellm", "laya")
+            and (len(parts) == 3 or (parts[2] == "litellm"
+                 and re.fullmatch(r"[1-9][0-9]{0,4}", parts[3]) is not None
+                 and int(parts[3]) <= 65535))
+            and Path(parts[1]).is_absolute() and ".." not in Path(parts[1]).parts
+            and Path(parts[1]).name == "run-service.sh"
+            and not any(ch in parts[1] for ch in '\r\n"\\%$')
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in parts[1])
+            and os.path.normpath(parts[1]) == parts[1],
+            "invalid managed launcher path")
+    return parts
+
+
+def unit_launcher_path(data):
+    return _unit_command(data)[1]
+
+
+def unit_listen_port(name, data):
+    """Read the fixed loopback port from the pinned launcher command."""
+    defaults = {"opencode-stack-storage.service": 4414,
+                "opencode-stack-litellm.service": 4412,
+                "opencode-stack-classification.service": 4413}
+    require(name in defaults, "invalid managed unit")
+    parts = _unit_command(data)
+    require(parts[2] == UNIT_BY_NAME[name]["mode"], "invalid managed unit mode")
+    return int(parts[3]) if len(parts) == 4 else defaults[name]
+
+
 def validate_unit(name, data, plan_digest):
     require(name in UNIT_BY_NAME, 'unknown managed unit name')
     require(isinstance(data, (bytes, bytearray)) and len(data) <= UNIT_LIMIT,
@@ -414,13 +453,19 @@ def validate_unit(name, data, plan_digest):
             f'invalid managed unit text: {name}')
     lines = text.splitlines()
     info = UNIT_BY_NAME[name]
+    unit_listen_port(name, data)
+    unit_launcher_path(data)
+    require(not any(line.startswith(("Environment=", "EnvironmentFile=", "PassEnvironment=", "UnsetEnvironment=",
+                                      "ExecStartPre=", "ExecStartPost=", "ExecCondition=",
+                                      "ExecStop=", "ExecStopPost=")) for line in lines),
+            'unsupported unit environment or command directive')
     require(f'# plan-digest: {plan_digest}' in lines, f'unit plan digest mismatch: {name}')
     require(f'# component: {info["component"]}' in lines, f'unit component mismatch: {name}')
     require('Description=' in text and '[Unit]' in lines and '[Service]' in lines
             and '[Install]' in lines, f'invalid unit sections: {name}')
     exec_lines = [line for line in lines if line.startswith('ExecStart=')]
     require(len(exec_lines) == 1 and '/run-service.sh' in exec_lines[0]
-            and exec_lines[0].endswith(' ' + info['mode']),
+            and _unit_command(data)[2] == info['mode'],
             f'invalid unit ExecStart: {name}')
     require('UMask=0077' in lines and 'NoNewPrivileges=yes' in lines,
             f'invalid unit hardening: {name}')
@@ -433,6 +478,24 @@ def validate_unit(name, data, plan_digest):
                 f'invalid unit dependency: {name}')
     require(not any('__OPENCODE_STACK_GATEWAY__' in line for line in lines),
             f'unrendered unit marker: {name}')
+    expected = [
+        '# managed-by: opencode-stack linux_services.py',
+        f'# plan-digest: {plan_digest}',
+        f'# component: {info["component"]}',
+        '[Unit]', f'Description=OpenCode Stack {info["component"]} managed user unit',
+        'After=network.target',
+    ]
+    if info["component"] == "litellm":
+        if 'Requires=opencode-stack-storage.service' in lines:
+            expected.extend(['After=opencode-stack-storage.service',
+                             'Requires=opencode-stack-storage.service'])
+        else:
+            expected.append('# external-dependency: storage')
+    expected.extend(['[Service]', 'Type=simple', exec_lines[0],
+                     'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=15',
+                     'UMask=0077', 'NoNewPrivileges=yes', '[Install]',
+                     'WantedBy=default.target'])
+    require(lines == expected, f'unsupported managed unit directive: {name}')
     return True
 
 
@@ -471,6 +534,12 @@ def _render_units(specs, plan_digest, gateway):
             '[Install]',
             'WantedBy=default.target',
         ])
+        if spec['component'] == 'litellm':
+            port = spec['ports'][0]['port'] if spec['ports'] else 4412
+            require(type(port) is int and 1 <= port <= 65535, 'invalid LiteLLM port')
+            if port != 4412:
+                index = next(i for i, line in enumerate(lines) if line.startswith('ExecStart='))
+                lines[index] += ' ' + str(port)
         data = ('\n'.join(lines) + '\n').encode('utf-8')
         validate_unit(spec['name'], data, plan_digest)
         rendered[spec['name']] = data
@@ -520,11 +589,18 @@ def _decode_entry(name, entry, plan_digest):
 
 def validate_manifest(record):
     require(isinstance(record, dict)
-            and record.keys() == {'version', 'plan_digest', 'units'}
+            and (record.keys() == {'version', 'plan_digest', 'units'}
+                 or record.keys() == {'version', 'plan_digest', 'release_revision', 'units'})
             and record.get('version') == 1
             and isinstance(record.get('plan_digest'), str)
             and re.fullmatch('[0-9a-f]{64}', record['plan_digest']),
             'invalid managed unit manifest')
+    release_revision = record.get('release_revision')
+    if release_revision is not None:
+        require(isinstance(release_revision, str) and release_revision
+                and len(release_revision) <= 512
+                and all(ord(ch) >= 32 for ch in release_revision),
+                'invalid managed unit release revision')
     units = record.get('units')
     require(isinstance(units, dict) and len(units) <= len(UNITS),
             'invalid managed unit manifest')
@@ -549,6 +625,8 @@ def validate_state(state, manifest):
             'invalid lifecycle journal or journal belongs to another plan')
     if state['phase'] == 'ready':
         require(not state['active'] and not state['pending'], 'invalid ready lifecycle journal')
+    if state['phase'] == 'upgrading':
+        require(not state['pending'], 'invalid upgrading lifecycle journal')
     if state['phase'] in ('rollback', 'rolled-back'):
         require(not state['active'] and not state['pending'],
                 'invalid rollback lifecycle journal')
@@ -577,6 +655,70 @@ def _write_state(md, manifest, state):
     validated = validate_state(state, manifest)
     _atomic_json(md, STATE_NAME, validated)
     return validated
+
+
+PREVIOUS_NAME = 'previous.json'
+
+
+def validate_previous(record):
+    require(isinstance(record, dict)
+            and set(record) in (
+                {'version', 'manifest', 'active'},
+                {'version', 'manifest', 'active', 'next'},
+            )
+            and record.get('version') == 1
+            and type(record.get('active')) is bool,
+            'invalid retained previous managed unit generation')
+    validate_manifest(record['manifest'])
+    if 'next' in record:
+        validate_manifest(record['next'])
+    return record
+
+
+def _load_previous(md):
+    raw = file_at(md, PREVIOUS_NAME, RECORD_LIMIT, optional=True)
+    if raw is None:
+        return None
+    return validate_previous(read_json(private_file(md, PREVIOUS_NAME, RECORD_LIMIT)))
+
+
+def _write_previous(md, manifest, active, next_manifest=None):
+    record = {'version': 1, 'manifest': manifest, 'active': active}
+    if next_manifest is not None:
+        record['next'] = next_manifest
+    validate_previous(record)
+    _atomic_json(md, PREVIOUS_NAME, record)
+    return record
+
+
+def _remove_previous(md):
+    if file_at(md, PREVIOUS_NAME, RECORD_LIMIT, optional=True) is not None:
+        os.unlink(PREVIOUS_NAME, dir_fd=md)
+        os.fsync(md)
+
+
+def _ordered_specs(manifest):
+    names = {spec['name'] for spec in manifest['units'].values()}
+    ordered = []
+    for component in UNIT_ORDER:
+        spec = UNITS[component]
+        if spec['name'] in names:
+            ordered.append({'name': spec['name'], 'component': component})
+    require(len(ordered) == len(names), 'unknown managed unit in manifest')
+    return ordered
+
+
+def _replace_unit_file(fd, name, data):
+    scratch = '.' + name + '.' + token_hex(8) + '.tmp'
+    write_new(fd, scratch, data)
+    try:
+        os.replace(scratch, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        try:
+            os.unlink(scratch, dir_fd=fd)
+        except OSError:
+            pass
+        raise
 
 
 def _check_data_path(stack, home_fd, rel, component, issues):
@@ -685,7 +827,7 @@ def _existing_owned_and_states(stack, unit_fd, record, specs, manager, issues):
 
 def _analyze(plan, home, *, manager=None, port_probe=None, credential_check=None,
              check_local=True, check_ports=True, check_credentials=True,
-             allow_uninstall_resume=False):
+             allow_uninstall_resume=False, allow_upgrade=False):
     preview = preview_plan(plan, home, check_local=check_local)
     issues = _Issues()
     issues.conflicts.update(preview.get('conflicts', []))
@@ -729,8 +871,9 @@ def _analyze(plan, home, *, manager=None, port_probe=None, credential_check=None
                     'active': state['active'],
                     'pending': list(state['pending']),
                     'units': sorted(manifest['units']),
+                    'release_revision': manifest.get('release_revision'),
                 }
-                if manifest['plan_digest'] != preview['plan_digest']:
+                if manifest['plan_digest'] != preview['plan_digest'] and not allow_upgrade:
                     issues.conflict('managed_plan_mismatch',
                                     'existing managed units belong to a different plan')
                 if sorted(manifest['units']) != sorted(spec['name'] for spec in specs):
@@ -739,6 +882,9 @@ def _analyze(plan, home, *, manager=None, port_probe=None, credential_check=None
                 if state['phase'] == 'ready':
                     issues.conflict('managed_state_drift',
                                     'managed unit provisioning was interrupted; inspect or uninstall')
+                if state['phase'] == 'upgrading' and not allow_upgrade:
+                    issues.conflict('managed_state_drift',
+                                    'managed unit upgrade was interrupted; inspect or recover')
                 if state['phase'] == 'rollback' and not allow_uninstall_resume:
                     issues.conflict('uninstall_interrupted',
                                     'file removal interrupted; rerun uninstall --apply')
@@ -831,7 +977,7 @@ def inventory(plan, home, *, manager=None, port_probe=None, credential_check=Non
     return report
 
 
-def _read_stage(stack, stage, expected_digest):
+def _read_stage(stack, stage, expected_digest, expected_revision=None):
     stage = Path(stage)
     require(stage.is_absolute() and '..' not in stage.parts and stage.name,
             'expected an absolute stage path without parent traversal')
@@ -839,10 +985,18 @@ def _read_stage(stack, stage, expected_digest):
     manifest_raw = private_file(parent, stage.name + '.ownership.json', RECORD_LIMIT)
     record = read_json(manifest_raw)
     require(isinstance(record, dict)
-            and record.keys() == {'version', 'plan_digest', 'units'}
-            and record.get('version') == 1
+            and set(record) in ({'version', 'plan_digest', 'units'},
+                                {'version', 'plan_digest', 'release_revision', 'units'})
+            and type(record.get('version')) is int and record.get('version') == 1
             and record.get('plan_digest') == expected_digest,
             'invalid staging manifest or stage belongs to another plan')
+    if 'release_revision' in record:
+        revision = record['release_revision']
+        require(isinstance(revision, str) and revision and len(revision) <= 512
+                and all(32 <= ord(ch) < 127 for ch in revision),
+                'invalid staged release revision')
+        require(expected_revision is not None and revision == expected_revision,
+                'staged release revision differs from requested revision')
     units = record.get('units')
     require(isinstance(units, dict) and units and set(units) <= set(UNIT_BY_NAME),
             'invalid staging manifest')
@@ -1075,10 +1229,12 @@ def _restart_units(md, manifest, state, manager, specs):
     return _write_state(md, manifest, {**state, 'active': True, 'pending': []})
 
 
-def _post_apply_report(plan, home, mode, manager, credential_check, check_local, message):
+def _post_apply_report(plan, home, mode, manager, credential_check, check_local, message,
+                       allow_upgrade=False):
     post = _analyze(plan, home, manager=manager, credential_check=credential_check,
                     check_local=check_local, check_ports=False,
-                    check_credentials=mode in ('activate', 'restart'))
+                    check_credentials=mode in ('activate', 'restart'),
+                    allow_upgrade=allow_upgrade)
     result = _base_report(post, mode)
     result['applied'] = True
     result['message'] = message
@@ -1088,10 +1244,16 @@ def _post_apply_report(plan, home, mode, manager, credential_check, check_local,
 
 
 def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=None,
-             credential_check=None, check_local=True):
+             credential_check=None, check_local=True, upgrade=False,
+             release_revision=None, expected_stage_units=None):
     require(manager is not None, 'a service manager is required')
+    require(release_revision is None or (
+        isinstance(release_revision, str) and release_revision
+        and len(release_revision) <= 512 and all(ord(ch) >= 32 for ch in release_revision)),
+        'release revision must be nonempty printable text')
     ctx = _analyze(plan, home, manager=manager, port_probe=port_probe,
-                   credential_check=credential_check, check_local=check_local)
+                   credential_check=credential_check, check_local=check_local,
+                   allow_upgrade=upgrade)
     report = _base_report(ctx, 'activate')
     if report['blocked']:
         report['message'] = 'Activation refused; validation is blocked.'
@@ -1112,13 +1274,28 @@ def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=No
     if record and record['pending']:
         return _block(report, 'runtime_interrupted',
                       'runtime operation interrupted; preview recover, then run recover --apply')
+    same_plan = bool(record and record['plan_digest'] == ctx['plan_digest'])
+    if record and not same_plan:
+        require(upgrade, 'existing managed units belong to a different plan')
+        require(record['phase'] == 'applied' and not record['pending'],
+                'managed unit batch is not ready for upgrade')
     payloads = None
     if stage_path is not None:
         with ExitStack() as stack:
-            payloads, _stage_record = _read_stage(stack, Path(stage_path), ctx['plan_digest'])
+            payloads, _stage_record = _read_stage(stack, Path(stage_path), ctx['plan_digest'], release_revision)
+        if expected_stage_units is not None:
+            require(isinstance(expected_stage_units, dict)
+                    and {name: sha256(data).hexdigest() for name, data in payloads.items()}
+                    == expected_stage_units,
+                    'stage differs from pinned unit snapshot')
+        for spec in specs:
+            if spec['component'] == 'litellm' and spec['name'] in payloads:
+                expected_port = spec['ports'][0]['port'] if spec['ports'] else 4412
+                require(unit_listen_port(spec['name'], payloads[spec['name']]) == expected_port,
+                        'staged LiteLLM port differs from approved plan')
         expected_names = {spec['name'] for spec in specs}
         require(set(payloads) == expected_names, 'stage does not match planned managed units')
-        if record:
+        if record and same_plan:
             with ExitStack() as stack:
                 home_fd = absolute_directory(stack, home)
                 unit_fd = _walk_unit_dir(stack, home_fd, create=False)
@@ -1134,7 +1311,10 @@ def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=No
         raise ValueError('activate requires --stage for a new managed unit batch')
     if not apply:
         report['applied'] = False
-        if record:
+        if record and not same_plan:
+            report['message'] = ('Would upgrade managed Linux units and retain the previous '
+                                 'generation: ' + ', '.join(report['startup_order']) + '.')
+        elif record:
             if record['active']:
                 unhealthy = [unit['name'] for unit in report['units']
                              if unit['manager_state'] != 'active']
@@ -1160,12 +1340,15 @@ def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=No
             require(_load_managed(stack, unit_fd) is None,
                     'managed unit record appeared before activation')
             md = make_directory(stack, unit_fd, MANAGED_DIRECTORY)
-            manifest = validate_manifest({
+            manifest_record = {
                 'version': 1,
                 'plan_digest': ctx['plan_digest'],
                 'units': {spec['name']: _manifest_entry(spec, payloads[spec['name']])
                           for spec in specs},
-            })
+            }
+            if release_revision is not None:
+                manifest_record['release_revision'] = release_revision
+            manifest = validate_manifest(manifest_record)
             _write_manifest(md, manifest)
             state = _write_state(md, manifest, {
                 'version': 1, 'plan_digest': ctx['plan_digest'],
@@ -1204,14 +1387,65 @@ def activate(plan, home, stage_path=None, *, manager, apply=False, port_probe=No
             loaded = _load_managed(stack, unit_fd)
             require(loaded is not None, 'managed unit record disappeared')
             md = loaded['fd']
-            manifest = loaded['manifest']
-            state = loaded['state']
-            require(state['phase'] == 'applied' and not state['pending'],
+            old_manifest = loaded['manifest']
+            old_state = loaded['state']
+            require(old_state['phase'] == 'applied' and not old_state['pending'],
                     'managed unit batch is not ready for activation')
+            if same_plan:
+                manifest = old_manifest
+                state = old_state
+            else:
+                manifest_record = {
+                    'version': 1,
+                    'plan_digest': ctx['plan_digest'],
+                    'units': {spec['name']: _manifest_entry(spec, payloads[spec['name']])
+                              for spec in specs},
+                }
+                if release_revision is not None:
+                    manifest_record['release_revision'] = release_revision
+                target_manifest = validate_manifest(manifest_record)
+                previous = _load_previous(md)
+                if previous is None:
+                    _write_previous(md, old_manifest, old_state['active'], target_manifest)
+                else:
+                    require(previous['manifest'] == old_manifest,
+                            'retained previous managed generation differs from installed units')
+                    active_was = previous['active']
+                    require(active_was == old_state['active']
+                            or (active_was and old_state['phase'] == 'upgrading'),
+                            'retained previous managed generation state differs')
+                    if 'next' not in previous:
+                        _write_previous(md, old_manifest, active_was, target_manifest)
+                old_specs = _ordered_specs(old_manifest)
+                old_payloads = {
+                    name: _decode_entry(name, entry, old_manifest['plan_digest'])
+                    for name, entry in old_manifest['units'].items()
+                }
+                for spec in old_specs:
+                    item = file_at(unit_fd, spec['name'], UNIT_LIMIT, optional=True)
+                    require(item is not None and item[1] == old_payloads[spec['name']]
+                            and stat.S_IMODE(item[0].st_mode) == 0o600,
+                            f'managed unit file drifted before upgrade: {spec["name"]}')
+                if old_state['active']:
+                    state = _deactivate_units(
+                        md, old_manifest, old_state, manager, old_specs)
+                _write_state(md, old_manifest, {
+                    **old_state, 'phase': 'upgrading', 'pending': []})
+                for spec in specs:
+                    _replace_unit_file(unit_fd, spec['name'], payloads[spec['name']])
+                os.fsync(unit_fd)
+                manifest = _write_manifest(md, target_manifest)
+                state = _write_state(md, manifest, {
+                    'version': 1, 'plan_digest': ctx['plan_digest'],
+                    'phase': 'applied', 'active': False, 'pending': [],
+                })
+                _write_previous(md, old_manifest, old_state['active'])
         state = _activate_units(md, manifest, state, manager, specs)
-    message = 'Managed Linux units active: ' + ', '.join(report['startup_order']) + '.'
+    message = ('Managed Linux units upgraded; previous generation retained: '
+               if record and not same_plan else 'Managed Linux units active: ')
+    message += ', '.join(report['startup_order']) + '.'
     return _post_apply_report(plan, home, 'activate', manager, credential_check,
-                              check_local, message)
+                              check_local, message, allow_upgrade=upgrade)
 
 
 def _derive_status(report):
@@ -1222,7 +1456,7 @@ def _derive_status(report):
     units = report.get('units', [])
     if phase == 'rolled-back':
         return 'rolled-back'
-    if phase in ('rollback', 'ready') or managed.get('pending'):
+    if phase in ('rollback', 'ready', 'upgrading') or managed.get('pending'):
         return 'interrupted'
     if phase == 'applied':
         if not managed.get('active'):
@@ -1233,12 +1467,207 @@ def _derive_status(report):
     return 'unknown'
 
 
+def _upgrade_base_phase(loaded):
+    # A manifest replaced mid-upgrade is the new generation; its state.json is
+    # rewritten as applied immediately after the manifest.  Otherwise the
+    # retained previous generation's plan digest identifies the old phase.
+    manifest = loaded['manifest']
+    state = loaded['state']
+    if state['phase'] != 'upgrading':
+        return state['phase']
+    previous = _load_previous(loaded['fd'])
+    if previous is not None and previous['manifest']['plan_digest'] == manifest['plan_digest']:
+        return 'applied'
+    return 'upgrading'
+
+
+def _restore_generation_files(md, unit_fd, old_manifest, old_payloads, new_manifest):
+    own = {spec['name'] for spec in _ordered_specs(new_manifest)}
+    for name, data in sorted(old_payloads.items()):
+        if name in own:
+            _replace_unit_file(unit_fd, name, data)
+        else:
+            require(file_at(unit_fd, name, UNIT_LIMIT, optional=True) is None,
+                    f'unmanaged destination already exists: {name}')
+            write_new(unit_fd, name, data)
+    os.fsync(unit_fd)
+
+
+def _previous_generation(md, unit_fd, record):
+    previous = _load_previous(md)
+    require(previous is not None, 'no previous managed generation retained')
+    old_manifest = previous['manifest']
+    old_state = {'phase': 'applied', 'active': previous['active'], 'pending': []}
+    old_payloads = {
+        name: _decode_entry(name, entry, old_manifest['plan_digest'])
+        for name, entry in old_manifest['units'].items()
+    }
+    return previous, old_manifest, old_state, old_payloads
+
+
+def _previous_record(manifest, active):
+    return {'version': 1, 'manifest': manifest, 'active': active}
+
+
+def restore_previous(plan, home, *, manager, apply=False, port_probe=None,
+                     credential_check=None, check_local=True):
+    require(manager is not None, 'a service manager is required')
+    ctx = _analyze(plan, home, manager=manager, port_probe=port_probe,
+                   credential_check=credential_check, check_local=check_local,
+                   check_credentials=False, allow_upgrade=True)
+    report = _base_report(ctx, 'restore')
+    if report['blocked']:
+        report['message'] = 'Restore refused; validation is blocked.'
+        return report
+    specs, record = ctx['specs'], ctx['record']
+    if not specs or record is None:
+        report['status'] = 'absent'
+        report['applied'] = False
+        report['message'] = 'No managed Linux units; no previous generation to restore.'
+        return report
+    if record['phase'] == 'rolled-back':
+        return _block(report, 'batch_uninstalled',
+                      'managed units were uninstalled; archive the managed backup before restoring')
+    if record['phase'] == 'rollback':
+        return _block(report, 'uninstall_interrupted',
+                      'file removal interrupted; rerun uninstall --apply')
+    if record['pending']:
+        return _block(report, 'runtime_interrupted',
+                      'runtime operation interrupted; preview recover, then run recover --apply')
+    with ExitStack() as stack:
+        home_fd = absolute_directory(stack, home)
+        unit_fd = _walk_unit_dir(stack, home_fd, create=False)
+        require(unit_fd is not None, 'managed unit directory is missing')
+        loaded = _load_managed(stack, unit_fd)
+        require(loaded is not None, 'managed unit record disappeared')
+        md, manifest, state = loaded['fd'], loaded['manifest'], loaded['state']
+        previous_record = _load_previous(md)
+        if previous_record is None:
+            report['status'] = 'absent'
+            report['applied'] = False
+            report['message'] = 'No previous managed Linux generation retained.'
+            return report
+        old_manifest = previous_record['manifest']
+        old_active = previous_record['active']
+        if not apply:
+            report['applied'] = False
+            report['message'] = ('Would restore previous managed Linux generation'
+                                 + (' and activate it'
+                                    if old_active else ' (inactive)') + '.')
+            return report
+        fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        loaded = _load_managed(stack, unit_fd)
+        require(loaded is not None, 'managed unit record disappeared')
+        md, manifest, state = loaded['fd'], loaded['manifest'], loaded['state']
+        previous_record = _load_previous(md)
+        require(previous_record is not None, 'previous managed generation disappeared')
+        old_manifest = previous_record['manifest']
+        old_active = previous_record['active']
+        old_specs = _ordered_specs(old_manifest)
+        old_payloads = {
+            name: _decode_entry(name, entry, old_manifest['plan_digest'])
+            for name, entry in old_manifest['units'].items()
+        }
+        new_specs = _ordered_specs(manifest)
+        old_names = {spec['name'] for spec in old_specs}
+        if state['phase'] == 'upgrading':
+            next_manifest = previous_record.get('next')
+            next_names = (set(next_manifest['units'])
+                          if isinstance(next_manifest, dict) else set())
+            checking = next_manifest or manifest
+            checking_payloads = {
+                name: _decode_entry(name, entry, checking['plan_digest'])
+                for name, entry in checking['units'].items()
+            }
+            allowed = old_names | next_names
+            manager_names = old_names | next_names
+            for name in manager_names:
+                if name not in allowed:
+                    continue
+            for spec in old_specs:
+                name = spec['name']
+                item = file_at(unit_fd, name, UNIT_LIMIT, optional=True)
+                require(item is None or (
+                    stat.S_IMODE(item[0].st_mode) == 0o600
+                    and item[1] in (old_payloads[name],
+                                    checking_payloads.get(name, old_payloads[name]))),
+                    f'managed unit file drifted during upgrade: {name}')
+            for name in next_names - old_names:
+                item = file_at(unit_fd, name, UNIT_LIMIT, optional=True)
+                require(item is None or (
+                    stat.S_IMODE(item[0].st_mode) == 0o600
+                    and item[1] == checking_payloads[name]),
+                    f'unexpected unit file during restore: {name}')
+            if not old_active or any(manager.state(name) not in ('inactive', 'unknown')
+                                     for name in manager_names):
+                for name in reversed([spec['name'] for spec in old_specs]):
+                    _force_inactive(manager, name)
+                for name in sorted(next_names - old_names):
+                    current = manager.state(name)
+                    if current != 'inactive':
+                        _force_inactive(manager, name)
+            _restore_generation_files(md, unit_fd, old_manifest, old_payloads, manifest)
+            for name in sorted(next_names - old_names):
+                live = file_at(unit_fd, name, UNIT_LIMIT, optional=True)
+                if live is not None:
+                    info, data = live
+                    require(data == checking_payloads[name]
+                            and stat.S_IMODE(info.st_mode) == 0o600,
+                            f'unexpected unit file during restore: {name}')
+                    os.unlink(name, dir_fd=unit_fd)
+            os.fsync(unit_fd)
+            _write_manifest(md, old_manifest)
+            restored_state = _write_state(md, old_manifest, {
+                'version': 1, 'plan_digest': old_manifest['plan_digest'],
+                'phase': 'applied', 'active': False, 'pending': [],
+            })
+            if old_active:
+                restored_state = _activate_units(
+                    md, old_manifest, restored_state, manager, old_specs)
+            _remove_previous(md)
+            return _post_apply_report(
+                plan, home, 'restore', manager, credential_check, check_local,
+                'Restored previous managed Linux generation.', allow_upgrade=True,
+            )
+        new_payloads = {
+            name: _decode_entry(name, entry, manifest['plan_digest'])
+            for name, entry in manifest['units'].items()
+        }
+        for spec in new_specs:
+            item = file_at(unit_fd, spec['name'], UNIT_LIMIT, optional=True)
+            require(item is not None and item[1] == new_payloads[spec['name']]
+                    and stat.S_IMODE(item[0].st_mode) == 0o600,
+                    f'managed unit file drifted before restore: {spec["name"]}')
+        for spec in old_specs:
+            if spec['name'] in new_payloads:
+                continue
+            item = file_at(unit_fd, spec['name'], UNIT_LIMIT, optional=True)
+            require(item is None, f'unmanaged destination already exists: {spec["name"]}')
+        if state['active']:
+            state = _deactivate_units(md, manifest, state, manager, new_specs)
+        _restore_generation_files(md, unit_fd, old_manifest, old_payloads, manifest)
+        _write_manifest(md, old_manifest)
+        restored_state = {
+            'version': 1, 'plan_digest': old_manifest['plan_digest'],
+            'phase': 'applied', 'active': False, 'pending': [],
+        }
+        restored_state = _write_state(md, old_manifest, restored_state)
+        if old_active:
+            restored_state = _activate_units(
+                md, old_manifest, restored_state, manager, old_specs)
+        _remove_previous(md)
+    return _post_apply_report(
+        plan, home, 'restore', manager, credential_check, check_local,
+        'Restored previous managed Linux generation.', allow_upgrade=True,
+    )
+
+
 def rollback(plan, home, *, manager, apply=False, port_probe=None,
              credential_check=None, check_local=True):
     require(manager is not None, 'a service manager is required')
     ctx = _analyze(plan, home, manager=manager, port_probe=port_probe,
                    credential_check=credential_check, check_local=check_local,
-                   check_credentials=False)
+                   check_credentials=False, allow_upgrade=True)
     report = _base_report(ctx, 'rollback')
     if report['blocked']:
         report['message'] = 'Rollback refused; validation is blocked.'
@@ -1260,6 +1689,25 @@ def rollback(plan, home, *, manager, apply=False, port_probe=None,
     if record['pending']:
         return _block(report, 'runtime_interrupted',
                       'runtime operation interrupted; preview recover, then run recover --apply')
+    with ExitStack() as stack:
+        home_fd = absolute_directory(stack, home)
+        unit_fd = _walk_unit_dir(stack, home_fd, create=False)
+        if unit_fd is None:
+            return _block(report, 'managed_state_drift', 'managed unit directory is missing')
+        loaded = _load_managed(stack, unit_fd)
+        if loaded is None:
+            return _block(report, 'managed_state_drift', 'managed unit record is missing')
+        previous = _load_previous(loaded['fd'])
+    if previous is not None:
+        if not apply:
+            report['applied'] = False
+            report['message'] = ('Would restore previous managed Linux generation'
+                                 + (' and activate it'
+                                    if previous['active'] else ' (inactive)') + '.')
+            return report
+        return restore_previous(
+            plan, home, manager=manager, apply=True, port_probe=port_probe,
+            credential_check=credential_check, check_local=check_local)
     if not apply:
         report['applied'] = False
         if record['active'] or any(unit['manager_state'] in ('active', 'failed')
@@ -1374,11 +1822,11 @@ def uninstall(plan, home, *, manager, apply=False, port_probe=None,
 
 
 def recover(plan, home, *, manager, apply=False, port_probe=None,
-            credential_check=None, check_local=True):
+            credential_check=None, check_local=True, allow_upgrade=False):
     require(manager is not None, 'a service manager is required')
     ctx = _analyze(plan, home, manager=manager, port_probe=port_probe,
                    credential_check=credential_check, check_local=check_local,
-                   check_credentials=False)
+                   check_credentials=False, allow_upgrade=allow_upgrade)
     report = _base_report(ctx, 'recover')
     if report['blocked']:
         report['message'] = 'Recovery refused; validation is blocked.'
@@ -1401,6 +1849,21 @@ def recover(plan, home, *, manager, apply=False, port_probe=None,
     if record['phase'] == 'ready':
         return _block(report, 'managed_state_drift',
                       'managed unit provisioning was interrupted; inspect or uninstall')
+    if record['phase'] == 'upgrading':
+        with ExitStack() as stack:
+            unit_fd = _walk_unit_dir(stack, absolute_directory(stack, home), create=False)
+            loaded = _load_managed(stack, unit_fd)
+            base_phase = _upgrade_base_phase(loaded)
+        if not apply:
+            report['applied'] = False
+            report['message'] = 'Would restore the previous managed Linux generation.'
+            return report
+        if base_phase == 'rolled-back':
+            return _block(report, 'uninstall_interrupted',
+                          'file removal interrupted; rerun uninstall --apply')
+        return restore_previous(
+            plan, home, manager=manager, apply=True, port_probe=port_probe,
+            credential_check=credential_check, check_local=check_local)
     pending = record['pending']
     if not pending:
         report['applied'] = False
@@ -1428,6 +1891,7 @@ def recover(plan, home, *, manager, apply=False, port_probe=None,
     return _post_apply_report(
         plan, home, 'recover', manager, credential_check, check_local,
         'Restored managed Linux unit registrations to their state before the interrupted operation.',
+        allow_upgrade=allow_upgrade,
     )
 
 
@@ -1480,10 +1944,11 @@ def restart(plan, home, *, manager, apply=False, port_probe=None,
     )
 
 
-def status(plan, home, *, manager=None, credential_check=None, check_local=True):
+def status(plan, home, *, manager=None, credential_check=None, check_local=True,
+           allow_upgrade=False):
     ctx = _analyze(plan, home, manager=manager, credential_check=credential_check,
                    check_local=check_local, check_ports=False, check_credentials=False,
-                   allow_uninstall_resume=True)
+                   allow_uninstall_resume=True, allow_upgrade=allow_upgrade)
     report = _base_report(ctx, 'status')
     unrelated = []
     try:

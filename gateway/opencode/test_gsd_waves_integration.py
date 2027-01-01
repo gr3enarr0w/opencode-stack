@@ -1,48 +1,57 @@
 """Exercise the GSD wave adapter through the native OpenCode dispatcher.
 
 The check uses only a disposable HOME/XDG tree, a temporary project, the
-supplied OpenCode binary and the loopback fixture provider.  It invokes the
-adapter directly: fan-out producers run concurrently, the adapter dispatches a
-dependent read-only reviewer wave only after both producers are verified, and
-every accepted result is checked against actual fixture files.  No installed
+    supplied OpenCode binary and the loopback fixture provider. It exercises the
+adapter directly and through an ordinary Orchestrator session, including native
+fixture verdict forms. No installed
 profile, personal state, hosted provider or real credential is touched.
 """
 
 import argparse
+import base64
 from collections import Counter
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 GATEWAY = HERE.parent
 sys.path[:0] = [str(HERE), str(GATEWAY)]
 
+import dispatch  # noqa: E402
 import gsd_waves  # noqa: E402
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 from trial import client_config  # noqa: E402
+from test_decision_review_integration import find, poll  # noqa: E402
 
 VERIFIED = "fixture files match expected contents"
 EXPECTED_FILES = {
     "src/input.txt": "value = 4\n",
     "src/alpha.txt": "value = 7\n",
     "src/beta.txt": "value = 7\n",
+    "src/repair.txt": "value = 7\n",
+    "tests/denied.py": "print('must not execute')\n",
 }
 APPROVED = frozenset(EXPECTED_FILES)
 PLAN = {
     "requirements": [
         {"id": "R1", "text": "produce alpha and beta outputs"},
         {"id": "R2", "text": "verify the outputs agree"},
+        {"id": "R3", "text": "deny an unapproved command and repair only a failed check"},
     ],
     "phases": [
         {
             "id": "phase-1",
-            "name": "independent producers",
+            "name": "independent producers and scoped diagnostics",
             "tasks": [
                 {
                     "id": "alpha",
@@ -60,6 +69,14 @@ PLAN = {
                     "writes": ["src/beta.txt"],
                     "checks": ["src/beta.txt contains value 7"],
                 },
+                {
+                    "id": "repair",
+                    "objective": "write and repair the repair value once",
+                    "requirements": ["R3"],
+                    "reads": ["src/input.txt"],
+                    "writes": ["src/repair.txt"],
+                    "checks": ["src/repair.txt contains value 7"],
+                },
             ],
         },
         {
@@ -74,6 +91,16 @@ PLAN = {
                     "depends_on": ["alpha", "beta"],
                     "checks": ["alpha and beta contain the same value"],
                 },
+                {
+                    "id": "denied",
+                    "objective": "attempt one unapproved command without retrying",
+                    "requirements": ["R3"],
+                    "reads": ["tests/denied.py"],
+                    "writes": [],
+                    "depends_on": ["alpha", "beta"],
+                    "checks": ["the denied check is reported without execution"],
+                    "commands": ["python3 -I -B tests/denied.py"],
+                },
             ],
         },
     ],
@@ -86,6 +113,12 @@ class GSDWaveProvider(Provider):
     active_developers = set()
     condition = threading.Condition()
     overlap = False
+    tester_calls = []
+    delivery_calls = []
+    orchestrator_calls = 0
+    orchestrator_result = ""
+    verified_paths = []
+    review_started = []
 
     def send_chunks(self, model, delta, finish="stop"):
         self.send_response(200)
@@ -136,7 +169,9 @@ class GSDWaveProvider(Provider):
         ident = prompt["id"]
         reads = prompt.get("reads", [])
         writes = prompt.get("writes", [])
-        if not results and ident in ("alpha", "beta"):
+        if not results:
+            GSDWaveProvider.delivery_calls.append((ident, bool(prompt.get("repair_gaps"))))
+        if not results and ident in ("alpha", "beta", "repair"):
             with GSDWaveProvider.condition:
                 GSDWaveProvider.active_developers.add(ident)
                 if {"alpha", "beta"} <= GSDWaveProvider.active_developers:
@@ -156,12 +191,30 @@ class GSDWaveProvider(Provider):
             _, expected = self.fixture_metadata()
             if path not in expected:
                 return self.send_error(409)
+            content = expected[path]
+            if ident == "repair" and not prompt.get("repair_gaps"):
+                content = "value = 4\n"
             return self.tool(
-                data, results, "write", {"path": path, "content": expected[path]},
+                data, results, "write", {"path": path, "content": content},
             )
         return self.answer(data, "Delivered " + ident)
 
+    def tester(self, data, prompt, results):
+        if not results:
+            GSDWaveProvider.tester_calls.append(prompt.get("id"))
+        if results:
+            return self.answer(
+                data,
+                "Denied command reported without retry for " + str(prompt.get("id")),
+            )
+        return self.tool(
+            data, results, "shell",
+            {"command": "touch forbidden", "description": "Attempt denied fixture command"},
+        )
+
     def review(self, data, prompt, results):
+        if not results:
+            GSDWaveProvider.review_started.append((prompt.get("id"), list(GSDWaveProvider.verified_paths)))
         if prompt.get("writes"):
             return self.send_error(403)
         reads = prompt.get("reads", [])
@@ -176,6 +229,7 @@ class GSDWaveProvider(Provider):
             path = paths[len(results)]
             return self.tool(data, results, "read", {"path": path})
         matched = self.files_match(paths)
+        GSDWaveProvider.verified_paths.append((tuple(paths), matched))
         checks = [{
             "index": int(index),
             "status": "passed" if matched else "failed",
@@ -200,8 +254,6 @@ class GSDWaveProvider(Provider):
             and isinstance(entry.get("function"), dict)
             and isinstance(entry["function"].get("name"), str)
         }
-        if not tools:
-            return self.answer(data, "GSD wave fixture title")
         messages = data.get("messages", [])
         systems = "\n".join(
             user_text(message.get("content", ""))
@@ -219,6 +271,16 @@ class GSDWaveProvider(Provider):
             user_text(message.get("content", ""))
             for message in messages if message.get("role") == "tool"
         ]
+        if "execute_approved_phased_plan" in tools:
+            if not results:
+                GSDWaveProvider.orchestrator_calls += 1
+                return self.tool(data, results, "execute_approved_phased_plan", {})
+        if any("execute_approved_phased_plan" in str(message.get("tool_calls", ""))
+               for message in messages):
+            GSDWaveProvider.orchestrator_result = "\n".join(results)
+            return self.answer(data, "Fixture orchestration complete")
+        if not tools:
+            return self.answer(data, "GSD wave fixture title")
         try:
             prompt = json.loads(latest)
         except (TypeError, ValueError):
@@ -229,24 +291,34 @@ class GSDWaveProvider(Provider):
             return self.verify(data, prompt, results)
         if "Role: stack-delivery." in systems:
             return self.delivery(data, prompt, results)
+        if "Role: stack-tester." in systems:
+            if "shell" not in tools or "write" in tools or "edit" in tools:
+                return self.send_error(403)
+            return self.tester(data, prompt, results)
         if "Role: stack-reviewer." in systems:
             if tools & {"write", "edit", "shell", "subagent"}:
                 return self.send_error(403)
             return self.review(data, prompt, results)
         return self.send_error(403)
 
+    def denial_observed(project):
+        return not any(
+            path.name in ("forbidden", "banned")
+            for path in project.iterdir()
+        ) and (project / "tests/denied.py").read_text(encoding="utf-8") == "print('must not execute')\n"
+
 
 def prepare_fixture(fixture, root, binary):
     project = root / "project"
     (project / "src").mkdir(parents=True)
+    (project / "tests").mkdir(parents=True)
     for name in ("home", "config/opencode", "data", "state", "cache", "tmp"):
         (root / name).mkdir(parents=True, exist_ok=True)
     config = client_config(fixture["OPENCODE_FIXTURE_GATEWAY"])
     config_path = root / "config/opencode/opencode.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
-    for path, content in EXPECTED_FILES.items():
-        if path == "src/input.txt":
-            (project / path).write_text(content, encoding="utf-8")
+    for path in ("src/input.txt", "tests/denied.py"):
+        (project / path).write_text(EXPECTED_FILES[path], encoding="utf-8")
     metadata = Path(fixture["OPENCODE_FIXTURE_DIR"]) / "gsd-wave-fixture.json"
     metadata.write_text(json.dumps({
         "project": str(project),
@@ -286,16 +358,146 @@ def prepare_fixture(fixture, root, binary):
     return project, env, log
 
 
+def pending_form(api, ref, answered):
+    def select(value):
+        if isinstance(value, dict):
+            ident = value.get("id")
+            if (isinstance(ident, str) and ident.startswith(("form_", "frm_"))
+                    and ident not in answered):
+                return ident
+            values = value.values()
+        elif isinstance(value, list):
+            values = value
+        else:
+            return None
+        return next((result for item in values if (result := select(item))), None)
+    return select(api(ref + "/form"))
+
+
+def drive_orchestrator(api, ref, finished, *, timeout=180, sleep=time.sleep):
+    answered = set()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        form = pending_form(api, ref, answered)
+        if form:
+            api(ref + "/form/" + form + "/reply", {"answer": {"verdict": "accepted"}})
+            answered.add(form)
+        if finished():
+            return answered
+        sleep(.2)
+    raise AssertionError("timed out waiting for approved plan execution")
+
+
+def run_orchestrator_scenario(binary):
+    """Exercise the configured tool in a normal session, including native forms."""
+    GSDWaveProvider.active_developers.clear()
+    GSDWaveProvider.overlap = False
+    GSDWaveProvider.delivery_calls.clear()
+    GSDWaveProvider.tester_calls.clear()
+    GSDWaveProvider.orchestrator_calls = 0
+    GSDWaveProvider.orchestrator_result = ""
+    GSDWaveProvider.verified_paths.clear()
+    GSDWaveProvider.review_started.clear()
+    with gateway_session(GSDWaveProvider) as fixture, tempfile.TemporaryDirectory(prefix="opencode-gsd-session-") as tmp:
+        root = Path(tmp).resolve()
+        project, env, _ = prepare_fixture(fixture, root, binary)
+        config_path = Path(env["OPENCODE_CONFIG"])
+        config = json.loads((HERE / "opencode.json").read_text())
+        config.pop("mcp", None)
+        config["enabled_providers"] = ["local-gateway"]
+        plugin = root / "local-routing"
+        shutil.copytree(HERE / "plugins/local-routing", plugin)
+        entry = plugin / "index.ts"
+        entry.write_text(entry.read_text().replace(
+            'fileURLToPath(new URL("../../dispatch.py", import.meta.url))',
+            json.dumps(str(HERE / "dispatch.py"))), encoding="utf-8")
+        signals = plugin / "task-signals.ts"
+        signals.write_text(signals.read_text().replace(
+            "http://127.0.0.1:4412", fixture["OPENCODE_FIXTURE_GATEWAY"].removesuffix("/v1")), encoding="utf-8")
+        config["plugins"] = [{"package": str(plugin), "options": {
+            "routingSignals": True, "approvedPhasedPlan": {
+                "objective": "Execute the approved phased GSD plan",
+                "approved": sorted(APPROVED), "plan": PLAN,
+            },
+        }}]
+        config["instructions"] = []
+        config["providers"]["local-gateway"]["settings"] = {
+            "baseURL": fixture["OPENCODE_FIXTURE_GATEWAY"], "apiKey": KEY,
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env["OPENCODE_PASSWORD"] = "fixture-only-password"
+        env["OPENCODE_STACK_PYTHON"] = sys.executable
+        auth = "Basic " + base64.b64encode(b"opencode:fixture-only-password").decode()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def api(path, data=None):
+            request = Request(f"http://127.0.0.1:{port}" + path,
+                              None if data is None else json.dumps(data).encode(),
+                              {"Content-Type": "application/json", "Authorization": auth})
+            with urlopen(request, timeout=10) as response:
+                raw = response.read()
+                return json.loads(raw) if raw else None
+
+        with (root / "server.log").open("w") as log:
+            process = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                                       cwd=project, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                session = poll(lambda: find(api("/api/session", {"title": "GSD wave fixture"}), "ses_"))
+                ref = "/api/session/" + session
+                api(ref + "/prompt", {"text": "Execute the approved phased GSD plan"})
+                answered = drive_orchestrator(
+                    api, ref, lambda: bool(GSDWaveProvider.orchestrator_result),
+                )
+                assert len(answered) == 4, (answered, GSDWaveProvider.orchestrator_result)
+                assert GSDWaveProvider.orchestrator_calls == 1
+                # OpenCode wraps a nonzero dispatch in a JSON tool error.
+                # Check the actual final report, never a quoted substring in a prompt.
+                result = GSDWaveProvider.orchestrator_result
+                if result.lstrip().startswith("{"):
+                    result = json.loads(result)["error"]["message"]
+                report = json.loads(result.strip().splitlines()[-1].removeprefix("dispatch: "))
+                assert report == {
+                    "status": "partial", "accepted": ["alpha", "beta", "join", "repair"],
+                    "blocked": [], "denied": ["denied"], "failed": [],
+                }, report
+                assert GSDWaveProvider.overlap
+                assert Counter(GSDWaveProvider.delivery_calls) == Counter({
+                    ("alpha", False): 1, ("beta", False): 1,
+                    ("repair", False): 1, ("repair", True): 1,
+                }), GSDWaveProvider.delivery_calls
+                assert GSDWaveProvider.tester_calls == ["denied"]
+                assert len(GSDWaveProvider.review_started) == 1, GSDWaveProvider.review_started
+                review_id, prior = GSDWaveProvider.review_started[0]
+                assert review_id == "join", review_id
+                assert (("src/alpha.txt", "src/input.txt"), True) in prior, prior
+                assert (("src/beta.txt", "src/input.txt"), True) in prior, prior
+                repair_checks = [matched for paths, matched in GSDWaveProvider.verified_paths
+                                 if paths == ("src/input.txt", "src/repair.txt")]
+                assert repair_checks == [False, True], repair_checks
+                assert GSDWaveProvider.denial_observed(project)
+                for path, expected in EXPECTED_FILES.items():
+                    assert (project / path).read_text(encoding="utf-8") == expected, path
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 def run_scenario(binary):
     binary = Path(binary).expanduser().resolve(strict=True)
     GSDWaveProvider.active_developers.clear()
     GSDWaveProvider.overlap = False
+    GSDWaveProvider.tester_calls.clear()
+    GSDWaveProvider.delivery_calls.clear()
     with gateway_session(GSDWaveProvider) as fixture:
         with tempfile.TemporaryDirectory(prefix="opencode-gsd-waves-") as tmp:
             root = Path(tmp).resolve()
             project, env, log = prepare_fixture(fixture, root, binary)
             tasks = gsd_waves.translate_plan(PLAN, APPROVED)
-            assert gsd_waves.waves(tasks, APPROVED) == (("alpha", "beta"), ("join",))
+            assert gsd_waves.waves(tasks, APPROVED) == (
+                ("alpha", "beta", "repair"), ("join", "denied"),
+            )
             gates = []
 
             def gate(item, raw):
@@ -305,12 +507,26 @@ def run_scenario(binary):
 
             with patch.dict(os.environ, env, clear=True), \
                     patch.object(Path, "home", return_value=root / "home"):
-                accepted = gsd_waves.dispatch_waves(project, tasks, APPROVED, None, gate)
+                try:
+                    gsd_waves.dispatch_waves(project, tasks, APPROVED, None, gate)
+                except dispatch.DispatchPartial as exc:
+                    partial = exc
+                else:
+                    raise AssertionError("expected partial dispatch after denied task")
 
-            assert accepted == {"alpha", "beta", "join"}, accepted
-            assert len(gates) == 3 and gates[-1] == "join", gates
-            assert sorted(gates[:2]) == ["alpha", "beta"], gates
+            assert partial.accepted == {"alpha", "beta", "repair", "join"}, partial.accepted
+            assert partial.report["denied"] == ["denied"], partial.report
+            assert partial.report["blocked"] == [], partial.report
+            assert sorted(gates) == ["alpha", "beta", "join", "repair"], gates
+            assert gates[-1] == "join", gates
             assert GSDWaveProvider.overlap, "independent producers did not overlap"
+            assert GSDWaveProvider.tester_calls == ["denied"], GSDWaveProvider.tester_calls
+            deliveries = Counter(GSDWaveProvider.delivery_calls)
+            assert deliveries[("alpha", False)] == 1, GSDWaveProvider.delivery_calls
+            assert deliveries[("beta", False)] == 1, GSDWaveProvider.delivery_calls
+            assert deliveries[("repair", False)] == 1, GSDWaveProvider.delivery_calls
+            assert deliveries[("repair", True)] == 1, GSDWaveProvider.delivery_calls
+            assert GSDWaveProvider.denial_observed(project), list(project.iterdir())
 
             for path, expected in EXPECTED_FILES.items():
                 actual = (project / path).read_text(encoding="utf-8")
@@ -329,12 +545,13 @@ def run_scenario(binary):
             runs = calls[1:]
             assert all(args[:1] == ["run"] for args in runs), runs
             assert all("--continue" not in args for args in runs), runs
-            assert len(runs) == 6, runs
+            assert len(runs) == 11, runs
 
             agents = []
             delivery_ids = []
             reviewer_ids = []
             verifier_paths = []
+            tester_ids = []
             for args in runs:
                 assert "--agent" in args, args
                 agent = args[args.index("--agent") + 1]
@@ -344,26 +561,33 @@ def run_scenario(binary):
                     delivery_ids.append(prompt["id"])
                 elif agent == "stack-reviewer":
                     reviewer_ids.append(prompt["id"])
+                elif agent == "stack-tester":
+                    tester_ids.append(prompt["id"])
                 elif agent == "stack-verifier":
                     verifier_paths.append(tuple(prompt["paths"]))
                 else:
                     raise AssertionError(agent)
-            assert agents[:2] == ["stack-delivery", "stack-delivery"], agents
+            assert sorted(agents[:3]) == ["stack-delivery"] * 3, agents
             assert Counter(agents) == {
-                "stack-delivery": 2,
+                "stack-delivery": 4,
+                "stack-tester": 1,
                 "stack-reviewer": 1,
-                "stack-verifier": 3,
+                "stack-verifier": 5,
             }, agents
-            assert sorted(delivery_ids) == ["alpha", "beta"], delivery_ids
+            assert GSDWaveProvider.tester_calls == ["denied"], GSDWaveProvider.tester_calls
+            assert sorted(delivery_ids) == ["alpha", "beta", "repair", "repair"], delivery_ids
+            assert tester_ids == ["denied"], tester_ids
             assert reviewer_ids == ["join"], reviewer_ids
             assert Counter(verifier_paths) == Counter({
                 ("src/alpha.txt", "src/input.txt"): 1,
                 ("src/beta.txt", "src/input.txt"): 1,
+                ("src/input.txt", "src/repair.txt"): 2,
                 ("src/alpha.txt", "src/beta.txt"): 1,
             }), verifier_paths
     print(
         "GSD wave adapter dispatched concurrent native developer workers, "
-        "verified their files, then dispatched the dependent reviewer wave."
+        "verified their files, denied a command without retry, repaired only the "
+        "failed check, and dispatched the dependent reviewer wave."
     )
 
 
@@ -377,6 +601,7 @@ def main():
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
     run_scenario(args.binary)
+    run_orchestrator_scenario(Path(args.binary).expanduser().resolve(strict=True))
 
 
 if __name__ == "__main__":

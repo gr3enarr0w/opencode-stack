@@ -12,6 +12,8 @@ import fcntl
 import io
 import json
 import os
+import socket
+import shutil
 from pathlib import Path
 import plistlib
 import stat
@@ -41,6 +43,43 @@ ARTIFACT_EXTRA = '.local/state/opencode/extension-state.json'
 
 class InstallerManagerBindingTests(unittest.TestCase):
     """The installer may inject only an explicitly host-bound manager factory."""
+
+    def test_ssh_observation_uses_only_remote_lifecycle(self):
+        expected = {'linux': {'status': 'absent', 'blocked': False, 'conflict_codes': [],
+                              'active': False, 'healthy': False, 'managed': None,
+                              'units': {}}, 'files': {}}
+        lifecycle = mock.Mock(return_value=expected)
+        runtime = {'kind': 'linux_services', 'ssh': {}, 'remote_lifecycle': lifecycle}
+        with mock.patch.object(update_journal.linux_services, 'status',
+                               side_effect=AssertionError('local access')):
+            self.assertEqual(update_journal._observe_runtime(runtime), expected)
+        lifecycle.assert_called_once_with('observe', snapshot=None, file_paths=())
+
+    def test_installer_requires_explicit_bound_ssh_adapter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plan = {'hosts': {'linux': {'domain': 'linux-host'}}}
+            runner = LocalHelperRunner()
+            ssh = {'plan': {}, 'destination': runner.destination, 'remote_root': '/tmp/release',
+                   'expected_hostname': socket.gethostname()}
+            spec = {'kind': 'linux_services', 'home': str(root / 'home'),
+                    'stage': str(root / 'stage'), 'placement': {}, 'ssh': ssh}
+            path = root / 'runtime.json'
+            path.write_text(json.dumps({'linux': spec}))
+            lifecycle = mock.Mock()
+            lifecycle.ssh_destination = runner.destination
+            lifecycle.effective_port = runner.port
+            lifecycle.ssh_runner = runner
+            lifecycle.expected_hostname = ssh['expected_hostname']
+            binding = update_journal.bind_manager_factory(
+                plan, 'linux', lambda host: {'runner': runner, 'remote_lifecycle': lifecycle})
+            runtime = update_journal.load_installer_runtimes(path, plan, binding)['linux']
+            self.assertIs(runtime['remote_lifecycle'], lifecycle)
+            self.assertIs(runtime['ssh']['runner'], runner)
+            with self.assertRaises(update_journal.UpdateJournalError):
+                update_journal.load_installer_runtimes(path, plan, None)
+            with self.assertRaises(update_journal.UpdateJournalError):
+                update_journal.load_cli_runtimes(path, plan)
 
     def _runtime_file(self, root):
         path = root / 'runtimes.json'
@@ -185,16 +224,59 @@ class LinuxFakeManager:
         return [call for call in self.calls if call[0] != 'state']
 
 
+class FakeRemoteLifecycle:
+    """Simulate a remote host in a disposable home with an in-memory manager."""
+
+    def __init__(self, runtime, settings):
+        self.local = dict(runtime)
+        manager = runtime['manager']
+        self.ssh_destination = getattr(manager, 'ssh_destination', None)
+        self.effective_port = getattr(manager, 'effective_port', None)
+        self.ssh_runner = getattr(manager, 'ssh_runner', None)
+        self.expected_hostname = settings['expected_hostname']
+        self.calls = []
+
+    def __call__(self, operation, *, snapshot=None, file_paths=(), upgrade=False,
+                 release_revision=None, allow_plan_change=False):
+        self.calls.append(operation)
+        runtime = self.local
+        if operation == 'observe':
+            return update_journal._observe_linux_host(runtime, snapshot, file_paths)
+        if operation == 'preview':
+            return update_journal._linux_preview(runtime, 'fake', upgrade, release_revision)
+        if operation == 'activate':
+            return update_journal._linux_activate(runtime, 'fake', upgrade, release_revision)
+        if operation == 'recover':
+            return update_journal._linux_recover(runtime, 'fake', allow_plan_change)
+        if operation == 'restore':
+            if snapshot['linux']['managed'] is None:
+                return update_journal._linux_uninstall(runtime, 'fake')
+            return update_journal._linux_restore(runtime, 'fake')
+        raise ValueError('unsupported remote operation')
+
+
 class LocalHelperRunner:
     """Execute the real SSH remote helper locally against temporary roots."""
 
     def __init__(self):
         self.calls = []
+        self.destination = 'deploy@forge.internal'
+        self.port = 22
         self.fail_after_puts = None
         self.put_count = 0
+        self.service_states = {name: 'active' for name in (
+            'opencode-stack-storage.service', 'opencode-stack-litellm.service',
+            'opencode-stack-classification.service')}
 
     def call(self, operation, arguments, input_bytes=b''):
         self.calls.append((operation, json.loads(json.dumps(arguments)), len(input_bytes)))
+        if operation == 'observe_services':
+            if any(name not in self.service_states for name in arguments['services']):
+                raise ssh_stage.StageError('service_unavailable', 'Fixture service missing.')
+            return {'hostname': arguments['expected_hostname'], 'revision': arguments['revision'],
+                    'manifest_sha256': ssh_stage.sha256(ssh_stage._manifest_bytes(
+                        arguments['revision'], arguments['files'])).hexdigest(),
+                    'services': {name: self.service_states[name] for name in arguments['services']}}
         if operation == 'put':
             self.put_count += 1
             if self.fail_after_puts is not None and self.put_count > self.fail_after_puts:
@@ -328,6 +410,23 @@ def split_placement():
         'credential_ref': 'env:EMPLOYER_KEY',
     }]
     return plan
+
+
+def make_git_bundle_source(root):
+    repository = Path(root) / "bundle-repository"
+    source = repository / "gateway"
+    source.mkdir(parents=True, mode=0o700)
+    for name in update_journal.LINUX_LIFECYCLE_FILES:
+        shutil.copyfile(Path(update_journal.__file__).resolve().parent / name, source / name)
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repository), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "user.name", "Fixture")
+    git("add", "gateway")
+    git("commit", "-m", "approved fixture")
+    return source, git("rev-parse", "HEAD")
 
 
 class UpdateJournalAcceptanceTests(unittest.TestCase):
@@ -468,7 +567,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assert_registered(host)
 
     def make_journal_plan(self, deployment, stage, previous='v1', desired='v2'):
-        integrity = update_journal.stage_integrity(stage)
+        integrity = update_journal.stage_integrity(stage, desired)
         hosts = {}
         for host in (self.host1, self.host2):
             hosts[host.name] = {
@@ -549,7 +648,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
                     'linux_services': {
                         'previous': 'absent',
                         'desired': 'v1',
-                        'integrity': update_journal.stage_integrity(stage),
+                        'integrity': update_journal.stage_integrity(stage, 'v1'),
                     },
                 },
             },
@@ -566,6 +665,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
             'check_local': True,
         }
         if ssh is not None:
+            runtime['remote_lifecycle'] = FakeRemoteLifecycle(runtime, ssh)
             runtime['ssh'] = ssh
         return runtime
 
@@ -574,6 +674,7 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
             'plan': split_placement(),
             'destination': 'deploy@forge.internal',
             'remote_root': str(remote_root),
+            'expected_hostname': socket.gethostname(),
             'runner': runner,
         }
 
@@ -1367,10 +1468,10 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         stage_v2 = self.make_stage('release-v2', 'v2', artifacts=artifacts_v2)
         stage_v2_copy = self.make_stage('release-v2-copy', 'v2', artifacts=artifacts_v2)
 
-        integrity = update_journal.stage_integrity(stage_v2)
+        integrity = update_journal.stage_integrity(stage_v2, "v2")
         self.assertRegex(integrity, r'^[0-9a-f]{64}$')
-        self.assertEqual(integrity, update_journal.stage_integrity(stage_v2_copy))
-        self.assertNotEqual(integrity, update_journal.stage_integrity(stage_v1))
+        self.assertEqual(integrity, update_journal.stage_integrity(stage_v2_copy, "v2"))
+        self.assertNotEqual(integrity, update_journal.stage_integrity(stage_v1, "v1"))
 
         plan = self.make_journal_plan('deployment-one', stage_v2)
         self.assertEqual(plan, self.make_journal_plan('deployment-one', stage_v2))
@@ -1980,6 +2081,103 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(summary['phase'], 'completed')
         self.assertIsNone(summary['failure'])
 
+    def make_fixture_ssh_lifecycle(self, stage):
+        bundle = stage.parent / 'lifecycle'
+        bundle.mkdir(mode=0o700)
+        for name in sorted(update_journal.LINUX_LIFECYCLE_FILES):
+            path = bundle / name
+            path.write_text('# fixture ' + name + '\n', encoding='utf-8')
+            path.chmod(0o600)
+        return bundle
+
+    def test_prepare_ssh_lifecycle_pins_fixed_module_bytes_and_refuses_overwrite(self):
+        stage = self.make_linux_stage(self.host1)
+        source, revision = make_git_bundle_source(self.root)
+        result = update_journal.prepare_ssh_lifecycle(stage, source, revision)
+        self.assertEqual(result['integrity'],
+                         update_journal.stage_integrity(stage, revision, ssh_lifecycle=True))
+        bundle = stage.parent / 'lifecycle'
+        self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o700)
+        for name in update_journal.LINUX_LIFECYCLE_FILES:
+            self.assertEqual((bundle / name).read_bytes(), (source / name).read_bytes())
+            self.assertEqual(stat.S_IMODE((bundle / name).stat().st_mode), 0o600)
+        with self.assertRaises(FileExistsError):
+            update_journal.prepare_ssh_lifecycle(stage, source, revision)
+        self.assertEqual(result['integrity'],
+                         update_journal.stage_integrity(stage, revision, ssh_lifecycle=True))
+
+    def test_prepare_ssh_lifecycle_rejects_dirty_or_unknown_commit_without_output(self):
+        stage = self.make_linux_stage(self.host1)
+        source, revision = make_git_bundle_source(self.root)
+        for name in ("linux_services.py", "run-service.sh"):
+            unit = source / name
+            unit.write_bytes(unit.read_bytes() + b"\n# uncommitted tamper\n")
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    update_journal.UpdateJournalError, "differs from requested commit"):
+                update_journal.prepare_ssh_lifecycle(stage, source, revision)
+            self.assertFalse((stage.parent / "lifecycle").exists())
+            subprocess.run(["git", "-C", str(source), "checkout", "--", unit.name],
+                           check=True, capture_output=True)
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, "cannot verify"):
+            update_journal.prepare_ssh_lifecycle(stage, source, "a" * 40)
+        self.assertFalse((stage.parent / "lifecycle").exists())
+
+    def test_pinned_unit_port_and_launcher_are_derived_from_stage_bytes(self):
+        stage = self.make_linux_stage(self.host1)
+        self.make_fixture_ssh_lifecycle(stage)
+        snapshot, _ = update_journal._stage_snapshot(stage)
+        pinned = update_journal._with_ssh_lifecycle(stage, snapshot)
+        unit = "opencode-stack-litellm.service"
+        self.assertEqual(pinned["unit_ports"][unit], 4412)
+        self.assertEqual(Path(pinned["unit_launchers"][unit]).name, "run-service.sh")
+        before = update_journal.stage_integrity(stage, "v1", ssh_lifecycle=True)
+        changed = dict(pinned, unit_ports={**pinned["unit_ports"], unit: 54412})
+        self.assertNotEqual(before, update_journal._stage_bound_integrity(changed, "v1"))
+
+    def test_ssh_lifecycle_module_set_and_payload_digests_are_exact(self):
+        stage = self.make_linux_stage(self.host1)
+        bundle = self.make_fixture_ssh_lifecycle(stage)
+        snapshot, _ = update_journal._stage_snapshot(stage)
+        snapshot = update_journal._with_ssh_lifecycle(stage, snapshot)
+        snapshot['release_revision'] = 'v1'
+        files = snapshot['ssh_stage_files']
+        payload = {
+            'count': len(files),
+            'files': [{'path': name, **data} for name, data in files.items()],
+            'revision': ssh_stage.payload_revision(files, 'v1'),
+        }
+        update_journal._verify_ssh_payload({'payload': payload}, {'stage': stage}, snapshot, 'forge')
+        entry = next(item for item in payload['files'] if item['path'] == 'lifecycle/linux_services.py')
+        entry['sha256'] = '0' * 64
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'differs from verified Linux stage'):
+            update_journal._verify_ssh_payload({'payload': payload}, {'stage': stage}, snapshot, 'forge')
+        extra = bundle / 'unexpected.py'
+        extra.write_text('# unapproved\n', encoding='utf-8')
+        extra.chmod(0o600)
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'approved module set'):
+            update_journal.stage_integrity(stage, 'v1', ssh_lifecycle=True)
+
+    def test_linux_ssh_plan_refuses_lifecycle_changed_after_release_approval(self):
+        host = self.host1
+        stage = self.make_linux_stage(host)
+        bundle = self.make_fixture_ssh_lifecycle(stage)
+        plan = self.make_linux_plan('linux-pinned-bundle', host, stage)
+        component = plan['hosts'][host.name]['components']['linux_services']
+        component['integrity'] = update_journal.stage_integrity(stage, 'v1', ssh_lifecycle=True)
+
+        def remote_lifecycle(*args, **kwargs):
+            self.fail('unexpected remote operation during stage verification')
+
+        remote_lifecycle.requires_bundle = True
+        runtime = self.linux_runtime(host, stage, LinuxFakeManager())
+        runtime['ssh'] = {}
+        runtime['remote_lifecycle'] = remote_lifecycle
+        verified = update_journal._verify_stages(plan, {host.name: runtime})
+        self.assertEqual(len(verified[host.name]['lifecycle_files']), 7)
+        (bundle / 'linux_services.py').write_text('# changed after approval\n', encoding='utf-8')
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'do not bind to pinned revision'):
+            update_journal._verify_stages(plan, {host.name: runtime})
+
     def test_linux_journal_failed_activation_can_roll_back_owned_files(self):
         host = self.host1
         baseline = self.seed_linux_user_state(host)
@@ -2034,11 +2232,15 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
             host, stage, manager, self.ssh_settings(runner, remote_root))
         before = self.tree_snapshot(host.home)
 
-        with self.assertRaisesRegex(
-                update_journal.UpdateJournalError, 'remote manager|host identity'):
-            update_journal.apply(directory, {host.name: runtime})
+        with mock.patch.object(update_journal, '_stage_snapshot',
+                               side_effect=AssertionError('stage accessed')), \
+             mock.patch.object(update_journal.linux_services, 'status',
+                               side_effect=AssertionError('local service accessed')):
+            with self.assertRaisesRegex(
+                    update_journal.UpdateJournalError, 'remote manager|host identity'):
+                update_journal.apply(directory, {host.name: runtime})
 
-        self.assertEqual(runner.operations(), ['inspect'])
+        self.assertEqual(runner.operations(), [])
         self.assertEqual(manager.mutations(), [])
         self.assertEqual(self.tree_snapshot(host.home), before)
         self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
@@ -2070,16 +2272,85 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
             manager.ssh_destination = destination
             manager.effective_port = port
             manager.ssh_runner = transport
+            runtime = self.linux_runtime(
+                host, stage, manager, self.ssh_settings(runner, remote_root))
             with self.subTest(destination=destination, port=port), self.assertRaisesRegex(
                     update_journal.UpdateJournalError, 'remote manager|host identity'):
                 update_journal.apply(directory, {host.name: runtime})
 
-        self.assertEqual(runner.operations(), ['inspect'] * 3)
+        self.assertEqual(runner.operations(), [])
         self.assertEqual(manager.mutations(), [])
         self.assertEqual(self.tree_snapshot(host.home), before)
         self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
         self.assertFalse(remote_root.exists())
         self.assert_preserved(host, baseline)
+
+    def test_ssh_observation_failure_stops_before_service_switch(self):
+        host = self.host1
+        self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-release-observation-failure')
+        manager = LinuxFakeManager()
+        runner = LocalHelperRunner()
+        manager.ssh_destination, manager.effective_port, manager.ssh_runner = (
+            runner.destination, runner.port, runner)
+        remote_root = self.root / 'remote-observation-failure'
+        directory = self.make_deployment('failed-observation')
+        self.write_plan(directory, self.make_linux_plan('failed-observation-one', host, stage))
+        runtime = self.linux_runtime(host, stage, manager, self.ssh_settings(runner, remote_root))
+        original = runner.call
+        def bad_observation(operation, arguments, input_bytes=b''):
+            result = original(operation, arguments, input_bytes)
+            if operation == 'observe_release':
+                return dict(result, root='/wrong-root')
+            return result
+        with mock.patch.object(runner, 'call', side_effect=bad_observation):
+            with self.assertRaisesRegex(update_journal.UpdateJournalError, 'observation'):
+                update_journal.apply(directory, {host.name: runtime})
+        self.assertEqual(manager.mutations(), [])
+        self.assertTrue(remote_root.exists())
+        status = update_journal.status(directory)
+        self.assertEqual(status['failure']['component'], update_journal.SSH_COMPONENT)
+
+    def test_ssh_preflight_rejects_wrong_runner_before_transport(self):
+        host = self.host1
+        stage = self.make_linux_stage(host, 'linux-release-wrong-runner')
+        manager = LinuxFakeManager()
+        runner = LocalHelperRunner()
+        runner.destination = 'other@forge.internal'
+        manager.ssh_destination = 'deploy@forge.internal'
+        manager.effective_port = 22
+        manager.ssh_runner = runner
+        remote_root = self.root / 'remote-wrong-runner'
+        directory = self.make_deployment('wrong-runner-preflight')
+        self.write_plan(directory, self.make_linux_plan('wrong-runner-one', host, stage))
+        runtime = self.linux_runtime(host, stage, manager, self.ssh_settings(runner, remote_root))
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'runner'):
+            update_journal.apply(directory, {host.name: runtime})
+        self.assertEqual(runner.operations(), [])
+        self.assertEqual(manager.mutations(), [])
+        self.assertFalse(remote_root.exists())
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+
+    def test_ssh_observation_rejects_wrong_host_before_writes(self):
+        host = self.host1
+        self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-release-wrong-host')
+        manager = LinuxFakeManager()
+        runner = LocalHelperRunner()
+        manager.ssh_destination = runner.destination
+        manager.effective_port = runner.port
+        manager.ssh_runner = runner
+        remote_root = self.root / 'remote-wrong-host'
+        settings = self.ssh_settings(runner, remote_root)
+        settings['expected_hostname'] = 'wrong-host'
+        directory = self.make_deployment('wrong-host-observation')
+        self.write_plan(directory, self.make_linux_plan('wrong-host-one', host, stage))
+        runtime = self.linux_runtime(host, stage, manager, settings)
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'hostname'):
+            update_journal.apply(directory, {host.name: runtime})
+        self.assertFalse(remote_root.exists())
+        self.assertFalse((directory / update_journal.JOURNAL_NAME).exists())
+        self.assertEqual(manager.mutations(), [])
 
     def test_linux_journal_ssh_staging_and_completed_verification(self):
         host = self.host1
@@ -2122,7 +2393,8 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         self.assertEqual(operations.count('put'), 4)
         self.assertIn('prepare', operations)
         self.assertIn('commit', operations)
-        self.assertEqual(operations[-1], 'inspect')
+        self.assertEqual(operations.count('observe_release'), 2)
+        self.assertEqual(operations[-1], 'observe_release')
         release = self.assert_linux_release(remote_root, stage)
         self.assertEqual(release.name, revision)
         for name in LINUX_UNITS:
@@ -2144,11 +2416,54 @@ class UpdateJournalAcceptanceTests(unittest.TestCase):
         repeated = update_journal.apply(directory, runtimes)
         self.assertEqual(repeated['status'], 'noop')
         self.assertIn('no changes', repeated['message'])
-        self.assertEqual(runner.operations(), ['inspect'])
+        self.assertEqual(runner.operations(), ['inspect', 'observe_release'])
+        manager.states[LINUX_UNITS[0]] = 'inactive'
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'drift'):
+            update_journal.apply(directory, runtimes)
+        del manager.states[LINUX_UNITS[0]]
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'drift'):
+            update_journal.resume(directory, runtimes)
+        manager.states[LINUX_UNITS[0]] = 'active'
         self.assertEqual(journal_path.read_bytes(), journal_bytes)
         self.assertEqual(self.tree_snapshot(host.home), home_tree)
         self.assertEqual(self.tree_snapshot(remote_root), remote_tree)
         self.assertEqual(manager.mutations(), mutations)
+
+    def test_ssh_uncertain_activation_is_reobserved_before_resume(self):
+        host = self.host1
+        self.seed_linux_user_state(host)
+        stage = self.make_linux_stage(host, 'linux-uncertain')
+        manager = LinuxFakeManager()
+        runner = LocalHelperRunner()
+        manager.ssh_destination, manager.effective_port, manager.ssh_runner = (
+            runner.destination, runner.port, runner)
+        directory = self.make_deployment('linux-uncertain')
+        self.write_plan(directory, self.make_linux_plan('uncertain', host, stage))
+        runtime = self.linux_runtime(host, stage, manager,
+                                     self.ssh_settings(runner, self.root / 'remote-uncertain'))
+        lifecycle = runtime['remote_lifecycle']
+        original = FakeRemoteLifecycle.__call__
+        def interrupted(instance, operation, **kwargs):
+            result = original(instance, operation, **kwargs)
+            if operation == 'activate':
+                raise OSError('connection lost after activation')
+            return result
+        with mock.patch.object(FakeRemoteLifecycle, '__call__', interrupted):
+            with self.assertRaisesRegex(update_journal.UpdateJournalError, 'connection lost'):
+                update_journal.apply(directory, {host.name: runtime})
+        self.assertEqual(update_journal.status(directory)['failure']['operation'], 'activate')
+        self.assertEqual(lifecycle.calls.count('activate'), 1)
+        unit = host.home / '.config' / 'systemd' / 'user' / LINUX_UNITS[0]
+        original_unit = unit.read_bytes()
+        unit.write_bytes(original_unit + b'# drift\n')
+        with self.assertRaisesRegex(update_journal.UpdateJournalError, 'drift'):
+            update_journal.resume(directory, {host.name: runtime}, apply=True)
+        self.assertEqual(lifecycle.calls.count('activate'), 1)
+        unit.write_bytes(original_unit)
+        result = update_journal.resume(directory, {host.name: runtime}, apply=True)
+        self.assertEqual(result['hosts'][host.name], 'complete')
+        self.assertEqual(lifecycle.calls.count('activate'), 1)
+        self.assertEqual(lifecycle.calls[-1], 'observe')
 
     def test_linux_journal_ssh_failure_is_journaled_and_resumed(self):
         host = self.host1

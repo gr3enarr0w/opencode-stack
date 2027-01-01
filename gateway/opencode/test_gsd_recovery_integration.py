@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
@@ -22,10 +23,16 @@ if str(HERE) not in sys.path:
 
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 import approvals  # noqa: E402
+import dispatch  # noqa: E402
 import gsd_recovery  # noqa: E402
+import tracker_updates  # noqa: E402
+from reconcile_tracker import issue_snapshot  # noqa: E402
 
 
 OBSERVED = []
+DISPATCHED = []
+DISPATCH_EXPECTED = {}
+DISPATCH_PROJECT = None
 
 
 def _tool_schemas(data):
@@ -91,16 +98,74 @@ class RecoveryProvider(Provider):
             (index, user_text(row.get("content")).strip())
             for index, row in enumerate(messages) if row.get("role") == "user"
         ]
+        systems = "\n".join(
+            user_text(row.get("content")) for row in messages
+            if row.get("role") == "system"
+        )
+        tools = _tool_schemas(data)
         if not users:
             return self.stream(data["model"], {"role": "assistant", "content": "Fixture title"}, "stop")
+        model = data["model"]
+        if "Role: stack-verifier." in systems:
+            if {"write", "edit", "shell", "subagent"} & set(tools) or "read" not in tools:
+                return self.send_error(403)
+            user_index, prompt = users[-1]
+            outputs = [
+                row for row in messages[user_index + 1:]
+                if row.get("role") == "tool"
+            ]
+            dispatched = json.loads(prompt)
+            paths = dispatched["paths"]
+            if len(outputs) < len(paths):
+                path = paths[len(outputs)]
+                return self.tool_call(model, "read", {_path_key(tools["read"]): path})
+            DISPATCHED.append(("verify", tuple(paths)))
+            matched = all(
+                (DISPATCH_PROJECT / path).is_file()
+                and (DISPATCH_PROJECT / path).read_text() == DISPATCH_EXPECTED.get(path)
+                for path in paths
+            )
+            checks = [{
+                "index": int(index),
+                "status": "passed" if matched else "failed",
+                "observation": "fixture file matches" if matched else "fixture file differs",
+            } for index in dispatched["criteria"]]
+            return self.stream(
+                model, {"role": "assistant", "content": json.dumps({"checks": checks})}, "stop",
+            )
+        if "Role: stack-delivery." in systems:
+            if "write" not in tools:
+                return self.send_error(403)
+            user_index, prompt = users[-1]
+            outputs = [
+                row for row in messages[user_index + 1:]
+                if row.get("role") == "tool"
+            ]
+            dispatched = json.loads(prompt)
+            target = dispatched["writes"][0]
+            if not outputs:
+                return self.tool_call(model, "write", {
+                    _path_key(tools["write"]): target,
+                    "content": DISPATCH_EXPECTED[target],
+                })
+            DISPATCHED.append(("deliver", dispatched["id"]))
+            return self.stream(
+                model, {"role": "assistant", "content": "Delivered " + dispatched["id"]}, "stop",
+            )
+        if "Role: stack-reviewer." in systems:
+            if {"write", "edit", "shell"} & set(tools):
+                return self.send_error(403)
+            dispatched = json.loads(users[-1][1])
+            DISPATCHED.append(("review", dispatched["id"]))
+            return self.stream(
+                model, {"role": "assistant", "content": "Reviewed " + dispatched["id"]}, "stop",
+            )
         user_index, prompt = users[-1]
-        tools = _tool_schemas(data)
         outputs = [
             row for row in messages[user_index + 1:]
             if row.get("role") == "tool"
         ]
         OBSERVED.append((prompt, sorted(tools), len(outputs)))
-        model = data["model"]
         if prompt in ("Apply quick fix", "Apply personal quick fix"):
             if not outputs and "write" in tools:
                 content = "fixed by opencode\n" if prompt == "Apply quick fix" else "personal fix\n"
@@ -194,6 +259,121 @@ def multi_plan():
     }
 
 
+class IsolatedTracker:
+    """In-memory #91/#19 tracker fixture; no gh, git or network writes."""
+
+    def __init__(self, commit, pr_number):
+        self.repo = "acme/project"
+        self.default_branch = "main"
+        self.commit = commit
+        self.pr_number = pr_number
+        self.rows = {
+            91: {
+                "number": 91, "title": "Tracker", "state": "open",
+                "updated_at": "2026-12-01T00:00:00Z",
+                "body": "## Acceptance\n- [ ] Quick fix verified\n",
+            },
+            19: {
+                "number": 19, "title": "Roadmap", "state": "open",
+                "updated_at": "2026-12-01T00:00:00Z",
+                "body": (
+                    "Plans\n" + tracker_updates.START + "\nold\n"
+                    + tracker_updates.END + "\n"
+                ),
+            },
+        }
+        self.blobs = {}
+        self.writes = []
+
+    def api(self, endpoint, *, paginate=False, patch=None):
+        issue = int(endpoint.rsplit("/", 1)[1])
+        if patch is None:
+            return dict(self.rows[issue])
+        self.writes.append((issue, patch))
+        self.rows[issue].update(patch, updated_at="2026-12-02T00:00:00Z")
+        return dict(self.rows[issue])
+
+    def verify_live_tip(self, expected):
+        if expected != self.commit:
+            raise AssertionError("live tip changed")
+
+    def issue_timeline(self, issue):
+        return []
+
+    def cross_references(self, issue, prs, *, timeline=None):
+        return {91: {self.pr_number}}[issue] & set(prs)
+
+    def successful_checks(self, main):
+        return {501}
+
+    def git(self, *args, codes=(0,)):
+        if args[:2] == ("ls-tree", "-z"):
+            path = args[-1]
+            oid = self.blobs.get(path)
+            if oid is None:
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            data = f"100644 blob {oid}\t".encode() + os.fsencode(path) + b"\0"
+            return subprocess.CompletedProcess(args, 0, data, b"")
+        raise AssertionError(f"unexpected git command: {args}")
+
+    def update_verified_body(self, issue, body):
+        return self.api(f"issues/{issue}", patch={"body": body})
+
+    def close_verified_issue(self, issue):
+        return self.api(f"issues/{issue}", patch={"state": "closed", "state_reason": "completed"})
+
+
+def handoff_to_tracker(store, delivery_id, project, pr_number):
+    """Run approved #91 reconciliation against an isolated tracker fixture."""
+    saved = store.get_delivery(delivery_id, owner="operator", authorized=True)
+    assert saved["publication"]["state"] == "published"
+    assert saved["publication"]["pr"]["number"] == pr_number
+    handoff = saved["handoff"]
+    assert handoff["reconciliation"]["tracker_issue"] == 91
+    commit = "c" * 40
+    blob_oid = "d" * 40
+    tracker = IsolatedTracker(commit, pr_number)
+    tracker.blobs = {"src/app.py": blob_oid, "tests/check.py": blob_oid}
+    criterion = {
+        "id": "quick-fix", "description": "Quick fix verified", "status": "met",
+        "note": "isolated CLI fixture", "implementation": {"src/app.py": blob_oid},
+        "tests": {"tests/check.py": blob_oid}, "checks": [501],
+    }
+    review = {
+        "repo": "acme/project", "main_sha": commit, "reviewer": "independent-reviewer",
+        "issues": [{
+            "number": 91,
+            "snapshot": issue_snapshot(tracker.rows[91])["snapshot"],
+            "complete": True, "related_prs": [pr_number], "criteria": [criterion],
+        }],
+    }
+    directory = project.parent / "tracker-state"
+    directory.mkdir(mode=0o700)
+    evidence = directory / f"evidence-{commit}.json"
+    evidence.write_text(json.dumps(review))
+    evidence.chmod(0o600)
+
+    def publish(path, data):
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+
+    state = {}
+    merged = [{"number": pr_number, "merge_sha": commit}]
+    first = tracker_updates.reconcile(
+        tracker, directory, commit, merged, state, apply=True, publish=publish,
+    )
+    assert first["result"] == "applied", first
+    assert tracker.rows[91]["body"] == "## Acceptance\n- [x] Quick fix verified\n"
+    assert f"PR #{pr_number} at" in tracker.rows[19]["body"]
+    writes = list(tracker.writes)
+    replay = tracker_updates.reconcile(
+        tracker, directory, commit, merged, state, apply=True, publish=publish,
+    )
+    assert replay["result"] == "replayed", replay
+    assert tracker.writes == writes, tracker.writes
+    return tracker
+
+
 def write_project(project: Path, *, personal=False):
     (project / "src").mkdir(parents=True)
     (project / "tests").mkdir()
@@ -249,9 +429,17 @@ def run(binary):
                 "OPENCODE_GATEWAY_KEY": gateway["OPENCODE_FIXTURE_KEY"],
                 "OPENCODE_DISABLE_FREE_MODELS": "1",
                 "OPENCODE_DISABLE_MODELS_FETCH": "1",
+                "OPENCODE_TEST_BINARY": str(binary),
             }
             for name in ("config", "data", "cache", "state"):
                 env[f"XDG_{name.upper()}_HOME"] = str(root / name)
+            version_run = subprocess.run(
+                [str(binary), "--version"], cwd=root, env=env, text=True,
+                capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+            )
+            assert version_run.returncode == 0, version_run.stderr
+            version = (version_run.stdout or version_run.stderr).strip()
+            print(f"OpenCode version: {version} ({binary})", flush=True)
 
             def opencode(project, prompt, marker):
                 result = subprocess.run(
@@ -519,6 +707,11 @@ def run(binary):
             assert published_status["dispatch_tasks"] == ()
             assert published_status["next_action"] == "already-published"
             assert (personal_project / "notes.txt").read_text() == "unrelated user note\n"
+            tracker = handoff_to_tracker(
+                personal, personal_id, personal_project, 11,
+            )
+            assert [issue for issue, _ in tracker.writes] == [91, 19]
+            assert len(published) == 1
 
             # 4. Interrupted handoff publication is durable across a store
             #    restart and requires reconciliation before replay.
@@ -552,43 +745,38 @@ def run(binary):
             def interrupted_publish(payload):
                 interrupted_calls.append(payload)
                 raise RuntimeError("simulated interruption after publication")
+            tracker = IsolatedTracker("c" * 40, 12)
+            tracker.repo = "acme/personal"
+            recovery_args = dict(
+                tracker=tracker, project=personal_project, state_dir=state_dir,
+                profile="personal", delivery_id=interrupted_id, owner="operator",
+                authorized=True, branch="feature/personal-interrupted", head="444444444444",
+                title="Interrupted personal handoff", broker=allowed_broker,
+                session_id="interrupted-session", request_id="interrupted-publish",
+                forge=interrupted_publish, remote="acme/personal",
+            )
             try:
-                personal.publish_handoff(
-                    interrupted_id, owner="operator", authorized=True,
-                    broker=allowed_broker, session_id="interrupted-session",
-                    request_id="interrupted-publish", forge=interrupted_publish,
-                    remote="acme/personal",
-                )
-                raise AssertionError("expected interrupted publication")
+                tracker_updates.resume_gsd_handoff(**recovery_args)
+                raise AssertionError("expected interrupted handoff")
             except RuntimeError:
                 pass
             assert len(interrupted_calls) == 1
             personal = gsd_recovery.open_project_store(
                 state_dir, personal_project, profile="personal"
             )
-            blocked = personal.publish_handoff(
-                interrupted_id, owner="operator", authorized=True,
-                broker=allowed_broker, session_id="interrupted-session",
-                request_id="interrupted-publish", forge=interrupted_publish,
-                remote="acme/personal",
-            )
+            blocked = tracker_updates.resume_gsd_handoff(**recovery_args)
             assert blocked.status == "blocked", blocked
             assert blocked.reason == "publication-in-flight-reconcile", blocked
             assert len(interrupted_calls) == 1
-            personal.reconcile_effect(
-                interrupted_id, "handoff:publish",
-                {"number": 12, "url": "https://github.com/acme/personal/pull/12"},
-                owner="operator", authorized=True,
+            recovered = tracker_updates.resume_gsd_handoff(
+                **recovery_args,
+                published_result={"number": 12, "url": "https://github.com/acme/personal/pull/12"},
             )
+            assert recovered.status == "already_published", recovered
             personal = gsd_recovery.open_project_store(
                 state_dir, personal_project, profile="personal"
             )
-            recovered = personal.publish_handoff(
-                interrupted_id, owner="operator", authorized=True,
-                broker=allowed_broker, session_id="interrupted-session",
-                request_id="interrupted-replay", forge=interrupted_publish,
-                remote="acme/personal",
-            )
+            recovered = tracker_updates.resume_gsd_handoff(**recovery_args)
             assert recovered.status == "already_published", recovered
             assert recovered.pr["number"] == 12, recovered
             assert len(interrupted_calls) == 1
@@ -598,6 +786,124 @@ def run(binary):
             assert saved_interrupted["publication"]["state"] == "published"
             assert saved_interrupted["publication"]["pr"]["number"] == 12
             assert (personal_project / "notes.txt").read_text() == "unrelated user note\n"
+
+            # 5. Personal-profile interrupted multi-phase flow: a failed test,
+            #    repair and store restart, resumed through #455's
+            #    orchestrate_approved_plan. Replay does not rerun accepted work
+            #    and the unrelated edit survives.
+            global DISPATCH_EXPECTED, DISPATCH_PROJECT
+            personal_dispatch = root / "personal-dispatch"
+            write_project(personal_dispatch)
+            DISPATCH_PROJECT = personal_dispatch
+            DISPATCH_EXPECTED = {
+                "src/alpha.py": "good value\n",
+                "src/beta.py": "beta done\n",
+                "src/input.txt": "input\n",
+            }
+            dispatch_state = root / "personal-dispatch-state"
+            dispatch_state.mkdir(mode=0o700)
+            dispatch_plan = multi_plan()
+            dispatch_approved = ["src/input.txt", "src/alpha.py", "src/beta.py"]
+            dispatch_branch, dispatch_head = "feature/personal-multi", "555555555555"
+            store = gsd_recovery.open_project_store(
+                dispatch_state, personal_dispatch, profile="personal"
+            )
+            delivery = store.create_delivery(
+                dispatch_plan, dispatch_approved, owner="operator", authorized=True,
+                branch=dispatch_branch, head=dispatch_head, requires_review=True,
+            )
+            delivery_id = delivery["delivery_id"]
+            alpha_token = store.claim_task(
+                delivery_id, "alpha", owner="operator", authorized=True
+            )
+            opencode(
+                personal_dispatch, "Run failing regression", "REGRESSION-FAILED"
+            )
+            assert (personal_dispatch / "src/alpha.py").read_text() == "bad value\n"
+            failed_check = subprocess.run(
+                [sys.executable, "-I", "-B", "tests/check.py"],
+                cwd=personal_dispatch, text=True, capture_output=True, timeout=20,
+            )
+            assert failed_check.returncode != 0 and "FAILED" in failed_check.stdout
+            store.complete_task(
+                delivery_id, "alpha", alpha_token,
+                {"status": "failed", "checks": {"alpha regression": "failed"},
+                 "failed_checks": ["alpha regression"]},
+                owner="operator", authorized=True,
+            )
+            assert not store.accept_task(
+                delivery_id, "alpha", owner="operator", authorized=True
+            ).accepted
+            store.repair_task(delivery_id, "alpha", owner="operator", authorized=True)
+            # Restart the store before the repaired alpha is dispatched.
+            store = gsd_recovery.open_project_store(
+                dispatch_state, personal_dispatch, profile="personal"
+            )
+            resumed_status = gsd_recovery.resumable_handoff_status(
+                store, delivery_id, owner="operator", authorized=True
+            )
+            assert resumed_status["read_only"] is True
+            assert resumed_status["next_action"] == "dispatch-task", resumed_status
+            assert resumed_status["dispatch_tasks"] == ("alpha", "beta"), resumed_status
+            assert resumed_status["counts"].recovered_tasks == 0
+            DISPATCHED.clear()
+            expected_dispatch = sorted([
+                ("deliver", "alpha"), ("deliver", "beta"), ("review", "join"),
+                ("verify", ("src/alpha.py", "src/input.txt")),
+                ("verify", ("src/beta.py", "src/input.txt")),
+                ("verify", ("src/alpha.py", "src/beta.py")),
+            ])
+            inline = dict(
+                project=personal_dispatch, state_dir=dispatch_state,
+                owner="operator", branch=dispatch_branch, head=dispatch_head,
+                authorized=True, profile="personal", delivery_id=delivery_id,
+            )
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(dispatch, "_gate", return_value="accepted"), \
+                    patch.object(dispatch, "_preflight"), \
+                    patch.object(dispatch, "_startup_preflight"), \
+                    patch.object(dispatch.claude_routes, "choose", return_value=None):
+                code = dispatch.orchestrate_approved_plan(
+                    "personal multi-phase delivery", set(dispatch_approved),
+                    dispatch_plan, **inline,
+                )
+            assert code == 0, code
+            assert sorted(DISPATCHED) == expected_dispatch, DISPATCHED
+            assert (personal_dispatch / "src/alpha.py").read_text() == "good value\n"
+            assert (personal_dispatch / "src/beta.py").read_text() == "beta done\n"
+            passed_check = subprocess.run(
+                [sys.executable, "-I", "-B", "tests/check.py"],
+                cwd=personal_dispatch, text=True, capture_output=True, timeout=20,
+            )
+            assert passed_check.returncode == 0 and "PASSED" in passed_check.stdout
+            assert (personal_dispatch / "notes.txt").read_text() == "unrelated user note\n"
+            assert DISPATCHED.count(("deliver", "alpha")) == 1, DISPATCHED
+            before_replay = store.get_delivery(
+                delivery_id, owner="operator", authorized=True
+            )
+            assert [row["attempt"] for row in before_replay["tasks"]] == [2, 1, 1]
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(dispatch, "_gate", return_value="accepted"), \
+                    patch.object(dispatch, "_preflight"), \
+                    patch.object(dispatch, "_startup_preflight"), \
+                    patch.object(dispatch.claude_routes, "choose", return_value=None):
+                replay_code = dispatch.orchestrate_approved_plan(
+                    "personal multi-phase delivery", set(dispatch_approved),
+                    dispatch_plan, **inline,
+                )
+            assert replay_code == 0, replay_code
+            assert sorted(DISPATCHED) == expected_dispatch, DISPATCHED
+            saved_multi = store.get_delivery(
+                delivery_id, owner="operator", authorized=True
+            )
+            assert [row["status"] for row in saved_multi["tasks"]] == [
+                "accepted", "accepted", "accepted",
+            ], saved_multi["tasks"]
+            assert [row["attempt"] for row in saved_multi["tasks"]] == [
+                row["attempt"] for row in before_replay["tasks"]
+            ], saved_multi["tasks"]
+            for database in dispatch_state.glob("*.sqlite3"):
+                assert gateway["OPENCODE_FIXTURE_KEY"].encode() not in database.read_bytes()
 
         # The temporary gateway credential never enters recovery state files.
         token_bytes = gateway["OPENCODE_FIXTURE_KEY"].encode()

@@ -154,7 +154,11 @@ The isolated two-host Linux/SSH run path is
 [gateway/opencode/test_update_journal_integration.py](../gateway/opencode/test_update_journal_integration.py).
 It uses only disposable temporary homes, a shared Linux stage, in-memory
 systemd manager doubles and simulated SSH transports that run the real remote
-helper locally. It asserts two-host preview, apply, repeat no-op, interruption
+helper locally. Host-bound lifecycle doubles operate on distinct disposable
+homes and read activated units from the staged release under each host's
+temporary remote root. The installer scenario exercises pinned identity,
+wrong-host refusal, interruption, reobservation, resume and repeat no-op.
+These are simulations, not evidence of SSH activation. It also asserts two-host preview, apply, repeat no-op, interruption
 between activations, resume, rollback preserving the failure result, preserved
 user state and remote staging without a `current` pointer. It can be run
 directly:
@@ -163,14 +167,43 @@ directly:
 python3 -B gateway/opencode/test_update_journal_integration.py
 ```
 
-Both `gateway/update_journal.py` and `gateway/test_update_journal.py` are
+The journal and installer SSH binding module paths are
 registered in `gateway/tooling_changes.py`; the integration path lives under
-`gateway/opencode/`, so it triggers the CLI path selection. Run
+`gateway/opencode/`, so it triggers CLI path selection. Selection does not by
+itself add this standalone scenario to `cli_regressions.py`; run it directly
+as shown above. Run
 `./test.sh --changed origin/main` and `./test.sh --cli` for affected client
 checks as described in [verification](reference/verification.md).
 
+## LiteLLM loopback port
+
+For a managed LiteLLM unit, the placement endpoint port is passed as a
+constrained numeric launcher argument; without a nondefault port the existing
+4412 unit and launcher behavior remain unchanged. The journal pins the unit
+bytes, their derived actual listen ports and the approved Git-commit bytes of
+the lifecycle bundle including `run-service.sh`. Before checking ports or
+activating, the remote helper refuses missing or changed launcher bytes at the
+exact unit path, unsupported unit directives and observed systemd drop-ins.
+Storage and classification still use 4414 and 4413 respectively; their
+placement endpoints do not configure those listeners. An occupied port,
+including one belonging to an existing managed generation, is conservatively
+refused. This check cannot reserve the port until service startup.
+
+Bundle preparation and installation of the approved launcher at the exact
+remote path are separate operator actions. Preview does not install or replace
+the launcher. No live activation is established by the fixture tests.
+
 ## Remaining gaps and verification limits
 
+- **Installer transport and lifecycle plans have different scopes.** An SSH
+  binding can specify `transport_placement` (the split plan with a declared
+  remote host) and `transport_home` (an existing, owned absolute directory on
+  the machine invoking the installer). The selected Linux runtime's
+  `placement` remains a separate local plan. The lifecycle uses that local
+  plan and the actual remote account home. This lets the Linux renderer
+  manage a loopback unit while the SSH staging command checks the remote
+  address against the split plan. The two transport fields must be supplied
+  together.
 - **No live multi-host transport.** Hosts are represented by local disposable
   homes and supplied `launchctl`/systemd manager doubles. The SSH tests use a
   simulated transport that executes the remote helper locally against
@@ -229,9 +262,8 @@ presence check (`env:` references; no `credential_check` callback can be named
 from JSON, and no keychain or secret values are read by this module); existing
 local managed runtimes are used.
 Failure and live drift are reported without mutating host state and exit 1.
-- **Installer entry point.** `gateway/provision_mac.py` exposes the same
-  validated local journal actions without arbitrary remote shell or live
-  activation:
+- **Installer entry point.** `gateway/provision_mac.py` exposes journal
+  actions for validated runtimes:
   ```sh
   python3 -B gateway/provision_mac.py --update-deployment DIR \
     --update-runtimes runtimes.json
@@ -241,23 +273,25 @@ Failure and live drift are reported without mutating host state and exit 1.
     --update-deployment DIR --update-runtimes runtimes.json
   ```
   The default update action is a read-only preview. `--update-resume` alone is
-  also a preview; `--apply` is accepted only with `--update-resume`.
+  also a preview. An update may be applied with `--update-revision` and
+  `--apply` after the supplied revision is checked against the checkout.
   `--update-deployment` and `--update-runtimes` are required together and
   cannot be mixed with `--rollback`, `--profile`, `--gsd-core`, or explicit
   `--home`/`--gateway` paths. Before invoking the journal, the installer reads
   and validates the stored plan and the explicit runtime JSON; a macOS
   `managed_jobs` runtime must use a `gui/<uid>` domain matching the local user,
   and Linux runtimes must use the supported explicit fields. The installer
-  invokes the fixed `update_journal.py` preview or resume CLI with argument
-  lists (never a shell) for local managed runtimes, and reports the journal's
+  calls the fixed journal implementation for validated runtimes and reports its
   structured result or failure. For a validated mixed host runtime that
   includes `linux_services`, the Python installer route requires an explicit
   per-host `manager_factories` mapping of callables bound to that plan host
-  through `update_journal.bind_manager_factory`; it refuses a missing, wrongly
-  bound, serialized or arbitrary manager object. This remains local-only: the
-  CLI never accepts a factory or manager from JSON, and no production manager
-  is supplied by this repository, so a production mixed-host installer manager
-  remains to be provided by the host integration.
+  through `update_journal.bind_manager_factory`; it refuses a missing or wrongly
+  bound factory. The CLI builds the bound factory from
+  `--update-ssh-binding /absolute/path/to/ssh.json`. The binding names the
+  selected release `host`, its remote `placement_host` if different,
+  `destination` in `user@host` form, `expected_hostname`, an explicit
+  `known_hosts` file and an absolute `remote_root`. Use the separate
+  transport fields above when the Linux runtime has a host-local plan.
 - **Hosted/paid behavior.** No provider credits, hosted calls or user-memory
   writes are exercised by these tests.
 

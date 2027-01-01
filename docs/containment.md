@@ -79,6 +79,20 @@ Run `--require-unattended` before launching an unattended job and refuse to star
 
 A passing gate only means those configured and discovered host-execution paths are excluded by inspected configuration and the default-plugin disable switch; it is not proof of OS filesystem, process or network isolation. The preflight inspects conventional plugin and command directories even when `OPENCODE_DISABLE_PROJECT_CONFIG` is set, and fails closed if code or shell blocks are found because native discovery sharing that control is verified only by the probe. Keep using a separate OS account, VM/container or host policy when unattended work needs host isolation.
 
+## Managed launcher acceptance check
+
+The native probe below wraps selected processes as a diagnostic; it does not establish containment by the managed launcher. The separate acceptance check invokes the actual `opencode_stack.py` entrypoint with an explicitly selected installed binary, disposable HOME/XDG state and a synthetic loopback provider. Run it separately for each installed version using an isolated Rex session:
+
+```sh
+rex run --wait --shell=none -- /usr/bin/env -i HOME=/path/to/disposable-home PATH=/usr/bin:/bin:/usr/sbin:/sbin /path/to/fixture-python gateway/opencode/test_containment_integration.py --launcher-acceptance --binary /path/to/installed/opencode
+```
+
+The check requires an actual shell-tool build from both the ordinary headless command and an attached TUI. It verifies sibling-write, blocked-endpoint and protected-read denials, absence of gateway credentials in the shell environment, and unchanged synthetic protected data. A pre-existing hard link must cause refusal before the provider is called. It uses the selected Git worktree directly.
+
+The managed launcher starts a private OpenCode server and a loopback relay with per-provider session credentials. The relay keeps the real gateway credentials in the launcher process and restricts dispatch to the models in the selected local profile. Temporary configuration and server credentials are removed when the launcher exits. Protected session data lives in a private per-worktree store, so `--continue` and `--session` can resume sessions created by the protected launcher in that worktree. The protected profile can load the bundled local-routing package and managed skill catalog. It refuses other extensions and MCP configuration. The fixture uses only local synthetic services.
+
+The managed worktree may contain relative links that resolve to regular, single-link files inside the same worktree. Paths outside the worktree, dangling links, directory links, and absolute links are refused during preflight. Credential path and hard-link checks still apply to the worktree.
+
 ## Runnable fixture probe
 
 The probe uses an installed OpenCode binary with disposable temporary `HOME`, XDG directories, configuration, Git repository and linked worktrees. It uses the loopback LiteLLM fixture proxy, local scripted model provider, a local blocked HTTP endpoint and a local loopback MCP server. It makes no hosted calls, spends no provider credits, writes no personal memory and performs no destructive action outside the temporary directory.

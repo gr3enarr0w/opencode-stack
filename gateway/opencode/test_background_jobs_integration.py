@@ -417,6 +417,14 @@ def inventory(api):
             break
     else:
         report("api_spec", "not_found_at_probed_paths")
+    native_controls = {
+        "job_list": ("/api/experimental/job", "get"),
+        "job_cancel": ("/api/experimental/job/{id}/cancel", "post"),
+        "pty_replay": ("/api/pty/{ptyID}/connect", "get"),
+    }
+    report("native_control_capabilities", "advertised", controls={
+        name: isinstance(paths.get(path, {}).get(method), dict)
+        for name, (path, method) in native_controls.items()})
     for name, pattern in (("jobs", r"\bjobs?\b"), ("terminal_pty", r"\b(?:terminal|pty)\b"),
                           ("child_controls", r"\b(?:children|child|subagent|abort|interrupt)\b")):
         operations = []
@@ -428,7 +436,7 @@ def inventory(api):
                 if re.search(pattern, f"{path} {operation_id}", re.I):
                     operations.append([method.upper(), path, operation_id])
         report(name + "_api", "advertised" if operations else "not_discovered", operations=operations)
-    for target in ("/api/job", "/api/jobs", "/job", "/jobs", "/api/pty", "/pty", "/api/terminal",
+    for target in ("/api/experimental/job", "/api/job", "/api/jobs", "/job", "/jobs", "/api/pty", "/pty", "/api/terminal",
                    "/api/session/status"):
         code, value = api.request(target)
         report("read_only_route", "response", path=target, http=code,
@@ -649,6 +657,21 @@ def supervised_scenario(owner_ids, project):
 
         pty_action("attach", replay_owner, replay_job, "pane-replay")
         pty_action("attach", input_owner, input_job, "pane-input")
+        wait_for(lambda: "442-PTY-REPLAY:" in json.loads(pty_action(
+            "replay", replay_owner, replay_job, "pane-replay").stdout)["output"],
+            "Supervised terminal replay worker did not publish its active marker")
+        selected = json.loads(pty_action(
+            "replay", replay_owner, replay_job, "pane-replay").stdout)
+        wrong_replay_pane = pty_action(
+            "replay", replay_owner, replay_job, "pane-input", ok=False)
+        require("442-PTY-REPLAY:" in selected["output"] and selected["active"]
+                and not selected["input_replayed"]
+                and wrong_replay_pane.returncode == 3 and not wrong_replay_pane.stdout
+                and starts(project, "pty-replay") == 1
+                and (state / "jobs" / replay_job / "pty.input").stat().st_size == 0,
+                "PTY replay did not stay bound to the selected pane or sent input")
+        report("supervisor_pty_pane_selected", "observed",
+               exit=wrong_replay_pane.returncode, active=True, input_replayed=False)
         wait_for(lambda: "442-PTY-INPUT-READY" in json.loads(pty_action(
             "replay", input_owner, input_job, "pane-input").stdout)["output"],
             "Supervised terminal input worker did not become ready")
@@ -1116,8 +1139,9 @@ def disposable_replay_for_owner(binary, api, owner, project, env, title, seconds
                                 and pty_receipt(project, label, marker)
                                 and starts(project, label) == 1)
             observed = owner_before and owner_after and marker_before and marker_after
-            report("disposable_replay", "observed" if observed else "not_verified",
+            report("disposable_replay", "fixture_observed_native_unverified" if observed else "not_verified",
                    owner=owner, clients=["tui", "fixture_pty"], marker=marker,
+                   native_pty_replay_verified=False,
                    owner_visible_before=owner_before, owner_visible_after=owner_after,
                    marker_before=marker_before, marker_after=marker_after,
                    starts=starts(project, label))
@@ -1131,40 +1155,159 @@ def disposable_replay(binary, api, project, env, title):
     return disposable_replay_for_owner(binary, api, owner, project, env, title)
 
 
+def manual_worker_progress(project, label):
+    before = heartbeat(project, label)
+    if before < 0 or worker_status(project, label) != "active":
+        return False
+    time.sleep(1.2)
+    return (not (project / f"{label}.finished").exists()
+            and worker_status(project, label) == "active"
+            and heartbeat(project, label) > before and starts(project, label) == 1)
+
+
+def manual_active_output(api, project, owner, label):
+    """Read only the bound child transcript; corroborate it with live progress."""
+    child = child_id(api, owner)
+    transcript = history(api, child) if child else None
+    text = json.dumps(transcript, ensure_ascii=False)
+    observed = (transcript is not None and f"442-RECENT-{label}" in text
+                and manual_worker_progress(project, label))
+    return observed, child, transcript is not None
+
+
+def manual_replay_baseline(project, owner, owner_label, pane, marker, attachment):
+    """Corroborate pane replay independently of the child transcript API."""
+    if not pane or not pty_receipt(project, "pty-replay", marker):
+        return None
+    if not manual_worker_progress(project, owner_label):
+        return None
+    if pty_receipt(project, "pty-replay", marker):
+        return owner, pane, marker, attachment
+    return None
+
+
+def manual_timeout(project, model):
+    """Sample the exact fixture after an operator saw the timeout and before any retry."""
+    before = heartbeat(project, "timeout")
+    time.sleep(1.2)
+    latest = heartbeat(project, "timeout")
+    active = (model.timeout_returned and before >= 0 and latest > before
+              and worker_status(project, "timeout") == "active"
+              and starts(project, "timeout") == 1)
+    return active, latest
+
+
+def manual_timeout_reconnected(project, receipt, owner, attachment):
+    if receipt is None:
+        return False
+    previous_owner, previous_attachment, previous_tick = receipt
+    return (owner == previous_owner and attachment > previous_attachment
+            and worker_status(project, "timeout") == "active"
+            and starts(project, "timeout") == 1
+            and heartbeat(project, "timeout") > previous_tick)
+
+
 def manual_tui(binary, api, project, env, model):
     owner_ids = [create_session(api, title) for title in OWNERS]
+    timeout_owner = create_session(api, "442 timeout owner")
     print("Use the #442 manual steps in docs/background_jobs.md. Fixture workspace:", project, flush=True)
     for index, (owner, title, prompt) in enumerate(zip(owner_ids, OWNERS, ROOT_PROMPTS), 1):
         print(f"{index}: {title} ({owner}); chat prompt: {prompt}", flush=True)
+    print(f"4: 442 timeout owner ({timeout_owner}); use timeout-prompt at the launcher", flush=True)
     for label in PTY_LABELS:
         print(f"{label}: run once in a separate fixture pane: {model.commands[label]}", flush=True)
     current = 0
+    owners = [*owner_ids, timeout_owner]
     replay = None
     cancel = None
+    timeout_receipt = None
+    timeout_prompted = False
     attachment = 0
     while True:
-        owner = owner_ids[current]
+        owner = owners[current]
         with process(attach_command(binary, api, owner), cwd=project, env=env, own_session=False) as child:
             code = child.wait()
         attachment += 1
-        report("manual_tui_exit", "observed", owner=owner, exit=code, attachment=attachment)
+        report("manual_tui_exit", "observed" if code == 0 else "failed",
+               owner=owner, exit=code, attachment=attachment)
         # Receipts are entered from the launcher, never sent to an unverified pane.
-        choice = input("Enter: reattach; 1/2/3: switch; replay-before/replay-after/input: PTY receipt; "
+        choice = input("Enter: reattach; 1/2/3/4: switch; active-output: active transcript check; "
+                       "timeout-prompt/timeout-before/timeout-after: timeout check; "
+                       "replay-before/replay-after/input: PTY receipt; "
                        "cancel-before/cancel-after: worker check; q: finish: ").strip().lower()
         if choice == "q":
             return
-        if choice in ("1", "2", "3"):
+        if choice in ("1", "2", "3", "4"):
             current = int(choice) - 1
+        elif code != 0 and choice:
+            report("manual_launcher_action", "not_verified", owner=owner, attachment=attachment,
+                   action=choice, reason="tui_exit_nonzero", exit=code)
+        elif choice == "active-output":
+            label = LABELS[current] if current < len(LABELS) else None
+            observed, child, readable = (manual_active_output(api, project, owner, label)
+                                          if label else (False, None, False))
+            report("manual_active_output", "observed" if observed else "not_verified",
+                   owner=owner, child=child, attachment=attachment,
+                   history_readable=readable, heartbeat_advancing=observed,
+                   retry_issued=False)
+        elif choice == "timeout-prompt":
+            if owner != timeout_owner or timeout_prompted or starts(project, "timeout"):
+                report("manual_timeout_prompt", "not_verified", owner=owner,
+                       reason="wrong_owner_or_already_started", retry_issued=False)
+                continue
+            api.prompt(owner, "442-timeout")
+            timeout_prompted = True
+            report("manual_timeout_prompt", "observed", owner=owner, retry_issued=False)
+        elif choice in ("timeout-before", "timeout-after"):
+            if owner != timeout_owner or not timeout_prompted:
+                report("manual_" + choice.replace("-", "_"), "not_verified",
+                       owner=owner, attachment=attachment, reason="wrong_owner_or_no_prompt",
+                       retry_issued=False)
+                continue
+            if choice == "timeout-before":
+                if timeout_receipt is not None:
+                    report("manual_timeout_active", "not_verified", owner=owner,
+                           attachment=attachment, reason="baseline_already_recorded",
+                           retry_issued=False)
+                    continue
+                wait_for(lambda: heartbeat(project, "timeout") >= 0,
+                         "Timeout fixture never started")
+                try:
+                    wait_for(lambda: model.timeout_returned,
+                             "No timeout in the correlated native tool result", seconds=8)
+                except AssertionError:
+                    pass
+                active, first = manual_timeout(project, model)
+                if active:
+                    timeout_receipt = (owner, attachment, first)
+                report("manual_timeout_active", "observed" if active else "not_verified",
+                       owner=owner, attachment=attachment,
+                       timeout_in_correlated_tool_result=model.timeout_returned,
+                       process_status=worker_status(project, "timeout"),
+                       heartbeat_advancing=active, retry_issued=False)
+            else:
+                valid = manual_timeout_reconnected(project, timeout_receipt, owner, attachment)
+                report("manual_timeout_after", "observed" if valid else "not_verified",
+                       owner=owner, attachment=attachment,
+                       process_status=worker_status(project, "timeout"),
+                       starts=starts(project, "timeout"), retry_issued=False)
         elif choice in ("replay-before", "replay-after", "input"):
-            label = "pty-input" if choice == "input" else "pty-replay"
+            if choice == "replay-before" and replay is not None:
+                report("manual_replay_before", "not_verified", owner=owner, attachment=attachment,
+                       reason="baseline_already_recorded")
+                continue
             pane = input("Native pane identifier or distinct selector label (blank if unavailable): ").strip()
             marker = input("Exact worker marker seen in pane output (blank if not seen): ").strip()
-            valid = bool(pane and pty_receipt(project, label, marker))
             if choice == "replay-before":
-                replay = (owner, pane, marker, attachment) if valid else None
-            if choice == "replay-after":
-                valid = valid and replay_matches(replay, owner, pane, marker, attachment)
+                owner_label = (*LABELS, "timeout")[current]
+                replay = manual_replay_baseline(project, owner, owner_label, pane, marker, attachment)
+                valid = replay is not None
+            elif choice == "replay-after":
+                valid = (replay_matches(replay, owner, pane, marker, attachment)
+                         and pty_receipt(project, "pty-replay", marker))
                 replay = None
+            else:
+                valid = bool(pane and pty_receipt(project, "pty-input", marker))
             report("manual_" + choice.replace("-", "_"),
                    "operator_report_corroborated" if valid else "not_verified",
                    owner=owner, attachment=attachment, pane=pane or None)

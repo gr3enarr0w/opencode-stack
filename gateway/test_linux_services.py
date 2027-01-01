@@ -203,6 +203,75 @@ class LinuxServicesTests(unittest.TestCase):
         self.assertEqual(result["status"], "staged", result["conflicts"])
         return result
 
+    def test_revision_bound_stage_manifest_is_checked_before_activation(self):
+        self.stage_plan()
+        ownership = self.root / "stage.ownership.json"
+        record = json.loads(ownership.read_text())
+        record["release_revision"] = "release-v2"
+        ownership.write_text(json.dumps(record))
+        ownership.chmod(0o600)
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            payloads, actual = linux_services._read_stage(
+                stack, self.stage, record["plan_digest"], "release-v2")
+            self.assertEqual(set(payloads), set(record["units"]))
+            self.assertEqual(actual["release_revision"], "release-v2")
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "revision"):
+            linux_services._read_stage(stack, self.stage, record["plan_digest"], "wrong")
+        with ExitStack() as stack, self.assertRaisesRegex(ValueError, "revision"):
+            linux_services._read_stage(stack, self.stage, record["plan_digest"])
+        self.assertEqual(self.manager.calls, [])
+
+    def test_nondefault_litellm_port_is_pinned_in_staged_unit(self):
+        plan = local_plan()
+        plan["services"]["litellm"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        plan["services"]["client"]["endpoint"] = "http://127.0.0.1:54412/v1"
+        self.stage_plan(plan)
+        unit = (self.stage / "opencode-stack-litellm.service").read_text()
+        self.assertIn("run-service.sh litellm 54412\n", unit)
+
+    def test_litellm_launcher_uses_validated_port_and_rejects_invalid(self):
+        import shutil
+        import subprocess
+        launcher = self.root / "launcher"
+        runtime = launcher / "runtime" / "litellm-venv" / "bin"
+        runtime.mkdir(parents=True)
+        shutil.copyfile(Path(linux_services.__file__).with_name("run-service.sh"), launcher / "run-service.sh")
+        python = runtime / "python"
+        python.write_text("#!/bin/sh\nexit 0\n")
+        python.chmod(0o700)
+        lite = runtime / "litellm"
+        lite.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        lite.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "OPENCODE_STACK_LEGACY": "1",
+               "LITELLM_MASTER_KEY": "fixture", "DATABASE_URL": "fixture"}
+        def run(port):
+            return subprocess.run(["/bin/sh", str(launcher / "run-service.sh"), "litellm", port],
+                env=env,
+                capture_output=True, text=True)
+        default = subprocess.run(
+            ["/bin/sh", str(launcher / "run-service.sh"), "litellm"],
+            env={**env, "OPENCODE_STACK_LITELLM_PORT": "54412"},
+            capture_output=True, text=True)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("--host\n127.0.0.1\n--port\n4412\n", default.stdout)
+        result = run("54412")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--host\n127.0.0.1\n--port\n54412\n", result.stdout)
+        for invalid in ("0", "65536", "999999999999999999999", "1;echo"):
+            self.assertNotEqual(run(invalid).returncode, 0, invalid)
+
+    def test_unit_rejects_port_overrides_and_arbitrary_extra_commands(self):
+        self.stage_plan()
+        path = self.stage / "opencode-stack-litellm.service"
+        data = path.read_bytes()
+        record = json.loads((self.root / "stage.ownership.json").read_text())
+        for extra in (b"EnvironmentFile=/tmp/override\n", b"ExecStartPre=/bin/true\n",
+                      b"Environment=OPENCODE_STACK_LITELLM_PORT=12;bad\n",
+                      b"OnFailure=unrelated.service\n", b"ExecReload=/bin/true\n"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                linux_services.validate_unit(path.name, data + extra, record["plan_digest"])
+
     def test_inventory_reports_owned_units_dependencies_ports_and_external_services(self):
         before = snapshot(self.home)
         report = linux_services.inventory(

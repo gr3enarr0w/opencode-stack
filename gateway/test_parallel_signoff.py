@@ -11,13 +11,17 @@ from opencode import cli_regressions as suite
 
 
 class SignoffTests(unittest.TestCase):
-    def commands(self, **kwargs):
+    def commands(self, reverse_jobs=False, **kwargs):
         calls = []
         def record(argv, **options):
             self.assertTrue(options['check'])
             calls.append((tuple(map(str, argv)), options['timeout']))
+        def reverse(jobs, env, workers):
+            for argv, timeout in reversed(jobs):
+                suite.subprocess.run(argv, check=True, env=env, timeout=timeout)
+        parallel = patch.object(suite, 'run_parallel', side_effect=reverse) if reverse_jobs else nullcontext()
         with patch.object(suite, 'gateway_session', side_effect=lambda **kw: nullcontext({})), \
-             patch.object(suite.subprocess, 'run', side_effect=record):
+             patch.object(suite.subprocess, 'run', side_effect=record), parallel:
             suite.run(Path('/fixture/opencode'), **kwargs)
         return calls
 
@@ -26,11 +30,13 @@ class SignoffTests(unittest.TestCase):
         live = self.commands(live=True)
         self.assertEqual(Counter(self.commands(workers=2)), Counter(offline))
         self.assertEqual(Counter(self.commands(workers=2, live=True)), Counter(live))
-        together = self.commands(workers=3, signoff=True)
+        together = self.commands(workers=3, signoff=True, reverse_jobs=True)
         self.assertEqual(Counter(together), Counter(offline) | Counter(live))
         self.assertEqual(len(together), len(offline) + 1)
+        # The Go affinity probe is the first independent job. Only the
+        # shared-gateway bootstrap preceding it must keep serial order.
         first_job = next(i for i, (args, _) in enumerate(offline)
-                         if args[2].endswith('test_routing_integration.py'))
+                         if args[2].endswith('forge/probe_go_affinity.py'))
         self.assertEqual(together[:first_job], offline[:first_job])
 
     def test_bounded_workers_join_and_report_failure(self):

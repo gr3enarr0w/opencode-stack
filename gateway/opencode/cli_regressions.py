@@ -103,11 +103,16 @@ def run(binary, *, live=False, workers=None, signoff=False):
             scenario(args.copy(), 240)  # Live check in addition to the isolated fixture.
         if name == "engram_form" and not live:
             args.append("--fixture-services")
+        if name == "extension_trust":
+            args.append("--stack-acceptance")
         if name in ("auto_cache_recovery", "attention", "worktree_isolation", "index_comparison", "approvals", "lsp", "compaction", "gsd_install", "gsd_intake", "gateway_stream", "team_dispatch", "remote_tasks", "gsd_waves", "gateway_accounts", "prompt_preparation"):
             args.extend(["--binary", binary])
         if name == "run_pause":
             args.extend(["--binary", binary])
         scenario(args, 300 if name == "prompt_preparation" else 240)
+    if sys.platform == "darwin":
+        scenario([sys.executable, "-B", HERE / "test_containment_integration.py",
+                  "--binary", binary, "--launcher-acceptance"], 210)
     for interruption in ("--interrupted-recovery", "--interrupted-verification", "--interrupted-consultation"):
         scenario([sys.executable, "-B", HERE / "test_development_agents_integration.py",
                   interruption], 120)
@@ -116,6 +121,9 @@ def run(binary, *, live=False, workers=None, signoff=False):
                     "--binary", binary], 300)
     scenario([sys.executable, "-B", HERE / "test_skill_router_integration.py"], 240)
     scenario([sys.executable, "-B", HERE / "test_tracker_reconciliation_integration.py", "--binary", binary], 240)
+    scenario([sys.executable, "-B", HERE / "test_update_journal_integration.py"], 120)
+    scenario([sys.executable, "-B", HERE.parent / "test_upgrade_rollback.py",
+              "UpgradeRollbackTests.test_installer_forge_system_release_failed_discovery_reconnect_and_restore"], 120)
     scenario([sys.executable, "-B", HERE / "test_background_jobs_integration.py", "--binary", binary,
                     "--suite"], 200)
     scenario([sys.executable, "-B", HERE / "test_transcript_export_integration.py",

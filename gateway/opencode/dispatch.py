@@ -95,6 +95,34 @@ class AccountRecoveryRequired(ValueError):
     """A typed proxy account-recovery response arrived before any output."""
 
 
+class CommandDenied(ValueError):
+    """A scoped worker tool call was denied by existing permissions."""
+
+
+class DispatchPartial(ValueError):
+    """Some tasks were accepted while failed or denied prerequisites block others."""
+
+    def __init__(self, accepted, outcomes):
+        self.accepted = accepted
+        self.outcomes = outcomes
+        self.report = _summarize_dispatch_outcomes(outcomes)
+        preserved = ", ".join(sorted(accepted)) or "(none)"
+        failed = ", ".join(self.report["failed"])
+        denied = ", ".join(self.report["denied"])
+        blocked = ", ".join(self.report["blocked"])
+        super().__init__(
+            f"partial dispatch: accepted={preserved}; failed={failed or '(none)'}; "
+            f"denied={denied or '(none)'}; blocked={blocked or '(none)'}"
+        )
+
+
+def _summarize_dispatch_outcomes(outcomes):
+    grouped = {name: [] for name in ("accepted", "failed", "denied", "blocked", "cancelled", "pending")}
+    for ident, outcome in outcomes.items():
+        grouped.setdefault(outcome.get("status", "pending"), []).append(ident)
+    return grouped
+
+
 def _choose(alias, stage, tier=None, *, fallback=False):
     return claude_routes.choose(alias, stage, tier=tier, fallback=fallback)
 
@@ -243,6 +271,12 @@ def _run(project, agent, prompt, config, timeout):
                 if unread and isinstance(path, str):
                     unread.discard(os.path.relpath(project / path, project))
             if isinstance(state, dict) and state.get("status") == "error":
+                detail = json.dumps(state)
+                if part.get("tool") in ("shell", "bash") and any(
+                    word in detail.lower()
+                    for word in ("deny", "denied", "permission", "not allowed", "forbidden")
+                ):
+                    raise CommandDenied(f"OpenCode command denied for {agent}")
                 raise ValueError(f"OpenCode tool error for {agent}")
         elif isinstance(part.get("text"), str):
             final = part["text"]
@@ -405,6 +439,24 @@ def _deliver(project, item, gateway_alias, approved):
         raise ValueError("delivery requires approved paths")
     if any(p not in approved for p in item["reads"] + item["writes"]):
         raise ValueError("delivery paths must be approved")
+    if item.get("commands"):
+        paths = list(dict.fromkeys(item["reads"] + item["writes"]))
+        config = json.loads(install_development_agents.render(project, {
+            "developer_files": [],
+            "test_files": paths,
+            "checks": item["commands"],
+        }, gateway_alias=gateway_alias or "auto", direct=False))
+        tester = config["agents"]["stack-tester"]
+        tester["mode"] = "primary"
+        tester["system"] = (
+            "Role: stack-tester. Run only the approved commands verbatim and report actual "
+            "outcomes. Never edit files, delegate or retry a denied command."
+        )
+        tester["description"] = tester["system"]
+        config["default_agent"] = "stack-tester"
+        if gateway_alias is not None:
+            tester["model"] = "local-gateway/" + gateway_alias
+        return _run(project, "stack-tester", _assignment_prompt(item), config, 900)
     if item["writes"]:
         alias = _delivery_alias(gateway_alias)
         config = json.loads(install_development_agents.render(project, {
@@ -634,8 +686,20 @@ def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *
 
 
 def _gate(item, raw):
-    print(f"[{item['id']}] result:\n{raw}", flush=True)
-    return input(f"[{item['id']}] operator verdict (accepted): ")
+    text = f"[{item['id']}] result:\n{raw}"
+    if os.environ.get("OPENCODE_GSD_SESSION_APPROVAL") == "1":
+        # The plugin bridges this structured request to the native session form.
+        payload = json.dumps({"type": "gsd_gate", "item": item["id"], "prompt": text})
+        print(payload, flush=True)
+        reply = sys.stdin.readline()
+        if not reply:
+            return "rejected"
+        return reply.strip()
+    print(text, flush=True)
+    try:
+        return input(f"[{item['id']}] operator verdict (accepted): ")
+    except EOFError:
+        return "rejected"
 
 
 _PREFLIGHT_TIMEOUT = 120
@@ -719,13 +783,8 @@ _RECOVERY_TASK_FIELDS = (
 )
 
 
-def _dispatch_recovery_state(context, approved, plan):
-    """Verify the durable binding and return tasks already safe to reuse."""
-    store = context["store"]
-    delivery_id = context["delivery_id"]
-    owner = context["owner"]
-    branch, head = context["branch"], context["head"]
-    delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+def _validate_recovery_binding(store, delivery, approved, plan, branch, head):
+    """Reject a different plan before recovery can mutate persisted state."""
     if delivery["project"] != store.root or delivery["profile"] != store.profile:
         raise gsd_recovery.RecoveryConflict("recovery delivery belongs to another project")
     if set(delivery["approved_paths"]) != set(approved):
@@ -736,7 +795,9 @@ def _dispatch_recovery_state(context, approved, plan):
         )
     saved_tasks = {row["id"]: row["task"] for row in delivery["tasks"]}
     current_tasks = {row["id"]: row for row in plan}
-    if set(saved_tasks) != set(current_tasks):
+    # Task order is part of the wave contract: it decides which conflicting
+    # task runs first. A reordered plan cannot reuse the old delivery state.
+    if list(saved_tasks) != list(current_tasks):
         raise gsd_recovery.RecoveryConflict("delivery tasks do not match the approved plan")
     for task_id, current in current_tasks.items():
         saved = saved_tasks[task_id]
@@ -744,6 +805,16 @@ def _dispatch_recovery_state(context, approved, plan):
             raise gsd_recovery.RecoveryConflict(
                 f"delivery task does not match the approved plan: {task_id}"
             )
+
+
+def _dispatch_recovery_state(context, approved, plan):
+    """Verify the durable binding and return tasks already safe to reuse."""
+    store = context["store"]
+    delivery_id = context["delivery_id"]
+    owner = context["owner"]
+    branch, head = context["branch"], context["head"]
+    delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+    _validate_recovery_binding(store, delivery, approved, plan, branch, head)
     accepted = set()
     for row in delivery["tasks"]:
         status = row["status"]
@@ -827,13 +898,51 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
 
         def execute(item):
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
-            return _execute(project, item, plan, approved, accepted, gateway_alias, **options)
+            try:
+                resolved, raw = _execute(
+                    project, item, plan, approved, accepted, gateway_alias, **options,
+                )
+                return resolved, raw, None
+            except (CommandDenied, ValueError) as exc:
+                return item, None, exc
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(execute, wave))
-        for item, raw in results:
+        outcomes = {
+            item["id"]: {"status": "pending"} for item in plan
+        }
+        for ident in accepted:
+            outcomes[ident] = {"status": "accepted"}
+        wave_failure = None
+        for item, raw, execution_error in results:
+            if execution_error is not None:
+                status = "denied" if isinstance(execution_error, CommandDenied) else "failed"
+                outcomes[item["id"]] = {"status": status, "reason": str(execution_error)}
+                if recovery is not None:
+                    _record_recovery_failure(
+                        recovery, item["id"], recovery_tokens[item["id"]], status=status,
+                    )
+                wave_failure = wave_failure or execution_error
+                continue
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
-            _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, **options)
+            try:
+                _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, **options)
+            except CommandDenied as exc:
+                outcomes[item["id"]] = {"status": "denied", "reason": str(exc)}
+                if recovery is not None:
+                    _record_recovery_failure(
+                        recovery, item["id"], recovery_tokens[item["id"]], status="denied",
+                    )
+                wave_failure = wave_failure or exc
+                continue
+            except (ValueError, RecoveryConflict) as exc:
+                outcomes[item["id"]] = {"status": "failed", "reason": str(exc)}
+                if recovery is not None and not isinstance(exc, RecoveryConflict):
+                    _record_recovery_failure(
+                        recovery, item["id"], recovery_tokens[item["id"]], status="failed",
+                    )
+                wave_failure = wave_failure or exc
+                continue
             if recovery is not None:
                 store = recovery["store"]
                 delivery_id = recovery["delivery_id"]
@@ -858,6 +967,24 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
                         f"task acceptance failed: {item['id']}: {detail}"
                     )
             accepted.add(item["id"])
+            outcomes[item["id"]] = {"status": "accepted"}
+        if wave_failure is not None:
+            pending = [item for item in plan if item["id"] not in accepted]
+            if pending:
+                for item in pending:
+                    if outcomes[item["id"]]["status"] == "pending":
+                        unmet = [
+                            dep for dep in item.get("depends_on", [])
+                            if outcomes.get(dep, {}).get("status") != "accepted"
+                        ]
+                        if unmet:
+                            outcomes[item["id"]] = {
+                                "status": "blocked", "reason": "dependency:" + unmet[0],
+                            }
+                report = _summarize_dispatch_outcomes(outcomes)
+            if accepted:
+                raise DispatchPartial(accepted, outcomes)
+            raise wave_failure
 
 
 def _preflight(gateway_alias):
@@ -1038,12 +1165,10 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
         delivery_id = delivery["delivery_id"]
     else:
         delivery_id = existing["delivery_id"]
-        if existing["approved_paths"] != sorted(set(approved)):
-            raise gsd_recovery.RecoveryConflict("delivery approved scope does not match")
-        if (existing["branch"], existing["head"]) != (branch, head):
-            raise gsd_recovery.RecoveryConflict(
-                "branch or head changed; revalidate the delivery first"
-            )
+        _validate_recovery_binding(
+            store, existing, approved,
+            _gsd_waves_module().translate_plan(plan, set(approved)), branch, head,
+        )
         store.revalidate(
             delivery_id, owner=owner, authorized=True, branch=branch, head=head,
         )
@@ -1251,6 +1376,17 @@ def main(argv=None, *, approved_phased_plan=None):
             accepted = _dispatch(project, plan, approved, args.gateway_alias, _gate, **options)
         print("accepted:", ", ".join(sorted(accepted)))
         return 0
+    except DispatchPartial as exc:
+        report = json.dumps({
+            "status": "partial",
+            "accepted": sorted(exc.accepted),
+            "failed": sorted(exc.report["failed"]),
+            "denied": sorted(exc.report["denied"]),
+            "blocked": sorted(exc.report["blocked"]),
+        }, sort_keys=True)
+        print("dispatch: " + report, file=sys.stderr)
+        print("accepted:", ", ".join(sorted(exc.accepted)))
+        return 2
     except (KeyError, RecoveryConflict, sqlite3.Error):
         if args.journal is None:
             raise

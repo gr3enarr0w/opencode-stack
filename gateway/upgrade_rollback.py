@@ -22,7 +22,9 @@ explicit ``apply=True``.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections import deque
+from contextlib import ExitStack, contextmanager, nullcontext
+import fcntl
 from hashlib import sha256
 import inspect
 import ipaddress
@@ -30,8 +32,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
+import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +55,8 @@ COMPONENTS = ("client", "gateway", "plugin", "configuration", "data")
 COMPONENT_ALIASES = {"config": "configuration", "plugins": "plugin"}
 CLIENT_LAUNCH_PATHS = ("terminal", "desktop")
 HEALTH_CHECKS = ("discovery", "terminal", "desktop")
+DISCOVERY_READY_TIMEOUT = 30
+DISCOVERY_RETRY_INTERVAL = 1
 PLAN_NAME = ".opencode-stack-upgrade-rollback-plan.json"
 STATE_NAME = ".opencode-stack-upgrade-rollback.json"
 BACKUP_NAME = ".opencode-stack-upgrade-rollback-backups"
@@ -57,6 +65,13 @@ FILE_LIMIT = 10_000_000
 EVIDENCE_LIMIT = 500
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 VERSION_TEXT = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9@._+\[\]=:/-]{0,127}$")
+
+ACCEPTANCE_MARKER = ".opencode-stack-rollback-acceptance-disposable"
+ACCEPTANCE_PREFIX = "opencode-stack-rollback-acceptance-"
+ACCEPTANCE_TARGET_ERROR = (
+    "real service-manager rollback acceptance requires a fresh, marked, "
+    "isolated disposable target"
+)
 
 DEFAULT_OWNED_PATHS = (
     "Library/LaunchAgents/.opencode-stack-service-lifecycle.json",
@@ -110,6 +125,10 @@ class HealthCheckError(UpgradeRollbackError):
 
 class HostUnreachable(UpgradeRollbackError):
     """A host is unavailable; no unsafe mutation is attempted on it."""
+
+
+class AcceptanceTargetError(UpgradeRollbackError):
+    """A real service-manager acceptance target is not provably disposable."""
 
 
 def _require(condition, message, error=UpgradeRollbackError):
@@ -658,6 +677,30 @@ def _deployment_fd(stack, directory):
     return managed_jobs.absolute_directory(stack, path)
 
 
+@contextmanager
+def _release_lock(directory):
+    """Hold the release-level lock across backups, activation and recovery."""
+    with ExitStack() as stack:
+        directory_fd = _deployment_fd(stack, directory)
+        lock_fd = os.open(
+            "upgrade-release.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        stack.callback(os.close, lock_fd)
+        lock_info = os.fstat(lock_fd)
+        _require(stat.S_ISREG(lock_info.st_mode) and lock_info.st_nlink == 1
+                 and lock_info.st_uid == os.geteuid() and not lock_info.st_mode & 0o077,
+                 "invalid release operation lock")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise UpgradeRollbackError(
+                "another release operation is in progress") from exc
+        yield
+
+
 def _read_json_file(directory, name, limit=RECORD_LIMIT):
     with ExitStack() as stack:
         fd = _deployment_fd(stack, directory)
@@ -815,10 +858,13 @@ def _redact(message, homes=(), secrets=()):
 
 
 def _runtime_secrets(runtime):
-    env = runtime.get("env") if isinstance(runtime, dict) else None
-    if not isinstance(env, dict):
+    if not isinstance(runtime, dict):
         return []
-    values = []
+    token = runtime.get("discovery_token")
+    values = [token] if isinstance(token, str) and token else []
+    env = runtime.get("env")
+    if not isinstance(env, dict):
+        return values
     for key, value in env.items():
         if (isinstance(key, str) and isinstance(value, str)
                 and len(value) >= 6
@@ -947,18 +993,73 @@ def _invoke_context(function, available, positional_order):
     return function(*(available[name] for name in positional_order[:count]))
 
 
+def _trusted_client_path(path):
+    """Resolve owned symlinks without trusting writable intermediate paths."""
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    admin_group = None
+    if sys.platform == "darwin":
+        import grp
+
+        try:
+            admin_group = grp.getgrnam("admin").gr_gid
+        except KeyError:
+            pass
+    trusted_users = {0, os.geteuid()}
+    pending = deque(path.parts[1:])
+    resolved = Path("/")
+    links = 0
+    try:
+        while pending:
+            part = pending.popleft()
+            if part == "..":
+                resolved = resolved.parent
+                continue
+            entry = resolved / part
+            info = entry.lstat()
+            mode = info.st_mode
+            if info.st_uid not in trusted_users:
+                return None
+            if stat.S_ISLNK(mode):
+                links += 1
+                if links > 40:
+                    return None
+                target = entry.readlink()
+                if target.is_absolute():
+                    resolved = Path("/")
+                parts = target.parts[1:] if target.is_absolute() else target.parts
+                pending.extendleft(reversed(parts))
+                continue
+            if mode & 0o022:
+                # macOS /Applications is root:admin and group-writable.
+                # System sticky directories protect each trusted entry's name.
+                system_sticky = (info.st_uid == 0 and stat.S_ISDIR(mode)
+                                 and bool(mode & stat.S_ISVTX))
+                system_admin = (info.st_uid == 0 and info.st_gid == admin_group
+                                and not mode & 0o002)
+                if not (system_sticky or system_admin):
+                    return None
+            if not pending:
+                if stat.S_ISREG(mode) and os.access(entry, os.X_OK):
+                    return str(entry)
+                return None
+            if not stat.S_ISDIR(mode):
+                return None
+            resolved = entry
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _explicit_client_binary(runtime, check):
-    """Only an explicitly configured client path is accepted; never search PATH."""
+    """Use only an explicitly configured executable under trusted ownership."""
     binaries = runtime.get("client_binaries")
     if not isinstance(binaries, dict):
         return None
     configured = binaries.get(check) or binaries.get("cli" if check == "terminal" else check)
     if not isinstance(configured, str) or not configured.strip():
         return None
-    path = Path(configured)
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        return None
-    return str(path)
+    return _trusted_client_path(Path(configured))
 
 
 def _client_probe_env(env):
@@ -1091,17 +1192,27 @@ def _default_discovery_probe(runtime, *, home, env):
         urllib.request.ProxyHandler({}),
         _NoRedirect(),
     )
-    try:
-        with opener.open(request, timeout=5) as response:
-            if response.status != 200:
-                return {"ok": False, "error": f"authenticated discovery returned {response.status}"}
-            if getattr(response, "geturl", lambda: pinned)() != pinned:
-                return {"ok": False, "error": "authenticated discovery endpoint changed"}
-            body = response.read(2 * 1024 * 1024 + 1)
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "error": f"authenticated discovery returned HTTP {exc.code}"}
-    except Exception:
-        return {"ok": False, "error": "authenticated discovery request failed"}
+    deadline = time.monotonic() + DISCOVERY_READY_TIMEOUT
+    while True:
+        try:
+            with opener.open(request, timeout=min(5, max(0.01, deadline - time.monotonic()))) as response:
+                if response.status != 200:
+                    return {"ok": False, "error": f"authenticated discovery returned {response.status}"}
+                if getattr(response, "geturl", lambda: pinned)() != pinned:
+                    return {"ok": False, "error": "authenticated discovery endpoint changed"}
+                body = response.read(2 * 1024 * 1024 + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            error = f"authenticated discovery returned HTTP {exc.code}"
+            retry = exc.code in (502, 503, 504)
+        except OSError as exc:
+            error = "authenticated discovery request failed"
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            retry = isinstance(cause, (ConnectionError, TimeoutError))
+        remaining = deadline - time.monotonic()
+        if not retry or remaining <= 0:
+            return {"ok": False, "error": error}
+        time.sleep(min(DISCOVERY_RETRY_INTERVAL, remaining))
     if len(body) > 2 * 1024 * 1024:
         return {"ok": False, "error": "authenticated discovery response is too large"}
     try:
@@ -1270,8 +1381,18 @@ def _host_reachable(host_name, runtime):
             )
         except Exception:
             return False
-        return bool(value)
-    return bool(raw)
+        raw = value
+    if not raw:
+        return False
+    if runtime.get("ssh") is not None:
+        try:
+            _remote_lifecycle(runtime, "observe")
+        except update_journal.ssh_stage.StageError as exc:
+            return (update_journal._system_service_runtime(runtime)
+                    and exc.code in ("forge_release_refused", "forge_release_failed"))
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return True
 
 
 def _require_healthy_controls(plan, hosts, health, operation):
@@ -1482,6 +1603,14 @@ def _host_kind(runtime):
 
 
 def _linux_status(runtime):
+    if runtime.get("ssh") is not None:
+        observation = _remote_lifecycle(runtime, "observe")
+        _require(isinstance(observation, dict) and isinstance(observation.get("linux"), dict)
+                 and isinstance(observation["linux"].get("units"), dict),
+                 "invalid remote service observation")
+        report = observation["linux"]
+        return {**report, "units": [{"name": name, **details}
+                                    for name, details in report["units"].items()]}
     manager = runtime.get("manager")
     placement = runtime.get("placement")
     _require(manager is not None and isinstance(placement, dict),
@@ -1495,6 +1624,97 @@ def _linux_status(runtime):
         placement, Path(runtime["home"]), manager=manager,
         credential_check=credential_check, check_local=check_local,
     )
+
+
+def _remote_owned_paths(plan, runtime):
+    if update_journal._system_service_runtime(runtime):
+        return list(update_journal.forge_system_service.OWNED)
+    paths = sorted(path for path in plan["owned_paths"]
+                   if not _is_foreign_service_metadata(runtime, path)
+                   and not _is_retained_linux_metadata(runtime, path))
+    _require(set(paths) <= managed_jobs.LINUX_ROLLBACK_PATHS,
+             "remote plan contains paths outside Linux installer ownership")
+    return paths
+
+
+def _bind_remote_backups(plan, hosts):
+    remotes = {name for name, runtime in hosts.items() if runtime.get("ssh") is not None}
+    if not remotes:
+        return hosts
+    for name in sorted(remotes):
+        runtime = hosts[name]
+        _require(getattr(runtime.get("remote_lifecycle"), "supports_owned_rollback", None) is True,
+                 f"remote release owned-file backup and restore are not verified on {name}")
+        _remote_owned_paths(plan, runtime)
+        _require(not _plan_migrations(plan)
+                 and not any(runtime.get(key) is not None for key in (
+                     "apply_migration", "migrate", "restore_migration", "revert_migration")),
+                 f"remote migrations are not bound to a verified migration runner on {name}")
+    runtimes = update_journal._validate_runtimes(plan["journal_plan"], hosts, require_stage=True)
+    snapshots = update_journal._verify_stages(plan["journal_plan"], runtimes)
+    return {
+        name: (dict(runtime, _remote_stage=snapshots[name]) if name in remotes else runtime)
+        for name, runtime in hosts.items()
+    }
+
+
+def _remote_lifecycle(runtime, operation, **kwargs):
+    _require(isinstance(runtime.get("_remote_stage"), dict),
+             "remote rollback requires the pinned release stage")
+    if operation == "restore":
+        # A new controller may resume without a previously primed SSH closure.
+        runtime["remote_lifecycle"]("observe", snapshot=runtime["_remote_stage"])
+        return runtime["remote_lifecycle"](operation, **kwargs)
+    return runtime["remote_lifecycle"](operation, snapshot=runtime["_remote_stage"], **kwargs)
+
+
+def _remote_owned(plan, runtime, host_name, operation, **kwargs):
+    paths = _remote_owned_paths(plan, runtime)
+    request = {
+        "backup": _digest({"plan": plan_id(plan), "host": host_name}),
+        "paths": paths,
+        **kwargs,
+    }
+    result = _remote_lifecycle(runtime, operation, owned=request)
+    _require(isinstance(result, dict), "invalid remote owned operation result")
+    if operation == "backup_owned":
+        _require(set(result) == {"paths", "receipt"}
+                 and isinstance(result["receipt"], str) and DIGEST.fullmatch(result["receipt"]),
+                 "invalid remote owned backup receipt")
+    elif operation == "observe_owned":
+        _require(set(result) == {"paths"}, "invalid remote owned observation")
+    elif operation == "restore_owned":
+        preserved = result.get("preserved")
+        _require(set(result) == {"preserved"} and isinstance(preserved, list)
+                 and all(path in paths for path in preserved), "invalid remote owned restore")
+    else:
+        _require(result == {"verified": True}, "remote owned backup did not verify")
+    if "paths" in result:
+        managed_jobs._validate_linux_owned_entries(result["paths"], paths)
+        _require(set(result["paths"]) == set(paths), "remote owned paths differ from release plan")
+    return result
+
+
+def _owned_receipt(state, host_name):
+    backup = state["hosts"][host_name].get("backup")
+    receipt = backup.get("receipt") if isinstance(backup, dict) else None
+    _require(isinstance(receipt, str) and DIGEST.fullmatch(receipt),
+             f"missing remote owned snapshot receipt on {host_name}")
+    return receipt
+
+
+def _confirm_remote_receipts(plan, hosts, state):
+    for name, runtime in sorted(hosts.items()):
+        if runtime.get("ssh") is None or state["hosts"][name]["rolled_back"]:
+            continue
+        _remote_owned(plan, runtime, name, "check_owned", receipt=_owned_receipt(state, name))
+
+
+def _host_owned_state(plan, runtime, host_name):
+    if runtime.get("ssh") is not None:
+        return _remote_owned(plan, runtime, host_name, "observe_owned")["paths"]
+    return {path: _public_entry(_inspect_owned(Path(runtime["home"]), path))
+            for path in plan["owned_paths"]}
 
 
 def _observe_baseline(runtime, domain):
@@ -1526,7 +1746,8 @@ def _observe_baseline(runtime, domain):
                 "managed": managed,
                 "units": units,
             },
-            "inputs": setup_service.inspect_inputs(home),
+            # Forge inputs are checked against the host-owned snapshot.
+            "inputs": None if runtime.get("ssh") is not None else setup_service.inspect_inputs(home),
         }
     return {
         "kind": "managed_jobs",
@@ -1687,6 +1908,9 @@ def _create_backup(directory, plan, hosts, host_names=None):
     selected = sorted(plan["journal_plan"]["hosts"] if host_names is None else host_names)
     for host_name in selected:
         runtime = hosts[host_name]
+        if runtime.get("ssh") is not None:
+            manifests[host_name] = _remote_owned(plan, runtime, host_name, "backup_owned")
+            continue
         home = Path(runtime["home"])
         entries = {}
         objects = {}
@@ -1825,11 +2049,18 @@ def _is_retained_linux_metadata(runtime, relative):
 
 
 def _restore_backups(directory, plan, state, hosts, host_name):
+    runtime = hosts[host_name]
+    if runtime.get("ssh") is not None:
+        host_state = state["hosts"][host_name]
+        expected = host_state.get("post_apply") or {}
+        result = _remote_owned(plan, runtime, host_name, "restore_owned",
+                               receipt=_owned_receipt(state, host_name), expected=expected)
+        host_state["preserved_edits"] = result["preserved"]
+        return True, None
     try:
         manifest, objects = _load_backup(directory, plan, host_name)
     except (OSError, ValueError):
         return False, "owned backup unavailable"
-    runtime = hosts[host_name]
     home = Path(runtime["home"])
     host_state = state["hosts"][host_name]
     post_apply = host_state.get("post_apply") or {}
@@ -1998,6 +2229,23 @@ def _linux_call(operation, runtime, apply, host_name):
 
 
 def _direct_restore_linux_host(host_name, runtime, domain, baseline):
+    if runtime.get("ssh") is not None:
+        current = _observe_baseline(runtime, domain)
+        if _observe_previous_matches(baseline, current):
+            return
+        _require(not current["linux"]["blocked"], f"remote Linux state is blocked on {host_name}")
+        manager = current["linux"].get("managed") or {}
+        if manager.get("pending") and not update_journal._system_service_runtime(runtime):
+            recovered = _remote_lifecycle(runtime, "recover", allow_plan_change=True)
+            _require(not recovered.get("blocked"), f"remote Linux recovery blocked on {host_name}")
+            current = _observe_baseline(runtime, domain)
+            if _observe_previous_matches(baseline, current):
+                return
+        restored = _remote_lifecycle(runtime, "restore", snapshot=baseline)
+        _require(not restored.get("blocked"), f"remote Linux restore blocked on {host_name}")
+        _require(_observe_previous_matches(baseline, _observe_baseline(runtime, domain)),
+                 f"host {host_name} did not return to its previous state")
+        return
     report = _linux_status(runtime)
     if report.get("blocked"):
         conflicts = "; ".join(report.get("conflicts") or []) or "blocked"
@@ -2076,8 +2324,12 @@ def _verify_previous_host(directory, plan, state, host_name, runtime):
             _observe_previous_matches(baseline, current),
             f"host {host_name} state differs from the previous release",
         )
-    manifest, _ = _load_backup(directory, plan, host_name)
     preserved = set(state["hosts"][host_name].get("preserved_edits") or [])
+    if runtime.get("ssh") is not None:
+        _remote_owned(plan, runtime, host_name, "verify_owned",
+                      receipt=_owned_receipt(state, host_name), preserved=sorted(preserved))
+        return current
+    manifest, _ = _load_backup(directory, plan, host_name)
     for relative, original in manifest["paths"].items():
         if relative in preserved:
             continue
@@ -2146,6 +2398,35 @@ def _finish_rollback(directory, plan, hosts, state, health, failure, *, only_hos
         state["direct_rollback"] = True
     status = {}
     errors = []
+    if any(runtime.get("ssh") is not None for runtime in hosts.values()):
+        # Check all selected remote snapshots before either host can restore.
+        # A successful SSH transport alone cannot attest that its backup exists.
+        for name in sorted(selected):
+            runtime = hosts[name]
+            entry = state["hosts"][name]
+            if runtime.get("ssh") is None or entry["rolled_back"]:
+                continue
+            if not reachable[name]:
+                errors.append(f"{name}: unreachable")
+                continue
+            try:
+                _remote_owned(plan, runtime, name, "check_owned",
+                              receipt=_owned_receipt(state, name))
+            except (OSError, ValueError, RuntimeError):
+                errors.append(f"{name}: remote owned backup could not be verified")
+        if errors:
+            for name in sorted(selected):
+                entry = state["hosts"][name]
+                if not entry["rolled_back"]:
+                    entry["rollback"] = "pending"
+                    entry["pending_reason"] = "waiting for verified remote rollback state"
+            state["phase"] = "rollback-incomplete"
+            _save_state(directory, plan, state)
+            _add_evidence(directory, plan, state, homes, None, "rollback", "remote-backup",
+                          False, "; ".join(errors), secrets=secrets)
+            return _report(directory, plan, state, "rollback-incomplete",
+                           "Rollback is incomplete; verify remote state before resuming.",
+                           extra={"errors": errors})
     if (
         all_reachable
         and not state["direct_rollback"]
@@ -2321,6 +2602,7 @@ def preview(directory, hosts, *, health=None):
     if state["phase"] == "rollback-incomplete":
         raise UpgradeRollbackError(
             "rollback is incomplete; reconnect hosts and resume rollback first")
+    hosts = _bind_remote_backups(plan, hosts)
     result = update_journal.preview(directory, hosts)
     result = dict(result)
     result["compatibility"] = "verified"
@@ -2330,8 +2612,14 @@ def preview(directory, hosts, *, health=None):
 
 def apply(directory, hosts, *, health=None):
     """Apply the release after compatibility, backup and health gates."""
+    with _release_lock(directory):
+        return _apply_locked(directory, hosts, health=health)
+
+
+def _apply_locked(directory, hosts, *, health):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
+    hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] == "rollback-incomplete":
         raise UpgradeRollbackError(
@@ -2341,6 +2629,14 @@ def apply(directory, hosts, *, health=None):
             "installer stage failed; preserve the reported stage evidence and plan a new release")
     if state["phase"] == "rolled-back":
         raise UpgradeRollbackError("release was rolled back; plan a new release before applying")
+    if state["phase"] == "applied":
+        observation = update_journal.preview(directory, hosts)
+        _require(observation["status"] == "noop",
+                 "applied release does not match its completed update journal")
+        report = _report(directory, plan, state, "noop", observation["message"])
+        report["update"] = observation
+        report["compatibility"] = "verified"
+        return report
     _require_healthy_controls(plan, hosts, health, "apply")
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         _require(
@@ -2376,6 +2672,9 @@ def apply(directory, hosts, *, health=None):
             state["hosts"][host_name]["backup"] = {
                 "paths": sorted(manifest["paths"]),
             }
+            if "receipt" in manifest:
+                state["hosts"][host_name]["backup"]["receipt"] = manifest["receipt"]
+    _confirm_remote_receipts(plan, hosts, state)
     for host_name in sorted(plan["journal_plan"]["hosts"]):
         runtime = hosts[host_name]
         if state["hosts"][host_name]["baseline"] is None:
@@ -2435,11 +2734,8 @@ def apply(directory, hosts, *, health=None):
     try:
         for host_name in sorted(plan["journal_plan"]["hosts"]):
             runtime = hosts[host_name]
-            home = Path(runtime["home"])
-            post = {}
-            for relative in plan["owned_paths"]:
-                post[relative] = _public_entry(_inspect_owned(home, relative))
-            state["hosts"][host_name]["post_apply"] = post
+            state["hosts"][host_name]["post_apply"] = _host_owned_state(
+                plan, runtime, host_name)
         _save_state(directory, plan, state)
     except Exception as exc:
         failure = {
@@ -2482,10 +2778,21 @@ def apply(directory, hosts, *, health=None):
     return report
 
 
+# Alias so keyword parameters named ``apply`` cannot shadow the release entry point.
+_apply_release = apply
+
+
 def rollback(directory, hosts, *, health=None, apply=False):
     """Preview or apply rollback of an applied or failed release."""
+    with _release_lock(directory) if apply else nullcontext():
+        return _rollback_release(directory, hosts, health=health, apply=apply)
+
+
+def _rollback_release(directory, hosts, *, health, apply):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
+    if apply:
+        hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] in ("idle", "rolled-back"):
         return _report(directory, plan, state, "noop", "No applied release to roll back; no changes.")
@@ -2505,12 +2812,19 @@ def rollback(directory, hosts, *, health=None, apply=False):
 
 def resume(directory, hosts, *, health=None, apply=False):
     """Resume an interrupted upgrade or an incomplete rollback from observed state."""
+    with _release_lock(directory) if apply else nullcontext():
+        return _resume_release(directory, hosts, health=health, apply=apply)
+
+
+def _resume_release(directory, hosts, *, health, apply):
     plan = read_plan(directory)
     _validate_hosts(plan, hosts)
+    if apply:
+        hosts = _bind_remote_backups(plan, hosts)
     state = _load_state(directory, plan)
     if state["phase"] == "rolled-back":
         return _report(directory, plan, state, "noop", "Release already rolled back; no changes.")
-    if state["phase"] == "rollback-incomplete":
+    if state["phase"] in ("rollback-incomplete", "rolling-back"):
         if not apply:
             return _report(
                 directory, plan, state, "preview",
@@ -2535,6 +2849,7 @@ def resume(directory, hosts, *, health=None, apply=False):
             f"host {host_name} is unreachable; resume not started",
             HostUnreachable,
         )
+    _confirm_remote_receipts(plan, hosts, state)
     try:
         result = update_journal.resume(directory, hosts, apply=True)
     except Exception as exc:
@@ -2551,17 +2866,14 @@ def resume(directory, hosts, *, health=None, apply=False):
         return _finish_rollback(directory, plan, hosts, state, health, failure)
     state["phase"] = "activating"
     _save_state(directory, plan, state)
-    for host_name in sorted(plan["journal_plan"]["hosts"]):
-        runtime = hosts[host_name]
-        home = Path(runtime["home"])
-        state["hosts"][host_name]["post_apply"] = {
-            relative: _public_entry(_inspect_owned(home, relative))
-            for relative in plan["owned_paths"]
-        }
-        if state["hosts"][host_name]["desired_artifacts"] is None:
-            state["hosts"][host_name]["desired_artifacts"] = _desired_artifact_snapshot(runtime)
-    _save_state(directory, plan, state)
     try:
+        for host_name in sorted(plan["journal_plan"]["hosts"]):
+            runtime = hosts[host_name]
+            state["hosts"][host_name]["post_apply"] = _host_owned_state(
+                plan, runtime, host_name)
+            if state["hosts"][host_name]["desired_artifacts"] is None:
+                state["hosts"][host_name]["desired_artifacts"] = _desired_artifact_snapshot(runtime)
+        _save_state(directory, plan, state)
         for host_name in sorted(plan["journal_plan"]["hosts"]):
             _check_host_health(
                 directory, plan, state, host_name, hosts[host_name],
@@ -2583,6 +2895,40 @@ def resume(directory, hosts, *, health=None, apply=False):
     report = _report(directory, plan, state, "resumed", "Resumed and verified update.")
     report["update"] = result
     return report
+
+
+def installer_update(directory, hosts, *, action, apply=False, health=None):
+    """Installer-facing adapter over the validated rollback workflow.
+
+    The installer must not call the raw update journal directly when it owns a
+    rollback plan.  This adapter revalidates the immutable plan (including the
+    full compatibility chain and migration plans) before any preview, update,
+    resume or rollback action, so an unsafe or tampered plan is refused before
+    backups or host writes.  ``apply`` must be explicit for every mutating
+    action.
+    """
+    _require(
+        action in ("preview", "update", "resume", "rollback"),
+        "unknown upgrade rollback installer action",
+    )
+    _require(type(apply) is bool, "apply must be an explicit boolean")
+    _require(action != "preview" or not apply, "preview cannot apply changes")
+    # read_plan/validate_plan reject incompatible chains and malformed plans
+    # before any state, backup or host mutation.
+    plan = read_plan(directory)
+    _validate_hosts(plan, hosts)
+    if action == "preview" or (action == "update" and not apply):
+        result = preview(directory, hosts, health=health)
+    elif action == "update":
+        result = _apply_release(directory, hosts, health=health)
+    elif action == "resume":
+        result = resume(directory, hosts, health=health, apply=apply)
+    else:
+        result = rollback(directory, hosts, health=health, apply=apply)
+    result = dict(result)
+    result["mode"] = action
+    result["apply"] = bool(apply and action != "preview")
+    return result
 
 
 def status(directory):
@@ -2612,3 +2958,631 @@ def status(directory):
         "failure": state["failure"],
         "evidence_count": len(state["evidence"]),
     }
+
+
+def _acceptance_require(condition, message):
+    _require(condition, message, AcceptanceTargetError)
+
+
+def _prepare_acceptance_root(work_parent, target, token):
+    """Create a fresh marked 0700 root or accept only an explicitly marked one."""
+    if target is None:
+        if work_parent is not None:
+            parent = Path(work_parent)
+            _acceptance_require(parent.is_absolute() and parent.is_dir(),
+                                ACCEPTANCE_TARGET_ERROR)
+        root = Path(tempfile.mkdtemp(
+            prefix=f"{ACCEPTANCE_PREFIX}{token}-", dir=work_parent))
+        root = root.resolve(strict=True)
+        os.chmod(root, 0o700)
+        marker = root / ACCEPTANCE_MARKER
+        marker.write_text("disposable\n", encoding="ascii")
+        marker.chmod(0o600)
+        return root
+    root = Path(target)
+    prefix = f"{ACCEPTANCE_PREFIX}{token}-"
+    _acceptance_require(
+        root.is_absolute() and root.name.startswith(prefix)
+        and len(root.name) > len(prefix),
+        "acceptance target name must include the disposable prefix, run token and suffix",
+    )
+    try:
+        info = root.lstat()
+    except OSError:
+        raise AcceptanceTargetError(ACCEPTANCE_TARGET_ERROR) from None
+    _acceptance_require(
+        stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+        and stat.S_IMODE(info.st_mode) == 0o700,
+        "acceptance target must be a private 0700 directory, not a symlink",
+    )
+    try:
+        resolved = root.resolve(strict=True)
+        home = Path.home().resolve()
+        entries = set(os.listdir(root))
+    except OSError:
+        raise AcceptanceTargetError(
+            "acceptance target contents must be readable") from None
+    _acceptance_require(
+        resolved not in (Path("/").resolve(), home)
+        and resolved not in home.parents and home not in resolved.parents,
+        "acceptance target must not overlap the home directory or filesystem root",
+    )
+    marker = root / ACCEPTANCE_MARKER
+    try:
+        marker_info = marker.lstat()
+    except OSError:
+        raise AcceptanceTargetError(
+            "acceptance target must contain the specific disposable marker") from None
+    _acceptance_require(
+        stat.S_ISREG(marker_info.st_mode) and not stat.S_ISLNK(marker_info.st_mode),
+        "acceptance target must contain the specific disposable marker",
+    )
+    try:
+        marker_data = marker.read_bytes()
+    except OSError:
+        raise AcceptanceTargetError(
+            "acceptance target marker must be readable") from None
+    _acceptance_require(
+        marker_data == b"disposable\n",
+        "acceptance target must contain the specific disposable marker",
+    )
+    _acceptance_require(
+        entries == {ACCEPTANCE_MARKER},
+        "acceptance target must be freshly marked with only the disposable marker",
+    )
+    return resolved
+
+
+def _acceptance_placement():
+    return {
+        "schema_version": 1,
+        "profile": "local",
+        "name": "rollback-acceptance-linux",
+        "hosts": [{"id": "linux", "kind": "local"}],
+        "services": {
+            "client": {
+                "host": "linux", "ownership": "managed", "adopt": True,
+                "version": "@opencode/cli@latest",
+                "endpoint": "http://127.0.0.1:4412/v1",
+                "provider": "local-gateway", "model": "local-gateway/auto",
+                "gateway_key_ref": "env:OPENCODE_GATEWAY_KEY",
+                "data_paths": [".config/opencode", ".local/state/opencode"],
+            },
+            "litellm": {
+                "host": "linux", "ownership": "managed",
+                "version": "litellm[proxy]==1.113.4",
+                "endpoint": "http://127.0.0.1:4412/v1",
+                "data_paths": [".config/rex/gateway/runtime"],
+            },
+            "classification": {
+                "host": "linux", "ownership": "managed",
+                "version": "strands-decider:2b-nvfp4",
+                "endpoint": "http://127.0.0.1:11434/v1/systemone",
+                "model": "strands-decider:2b-nvfp4",
+                "data_paths": [".config/rex/gateway/runtime/classifier"],
+            },
+            "storage": {
+                "host": "linux", "ownership": "managed", "version": "18.3",
+                "data_paths": [".config/rex/gateway/runtime/postgres"],
+            },
+            "secrets": {
+                "host": "linux", "ownership": "managed",
+                "version": "service-references-v1", "backend": "keychain",
+                "references": ["env:OPENCODE_GATEWAY_KEY"],
+            },
+            "accounting": {
+                "host": "linux", "ownership": "managed", "version": "ledger-v1",
+                "data_paths": [".config/rex/gateway/runtime/work-task-usage.jsonl"],
+            },
+        },
+        "providers": [{
+            "id": "local-ollama", "endpoint": "http://127.0.0.1:11434/v1",
+            "paid": False, "credential_ref": None,
+        }],
+    }
+
+
+def _acceptance_releases():
+    first = {
+        "revision": "release-1",
+        "components": {
+            "client": "1.0.0", "gateway": "1.0.0", "plugin": "1.0.0",
+            "configuration": "schema-1", "data": "v1",
+        },
+    }
+    second = {
+        "revision": "release-2",
+        "components": {
+            "client": "1.1.0", "gateway": "1.1.0", "plugin": "1.1.0",
+            "configuration": "schema-1", "data": "v1",
+        },
+    }
+    rules = [
+        {"component": name, "from": "1.0.0", "to": "1.1.0", "compatible": True}
+        for name in ("client", "gateway", "plugin")
+    ]
+    return first, second, rules
+
+
+def _acceptance_tree(root):
+    result = {}
+    for path in sorted(Path(root).rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            result[relative] = ("directory", mode, info.st_ino)
+        else:
+            result[relative] = ("file", mode, info.st_ino, path.read_bytes())
+    return result
+
+
+def _acceptance_write(home, relative, data):
+    """Write only inside a validated disposable home without changing ancestors."""
+    home = Path(home)
+    _acceptance_require(
+        home.is_absolute() and home.name and ".." not in home.parts,
+        "acceptance home must be an absolute disposable directory",
+    )
+    _acceptance_require(
+        isinstance(relative, str) and bool(relative)
+        and not relative.startswith("/"),
+        "acceptance file path must be relative and contained in the disposable home",
+    )
+    parts = relative.split("/")
+    _acceptance_require(
+        all(part not in ("", ".", "..") for part in parts),
+        "acceptance file path must be relative and contained in the disposable home",
+    )
+    try:
+        home_fd = install_inventory.open_home(home)
+    except (OSError, ValueError):
+        raise AcceptanceTargetError(
+            "acceptance home must be an existing directory without symlinks") from None
+    try:
+        home_info = os.fstat(home_fd)
+        _acceptance_require(
+            stat.S_ISDIR(home_info.st_mode)
+            and stat.S_IMODE(home_info.st_mode) == 0o700,
+            "acceptance home must be a private 0700 directory",
+        )
+        fd = home_fd
+        try:
+            for part in parts[:-1]:
+                created = False
+                try:
+                    child = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=fd,
+                    )
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                        created = True
+                        child = os.open(
+                            part,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=fd,
+                        )
+                    except OSError:
+                        raise AcceptanceTargetError(
+                            "acceptance file parent could not be created safely") from None
+                except OSError:
+                    raise AcceptanceTargetError(
+                        "acceptance file path must not traverse symlinks or escape the disposable home") from None
+                child_info = os.fstat(child)
+                if created:
+                    os.fchmod(child, 0o700)
+                    child_info = os.fstat(child)
+                else:
+                    _acceptance_require(
+                        stat.S_ISDIR(child_info.st_mode)
+                        and stat.S_IMODE(child_info.st_mode) == 0o700,
+                        "acceptance file parent must be a private 0700 directory",
+                    )
+                if fd != home_fd:
+                    os.close(fd)
+                fd = child
+            name = parts[-1]
+            scratch = ".acceptance-" + os.urandom(8).hex()
+            target_fd = None
+            try:
+                target_fd = os.open(
+                    scratch,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=fd,
+                )
+                os.fchmod(target_fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    written = os.write(target_fd, view)
+                    if written <= 0:
+                        raise OSError("short write")
+                    view = view[written:]
+                os.fsync(target_fd)
+            except OSError:
+                if target_fd is not None:
+                    os.close(target_fd)
+                    target_fd = None
+                try:
+                    os.unlink(scratch, dir_fd=fd)
+                except OSError:
+                    pass
+                raise AcceptanceTargetError(
+                    "acceptance file could not be created safely") from None
+            finally:
+                if target_fd is not None:
+                    os.close(target_fd)
+            try:
+                existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            except OSError:
+                os.unlink(scratch, dir_fd=fd)
+                raise AcceptanceTargetError(
+                    "acceptance file target could not be inspected safely") from None
+            if existing is not None and (
+                stat.S_ISLNK(existing.st_mode)
+                or not stat.S_ISREG(existing.st_mode)
+                or existing.st_nlink != 1
+            ):
+                os.unlink(scratch, dir_fd=fd)
+                raise AcceptanceTargetError(
+                    "acceptance file target must be a regular file without symlinks")
+            os.replace(scratch, name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            if fd != home_fd:
+                os.close(fd)
+    finally:
+        os.close(home_fd)
+
+
+def _seed_acceptance_home(home, *, existing_service):
+    files = {
+        ".config/opencode/opencode.json": b'{"model":"fixture/auto"}\n',
+        ".config/opencode/operator-extension.ts": b"export const keep = true\n",
+        ".local/state/opencode/memory.json": b'{"owner":"operator"}\n',
+        ".config/systemd/user/unrelated.service": b"[Unit]\nDescription=unrelated\n",
+        "notes.txt": b"operator notes stay untouched\n",
+    }
+    if existing_service:
+        files[".config/systemd/user/operator-existing.service"] = (
+            b"[Unit]\nDescription=existing operator service\n"
+        )
+    for relative, data in files.items():
+        _acceptance_write(home, relative, data)
+
+
+def _acceptance_stage(root, home, placement, name):
+    stage = root / name
+    report = linux_services.stage(
+        placement, home, stage, credential_check=lambda reference: True,
+        gateway=Path(__file__).resolve().parent,
+    )
+    _acceptance_require(
+        not report.get("blocked") and report.get("status") == "staged",
+        "cannot stage isolated Linux acceptance units",
+    )
+    return stage
+
+
+def _acceptance_deployment(root, name, host_name, stage):
+    directory = root / name
+    directory.mkdir(mode=0o700)
+    hosts = {
+        host_name: {
+            "domain": "linux/1",
+            "components": {
+                "linux_services": {
+                    "previous": "absent", "desired": "v1",
+                    "integrity": update_journal.stage_integrity(stage, "v1")
+                    if "revision" in inspect.signature(update_journal.stage_integrity).parameters
+                    else update_journal.stage_integrity(stage),
+                },
+            },
+        },
+    }
+    first, second, rules = _acceptance_releases()
+    plan = build_plan(name, hosts, [first, second], compatibility=rules)
+    write_plan(directory, plan)
+    return directory
+
+
+def _acceptance_health(host_name, *, fail_release=None, on_failure=None):
+    calls = []
+
+    def callback(check=None, revision=None, **context):
+        calls.append((host_name, check, revision))
+        if revision == fail_release:
+            if on_failure is not None:
+                on_failure()
+            return {"ok": False, "error": f"injected {check} failure"}
+        return {"ok": True}
+
+    return {
+        host_name: {check: callback for check in HEALTH_CHECKS},
+    }, calls
+
+
+def _assert_previous_absent_state(host_name, home, placement, manager, before_tree):
+    report = linux_services.status(
+        placement, home, manager=manager, credential_check=lambda reference: True,
+        check_local=True,
+    )
+    _acceptance_require(
+        not report.get("blocked") and report.get("status") == "rolled-back"
+        and not report.get("active"),
+        f"{host_name} did not return to an inactive, uninstalled state",
+    )
+    user_dir = home / ".config" / "systemd" / "user"
+    for unit in linux_services.UNITS.values():
+        name = unit["name"]
+        _acceptance_require(not (user_dir / name).exists(),
+                            f"{host_name} unit file remained after rollback")
+        _acceptance_require(manager.state(name) == "inactive",
+                            f"{host_name} service manager still reports {name} active")
+    after = _acceptance_tree(home)
+    backup = ".config/systemd/user/" + linux_services.MANAGED_DIRECTORY
+    for relative in (backup, backup + "/manifest.json", backup + "/state.json"):
+        _acceptance_require(relative not in before_tree and relative in after,
+                            f"{host_name} retained managed metadata is missing")
+        del after[relative]
+    _acceptance_require(after == before_tree,
+                        f"{host_name} operator files changed during rollback")
+
+
+def _scenario(root, name, manager, *, existing_service=False, fail_release=None,
+              disconnect=False):
+    scenario = root / name
+    scenario.mkdir(mode=0o700)
+    home = scenario / "home"
+    home.mkdir(mode=0o700)
+    _seed_acceptance_home(home, existing_service=existing_service)
+    tree_before = _acceptance_tree(home)
+    placement = _acceptance_placement()
+    stage = _acceptance_stage(scenario, home, placement, "stage-v1")
+    directory = _acceptance_deployment(scenario, "deployment", "linux-one", stage)
+    reachable = {"value": True}
+    edited = {}
+
+    def on_failure():
+        _acceptance_write(
+            home, ".config/opencode/opencode.json",
+            b'{"model":"newer-operator-edit"}\n')
+        edited["config"] = _acceptance_tree(home)[".config/opencode/opencode.json"]
+        _acceptance_write(home, "operator-new-notes.txt", b"new unmanaged operator file\n")
+        edited["extra"] = _acceptance_tree(home)["operator-new-notes.txt"]
+        if disconnect:
+            reachable["value"] = False
+
+    health, calls = _acceptance_health(
+        "linux-one", fail_release=fail_release,
+        on_failure=on_failure if fail_release else None,
+    )
+    runtime = {
+        "kind": "linux_services", "home": home, "stage": stage,
+        "manager": manager, "placement": placement,
+        "credential_check": lambda reference: True, "check_local": True,
+        "reachable": lambda: reachable["value"],
+    }
+    if existing_service:
+        manager.states["operator-existing.service"] = "active"
+    if fail_release is None:
+        result = apply(directory, {"linux-one": runtime}, health=health)
+        _acceptance_require(result["status"] == "applied" and result["complete"],
+                            f"{name} upgrade did not apply")
+        health_after = linux_services.status(
+            placement, home, manager=manager,
+            credential_check=lambda reference: True, check_local=True)
+        _acceptance_require(health_after.get("status") == "active"
+                            and health_after.get("healthy"),
+                            f"{name} upgraded Linux services are not active and healthy")
+        rolled = rollback(directory, {"linux-one": runtime}, health=health, apply=True)
+        _acceptance_require(rolled["status"] == "rolled-back" and rolled["complete"],
+                            f"{name} rollback did not complete")
+    elif disconnect:
+        result = apply(directory, {"linux-one": runtime}, health=health)
+        _acceptance_require(
+            result["status"] == "rollback-incomplete" and not result["complete"]
+            and result.get("pending_hosts") == ["linux-one"],
+            f"{name} did not report incomplete rollback after loss of contact",
+        )
+        blocked = False
+        try:
+            preview(directory, {"linux-one": runtime}, health=health)
+        except UpgradeRollbackError:
+            blocked = True
+        _acceptance_require(blocked, f"{name} did not block unsafe work")
+        reachable["value"] = True
+        rolled = resume(directory, {"linux-one": runtime}, health=health, apply=True)
+        _acceptance_require(rolled["status"] == "rolled-back" and rolled["complete"],
+                            f"{name} did not recover after reconnection")
+    else:
+        result = apply(directory, {"linux-one": runtime}, health=health)
+        _acceptance_require(
+            result["status"] == "rolled-back" and result["complete"],
+            f"{name} failed health did not roll back",
+        )
+    _acceptance_require(
+        any(revision == "release-1" for _, _, revision in calls),
+        f"{name} did not re-verify the previous release health",
+    )
+    after = _acceptance_tree(home)
+    expected = tree_before
+    backup = ".config/systemd/user/" + linux_services.MANAGED_DIRECTORY
+    for relative in (backup, backup + "/manifest.json", backup + "/state.json"):
+        _acceptance_require(
+            relative not in tree_before and relative in after,
+            f"{name} retained managed metadata is missing",
+        )
+        del after[relative]
+    if edited:
+        _acceptance_require(after[".config/opencode/opencode.json"] == edited["config"],
+                            f"{name} lost a newer operator edit")
+        _acceptance_require(after["operator-new-notes.txt"] == edited["extra"],
+                            f"{name} lost an unmanaged operator file")
+        expected = {key: value for key, value in tree_before.items()
+                    if key != ".config/opencode/opencode.json"}
+        expected[".config/opencode/opencode.json"] = edited["config"]
+        expected["operator-new-notes.txt"] = edited["extra"]
+    _acceptance_require(
+        after == expected, f"{name} operator files changed during rollback")
+    if existing_service:
+        _acceptance_require(
+            manager.state("operator-existing.service") == "active",
+            f"{name} changed the existing operator service state",
+        )
+    return {
+        "rollback_status": "rolled-back",
+        "operator_files_preserved": True,
+        "existing_service_preserved": bool(existing_service),
+        "health_checks": len(calls),
+    }
+
+
+def run_acceptance(manager, *, work_parent=None, target=None, token=None):
+    """Opt-in isolated rollback check using a supplied service manager.
+
+    Callers must explicitly supply a real or simulated manager; automatic tests
+    pass an isolated fake.  The temporary root is marked disposable and removed
+    after verified rollback.  Any explicit ``target`` must already be an empty,
+    private, token-named directory containing only the disposable marker.
+    """
+    import secrets
+    if token is None:
+        token = secrets.token_hex(8)
+    _acceptance_require(
+        isinstance(token, str) and bool(re.fullmatch(r"[0-9a-f]{8,32}", token)),
+        "acceptance token must be lowercase hex",
+    )
+    for method in ("state", "enable", "disable", "start", "stop"):
+        _acceptance_require(
+            callable(getattr(manager, method, None)),
+            "service manager is missing required operations",
+        )
+    root = _prepare_acceptance_root(work_parent, target, token)
+    scenarios = []
+    failure = None
+    cleanup_errors = []
+    try:
+        for index, (name, options) in enumerate((
+            ("initially_unmanaged", {"existing_service": False}),
+            ("existing_operator_service", {"existing_service": True}),
+            ("failed_health", {"fail_release": "release-2"}),
+            ("loss_of_contact", {"fail_release": "release-2", "disconnect": True}),
+        )):
+            scenarios.append((name, _scenario(
+                root, f"{index}-{name}", manager, **options)))
+    except BaseException as exc:
+        failure = exc
+    finally:
+        cleanup_errors = _cleanup_acceptance(root, manager)
+        if not cleanup_errors:
+            try:
+                shutil.rmtree(root)
+            except OSError as exc:
+                cleanup_errors.append(f"temporary root cleanup failed: {exc}")
+    if failure is not None:
+        if cleanup_errors:
+            raise AcceptanceTargetError(
+                f"{failure}; cleanup failed: " + "; ".join(cleanup_errors)) from None
+        raise failure
+    if cleanup_errors:
+        raise AcceptanceTargetError(
+            "rollback acceptance failed: " + "; ".join(cleanup_errors))
+    return {
+        "status": "passed",
+        "kind": "linux_services",
+        "token": token,
+        "scenarios": dict(scenarios),
+        "temporary_root_removed": True,
+        "message": (
+            "Verified rollback with the supplied service manager for initially "
+            "unmanaged state, an existing operator service, failed health, and "
+            "loss of contact with resume. No hosted calls were made."
+        ),
+    }
+
+
+def _cleanup_acceptance(root, manager):
+    """Remove any owned acceptance units before deleting the temporary root."""
+    errors = []
+    placement = _acceptance_placement()
+    for child in sorted(root.iterdir()):
+        if child.name == ACCEPTANCE_MARKER or not child.is_dir():
+            continue
+        home = child / "home"
+        if not home.is_dir():
+            continue
+        try:
+            report = linux_services.status(
+                placement, home, manager=manager,
+                credential_check=lambda reference: True, check_local=True,
+            )
+            if report.get("blocked") and set(report.get("conflict_codes", [])) & {
+                    "manager_unavailable", "unowned_unit_active", "unit_drift"}:
+                errors.append("service cleanup blocked: " + "; ".join(
+                    report.get("conflicts") or ["unexpected service state"]))
+                continue
+            managed = report.get("managed")
+            if managed and managed.get("pending"):
+                linux_services.recover(
+                    placement, home, manager=manager,
+                    credential_check=lambda reference: True,
+                    check_local=True, apply=True,
+                )
+                report = linux_services.status(
+                    placement, home, manager=manager,
+                    credential_check=lambda reference: True, check_local=True,
+                )
+            if report.get("managed"):
+                result = linux_services.uninstall(
+                    placement, home, manager=manager,
+                    credential_check=lambda reference: True,
+                    check_local=True, apply=True,
+                )
+                if result.get("blocked") and result.get("status") != "rolled-back":
+                    errors.append("service cleanup failed: " + "; ".join(
+                        result.get("conflicts") or ["uninstall refused"]))
+        except Exception as exc:
+            errors.append(f"service cleanup failed: {exc}")
+    return errors
+
+
+def main(argv=None, *, platform=sys.platform, uid=os.getuid(), euid=os.geteuid(),
+         manager_factory=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--opt-in-live", action="store_true",
+        help="Explicitly allow a real systemd user manager on a disposable Linux account",
+    )
+    parser.add_argument(
+        "--target", type=Path,
+        help="Existing empty 0700 target named for this run and containing the disposable marker",
+    )
+    parser.add_argument("--token", help="Explicit lowercase hex token matching the target name")
+    parser.add_argument("--work-parent", type=Path, help="Parent for a fresh temporary root")
+    args = parser.parse_args(argv)
+    if not args.opt_in_live:
+        parser.error("real service-manager rollback acceptance requires --opt-in-live")
+    if platform != "linux" or uid != euid or uid == 0:
+        parser.error("requires Linux and an unprivileged account with a systemd user manager")
+    manager = (manager_factory() if manager_factory is not None
+               else linux_services.Systemctl())
+    try:
+        report = run_acceptance(
+            manager, work_parent=args.work_parent, target=args.target, token=args.token,
+        )
+    except (OSError, ValueError, KeyboardInterrupt) as exc:
+        print(f"Rollback acceptance failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -510,7 +511,7 @@ class WaveDispatchTests(unittest.TestCase):
         self.assertEqual(delivered, ["first", "second", "reader"])
         preflight.assert_not_called()
 
-    def test_dispatch_waves_rejects_unrouted_tester_commands_before_launch(self):
+    def test_dispatch_waves_routes_tester_commands_and_stops_on_denial(self):
         plan = {
             "phases": [{"id": "p", "tasks": [{
                 "id": "test-alpha", "objective": "run alpha regression",
@@ -522,10 +523,13 @@ class WaveDispatchTests(unittest.TestCase):
         }
         approved = {"tests/test_alpha.py"}
         tasks = gsd_waves.translate_plan(plan, approved)
-        with patch.object(dispatch, "_dispatch") as native:
-            with self.assertRaisesRegex(ValueError, "supports developer or read-only reviewer"):
+        self.assertEqual([task["worker"] for task in tasks], ["stack-tester"])
+        with patch.object(dispatch, "_deliver", side_effect=dispatch.CommandDenied("denied")) as worker, \
+                patch.object(dispatch, "_accept") as accept:
+            with self.assertRaises(dispatch.CommandDenied):
                 gsd_waves.dispatch_waves(Path("."), tasks, approved, None, None)
-        native.assert_not_called()
+        self.assertEqual(worker.call_count, 1)
+        accept.assert_not_called()
 
 
 def check_json(status):
@@ -888,6 +892,79 @@ class GSDRunTests(unittest.TestCase):
                 wave_run.assert_not_called()
 
 
+    def test_orchestrator_entry_denies_scope_before_launch_and_repairs_only_failed_sibling(self):
+        project = self.project
+        (project / "src").mkdir()
+        (project / "src/input.txt").write_text("value = 4\n", encoding="utf-8")
+        denied_plan = phased_plan()
+        denied_plan["phases"][0]["tasks"][0]["writes"] = ["src/unapproved.py"]
+        with patch.object(dispatch, "_dispatch") as native, \
+                patch.object(gsd_waves, "dispatch_waves") as waves:
+            with self.assertRaisesRegex(ValueError, "outside approved scope"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", set(APPROVED), denied_plan,
+                    project=project, gateway_alias="local",
+                )
+        native.assert_not_called()
+        waves.assert_not_called()
+
+        verifications = {}
+
+        def verify(_project, item, _criteria, _alias):
+            count = verifications.get(item["id"], 0) + 1
+            verifications[item["id"]] = count
+            if item["id"] == "beta" and count == 1:
+                return check_json("failed")
+            return check_json("passed")
+
+        delivered = []
+        replies = io.StringIO("accepted\naccepted\naccepted\n")
+        out = io.StringIO()
+        with patch.object(dispatch, "_preflight"), \
+                patch.object(dispatch, "_startup_preflight"), \
+                patch.dict(os.environ, {"OPENCODE_GSD_SESSION_APPROVAL": "1"}), \
+                patch.object(dispatch, "_deliver", side_effect=lambda project, item, alias, approved: delivered.append(item["id"]) or item["id"] + " delivered"), \
+                patch.object(dispatch, "_verify", side_effect=verify), \
+                patch.object(sys, "stdin", replies), \
+                patch.object(sys, "stdout", out):
+            accepted = dispatch.orchestrate_approved_plan(
+                "normal objective", set(APPROVED), phased_plan(),
+                project=project, gateway_alias="local",
+            )
+        self.assertEqual(accepted, 0)
+        self.assertEqual(out.getvalue().count('"type": "gsd_gate"'), 3)
+        self.assertEqual(delivered.count("alpha"), 1)
+        self.assertEqual(delivered.count("beta"), 2)
+        self.assertEqual(delivered[-1], "join")
+        self.assertEqual(verifications, {"alpha": 1, "beta": 2, "join": 1})
+
+        failure_verifications = {}
+        def fail_beta(_project, item, _criteria, _alias):
+            failure_verifications[item["id"]] = failure_verifications.get(item["id"], 0) + 1
+            if item["id"] == "beta":
+                return check_json("failed")
+            return check_json("passed")
+        failure_delivered = []
+        reply = io.StringIO("accepted\n")
+        out2 = io.StringIO()
+        with patch.object(dispatch, "_preflight"), \
+                patch.object(dispatch, "_startup_preflight"), \
+                patch.dict(os.environ, {"OPENCODE_GSD_SESSION_APPROVAL": "1"}), \
+                patch.object(dispatch, "_deliver", side_effect=lambda project, item, alias, approved: failure_delivered.append(item["id"]) or item["id"] + " delivered"), \
+                patch.object(dispatch, "_verify", side_effect=fail_beta), \
+                patch.object(sys, "stdin", reply), \
+                patch.object(sys, "stdout", out2):
+            code = dispatch.orchestrate_approved_plan(
+                "normal objective", set(APPROVED), phased_plan(),
+                project=project, gateway_alias="local",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(failure_delivered.count("alpha"), 1)
+        self.assertEqual(failure_delivered.count("beta"), 2)
+        self.assertNotIn("join", failure_delivered)
+        self.assertNotIn("join", failure_verifications)
+        self.assertEqual(failure_verifications, {"alpha": 1, "beta": 2})
+
     def test_resume_preserves_delivery_and_rejects_changed_head(self):
         state = self.project / "recovery-state"
         (self.project / "src").mkdir()
@@ -927,6 +1004,50 @@ class GSDRunTests(unittest.TestCase):
             preflight.assert_not_called()
             run.assert_not_called()
             waves.assert_not_called()
+
+    def test_resume_rejects_changed_plan_before_revalidation(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6",
+        )
+        changed = deepcopy(phased_plan())
+        changed["phases"][0]["tasks"][0]["objective"] = "different approved work"
+        with patch.object(gsd_recovery.RecoveryStore, "revalidate") as revalidate, \
+                patch.object(dispatch, "main") as runner:
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "does not match"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, changed, project=self.project,
+                    state_dir=state, owner="operator", branch="feature/gsd",
+                    head="a1b2c3d4e5f6", authorized=True,
+                    delivery_id=delivery["delivery_id"],
+                )
+            revalidate.assert_not_called()
+            runner.assert_not_called()
+
+    def test_resume_rejects_reordered_tasks_before_revalidation(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6",
+        )
+        changed = deepcopy(phased_plan())
+        changed["phases"][0]["tasks"].reverse()
+        with patch.object(gsd_recovery.RecoveryStore, "revalidate") as revalidate, \
+                patch.object(dispatch, "main") as runner:
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "tasks do not match"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, changed, project=self.project,
+                    state_dir=state, owner="operator", branch="feature/gsd",
+                    head="a1b2c3d4e5f6", authorized=True,
+                    delivery_id=delivery["delivery_id"],
+                )
+            revalidate.assert_not_called()
+            runner.assert_not_called()
 
     def test_orchestrator_recovery_rejects_claim_race_after_preflight(self):
         state = self.project / "recovery-state"

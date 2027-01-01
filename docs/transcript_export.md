@@ -18,11 +18,18 @@ The standalone probe below collects the CLI facts and keeps observed capability 
 
 ## Local exporter
 
-`gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, child-session sections, and recursively nested child sessions. Structured nested parts are rendered as Markdown rather than JSON-escaped. Nested fences use a longer fence delimiter so tool output is not cut off.
+`gateway/transcript_export.py` reads the JSON/JSONL emitted by `opencode session export` (or already rendered Markdown) and writes readable Markdown or JSON. It preserves fenced code blocks, tool inputs and outputs, child-session sections, and recursively nested child sessions. Structured nested parts are rendered as Markdown rather than JSON-escaped. Nested fences use a longer fence delimiter so tool output is not cut off. Pass `-` as the input to sanitize a native export without writing the raw copy to disk.
+
+The stack entry point exposes the same local exporter as
+`python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py protected-export session-export.json transcript.md`. Use
+`python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py protected-export --help` for options, including `--editor` and
+explicit child binding. This command reads supplied local exports; it does not
+automatically collect the current TUI session or modify native `/export`.
 
 ```sh
 python3 -B gateway/transcript_export.py session-export.json transcript.md
 python3 -B gateway/transcript_export.py session-export.json --format json --sanitize --output transcript.json
+opencode session export "$session_id" | python3 -B gateway/transcript_export.py - --format json --output transcript.json
 python3 -B gateway/transcript_export.py export session-export.json transcript.md --unsafe-raw
 python3 -B gateway/transcript_export.py session-export.json --editor
 ```
@@ -31,9 +38,13 @@ With no destination, or with `-`, the rendered result is printed to standard out
 
 `--editor` (or `export_to_editor(...)` from Python) writes the sanitized export to a private local file and launches `$EDITOR`/`$VISUAL` directly with that path. It does not use or invoke the system clipboard. Existing destinations still require `--force`/`--confirm`, and the editor is not launched if the destination is refused.
 
+`--session-id` selects a root in a local SQLite session store. It is rejected for JSON, Markdown, stdin and in-memory inputs so a requested session cannot be silently ignored.
+
+When binding an explicit child, both the parent and child must contain renderable message content as well as matching session IDs; placeholder-only and native lifecycle-only parts are refused. An incomplete source is refused before writing or opening an editor; retry with a complete native JSON export or session store. If no complete child source is available, export the parent alone and treat child coverage as unverified. This check cannot prove that a nonempty source contains every message.
+
 ### Sensitive data
 
-The CLI sanitizes by default; `--sanitize` remains accepted, while `--unsafe-raw` is the explicit opt-out and is mutually exclusive with `--sanitize`. Sanitization redacts common credential forms in user text, code blocks, tool inputs/outputs and child-session text, including child tool results and code in the isolated fixtures. It replaces only matching values with `[redacted]`; surrounding prose, code fences and tool output remain in place. Credential-shaped JSON keys such as `apiKey` or `authorization` are redacted for JSON output as well. It is a pattern-based aid, not a guarantee that every possible secret or personal detail is removed: review the exported file before sharing it, and prefer not to export secrets at all. The probe also asserts that its evidence line does not contain the synthetic fixture credential.
+The local CLI sanitizes by default. `--unsafe-raw` opts out and is mutually exclusive with `--sanitize`. Sanitization replaces matching values with `[redacted]` in user text, code blocks, tool input and output, and child-session text while preserving surrounding content. This includes `OPENCODE_GATEWAY_KEY` and `OPENCODE_ORCHESTRATOR_KEY` assignments and structured fields, even when the value has no recognizable token prefix. Review exported files before sharing because a value without a recognizable pattern or field name can remain.
 
 ### Existing destinations
 
@@ -83,6 +94,7 @@ The command prints one `TRANSCRIPT_EXPORT_EVIDENCE {...}` JSON line and a short 
 - fixture completeness: provider stages, database markers, discovered child session count, and whether the child read-tool stage or its absence was recorded;
 - raw CLI export: exit status, output byte count, detected format, JSON validity, code-fence presence and occurrence count, marker presence and occurrence counts (including child tool output and child code), and whether the parent/child session identifiers appear;
 - `--sanitize` export even when the flag is absent from help, with the help advertisement recorded; exit status, format, per-marker raw-versus-sanitized occurrence counts and code-fence counts show the actual scope of redaction (user text, code blocks, tool output, child activity and credential occurrences separately);
+- the local exporter's JSON output from the native raw export on standard input, including the synthetic gateway credential's removal and the retained transcript marker and code fence counts;
 - output-file destination attempt when the help advertises one, followed by a non-interactive overwrite attempt against an existing `0600` sentinel file in the fixture and then a pseudo-terminal overwrite attempt answered with a decline using the same successful command; the report records whether each file remained unchanged, its mode, whether output mentioned existing/confirmation language, whether the interactive command timed out and whether a response was sent;
 - Markdown-format export if the CLI help advertises that format, with the same marker and code-fence checks;
 - the number of additional provider requests observed during export, to show whether the export path stayed local.
