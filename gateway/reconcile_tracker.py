@@ -3,6 +3,7 @@
 
 import argparse
 import collections
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -71,7 +72,7 @@ def read_review(path):
 
 
 def parse_review(review):
-    require(fields(review, ("repo", "main_sha", "reviewer", "issues"))
+    require(fields(review, ("repo", "main_sha", "reviewer", "issues"), ("tracked_checklist",))
             and text(review["repo"]) and REPO.fullmatch(review["repo"])
             and sha(review["main_sha"]) and text(review["reviewer"])
             and isinstance(review["issues"], list), "invalid evidence header")
@@ -110,7 +111,36 @@ def parse_review(review):
                         f"missing or invalid proof for issue #{issue} criterion {key!r}")
             else:
                 require(fields(criterion, basic), f"unexpected proof for unfinished criterion {key!r}")
+    if "tracked_checklist" in review:
+        binding = review["tracked_checklist"]
+        require(len(entries) == 1
+                and fields(binding, ("project", "state_dir", "profile", "owner", "checklist_id", "review_digest"))
+                and all(text(binding[key]) and Path(binding[key]).is_absolute() for key in ("project", "state_dir"))
+                and binding["profile"] in ("work", "personal") and text(binding["owner"])
+                and all(sha256_string(binding[key]) for key in ("checklist_id", "review_digest")),
+                "invalid tracked checklist binding")
     return review, entries
+
+
+@contextmanager
+def guard_tracked_evidence(review):
+    """Keep a deposited tracked-source proof current across the guarded write."""
+    binding = review.get("tracked_checklist") if isinstance(review, dict) else None
+    if binding is None:
+        yield
+        return
+    _, entries = parse_review(review)
+    issue, entry = next(iter(entries.items()))
+    from gsd_recovery import RecoveryConflict, hold_tracked_review
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(hold_tracked_review(
+                binding, review["repo"], review["main_sha"], issue, entry["snapshot"],
+            ))
+        except RecoveryConflict as error:
+            raise ReconcileError(str(error)) from error
+        yield
 
 
 def sha256_string(value):
@@ -283,6 +313,7 @@ class Reconciliation:
     def __init__(self, tracker, main, review, entries):
         self.tracker = tracker
         self.main = main
+        self.review = review
         self.entries = entries
         self.review_matches = (review is not None and review["repo"].lower() == tracker.repo.lower()
                                and review["main_sha"] == main)
@@ -680,6 +711,10 @@ class Reconciliation:
                     titles.get(normalized_title(proposed_title), [])] if proposed_title else []}
 
     def apply(self, issue_id):
+        with guard_tracked_evidence(self.review):
+            return self._apply(issue_id)
+
+    def _apply(self, issue_id):
         endpoint = f"issues/{issue_id}"
         issue = issue_snapshot(self.tracker.api(endpoint))
         require(issue["number"] == issue_id, "GitHub returned a different issue")
@@ -700,7 +735,24 @@ class Reconciliation:
         return "closed"
 
 
-def deposit_evidence(repo, checkout, review, entries, commit, report):
+def _same_stale_tracked_scope(existing, review):
+    """A different live digest can replace only evidence for the same tracked freeze."""
+    if not isinstance(existing, dict) or "tracked_checklist" not in existing or "tracked_checklist" not in review:
+        return False
+    _, old_entries = parse_review(existing)
+    _, new_entries = parse_review(review)
+    old, new = existing["tracked_checklist"], review["tracked_checklist"]
+    return (
+        (existing["repo"], existing["main_sha"]) == (review["repo"], review["main_sha"])
+        and old["review_digest"] != new["review_digest"]
+        and all(old[key] == new[key] for key in
+                ("project", "state_dir", "profile", "owner", "checklist_id"))
+        and {issue: entry["snapshot"] for issue, entry in old_entries.items()}
+        == {issue: entry["snapshot"] for issue, entry in new_entries.items()}
+    )
+
+
+def deposit_evidence(repo, checkout, review, entries, commit, report, *, allow_tracked_redeposit=False):
     if os.environ.get("OPENCODE_TRACKER_RECONCILE") != "1":
         return
     env_repo = os.environ.get("OPENCODE_TRACKER_REPO")
@@ -734,7 +786,7 @@ def deposit_evidence(repo, checkout, review, entries, commit, report):
     directory.mkdir(mode=0o700, exist_ok=True)
     require_private_directory(directory)
     path = directory / f"evidence-{commit}.json"
-    with private_file(directory / "audit.lock", os.O_RDWR | os.O_CREAT) as lock:
+    with guard_tracked_evidence(review), private_file(directory / "audit.lock", os.O_RDWR | os.O_CREAT) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -749,8 +801,16 @@ def deposit_evidence(repo, checkout, review, entries, commit, report):
         except FileNotFoundError:
             publish(path, review)
         else:
-            require(existing == review,
+            if existing == review:
+                return
+            require(allow_tracked_redeposit and _same_stale_tracked_scope(existing, review),
                     "conflicting reconciliation evidence already exists; refusing to overwrite")
+            # Audit/apply uses this same lock and persists any write intent before
+            # calling the tracker. Never reinterpret an existing plan or intent.
+            require(not any(os.path.lexists(directory / f"{name}-{commit}.json")
+                            for name in ("reconcile", "reconciled")),
+                    "cannot replace tracked evidence after a reconciliation plan or write intent exists")
+            publish(path, review)
 
 
 def main(argv=None):

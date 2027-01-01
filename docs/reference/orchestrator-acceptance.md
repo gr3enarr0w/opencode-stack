@@ -25,3 +25,45 @@ Acceptance mapping for [#379](https://github.com/gr3enarr0w/opencode-stack/issue
 
 - Existing [development-agents guidance](../how-to/development-agents.md) remains the operating reference; this page adds no routing, permission or visibility change.
 - Automatic checks use local fixtures and isolated state. Live-service, hosted-provider and fresh-device sign-off stay separate and require explicit authorization where applicable.
+
+## Frozen tracker checklist
+
+For [#560](https://github.com/gr3enarr0w/opencode-stack/issues/560), use the existing tracker opt-in for the approved repository. The operator registers one issue with `opencode-stack acceptance --project PROJECT --state-dir PRIVATE_DIR --profile work intake intake.json`. The adapter reads the current issue through the configured tracker, freezes the issue snapshot and Git base, and saves the original acceptance bullets in the private project recovery store. The command prints the checklist ID and frozen manifest. The state directory must be outside the project.
+
+The intake file uses the existing GSD request shape and supplies one binding for every original acceptance bullet. For example, if the issue's only acceptance bullet starts on line 4:
+
+```json
+{
+  "repo": "owner/project",
+  "issue": 42,
+  "request": {"kind": "bounded_fix", "delivery": "gsd_quick"},
+  "bindings": [
+    {
+      "line": 4,
+      "check": "Observe the restart confirmation",
+      "expected": "The resumed check appears once",
+      "paths": ["src/resume.py", "tests/test_resume.py"],
+      "depends_on": [],
+      "evidence": [
+        {"source": "restart", "surface": "installed_tui", "version": "2.7.0", "service": null}
+      ]
+    }
+  ]
+}
+```
+
+Reuse the current runbook and accepted observations when specifying the bindings. Include the observed installed version, service, and evidence surface from the source when the criterion requires them. The intake adapter checks the supplied bindings against the current original bullets. For repeat intake, supply `reuse_checklist_id` in place of `bindings` to recover previously approved details from the same project, owner, issue revision and intake route. The adapter does not infer a version or surface from free-form evidence. Use the existing intake clarification route when the approved evidence leaves a material ambiguity. Advice stays conversational. Bounded implementation uses the existing direct or Quick route. For a dependent change, include the returned frozen manifest as `tracked_acceptance` in the trusted `approvedPhasedPlan.plan` configuration and enable its existing durable recovery options. Use the manifest's criterion IDs and text in the GSD requirements, and bind each criterion's check, paths, expected result and dependency to its designated task. The phased dispatcher reads the current issue again before starting or reopening the plan. Work whose scope changed requires a decision before continuation.
+
+### Independent delivery review
+
+Use `opencode-stack acceptance --project PROJECT --state-dir PRIVATE_DIR status CHECKLIST_ID` to retrieve the frozen checklist result, actual Git diff digest, candidate commit, and per-criterion scoped revisions. The candidate defaults to `HEAD`. Status can inspect an older commit. Recording a review requires the exact current `HEAD` and a history that descends from the last reviewed commit. To inspect the same diff, run `git diff --no-ext-diff --no-textconv --no-renames --binary --full-index BASE REVISION`. This binds evidence to committed changes. A criterion scope includes its files and the files of its frozen dependencies.
+
+The independent BMAD reviewer compares that diff and the observed receipts with each original criterion. The operator supplies the trusted review and records it from a terminal with `opencode-stack acceptance --project PROJECT --state-dir PRIVATE_DIR review CHECKLIST_ID review.json`. The review contains `reviewer`, `revision`, `diff_digest`, `observation` and a `receipts` array. Each receipt records `criterion`, `source`, `surface`, `version`, `service`, `status`, `observation`, `artifact` (the observed artifact's SHA-256), `scope` (the criterion's scoped revision) and `revision`. Use the actual observed installed version or deployed service version. The operator supplies evidence from the independently observed tool or client. The adapter checks bindings and does not generate observations.
+
+The status report lists pass, fail, blocked or unverified for each frozen criterion with prior observations, reusable receipts and next actions. Green test collection, skipped checks and worker claims remain unverified. A successful terminal fixture cannot supply the `real_desktop_gui` receipt. When files change, affected and dependent receipts become stale and unchanged scoped receipts remain available across restart. An independent review of the new diff can reuse them. A new observed failure can overturn an earlier pass on the same scope. For a tracked GSD delivery, it queues the designated task for targeted repair and invalidates accepted dependents while preserving independent siblings. Missing evidence only changes the review outcome. An identical failed review gives the operator the failed check to inspect and requires new evidence for retry.
+
+### Tracker reconciliation
+
+Use the same independent review for [#91](https://github.com/gr3enarr0w/opencode-stack/issues/91). When available, the review's `tracker_proof` maps criterion IDs to observed `implementation` paths, `tests` paths and platform `checks` IDs from the intended merged revision. `opencode-stack acceptance --project PROJECT --state-dir PRIVATE_DIR deposit CHECKLIST_ID` validates the current issue snapshot and the unique landed PR at the reviewed default-branch tip, then deposits complete evidence through the existing #91 path. Partial reviews stay in the recovery store until all required receipts, file references, and successful checks are available at that same commit. The private evidence file binds the exact review in its project recovery store. Before writing, #91 verifies that review and holds it stable through the tracker operation. A later observation or unavailable recovery store blocks writes based on the earlier deposit. Once fresh observations pass at the same commit, an explicit deposit can replace that checklist’s earlier proof while no reconciliation plan or write intent exists. The reconciler verifies file blobs, successful checks, current write authorization and separate closure opt-in before applying its existing rules. Plain Markdown criteria can have a verified result while remaining unmapped for #91 checkbox updates. A changed issue, missing required surface, denied tracker write or unmapped criterion cannot authorize closure.
+
+The [installed integration probe](../../gateway/opencode/test_acceptance_checklist_integration.py) observes the result and a changed-issue refusal in OpenCode TUI with isolated fixtures. The [focused tests](../../gateway/test_acceptance_checklist.py) cover distinct imported IDs, direct and Quick routing, dependent readiness and serial writes, restart and scoped repair, stale receipts, denial and write replay. Their synthetic receipts do not establish Desktop parity.

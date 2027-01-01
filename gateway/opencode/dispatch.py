@@ -679,7 +679,7 @@ def _accept(project, item, raw, gateway_alias, approved, gate, plan, accepted, *
         if feedback is not None:
             raise RecoveryConflict("journaled delivery was not accepted")
         gaps = [{"name": gap.name, "reason": gap.reason} for gap in result.gaps]
-        if (attempt or not item["writes"] or result.status != "failed"
+        if (attempt or item.get("repair_attempt") or not item["writes"] or result.status != "failed"
                 or any(g.reason not in ("failed", "missing") for g in result.gaps)):
             raise ValueError(f"{result.owner} {item['id']}: {json.dumps(gaps)}")
         item, raw = _execute(project, dict(item, repair_gaps=gaps), plan, approved, accepted, gateway_alias)
@@ -888,6 +888,11 @@ def _dispatch(project, plan, approved, gateway_alias, gate, *, journal=None, own
         if recovery is not None:
             store = recovery["store"]
             delivery_id = recovery["delivery_id"]
+            saved = store.get_delivery(delivery_id, owner=recovery["owner"], authorized=True)
+            repairs = {row["id"]: {key: row["task"][key] for key in (
+                "repair_attempt", "repair_gaps", "repair_observations"
+            ) if key in row["task"]} for row in saved["tasks"]}
+            wave = [dict(item, **repairs[item["id"]]) for item in wave]
             # A concurrent claim after preflight must never imply recovery authority.
             for item in wave:
                 recovery_tokens[item["id"]] = store.claim_task(
@@ -1135,6 +1140,9 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
     if project.is_symlink() or not project.is_dir():
         raise ValueError("project must be a real directory")
     root = project.resolve(strict=True)
+    frozen = plan.get("tracked_acceptance")
+    if frozen is not None:
+        gsd_recovery.require_current_tracked_acceptance(root, frozen)
     store = gsd_recovery.open_project_store(state_dir, root, profile=profile)
     existing = None
     if delivery_id is not None:
@@ -1165,6 +1173,7 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
         delivery_id = delivery["delivery_id"]
     else:
         delivery_id = existing["delivery_id"]
+        store.require_delivery_checklist(delivery_id, frozen, owner=owner, authorized=True)
         _validate_recovery_binding(
             store, existing, approved,
             _gsd_waves_module().translate_plan(plan, set(approved)), branch, head,
@@ -1216,6 +1225,8 @@ def orchestrate_approved_plan(objective, approved, plan, *, project, gateway_ali
         raise ValueError("approved phased plan objective does not match")
     recovery_inputs = (state_dir, owner, branch, head, authorized, delivery_id)
     recovery_requested = any(value is not None for value in recovery_inputs)
+    if "tracked_acceptance" in plan and not recovery_requested:
+        raise ValueError("tracked acceptance requires durable GSD recovery")
     if recovery_requested and authorized is not True:
         raise PermissionError("explicit current authorization is required")
     _gsd_waves_module().translate_plan(plan, set(approved_scope))

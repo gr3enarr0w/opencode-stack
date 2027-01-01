@@ -18,7 +18,7 @@ or desktop process after restart.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -28,11 +28,13 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import uuid
 
 if __package__:
-    from . import gsd_waves
+    from . import acceptance_checklist, gsd_waves
     from .plan_readiness import ready_assignments
+    from .reconcile_tracker import ReconcileError
     from .delivery_evidence import (
         Acceptance,
         Candidate,
@@ -47,8 +49,10 @@ if __package__:
         derive_revision_digest,
     )
 else:  # Direct discovery from gateway/.
+    import acceptance_checklist
     import gsd_waves
     from plan_readiness import ready_assignments
+    from reconcile_tracker import ReconcileError
     from delivery_evidence import (
         Acceptance,
         Candidate,
@@ -262,6 +266,18 @@ def store_path(state_dir: str | os.PathLike[str], root: str | os.PathLike[str],
     return Path(directory) / f"gsd-{identity}.sqlite3"
 
 
+def require_current_tracked_acceptance(root, frozen):
+    """Use #91's configured read-only tracker before a tracked wave dispatch."""
+    tracker = acceptance_checklist.configured_tracker(root, frozen["repo"])
+    try:
+        issue = tracker.api(f"issues/{frozen['issue']}")
+        acceptance_checklist.require_current_issue(frozen, issue)
+    except acceptance_checklist.ChecklistConflict as exc:
+        raise RecoveryConflict(str(exc)) from exc
+    except (OSError, ValueError, ReconcileError) as exc:
+        raise RecoveryConflict("cannot verify the current tracked issue revision") from exc
+
+
 def project_id(root: str | os.PathLike[str]) -> str:
     """Return a stable digest-like identifier for a project directory."""
     _, workspace = _project_dir(root)
@@ -274,6 +290,32 @@ def open_project_store(state_dir: str | os.PathLike[str], root: str | os.PathLik
     """Open the private project/profile recovery store, creating its directory."""
     path = store_path(state_dir, root, profile=profile, create_state_dir=True)
     return RecoveryStore(path, root=root, profile=profile)
+
+
+@contextmanager
+def hold_tracked_review(binding, repo, revision, issue, snapshot):
+    """Serialize tracker effects with review updates for the bound delivery."""
+    with ExitStack() as stack:
+        try:
+            path = store_path(binding["state_dir"], binding["project"], profile=binding["profile"])
+            store = RecoveryStore(path, root=binding["project"], profile=binding["profile"], create=False)
+            # BEGIN IMMEDIATE excludes a concurrent new receipt until the guarded
+            # tracker operation ends. The transaction makes no recovery writes.
+            conn = stack.enter_context(store._tx())
+            row = store._checklist_row(conn, binding["checklist_id"], binding["owner"])
+            frozen = json.loads(row["frozen"])
+            review = json.loads(row["review"]) if row["review"] else None
+            fresh = (
+                acceptance_checklist.digest(frozen) == binding["checklist_id"]
+                and (frozen["repo"], frozen["issue"], frozen["snapshot"]) == (repo, issue, snapshot)
+                and review is not None and review["revision"] == revision
+                and acceptance_checklist.digest(review) == binding["review_digest"]
+            )
+        except (RecoveryConflict, OSError, ValueError, KeyError, sqlite3.Error) as error:
+            raise RecoveryConflict("current tracked acceptance is unavailable; reconcile evidence before tracker writes") from error
+        if not fresh:
+            raise RecoveryConflict("deposited tracked acceptance changed; reconcile evidence before tracker writes")
+        yield
 
 
 def resumable_handoff_status(store: RecoveryStore, delivery_id: str, *,
@@ -459,7 +501,7 @@ class RecoveryStore:
     """Private project/profile recovery store and GSD delivery coordinator."""
 
     def __init__(self, path: str | os.PathLike[str], *, root: str | os.PathLike[str],
-                 profile: str = "work") -> None:
+                 profile: str = "work", create: bool = True) -> None:
         self._profile = _profile(profile)
         root_path, self._workspace = _project_dir(root)
         self._root = root_path
@@ -471,13 +513,14 @@ class RecoveryStore:
             raise ValueError("recovery store path must be absolute")
         raw = os.path.normpath(raw)
         self._path = raw
-        parent = _private_directory(os.path.dirname(raw), create=True)
+        parent = _private_directory(os.path.dirname(raw), create=create)
         if os.path.basename(raw) in ("", ".", ".."):
             raise ValueError("invalid recovery store filename")
         self._path = os.path.join(parent, os.path.basename(raw))
-        fd, self._inode = _open_private_file(self._path, create=True)
+        fd, self._inode = _open_private_file(self._path, create=create)
         os.close(fd)
-        self._initialize()
+        if create:
+            self._initialize()
 
     @property
     def path(self) -> str:
@@ -595,6 +638,14 @@ class RecoveryStore:
                     "duplicate_effects INTEGER NOT NULL, "
                     "FOREIGN KEY (delivery_id) REFERENCES deliveries(delivery_id) ON DELETE CASCADE)"
                 )
+
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS acceptance_checklists ("
+                "checklist_id TEXT NOT NULL, owner TEXT NOT NULL, frozen TEXT NOT NULL, "
+                "review TEXT, delivery_id TEXT UNIQUE, "
+                "PRIMARY KEY (checklist_id, owner), "
+                "FOREIGN KEY (delivery_id) REFERENCES deliveries(delivery_id) ON DELETE CASCADE)"
+            )
 
     # --- authorization and row helpers ---------------------------------
     @staticmethod
@@ -788,7 +839,151 @@ class RecoveryStore:
                      task["worker"], now),
                 )
             conn.execute("INSERT INTO counters VALUES (?, 0, 0, 0, 0)", (delivery_id,))
+            if "tracked_acceptance" in plan:
+                frozen = plan["tracked_acceptance"]
+                if frozen["base"] != head:
+                    raise RecoveryConflict("new GSD delivery must start at the frozen base revision")
+                self._save_checklist(conn, frozen, owner, delivery_id)
         return self.get_delivery(delivery_id, owner=owner, authorized=True)
+
+    @staticmethod
+    def _save_checklist(conn, frozen, owner, delivery_id=None):
+        frozen = _structured(frozen, "frozen acceptance checklist")
+        acceptance_checklist.validate_checklist(frozen)
+        checklist_id = acceptance_checklist.digest(frozen)
+        conn.execute(
+            "INSERT INTO acceptance_checklists (checklist_id, owner, frozen, delivery_id) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT (checklist_id, owner) DO NOTHING",
+            (checklist_id, owner, _canonical(frozen), delivery_id),
+        )
+        row = RecoveryStore._checklist_row(conn, checklist_id, owner)
+        if json.loads(row["frozen"]) != frozen:
+            raise RecoveryConflict("acceptance checklist freeze changed")
+        if delivery_id is not None:
+            if row["delivery_id"] is None:
+                conn.execute(
+                    "UPDATE acceptance_checklists SET delivery_id=? WHERE checklist_id=? AND owner=?",
+                    (delivery_id, checklist_id, owner),
+                )
+            elif row["delivery_id"] != delivery_id:
+                raise RecoveryConflict("acceptance checklist already belongs to another delivery")
+        return checklist_id
+
+    @staticmethod
+    def _checklist_row(conn, checklist_id, owner):
+        row = conn.execute(
+            "SELECT * FROM acceptance_checklists WHERE checklist_id=? AND owner=?",
+            (checklist_id, _owner(owner)),
+        ).fetchone()
+        if row is None:
+            raise RecoveryConflict("no frozen checklist for this project, profile and owner")
+        return row
+
+    def freeze_acceptance(self, frozen, *, owner, authorized):
+        """Save direct, Quick, or approved phased intake in the existing private store."""
+        _flag(authorized, "current")
+        owner = _owner(owner)
+        acceptance_checklist.validate_checklist(frozen)
+        self._binding(self._root, acceptance_checklist.approved_paths(frozen))
+        with self._tx() as conn:
+            return self._save_checklist(conn, frozen, owner)
+
+    def require_delivery_checklist(self, delivery_id, frozen, *, owner, authorized):
+        """Decline an added, removed, or altered checklist on an existing delivery."""
+        with self._tx(write=False) as conn:
+            self._delivery_row(conn, delivery_id, owner, authorized)
+            row = conn.execute(
+                "SELECT frozen FROM acceptance_checklists WHERE delivery_id=?", (delivery_id,)
+            ).fetchone()
+            if (json.loads(row["frozen"]) if row else None) != frozen:
+                raise RecoveryConflict("tracked acceptance scope changed; decide before resuming")
+
+    def acceptance_checklist_state(self, checklist_id, *, owner, authorized, revision="HEAD"):
+        """Inspect without claiming work or rewriting valid receipts."""
+        _flag(authorized, "current")
+        with self._tx(write=False) as conn:
+            row = self._checklist_row(conn, checklist_id, owner)
+            frozen = json.loads(row["frozen"])
+            target = acceptance_checklist.inspect_target(self._root, frozen, revision)
+            review = json.loads(row["review"]) if row["review"] else None
+            return frozen, target, review
+
+    def record_checklist_review(self, checklist_id, issue, report, *, owner, authorized):
+        """Store only new independently reviewed evidence that matches the checked Git delta."""
+        _flag(authorized, "current")
+        with self._tx() as conn:
+            row = self._checklist_row(conn, checklist_id, owner)
+            frozen = json.loads(row["frozen"])
+            acceptance_checklist.require_current_issue(frozen, issue)
+            report = _structured(report, "BMAD review")
+            if not isinstance(report, dict) or "revision" not in report:
+                raise ValueError("BMAD review needs a target revision")
+            target = acceptance_checklist.inspect_target(self._root, frozen, "HEAD")
+            if report["revision"] != target.revision:
+                raise acceptance_checklist.ChecklistConflict("BMAD review must name the current exact HEAD")
+            previous = json.loads(row["review"]) if row["review"] else None
+            if previous is not None and previous["revision"] != target.revision:
+                acceptance_checklist.require_ancestor(
+                    self._root, previous["revision"], target.revision,
+                    "current HEAD does not descend from the last reviewed revision; decide scope",
+                )
+            review = acceptance_checklist.update_review(frozen, target, previous, report, owner=owner)
+            if row["delivery_id"] is not None:
+                failures = acceptance_checklist.new_failures(target, previous, review)
+                if failures:
+                    self._invalidate_review_failures(conn, row["delivery_id"], frozen, failures)
+            if acceptance_checklist.resolve_revision(self._root, "HEAD") != target.revision:
+                raise acceptance_checklist.ChecklistConflict("HEAD changed while recording BMAD review")
+            conn.execute(
+                "UPDATE acceptance_checklists SET review=? WHERE checklist_id=? AND owner=?",
+                (_canonical(review), checklist_id, owner),
+            )
+        return acceptance_checklist.evaluate(frozen, target, review)
+
+    def _invalidate_review_failures(self, conn, delivery_id, frozen, failures):
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE delivery_id=? ORDER BY position", (delivery_id,)
+        ).fetchall()
+        tasks = {row["task_id"]: self._task(row) for row in rows}
+        designated = acceptance_checklist.designated_checks(frozen, tasks.values())
+        checks = {}
+        for criterion in frozen["criteria"]:
+            ident = criterion["id"]
+            if ident in failures:
+                checks.setdefault(designated[ident], {})[criterion["check"]] = failures[ident]
+        affected = set(checks)
+        while True:
+            downstream = {ident for ident, task in tasks.items() if affected.intersection(task["depends_on"])}
+            if downstream <= affected:
+                break
+            affected.update(downstream)
+        if any(row["task_id"] in affected and row["status"] == "active" for row in rows):
+            raise RecoveryConflict("reconcile affected active tasks before recording an independent failure")
+        invalidated = 0
+        now = _now()
+        for row in rows:
+            ident = row["task_id"]
+            if ident not in affected or row["status"] not in ("accepted", "completed"):
+                continue
+            outcome = json.loads(row["last_outcome"]) if row["last_outcome"] else None
+            status = "stale"
+            if ident in checks:
+                status = "failed"
+                outcome = {
+                    "status": "failed", "failed_checks": list(checks[ident]),
+                    "checks": {name: "failed" for name in checks[ident]},
+                    "independent_observations": checks[ident],
+                }
+            conn.execute(
+                "UPDATE tasks SET status=?, last_outcome=?, updated_at=? WHERE delivery_id=? AND task_id=?",
+                (status, _canonical(outcome) if outcome is not None else None, now, delivery_id, ident),
+            )
+            invalidated += 1
+        if invalidated:
+            self._counter(conn, delivery_id, "stale_evidence", invalidated)
+            conn.execute(
+                "UPDATE deliveries SET status='blocked', updated_at=? WHERE delivery_id=?", (now, delivery_id),
+            )
 
     def get_delivery(self, delivery_id: str, *, owner: str, authorized: bool) -> dict:
         with self._tx(write=False) as conn:
@@ -1207,6 +1402,8 @@ class RecoveryStore:
             outcome["repair_attempt"] = task.get("repair_attempt", 0)
             try:
                 repaired = gsd_waves.repair_from_outcome(task, outcome)
+                if "independent_observations" in outcome:
+                    repaired["repair_observations"] = outcome["independent_observations"]
             except ValueError:
                 raise
             now = _now()
@@ -1286,7 +1483,11 @@ class RecoveryStore:
                 conn, delivery, row, branch_mismatch=branch_mismatch
             )
             gaps.extend(checked.gaps)
-        if delivery["requires_review"]:
+        checklist = conn.execute(
+            "SELECT frozen, review FROM acceptance_checklists WHERE delivery_id=?",
+            (delivery["delivery_id"],),
+        ).fetchone()
+        if delivery["requires_review"] and checklist is None:
             review_row = conn.execute(
                 "SELECT * FROM reviews WHERE delivery_id=?", (delivery["delivery_id"],)
             ).fetchone()
@@ -1306,6 +1507,18 @@ class RecoveryStore:
                 binding.revision_digest, ("delivery",), True,
             )
             gaps.extend(check_acceptance(candidate, (synthetic,), review).gaps)
+        if checklist is not None:
+            frozen = json.loads(checklist["frozen"])
+            try:
+                target = acceptance_checklist.inspect_target(self._root, frozen, delivery["head"])
+                saved = json.loads(checklist["review"]) if checklist["review"] else None
+                verdicts = acceptance_checklist.evaluate(frozen, target, saved)
+                gaps.extend(
+                    Gap(row["id"], "tracked-acceptance-" + row["status"])
+                    for row in verdicts if row["status"] != "pass"
+                )
+            except (OSError, ValueError, subprocess.SubprocessError):
+                gaps.append(Gap("tracked-acceptance", "revision-unverified"))
         if branch_mismatch:
             gaps.append(Gap("branch", "stale"))
         unique = tuple(dict.fromkeys(gaps))
@@ -1367,6 +1580,20 @@ class RecoveryStore:
                 (delivery_id,),
             ).fetchone():
                 raise RecoveryConflict("Git revision cannot change after publication begins")
+            invalidate_all = branch_changed
+            if branch_changed:
+                checklist = conn.execute(
+                    "SELECT frozen FROM acceptance_checklists WHERE delivery_id=?", (delivery_id,),
+                ).fetchone()
+                if checklist is not None:
+                    frozen = json.loads(checklist["frozen"])
+                    try:
+                        target = acceptance_checklist.inspect_target(self._root, frozen, supplied[1])
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        raise RecoveryConflict("tracked Git revision changed; decide scope") from error
+                    if target.outside_scope or supplied[0] != delivery["branch"]:
+                        raise RecoveryConflict("tracked Git scope changed; decide scope")
+                    invalidate_all = False
             task_rows = list(conn.execute(
                 "SELECT * FROM tasks WHERE delivery_id=? ORDER BY position", (delivery_id,)
             ))
@@ -1389,7 +1616,7 @@ class RecoveryStore:
             review_row = conn.execute(
                 "SELECT * FROM reviews WHERE delivery_id=?", (delivery_id,)
             ).fetchone()
-            revision_changed = bool(changed_files) or (
+            revision_changed = branch_changed or bool(changed_files) or (
                 review_row is not None
                 and review_row["revision_digest"] != binding.revision_digest
             )
@@ -1403,7 +1630,7 @@ class RecoveryStore:
                 scoped = set(task["reads"]) | set(task["writes"])
                 if status not in ("completed", "accepted", "active"):
                     continue
-                if branch_changed:
+                if invalidate_all:
                     stale_ids.add(row["task_id"])
                 elif status in ("completed", "accepted"):
                     if scoped & changed_set:

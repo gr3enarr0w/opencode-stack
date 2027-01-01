@@ -10,6 +10,14 @@ class ToolingChangeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(affects_cli(path))
 
+    def test_tracked_acceptance_selects_cli_regressions(self):
+        for path in (
+            "gateway/acceptance_checklist.py", "gateway/test_acceptance_checklist.py",
+            "gateway/opencode/acceptance_checklist_cli.py",
+            "gateway/opencode/test_acceptance_checklist_integration.py",
+        ):
+            self.assertTrue(affects_cli(path), path)
+
     def test_remote_update_selects_cli_regressions(self):
         for path in ("gateway/installer_ssh.py", "gateway/remote_linux_runtime.py",
                      "gateway/test_remote_linux_runtime.py",

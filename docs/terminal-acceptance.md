@@ -28,6 +28,21 @@ export OPENCODE_TEST_BINARY=/Applications/OpenCode.app/Contents/Resources/openco
 
 For focused reruns, use the [split-provider team probe](team_dispatch.md#verify-the-sol-led-split-provider-profile), the [session handoff probes](session_handoff.md#run), and the [GSD recovery and handoff probes](gsd_recovery.md#verification). At the reviewed revision, the changed suite and the independently run full CLI suite passed. A concurrent run hit the existing five-second Auto-led fixture deadline and the standalone rerun passed at the same revision.
 
+## Tracked acceptance checklist (#560)
+
+The acceptance workflow reuses the GSD scheduling, recovery and conditional
+handoff evidence for #456 above. Run the
+[installed checklist probe](../gateway/opencode/test_acceptance_checklist_integration.py)
+with `--binary B` and the
+[focused checklist tests](../gateway/test_acceptance_checklist.py).
+
+On OpenCode **2.7.0**, the disposable TUI showed the original criterion
+results, marked missing Desktop evidence `unverified` and refused a changed
+issue body. The synthetic tracker tests cover denied writes, lost write
+responses, invalidated evidence, a fresh same-revision deposit before tracker
+intent, and zero duplicate writes on replay. Those checks use a scripted
+model, a disposable Git repository and a synthetic tracker.
+
 ## Evidence lanes
 
 - **N — native terminal:** installed OpenCode CLI/TUI with its version recorded (or its isolated
