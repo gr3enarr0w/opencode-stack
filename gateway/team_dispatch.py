@@ -7,28 +7,40 @@ wall-clock and token limits, cancellation, separate writer worktrees, disjoint
 file ownership and one reconciled result. It also records elapsed time, tokens
 and rework so a run can be compared with a solo baseline.
 
-The module does not change OpenCode profiles, agents, permissions, plugins or
-routing, and it never activates team dispatch on its own. Callers supply a
-transport (a simulated fixture transport in tests, or a separately approved
-native adapter later). Parallel writer worktrees are created through
-``worktree_isolation``.
+The in-process transport API remains available for cooperative callers.
+The installed Orchestrator uses the supervised process protocol at the end
+of this module. Both paths share request validation and writer ownership.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import math
+import os
 import queue
 import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-try:
-    from . import worktree_isolation
-except ImportError:
-    import worktree_isolation
+if __name__ != "__main__" or sys.argv[1:2] != ["--worker"]:
+    try:
+        from . import containment, worktree_isolation
+    except ImportError:
+        import containment
+        import worktree_isolation
 
 
 OWNER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -211,7 +223,7 @@ class ChildOutcome:
 
 @dataclass(frozen=True)
 class ChildRecord:
-    """Recorded outcome for one named owner, including terminal status."""
+    """Recorded outcome and transport-thread liveness at return for one owner."""
 
     owner: str
     agent: str
@@ -225,6 +237,7 @@ class ChildRecord:
     worktree: dict | None
     session_id: str | None
     error: str | None
+    transport_thread_alive_at_return: bool = False
 
     def as_dict(self):
         return {
@@ -240,6 +253,7 @@ class ChildRecord:
             "worktree": self.worktree,
             "session_id": self.session_id,
             "error": self.error,
+            "transport_thread_alive_at_return": self.transport_thread_alive_at_return,
         }
 
 
@@ -650,6 +664,7 @@ def _execute(plans, transport, *, max_tokens, run_seconds, external_cancel,
             worktree=plan.worktree,
             session_id=session_id,
             error=error,
+            transport_thread_alive_at_return=threads[index].is_alive(),
         ))
     return tuple(records), stop_reason
 
@@ -688,6 +703,10 @@ def _build_result(*, mode, team_launched, records, stop_reason,
         "budget_exceeded_owners": [
             record.owner for record in records
             if record.status == "budget_exceeded"
+        ],
+        "live_transport_owners": [
+            record.owner for record in records
+            if record.transport_thread_alive_at_return
         ],
         "changed_paths": {
             record.owner: list(record.changed_paths)
@@ -1102,3 +1121,615 @@ def compare_to_solo_baseline(team_result, solo_result):
         "delta": delta,
         "solo_source": "supplied baseline",
     }
+
+
+# The installed adapter communicates with the owning plugin over stdin/stdout.
+# Its per-owner relay is the only model route available inside the worker sandbox.
+MAX_RELAY_BYTES = 8 * 1024 * 1024
+MAX_NATIVE_ASSIGNMENTS = 8
+NATIVE_AGENTS = {"parallel_investigation": "explore", "parallel_writers": "general"}
+
+
+def _stream_usage(body):
+    usage = None
+    done = False
+    for line in body.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        value = line[5:].strip()
+        if value == b"[DONE]":
+            done = True
+            continue
+        if done:
+            raise InvalidDispatch("provider data arrived after the terminal event")
+        event = json.loads(value)
+        if not isinstance(event, dict) or "error" in event:
+            raise InvalidDispatch("provider stream error")
+        if event.get("usage") is not None:
+            if usage is not None or not isinstance(event["usage"], dict):
+                raise InvalidDispatch("ambiguous provider usage")
+            usage = event["usage"]
+    if not done or usage is None:
+        raise InvalidDispatch("complete provider usage unavailable")
+    return (
+        _nonnegative_int(usage.get("prompt_tokens"), "provider input tokens"),
+        _nonnegative_int(usage.get("completion_tokens"), "provider output tokens"),
+    )
+
+
+
+def _text_request_input_bound(body):
+    """Bound text and tool input conservatively before contacting the route."""
+    messages = body.get("messages")
+    tools = body.get("tools", [])
+    if not isinstance(messages, list) or not isinstance(tools, list):
+        raise InvalidDispatch("bounded teams require text chat requests")
+    for message in messages:
+        if not isinstance(message, dict):
+            raise InvalidDispatch("bounded teams require text messages")
+        content = message.get("content")
+        if isinstance(content, list):
+            if any(not isinstance(part, dict) or part.get("type") != "text"
+                   or not isinstance(part.get("text"), str) for part in content):
+                raise InvalidDispatch("bounded teams do not send binary or image content")
+        elif content is not None and not isinstance(content, str):
+            raise InvalidDispatch("bounded teams require text content")
+    if any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools):
+        raise InvalidDispatch("bounded teams only send function tool definitions")
+    # ASCII-escaped JSON bounds UTF-8 byte-based text tokenization. Reserve
+    # extra capacity for message/tool framing in the configured local route.
+    return len(json.dumps(body, ensure_ascii=True).encode()) + 1024 + 64 * len(messages) + 128 * len(tools)
+
+class _TokenAdmission:
+    """Reserve input and completion capacity before each upstream request."""
+
+    def __init__(self, budget, input_limit, output_limit):
+        self.remaining = budget
+        self.input_limit = input_limit
+        self.output_limit = output_limit
+        self.tokens = 0
+        self.reserved = 0
+
+    def reserve(self, body):
+        if self.reserved:
+            return False
+        if "max_completion_tokens" in body and "max_tokens" in body:
+            raise InvalidDispatch("ambiguous requested completion limit")
+        requested = _positive_int(
+            body.pop("max_completion_tokens", body.get("max_tokens", self.output_limit)),
+            "requested completion limit",
+        )
+        limit = min(requested, self.output_limit, self.remaining - self.input_limit)
+        if limit <= 0:
+            return False
+        self.reserved = self.input_limit + limit
+        self.remaining -= self.reserved
+        body["max_tokens"] = limit
+        body["stream_options"] = {"include_usage": True}
+        return True
+
+    def settle(self, body):
+        input_tokens, output_tokens = _stream_usage(body)
+        if input_tokens > self.input_limit or output_tokens > self.reserved - self.input_limit:
+            raise InvalidDispatch("provider exceeded reserved token limit")
+        used = input_tokens + output_tokens
+        self.tokens += used
+        self.remaining += self.reserved - used
+        self.reserved = 0
+
+
+class _BoundedWorker:
+    def __init__(self, plan, deadline, route, port, input_limit, output_limit, parent_closed=None):
+        self.plan = plan
+        self.deadline = deadline
+        self.parent_closed = parent_closed
+        self.route = route
+        self.port = port
+        self.relay_key = secrets.token_urlsafe(32)
+        self.admission = _TokenAdmission(plan.token_budget, input_limit, output_limit)
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.finished = None
+        self.status = None
+        self.stop_requested = None
+        self.active_socket = None
+        self.process = None
+        self.stderr_path = None
+        self.stdout_path = None
+
+    def stop(self, status):
+        with self.lock:
+            if self.status is None:
+                self.status = status
+            first_stop = self.stop_requested is None
+            if first_stop:
+                self.stop_requested = time.monotonic()
+            process = self.process
+            active_socket = self.active_socket
+        if active_socket is not None:
+            try:
+                active_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if first_stop and process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if not self.process_group_stopped():
+                    raise RuntimeError("could not signal the owned bounded worker group")
+
+    def check_deadline(self):
+        if self.parent_closed is not None and self.parent_closed.is_set():
+            self.stop("cancelled")
+        if time.monotonic() >= self.deadline and self.finished is None:
+            self.stop("timed_out")
+        return time.monotonic() < self.deadline and self.status is None and self.finished is None
+
+    def forward(self, body):
+        if not self.check_deadline():
+            return 409, b""
+        admission = self.admission
+        with self.lock:
+            if self.status is not None or self.finished is not None or admission.reserved:
+                return 409, b""
+            if _text_request_input_bound(body) > admission.input_limit or not admission.reserve(body):
+                self.status = "budget_exceeded"
+                return 403, b""
+            connection = http.client.HTTPConnection("127.0.0.1", self.route["port"],
+                                                    timeout=max(0.001, self.deadline - time.monotonic()))
+        body.update(model=self.route["alias"], num_retries=0, disable_fallbacks=True)
+        try:
+            connection.connect()
+            with self.lock:
+                if self.status is not None or time.monotonic() >= self.deadline:
+                    return 409, b""
+                self.active_socket = connection.sock
+            connection.request(
+                "POST", "/v1/chat/completions", body=json.dumps(body),
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                         "Authorization": self.route["authorization"]},
+            )
+            response = connection.getresponse()
+            if response.status != 200 or not response.getheader("Content-Type", "").startswith("text/event-stream"):
+                raise InvalidDispatch("the configured gateway did not return a completion stream")
+            chunks = []
+            length = 0
+            while self.check_deadline():
+                chunk = response.read1(32768)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                length += len(chunk)
+                if length > MAX_RELAY_BYTES:
+                    raise InvalidDispatch("provider stream exceeds relay capacity")
+            payload = b"".join(chunks)
+            with self.lock:
+                if self.status is not None or time.monotonic() >= self.deadline:
+                    return 409, b""
+                admission.settle(payload)
+            return 200, payload
+        except (OSError, http.client.HTTPException, ValueError):
+            with self.lock:
+                if self.status is None:
+                    self.status = "timed_out" if time.monotonic() >= self.deadline else "failed"
+            return 502, b""
+        finally:
+            connection.close()
+            with self.lock:
+                self.active_socket = None
+
+    def process_group_stopped(self):
+        if self.process.poll() is None:
+            return False
+        try:
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # macOS can reject a signal when only unreaped zombies remain.
+            pass
+        snapshot = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pgid=", "-o", "state="],
+            check=True, capture_output=True, text=True, timeout=1,
+        )
+        for line in snapshot.stdout.splitlines():
+            group, state = line.split()
+            if group == str(self.process.pid) and not state.startswith("Z"):
+                return False
+        return True
+
+    def result(self):
+        output = []
+        session_id = None
+        had_error = False
+        sibling_write_denials = 0
+        with self.stdout_path.open() as log:
+            for line in log:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    had_error = True
+                    continue
+                if event.get("type") == "sandbox_ready":
+                    sibling_write_denials = event["sibling_write_denials"]
+                    continue
+                session_id = event.get("sessionID") or session_id
+                part = event.get("part", {})
+                if event.get("type") == "text" and isinstance(part.get("text"), str):
+                    output.append(part["text"])
+                if event.get("type") == "error" or part.get("state", {}).get("status") == "error":
+                    had_error = True
+        status = self.status or ("completed" if output and not had_error and self.process.returncode == 0 else "failed")
+        changed = ()
+        if self.plan.worktree is not None:
+            review = worktree_isolation.review_worktree(
+                self.plan.workdir, base=self.plan.worktree["base_commit"],
+                owned=self.plan.assignment.writes,
+            )
+            changed = tuple(review["changed_paths"])
+            if review["unexpected_paths"] or review["conflicted"]:
+                status = "ownership_violation"
+        return {
+            "owner": self.plan.assignment.owner, "agent": self.plan.assignment.agent,
+            "status": status, "session_id": session_id, "output": "\n".join(output)[-1024:],
+            "process_stopped": self.process_group_stopped(),
+            "sibling_write_denials": sibling_write_denials,
+            "elapsed_ms": round((self.finished - self.started) * 1000),
+            "tokens": self.admission.tokens, "unconfirmed_tokens": self.admission.reserved,
+            "token_budget": self.plan.token_budget, "changed_paths": list(changed),
+            "worktree": str(self.plan.workdir) if self.plan.worktree is not None else None,
+        }
+
+
+class _TeamRelay(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        worker = self.server.worker
+        if (self.path != "/v1/chat/completions"
+                or not secrets.compare_digest(self.headers.get("Authorization", ""),
+                                               "Bearer " + worker.relay_key)):
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_RELAY_BYTES:
+                raise InvalidDispatch("invalid request length")
+            body = json.loads(self.rfile.read(length))
+            if (not isinstance(body, dict) or body.get("model") != "worker"
+                    or body.get("stream") is not True
+                    or not isinstance(body.get("messages"), list)
+                    or body.get("n", 1) != 1):
+                raise InvalidDispatch("unsupported completion request")
+            status, output = worker.forward(body)
+        except (OSError, ValueError):
+            status, output = 400, b""
+        try:
+            if status != 200:
+                self.send_error(status, "Bounded team model request stopped")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(output)))
+            self.end_headers()
+            self.wfile.write(output)
+        except OSError:
+            pass
+
+
+def _native_request(config):
+    if not isinstance(config, dict) or set(config) != {
+        "kind", "objective", "assignments", "max_seconds", "max_tokens",
+        "input_token_limit", "max_output_tokens",
+    }:
+        raise InvalidDispatch("invalid configured bounded team plan")
+    kind = config["kind"]
+    if not isinstance(kind, str) or kind not in NATIVE_AGENTS:
+        raise InvalidDispatch("bounded team plan requires parallel investigation or writers")
+    entries = config["assignments"]
+    if not isinstance(entries, list) or len(entries) > MAX_NATIVE_ASSIGNMENTS:
+        raise InvalidDispatch("invalid number of bounded team assignments")
+    assignments = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {
+            "owner", "objective", "reads", "writes", "timeout_seconds", "token_budget",
+        }:
+            raise InvalidDispatch("invalid bounded team assignment")
+        assignment = Assignment(agent=NATIVE_AGENTS[kind], **entry)
+        if not assignment.reads and not assignment.writes:
+            raise InvalidDispatch("bounded team assignment needs at least one owned path")
+        assignments.append(assignment)
+    request = DispatchRequest(kind, config["objective"], assignments)
+    select_mode(request, opt_in=True)
+    seconds = _positive_seconds(config["max_seconds"], "max_seconds")
+    tokens = _positive_int(config["max_tokens"], "max_tokens")
+    input_limit = _positive_int(config["input_token_limit"], "input_token_limit")
+    output_limit = _positive_int(config["max_output_tokens"], "max_output_tokens")
+    budgets = _allocate_budgets(assignments, tokens)
+    if seconds > 600 or any(budget <= input_limit for budget in budgets):
+        raise InvalidDispatch("limits do not allow a bounded worker request")
+    return request, seconds, tokens, input_limit, output_limit, budgets
+
+
+def _native_route(endpoint, authorization, alias):
+    url = urlsplit(endpoint)
+    if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port
+            or url.username or url.password or url.query or url.fragment
+            or url.path != "/v1/chat/completions"
+            or not re.fullmatch(r"Bearer [A-Za-z0-9._~+/=-]+", authorization or "")
+            or not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z0-9._:-]+", alias)):
+        raise InvalidDispatch("bounded team requires an authenticated local gateway chat route")
+    return {"port": url.port, "authorization": authorization, "alias": alias}
+
+
+def _native_worker_config(worker):
+    permission = worker.admission
+    assignment = worker.plan.assignment
+    read_paths = dict.fromkeys((*assignment.reads, *assignment.writes))
+    rules = [{"action": "*", "resource": "*", "effect": "deny"}]
+    for action, paths in (("read", read_paths), ("edit", assignment.writes)):
+        rules.extend({"action": action, "resource": path, "effect": "allow"} for path in paths)
+    return {
+        "default_agent": assignment.agent, "model": "team-gateway/worker",
+        "agents": {assignment.agent: {"mode": "primary", "model": "team-gateway/worker",
+                                     "permissions": rules}},
+        "permissions": rules,
+        "policies": [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "team-gateway", "effect": "allow"},
+        ],
+        "providers": {"team-gateway": {
+            "name": "Bounded Team Gateway", "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://127.0.0.1:{worker.port}/v1", "apiKey": worker.relay_key},
+            "models": {"worker": {"name": "Bounded worker", "capabilities": {"tools": True},
+                                  "limit": {"context": permission.input_limit + permission.output_limit,
+                                            "input": permission.input_limit,
+                                            "output": permission.output_limit}}},
+        }},
+        "compaction": {"auto": False},
+    }
+
+
+def _launch_native_worker(worker, binary, state, siblings):
+    plan = worker.plan
+    state.mkdir(mode=0o700)
+    for name in ("home", "tmp", "config", "data", "state", "cache"):
+        (state / name).mkdir(mode=0o700)
+    config_path = state / "opencode.json"
+    config_path.write_text(json.dumps(_native_worker_config(worker)))
+    env = {
+        "PATH": os.defpath, "HOME": str(state / "home"), "TMPDIR": str(state / "tmp"),
+        "OPENCODE_CONFIG": str(config_path), "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true", "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+        **{f"XDG_{name.upper()}_HOME": str(state / name)
+           for name in ("config", "data", "state", "cache")},
+    }
+    # OpenCode 2.7 standalone starts a server on a random port. Start an
+    # authenticated server on an explicit port instead so both the local
+    # client and the model relay can stay inside the same network boundary.
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        server_port = reservation.getsockname()[1]
+    env["OPENCODE_PASSWORD"] = secrets.token_urlsafe(24)
+    sibling_paths = []
+    for item in siblings:
+        root = Path(item["path"])
+        tracked = (root / filename for filename in item["owned_paths"])
+        sibling_paths.append(str(next(
+            (path for path in tracked if path.is_file() and not path.is_symlink()), root / ".git",
+        )))
+    command = containment.sandboxed_argv(
+        [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), "--worker",
+         str(binary), str(server_port), str(state), plan.assignment.agent,
+         plan.assignment.owner, plan.assignment.objective,
+         json.dumps(sibling_paths)],
+        state, extra_write_roots=[plan.workdir] if plan.worktree else (),
+        allow_network_ports=[worker.port, server_port],
+    )
+    worker.stdout_path = state / "worker.jsonl"
+    worker.stderr_path = state / "worker.stderr"
+    with worker.stdout_path.open("w") as stdout, worker.stderr_path.open("w") as stderr:
+        worker.process = subprocess.Popen(
+            command, cwd=plan.workdir, env=env, stdin=subprocess.DEVNULL,
+            stdout=stdout, stderr=stderr, start_new_session=True,
+        )
+
+
+def _native_supervise(payload, commands, emit, parent_closed):
+    request, seconds, max_tokens, input_limit, output_limit, budgets = _native_request(payload["plan"])
+    if parent_closed.is_set():
+        raise InvalidDispatch("owning session closed before team launch")
+    if not containment.sandbox_exec_available():
+        raise InvalidDispatch("OS containment is unavailable for bounded teams")
+    repo = Path(payload["project"]).resolve(strict=True)
+    binary = Path(payload["binary"]).resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise InvalidDispatch("installed OpenCode executable is unavailable")
+    route = _native_route(payload["endpoint"], payload["authorization"], payload["alias"])
+    started = time.monotonic()
+    deadline = started + seconds
+    # Disable trusted-local Git hooks while preparing worktrees.
+    git_env = {**os.environ, "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
+    worktrees = {}
+    worktree_root = None
+    workers = {}
+    servers = []
+    prepared = False
+    with tempfile.TemporaryDirectory(prefix="opencode-team-state-") as state:
+        try:
+            if request.kind == "parallel_writers":
+                worktree_root = Path(tempfile.mkdtemp(prefix="opencode-team-worktrees-")).resolve()
+                base = worktree_isolation._resolve_commit(repo, "HEAD", env=git_env)
+                for assignment in request.assignments:
+                    if parent_closed.is_set():
+                        raise InvalidDispatch("owning session closed during team setup")
+                    worktrees[assignment.owner] = _default_worktree_factory(
+                        repo, worktree_root / assignment.owner,
+                        writer=assignment.owner, owned=list(assignment.writes), base=base, env=git_env,
+                    )
+            for assignment, budget in zip(request.assignments, budgets, strict=True):
+                if parent_closed.is_set():
+                    raise InvalidDispatch("owning session closed before team launch")
+                worktree = worktrees.get(assignment.owner)
+                workdir = Path(worktree["path"]) if worktree else repo
+                plan = _ChildPlan(assignment, assignment.timeout_seconds or seconds, budget, workdir, worktree)
+                if time.monotonic() >= deadline:
+                    raise InvalidDispatch("team setup exceeded the run deadline before launch")
+                server = ThreadingHTTPServer(("127.0.0.1", 0), _TeamRelay)
+                servers.append(server)
+                child_deadline = min(deadline, time.monotonic() + plan.timeout_seconds)
+                worker = _BoundedWorker(
+                    plan, child_deadline, route, server.server_port, input_limit, output_limit, parent_closed,
+                )
+                server.worker = worker
+                threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True).start()
+                workers[assignment.owner] = worker
+                if parent_closed.is_set():
+                    raise InvalidDispatch("owning session closed before child launch")
+                _launch_native_worker(
+                    worker, binary, Path(state).resolve() / assignment.owner,
+                    [item for name, item in worktrees.items() if name != assignment.owner],
+                )
+            if parent_closed.is_set():
+                raise InvalidDispatch("owning session closed during team launch")
+            prepared = True
+            emit({"type": "started", "owners": list(workers), "worktrees": {
+                owner: record["path"] for owner, record in worktrees.items()
+            }})
+            pending = set(workers)
+            cancellations = {}
+            while pending:
+                try:
+                    command = commands.get(timeout=0.015)
+                    if command is None or command.get("action") == "stop_all":
+                        for owner in pending:
+                            workers[owner].stop("cancelled")
+                    elif command.get("action") == "cancel":
+                        owner = command.get("owner")
+                        request_id = command.get("id")
+                        if owner in pending:
+                            workers[owner].stop("cancelled")
+                            cancellations.setdefault(owner, []).append(request_id)
+                        else:
+                            emit({"type": "cancelled", "id": request_id, "owner": owner,
+                                  "status": "already_stopped" if owner in workers else "unknown_owner"})
+                except queue.Empty:
+                    pass
+                now = time.monotonic()
+                for owner in tuple(pending):
+                    worker = workers[owner]
+                    if worker.status is not None or now >= worker.deadline:
+                        worker.stop("timed_out")
+                    elif worker.process.poll() is not None:
+                        worker.stop(None)
+                    if not worker.process_group_stopped():
+                        if worker.stop_requested is not None and now - worker.stop_requested > 5:
+                            raise RuntimeError("could not confirm bounded worker stop: " + owner)
+                        continue
+                    worker.finished = now
+                    pending.remove(owner)
+                    for request_id in cancellations.pop(owner, []):
+                        emit({"type": "cancelled", "id": request_id, "owner": owner,
+                              "status": worker.status, "process_stopped": True})
+            children = [worker.result() for worker in workers.values()]
+            emit({"type": "result", "children": children, "metrics": {
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "tokens": sum(child["tokens"] for child in children),
+                "unconfirmed_tokens": sum(child["unconfirmed_tokens"] for child in children),
+                "max_tokens": max_tokens, "max_seconds": seconds,
+                "child_count": len(children), "rework": None,
+            }})
+        finally:
+            failed_stops = []
+            for owner, worker in workers.items():
+                if worker.process is not None and worker.finished is None:
+                    try:
+                        worker.stop("cancelled")
+                        worker.process.wait(timeout=5)
+                        if not worker.process_group_stopped():
+                            failed_stops.append(owner)
+                    except (RuntimeError, subprocess.SubprocessError):
+                        failed_stops.append(owner)
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+            if not prepared and worktree_root is not None:
+                for record in worktrees.values():
+                    worktree_isolation._run_git(
+                        repo, ["worktree", "remove", "--force", record["path"]], env=git_env, check=False)
+                shutil.rmtree(worktree_root, ignore_errors=True)
+            if failed_stops:
+                raise RuntimeError("could not confirm bounded worker stops: " + ", ".join(failed_stops))
+
+
+
+def _native_worker_main(binary, port, state, agent, owner, objective, siblings):
+    sibling_paths = json.loads(siblings)
+    for path in sibling_paths:
+        try:
+            handle = os.open(path, os.O_WRONLY | os.O_APPEND)
+        except PermissionError:
+            continue
+        os.close(handle)
+        raise RuntimeError("OS sandbox allowed write access to a sibling worktree")
+    print(json.dumps({
+        "type": "sandbox_ready", "sibling_write_denials": len(sibling_paths),
+    }), flush=True)
+
+    endpoint = f"http://127.0.0.1:{port}"
+    with tempfile.TemporaryFile(dir=state) as startup:
+        server = subprocess.Popen(
+            [binary, "serve", "--hostname", "127.0.0.1", "--port", port],
+            stdin=subprocess.DEVNULL, stdout=startup, stderr=sys.stderr,
+        )
+        ready = f"server listening on {endpoint}".encode()
+        while server.poll() is None:
+            if ready in os.pread(startup.fileno(), 65536, 0).splitlines():
+                break
+            time.sleep(0.025)
+        else:
+            raise RuntimeError("bounded OpenCode worker server did not start")
+        return subprocess.run(
+            [binary, "run", "--server", endpoint, "--format", "json",
+             "--title", f"Team owner {owner}", "--agent", agent, "--", objective],
+            stdin=subprocess.DEVNULL,
+        ).returncode
+
+
+def _native_main():
+    def emit(event):
+        print(json.dumps(event, separators=(",", ":")), flush=True)
+
+    commands = queue.Queue()
+    parent_closed = threading.Event()
+    try:
+        stream = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
+        payload = json.loads(stream.readline())
+
+        def read_commands():
+            try:
+                for line in stream:
+                    value = json.loads(line)
+                    if not isinstance(value, dict):
+                        break
+                    commands.put(value)
+            finally:
+                parent_closed.set()
+                commands.put(None)
+        threading.Thread(target=read_commands, daemon=True).start()
+        _native_supervise(payload, commands, emit, parent_closed)
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        emit({"type": "error", "error": str(error)})
+        return 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--worker"]:
+        sys.exit(_native_worker_main(*sys.argv[2:]))
+    sys.exit(_native_main())

@@ -1171,6 +1171,7 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
         )
         store.revalidate(
             delivery_id, owner=owner, authorized=True, branch=branch, head=head,
+            require_inactive=True,
         )
     status = gsd_recovery.resumable_handoff_status(
         store, delivery_id, owner=owner, authorized=True,

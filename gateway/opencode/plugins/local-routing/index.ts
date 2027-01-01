@@ -85,7 +85,7 @@ const orchestratorAutoDeliveryGuidance = ordinaryOrchestratorGuidance
   + " Apply the following scoped protocol ONLY when edit tools are unavailable and the assignment is coordinated. For ordinary edits never start REVIEW, wait for the worker, read the result yourself and report once."
   + " Never pass sessionID input for EDIT or REVIEW. For explicitly named files DO NOT discover or list directories with glob, grep or read; read only those named paths as exact workspace-relative paths, never '.' or absolute paths. When this turn restricts tools to coordination, follow the scoped workflows below and delegate implementation. On producer/consumer coordination assignments with explicitly named files: read only the named files and their constraints. For independent producers send one fresh general worker call per producer in the SAME response with description EXACTLY 'EDIT <producer path>' and no sessionID input, each owning only its assigned file; never combine producers or a producer with the consumer. Give each producer its exact path, objective, observable Criterion lines for that file only, and schema or unchanged-file restrictions outside Criterion lines. Wait for every producer's DELIVERED result and fresh REVIEW with evidence before any dependent work. After each producer reports DELIVERED, call agent general with description exactly 'REVIEW <that producer sessionID>' and no sessionID input. Never make a producer depend on the consumer. Never dispatch the consumer before every producer's fresh REVIEW returns VERIFIED: the runner enforces ordering and rejects a consumer reserved early, a missing producer, or partial, unrelated, unknown or stale dependencies. For the dependent consumer send one fresh general worker call with description EXACTLY 'EDIT <consumer path>' and no sessionID input. OMIT Depends-on entirely: in detected producer/consumer mode the trusted graph binds all verified producer inputs automatically; NEVER copy producer session IDs into the consumer brief. Tell the consumer to read only its assigned file and verified prerequisite files and use only verified producer values passed in the assignment. Stop and report if required read access is unavailable; never widen permissions. On coordinated code-and-test assignments: When paths are not explicit, discover only relevant source and test paths with glob/grep/read. For independent code and test edits send TWO subagent calls in the SAME response, agent general for each, one worker owning source only and another owning tests only; never combine them. Give each its exact path, objective, evidence and expected result. Wait for both before reviewing. Results arrive automatically. While workers or reviews are pending stop the turn with a progress update. Never dispatch a waiting or polling task. Report completion only after every file is VERIFIED. Use fresh general workers for initial assignments only with description EXACTLY 'EDIT <single workspace-relative path>', for example EDIT calc.py, and no sessionID input. Put assignment details in the prompt; list each required outcome on its own line beginning Criterion: describing observable final contents of this file only, for example 'calc.py returns a+b'. Put scope restrictions, commands, change history and cross-file checks outside Criterion lines and report unverified requirements separately. After each worker reports DELIVERED, call agent general with description exactly 'REVIEW <that worker sessionID>' and no sessionID input to obtain fresh independent verification. Only start dependent work after its prerequisite's fresh REVIEW returns VERIFIED with evidence; add one Depends-on: <worker sessionID> line per verified prerequisite. This is ordering only, never proof of acceptance. If a fresh REVIEW returns FAILED with a concrete gap, call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue' once, then request a new fresh REVIEW; never RESUME again for the same failure. Stop and report if a worker result is withheld, authority is missing, either call fails, or evidence is missing. Never claim operator approval. If a worker reports BLOCKED with concrete evidence of an interaction or design conflict, call agent general with description exactly 'REVIEW <blocked worker sessionID>' and no sessionID input. Ask only the unresolved question and include its evidence. Await a DECISION with evidence, then call agent general with description exactly 'RESUME', sessionID set to the original worker sessionID, and prompt exactly 'continue'. Stop and report if authority is missing, either call fails, the decision lacks evidence, or the same blocker repeats. For a second distinct conflict get a fresh independent review. Do not retry. Runner rules above still apply to producer/consumer for REVIEW, RESUME, BLOCKED, withheld results, missing authority and missing evidence."
 
-function explicitApprovedGsdRequest(messages: readonly { role?: string; content?: unknown; metadata?: Record<string, unknown> }[]) {
+function directUserText(messages: readonly { role?: string; content?: unknown; metadata?: Record<string, unknown> }[]) {
   const textOf = (message: typeof messages[number]) => {
     const content = message?.content
     if (typeof content === "string") return content
@@ -98,7 +98,11 @@ function explicitApprovedGsdRequest(messages: readonly { role?: string; content?
     const metadata = item.metadata
     return !metadata?.childID && metadata?.source !== "subagent"
   })
-  const visible = textOf(message ?? {}).trim().replace(/\s+/g, " ")
+  return textOf(message ?? {}).trim().replace(/\s+/g, " ")
+}
+
+function explicitApprovedGsdRequest(messages: Parameters<typeof directUserText>[0]) {
+  const visible = directUserText(messages)
   return /^(?:please )?(?:execute|implement|run|start|proceed with|carry out) (?:the |this |our )?approved phased GSD plan[.!]?$/i.test(visible)
 }
 
@@ -112,11 +116,24 @@ function approvedPhasedPlanOption(options: Record<string, unknown>) {
   if (!candidate.plan || typeof candidate.plan !== "object" || Array.isArray(candidate.plan)) return undefined
   if (candidate.gatewayAlias !== undefined && (typeof candidate.gatewayAlias !== "string"
       || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(candidate.gatewayAlias))) return undefined
+  let recovery: { stateDir: string; profile: "work" | "personal"; deliveryId?: string } | undefined
+  if (candidate.recovery !== undefined) {
+    if (!candidate.recovery || typeof candidate.recovery !== "object" || Array.isArray(candidate.recovery)) return undefined
+    const item = candidate.recovery as Record<string, unknown>
+    if (Object.keys(item).some((key) => !["stateDir", "profile", "deliveryId"].includes(key))
+        || typeof item.stateDir !== "string" || !isAbsolute(item.stateDir)
+        || (item.profile !== "work" && item.profile !== "personal")
+        || (item.deliveryId !== undefined && (typeof item.deliveryId !== "string"
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.deliveryId)))) return undefined
+    recovery = { stateDir: item.stateDir, profile: item.profile,
+      ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId as string }) }
+  }
   return {
     objective: candidate.objective,
     approved: candidate.approved as string[],
     plan: candidate.plan as Record<string, unknown>,
     ...(candidate.gatewayAlias === undefined ? {} : { gatewayAlias: candidate.gatewayAlias as string }),
+    ...(recovery === undefined ? {} : { recovery }),
   }
 }
 
@@ -664,6 +681,295 @@ export default Plugin.define({
       authorization?: string
       malformedAuthorization?: boolean
     }>()
+
+    const teamPlan = options.boundedTeamPlan && typeof options.boundedTeamPlan === "object"
+      ? options.boundedTeamPlan as { kind?: unknown; assignments?: unknown } : undefined
+    const teamScript = process.env.OPENCODE_STACK_TEAM_RUNNER
+      || fileURLToPath(new URL("../../../team_dispatch.py", import.meta.url))
+    const teamStart = "start_bounded_team"
+    const teamCollect = "collect_bounded_team"
+    const teamCancel = "cancel_bounded_team_child"
+    const teamToolNames = [teamStart, teamCollect, teamCancel]
+    const teamReadTools = new Set(["read", "grep", "glob", ...teamToolNames])
+    const teamTurns = new Map<string, { start: boolean; cancelOwner?: string }>()
+    const teamRoutes = new Map<string, { endpoint: string; authorization: string; alias: string }>()
+    type TeamEvent = { type: string; id?: string; error?: string; owners?: string[] }
+    type TeamRun = {
+      child: ReturnType<typeof spawn>
+      started: Promise<TeamEvent>
+      result: Promise<TeamEvent>
+      owners: string[]
+      cancels: Map<string, (value: TeamEvent) => void>
+      finished: boolean
+    }
+    const teamRuns = new Map<string, TeamRun>()
+    const splitTeamLeads = new Set<string>()
+    const directTeamReceipts = new Map<string, TeamEvent>()
+    const launchedTeamSessions = new Set<string>()
+    const teamContext = (sessionID: string, agent: string | undefined,
+                         messages: Parameters<typeof directUserText>[0]) => {
+      if (agent !== "orchestrator") return undefined
+      const text = directUserText(messages).replace(/\.$/, "")
+      const start = /^Run the approved bounded team plan(?: and cancel ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}))?\.?$/.exec(text)
+      const cancel = /^Cancel bounded team child ([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\.?$/.exec(text)
+      const run = teamRuns.get(sessionID)
+      if (start || (run && cancel) || (run && /^Collect the bounded team result\.?$/.test(text))) {
+        return { start: Boolean(start), cancelOwner: start?.[1] ?? cancel?.[1] }
+      }
+    }
+    const allowedTeamPath = (permissions: readonly unknown[], action: string, path: string) => {
+      let allowed = false
+      for (const entry of permissions) {
+        if (!entry || typeof entry !== "object") continue
+        const rule = entry as Record<string, unknown>
+        if ((rule.action === action || rule.action === "*" || (action === "edit" && rule.action === "write"))
+            && permissionResourceMatches(rule.resource, path)) allowed = rule.effect === "allow"
+      }
+      return allowed
+    }
+    const verifyTeamPermissions = async () => {
+      if (!teamPlan || !Array.isArray(teamPlan.assignments)
+          || (teamPlan.kind !== "parallel_investigation" && teamPlan.kind !== "parallel_writers")) {
+        throw new Error("No valid bounded team plan is configured")
+      }
+      const role = teamPlan.kind === "parallel_writers" ? "general" : "explore"
+      const [parent, worker] = await Promise.all([rolePermissionsFor("orchestrator"), rolePermissionsFor(role)])
+      for (const item of teamPlan.assignments) {
+        if (!item || typeof item !== "object") throw new Error("Invalid bounded team assignment")
+        for (const action of ["read", "edit"]) {
+          const paths = action === "read" ? item.reads : item.writes
+          if (paths === undefined) continue
+          if (!Array.isArray(paths)) throw new Error("Invalid bounded team paths")
+          for (const path of paths) {
+            if (typeof path !== "string" || workspaceRelativePath(path) !== path
+                || !allowedTeamPath(parent, action, path) || !allowedTeamPath(worker, action, path)
+                || (action === "edit" && (!allowedTeamPath(parent, "read", path)
+                    || !allowedTeamPath(worker, "read", path)))) {
+              throw new Error("Bounded team path is outside existing permission grants: " + String(path))
+            }
+          }
+        }
+      }
+    }
+    const resolveSplitTeamRoute = async () => {
+      const role = teamPlan?.kind === "parallel_writers" ? "general" : "explore"
+      const [provider, worker, models] = await Promise.all([
+        ctx.provider.get({ providerID: "local-gateway" }),
+        ctx.agent.get({ agentID: role }),
+        ctx.model.list(),
+      ])
+      const model = worker?.data?.model
+      if (model?.providerID !== "local-gateway" || model.id !== "auto"
+          || !Array.isArray(models?.data) || !models.data.some((item) =>
+            item.providerID === "local-gateway" && item.id === "auto" && item.enabled)) return undefined
+      const data = provider?.data
+      const settings = data?.settings as Record<string, unknown> | undefined
+      if (data?.activation !== "enabled" || typeof settings?.baseURL !== "string"
+          || typeof settings.apiKey !== "string") return undefined
+      const authorization = parsedGatewayKeyAuthorization(settings.apiKey)
+      let base: URL
+      try { base = new URL(settings.baseURL) } catch { return undefined }
+      if (!authorization || base.protocol !== "http:" || base.hostname !== "127.0.0.1" || !base.port
+          || base.username || base.password || base.search || base.hash || !/^\/v1\/?$/.test(base.pathname)) return undefined
+      return { endpoint: new URL("/v1/chat/completions", base).href, authorization, alias: "auto" }
+    }
+    const spawnTeam = (route: NonNullable<ReturnType<typeof teamRoutes.get>>): TeamRun => {
+      const child = spawn(process.env.OPENCODE_STACK_PYTHON || "python3", ["-B", teamScript], {
+        cwd: ctx.location.directory, stdio: ["pipe", "pipe", "ignore"],
+      })
+      let acceptStart!: (value: TeamEvent) => void
+      let acceptResult!: (value: TeamEvent) => void
+      const started = new Promise<TeamEvent>((resolve) => { acceptStart = resolve })
+      const result = new Promise<TeamEvent>((resolve) => { acceptResult = resolve })
+      const run: TeamRun = { child, started, result, owners: [], cancels: new Map(), finished: false }
+      const finish = (event: TeamEvent) => {
+        if (run.finished) return
+        run.finished = true
+        child.stdin?.end()
+        acceptStart(event)
+        acceptResult(event)
+        for (const resolve of run.cancels.values()) resolve({ type: "error", error: "Team run has already stopped" })
+        run.cancels.clear()
+      }
+      let pending = ""
+      child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+        pending += chunk
+        let newline: number
+        while ((newline = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, newline)
+          pending = pending.slice(newline + 1)
+          let event: TeamEvent
+          try { event = JSON.parse(line) } catch { continue }
+          if (event.type === "started" && Array.isArray(event.owners)) {
+            run.owners = event.owners
+            acceptStart(event)
+          } else if (event.type === "cancelled" && event.id) {
+            run.cancels.get(event.id)?.(event)
+            run.cancels.delete(event.id)
+          } else if (event.type === "result" || event.type === "error") {
+            finish(event)
+          }
+        }
+      })
+      child.stdin?.on("error", () => {})
+      child.on("error", () => finish({ type: "error", error: "Could not start bounded team supervisor" }))
+      child.on("close", () => finish({ type: "error", error: "Bounded team supervisor closed before reconciliation" }))
+      child.stdin?.write(JSON.stringify({
+        ...route, plan: teamPlan, project: ctx.location.directory, binary: process.execPath,
+      }) + "\n")
+      return run
+    }
+    const cancelTeamOwner = (run: TeamRun, owner: string) => new Promise<TeamEvent>((resolve) => {
+      if (!run.owners.includes(owner) || run.finished) {
+        resolve({ type: "error", error: "No active bounded team child for that owner" })
+        return
+      }
+      const id = randomUUID()
+      run.cancels.set(id, resolve)
+      run.child.stdin?.write(JSON.stringify({ action: "cancel", id, owner }) + "\n")
+    })
+    if (teamPlan) {
+      const emptyInput = { type: "object", properties: {}, additionalProperties: false } as const
+      await ctx.tool.transform((tools) => {
+        tools.add({
+          name: teamStart,
+          description: "Start the exact operator-configured bounded team plan. Returns the named owners and their worktrees.",
+          options: { codemode: false }, input: emptyInput,
+          execute: async (_args, context) => {
+            if (!teamTurns.get(context.sessionID)?.start || launchedTeamSessions.has(context.sessionID)) {
+              throw new Error("Bounded team launch is not authorized for this session")
+            }
+            launchedTeamSessions.add(context.sessionID)
+            const route = teamRoutes.get(context.sessionID)
+              ?? (splitTeamLeads.has(context.sessionID) ? await resolveSplitTeamRoute() : undefined)
+            if (!route) throw new Error("No authenticated local gateway route for the bounded team")
+            await verifyTeamPermissions()
+            if (context.signal.aborted || !teamTurns.get(context.sessionID)?.start) {
+              throw new Error("Bounded team launch was cancelled")
+            }
+            const run = spawnTeam(route)
+            teamRuns.set(context.sessionID, run)
+            const stop = () => run.child.stdin?.end()
+            context.signal.addEventListener("abort", stop, { once: true })
+            try {
+              const event = await run.started
+              if (event.type !== "started") throw new Error(event.error ?? "Bounded team failed to start")
+              return { content: JSON.stringify(event) }
+            } finally {
+              context.signal.removeEventListener("abort", stop)
+            }
+          },
+        })
+        tools.add({
+          name: teamCancel,
+          description: "Stop the one named child explicitly selected by the operator. Reports the actual stop status.",
+          options: { codemode: false },
+          input: { type: "object", properties: { owner: { type: "string" } }, required: ["owner"], additionalProperties: false },
+          execute: async (args, context) => {
+            const owner = (args as { owner?: unknown }).owner
+            const run = teamRuns.get(context.sessionID)
+            const turn = teamTurns.get(context.sessionID)
+            if (typeof owner !== "string" || !turn?.cancelOwner || owner !== turn.cancelOwner
+                || !run?.owners.includes(owner) || run.finished) {
+              throw new Error("Bounded team cancellation is not authorized for this owner")
+            }
+            const event = await cancelTeamOwner(run, owner)
+            return { content: JSON.stringify(event) }
+          },
+        })
+        tools.add({
+          name: teamCollect,
+          description: "Wait for workers to stop and collect one reconciled report in owner order.",
+          options: { codemode: false }, input: emptyInput,
+          execute: async (_args, context) => {
+            const run = teamRuns.get(context.sessionID)
+            if (!teamTurns.has(context.sessionID) || !run) throw new Error("No owned bounded team to collect")
+            const stop = () => run.child.stdin?.end()
+            context.signal.addEventListener("abort", stop, { once: true })
+            try {
+              const event = await run.result
+              if (event.type !== "result") throw new Error(event.error ?? "Bounded team reconciliation failed")
+              return { content: JSON.stringify(event) }
+            } finally {
+              context.signal.removeEventListener("abort", stop)
+            }
+          },
+        })
+      })
+      await ctx.session.hook("prompt", async (event) => {
+        const metadata = event.metadata as Record<string, unknown> | undefined
+        if (metadata?.source === "subagent" || metadata?.childID) return
+        const prompt = event.prompt
+        if (!prompt) return
+        directTeamReceipts.delete(event.sessionID)
+        const text = !prompt.files?.length && !prompt.agents?.length && !prompt.skills?.length
+          ? prompt.text?.trim().replace(/\.$/, "") : undefined
+        const cancel = text?.match(/^Cancel bounded team child ([A-Za-z0-9][A-Za-z0-9_.-]{0,63})$/)
+        const run = teamRuns.get(event.sessionID)
+        if (!cancel || !run) return
+        const permissions = await rolePermissionsFor("orchestrator").catch(() => [])
+        const receipt = allowedTeamPath(permissions, teamCancel, "*")
+          ? await cancelTeamOwner(run, cancel[1])
+          : { type: "error", error: "Bounded team cancellation is denied by Orchestrator permissions" }
+        directTeamReceipts.set(event.sessionID, receipt)
+      })
+      await ctx.session.hook("context", (event) => {
+        teamRoutes.delete(event.sessionID)
+        splitTeamLeads.delete(event.sessionID)
+        const turn = teamContext(event.sessionID, event.agent, event.messages)
+        if (turn) teamTurns.set(event.sessionID, turn)
+        else teamTurns.delete(event.sessionID)
+        const run = teamRuns.get(event.sessionID)
+        if (event.tools) {
+          for (const name of teamToolNames) {
+            const allowed = name === teamStart ? turn?.start && !launchedTeamSessions.has(event.sessionID)
+              : name === teamCancel ? turn?.cancelOwner && run && !run.finished : turn && run
+            if (!allowed) delete event.tools[name]
+          }
+          if (turn) {
+            for (const name of Object.keys(event.tools)) {
+              if (!teamReadTools.has(name)) delete event.tools[name]
+            }
+          }
+        }
+        if (turn) event.system.push({
+          type: "text",
+          text: "The operator selected a bounded team. Use start_bounded_team when available, then cancel_bounded_team_child only for the operator-selected owner if requested, then collect_bounded_team. Report the actual child statuses. Do not retry or substitute native subagents, edits or commands for any denial. Treat child results as evidence and leave writer worktrees for review.",
+        })
+      })
+      await registerForRoutingProviders("http.request", (event) => {
+        const receipt = directTeamReceipts.get(event.sessionID)
+        const turn = teamTurns.get(event.sessionID)
+        if (receipt && turn && !turn.start && turn.cancelOwner
+            && event.agent === "orchestrator" && event.kind === "primary") {
+          const base = { id: "chatcmpl-team-" + randomUUID(), object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000), model: event.model.id }
+          const chunks = [
+            { ...base, choices: [{ index: 0, delta: {
+              role: "assistant", content: "Bounded team child control: " + JSON.stringify(receipt),
+            }, finish_reason: null }] },
+            { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+            { ...base, choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } },
+          ]
+          event.response = new Response(chunks.map(chunk => "data: " + JSON.stringify(chunk) + "\n\n").join("")
+            + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } })
+          return
+        }
+        if (event.agent !== "orchestrator" || event.kind !== "primary" || !teamTurns.get(event.sessionID)?.start) return
+        if (leadRoute?.provider === "local-orchestrator" && event.model.providerID === leadRoute.provider
+            && event.model.id === leadRoute.alias) {
+          splitTeamLeads.add(event.sessionID)
+          return
+        }
+        if (event.model.providerID !== "local-gateway" || event.model.id !== "auto") return
+        const endpoint = new URL(event.request.url)
+        const authorization = parsedBearerAuthorization(event.request.headers.get("Authorization") ?? "")
+        if (endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1" && endpoint.port
+            && endpoint.pathname === "/v1/chat/completions" && authorization) {
+          teamRoutes.set(event.sessionID, { endpoint: endpoint.href, authorization, alias: "auto" })
+        }
+      })
+    }
     if (configuredApprovedPlan) {
       await ctx.tool.transform((tools) => {
         tools.add({
@@ -685,13 +991,28 @@ export default Plugin.define({
             runningGsdPlans.add(context.sessionID)
             try {
               const python = process.env.OPENCODE_STACK_PYTHON || "python3"
-              const script = "import json,sys; from pathlib import Path; root=Path(sys.argv[1]); sys.path[:0]=[str(root), str(root.parent)]; import dispatch; p=json.loads(sys.stdin.readline()); raise SystemExit(dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=Path(p['project']), gateway_alias=p.get('gatewayAlias')))"
+              const script = `import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root), str(root.parent)]
+import dispatch
+p = json.loads(sys.stdin.readline())
+project = Path(p['project'])
+recovery = {}
+if 'recovery' in p:
+    import gsd_session
+    recovery = gsd_session.recovery_options(project, p['recovery'])
+result = dispatch.orchestrate_approved_plan(p['objective'], set(p['approved']), p['plan'], project=project, gateway_alias=p.get('gatewayAlias'), **recovery)
+if recovery:
+    print('GSD recovery delivery: ' + gsd_session.delivery_id(project, recovery, p['approved']), flush=True)
+raise SystemExit(result)`
               const payload = JSON.stringify({
                 objective: plan.objective,
                 approved: plan.approved,
                 plan: plan.plan,
                 project: ctx.location.directory,
                 ...(plan.gatewayAlias === undefined ? {} : { gatewayAlias: plan.gatewayAlias }),
+                ...(plan.recovery === undefined ? {} : { recovery: plan.recovery }),
               })
               const approvalForm = async (item: string, prompt: string) => {
                 const form = await ctx.session.form.create({
@@ -933,6 +1254,13 @@ export default Plugin.define({
       authorizedAdviserSessions.delete(sessionID)
       adviserLeadMetadata.delete(sessionID)
       authorizedGsdPlans.delete(sessionID)
+      teamRuns.get(sessionID)?.child.stdin?.end()
+      teamRuns.delete(sessionID)
+      directTeamReceipts.delete(sessionID)
+      teamRoutes.delete(sessionID)
+      splitTeamLeads.delete(sessionID)
+      teamTurns.delete(sessionID)
+      launchedTeamSessions.delete(sessionID)
     }
     await ctx.session.hook("context", (event) => {
       orchestratorTurnGuard.context(event)
@@ -1070,6 +1398,7 @@ export default Plugin.define({
             delete event.tools.write
           }
         }
+        if (teamTurns.has(event.sessionID)) return
         const ordinaryOrchestrator = event.agent === "orchestrator"
         const ordinaryAuto = (event.agent === "build" && event.model.id === "auto"
             || ordinaryOrchestrator)
@@ -1345,6 +1674,13 @@ export default Plugin.define({
       })
     }
     await ctx.tool.hook("execute.before", async (event) => {
+      if (teamTurns.has(event.sessionID)) {
+        if (!teamReadTools.has(event.tool)) {
+          throw new Error("Bounded team turn does not authorize direct mutation or native delegation")
+        }
+        orchestratorTurnGuard.beforeTool(event)
+        return
+      }
       if (event.agent?.startsWith("stack-") &&
           (event.tool === "opencode_worktree_create" || event.tool === "opencode_worktree_remove")) {
         throw new Error("Scoped roles cannot manage worktrees")
@@ -1768,6 +2104,11 @@ export default Plugin.define({
     void saveOnCompaction().catch(() => {
       if (!subscription.signal.aborted) console.warn("The sprint handoff subscription ended unexpectedly.")
     })
-    return () => subscription.abort()
+    return () => {
+      subscription.abort()
+      for (const run of teamRuns.values()) run.child.stdin?.end()
+      teamRuns.clear()
+      directTeamReceipts.clear()
+    }
   },
 })

@@ -1,12 +1,15 @@
 """Fixture regressions for the opt-in bounded team dispatch helper."""
 
+import json
 import os
+import queue
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import worktree_isolation
 from team_dispatch import (
@@ -17,12 +20,120 @@ from team_dispatch import (
     OwnershipConflict,
     TeamDispatchError,
     TeamNotOptedIn,
+    _BoundedWorker,
+    _ChildPlan,
+    _TokenAdmission,
+    _native_request,
+    _native_supervise,
+    _stream_usage,
     compare_to_solo_baseline,
     dispatch,
     select_mode,
     summarize_tui_navigation,
 )
 from tooling_changes import affects_cli
+
+
+class BoundedNativeTeamTests(unittest.TestCase):
+    @staticmethod
+    def stream(prompt, completion):
+        return (
+            "data: " + json.dumps({"usage": {"prompt_tokens": prompt,
+                                              "completion_tokens": completion}})
+            + "\n\ndata: [DONE]\n\n"
+        ).encode()
+
+    def test_budget_is_reserved_before_a_request_can_leave(self):
+        budget = _TokenAdmission(budget=125, input_limit=100, output_limit=30)
+        request = {"max_tokens": 20}
+        self.assertTrue(budget.reserve(request))
+        self.assertEqual(request["max_tokens"], 20)
+        self.assertEqual(budget.remaining, 5)
+        self.assertFalse(budget.reserve({}))
+        budget.settle(self.stream(100, 18))
+        self.assertEqual(budget.tokens, 118)
+        self.assertEqual(budget.remaining, 7)
+        self.assertFalse(budget.reserve({}))
+
+    def test_remaining_completion_capacity_clamps_gateway_request(self):
+        budget = _TokenAdmission(budget=110, input_limit=100, output_limit=30)
+        request = {}
+        self.assertTrue(budget.reserve(request))
+        self.assertEqual(request["max_tokens"], 10)
+        self.assertEqual(request["stream_options"], {"include_usage": True})
+        with self.assertRaisesRegex(InvalidDispatch, "exceeded"):
+            budget.settle(self.stream(100, 11))
+        self.assertEqual(budget.reserved, 110)
+        self.assertFalse(budget.reserve({}))
+
+    def test_oversized_or_nontext_input_never_reaches_gateway(self):
+        plan = _ChildPlan(Assignment("alpha", "explore", "read"), 10, 1200, None, None)
+        worker = _BoundedWorker(plan, time.monotonic() + 10, {"port": 1}, 2, 1100, 100)
+        oversized = {"messages": [{"role": "user", "content": "long " * 30}]}
+        with patch("team_dispatch.http.client.HTTPConnection") as connect:
+            self.assertEqual(worker.forward(oversized), (403, b""))
+            self.assertEqual(worker.status, "budget_exceeded")
+            connect.assert_not_called()
+        worker = _BoundedWorker(plan, time.monotonic() + 10, {"port": 1}, 2, 1100, 100)
+        image = {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}
+        with patch("team_dispatch.http.client.HTTPConnection") as connect:
+            with self.assertRaisesRegex(InvalidDispatch, "binary or image"):
+                worker.forward(image)
+            connect.assert_not_called()
+
+    def test_local_gateway_receives_single_attempt_instructions(self):
+        plan = _ChildPlan(Assignment("alpha", "explore", "read"), 10, 3000, None, None)
+        route = {"port": 1234, "alias": "auto", "authorization": "Bearer fixture-value"}
+        worker = _BoundedWorker(plan, time.monotonic() + 10, route, 4321, 2400, 100)
+        with patch("team_dispatch.http.client.HTTPConnection") as connect:
+            connection = connect.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = "text/event-stream"
+            response.read1.side_effect = [self.stream(100, 10), b""]
+            status, _body = worker.forward({"messages": [{"role": "user", "content": "read"}],
+                                            "num_retries": 3, "disable_fallbacks": False})
+            self.assertEqual(status, 200)
+            sent = json.loads(connection.request.call_args.kwargs["body"])
+            self.assertEqual(sent["num_retries"], 0)
+            self.assertIs(sent["disable_fallbacks"], True)
+
+    def test_parent_eof_denies_launch_before_process_or_provider_setup(self):
+        plan = {
+            "kind": "parallel_investigation", "objective": "Read two files",
+            "max_seconds": 10, "max_tokens": 200, "input_token_limit": 50, "max_output_tokens": 25,
+            "assignments": [
+                {"owner": "alpha", "objective": "Read one", "reads": ["first.txt"]},
+                {"owner": "beta", "objective": "Read two", "reads": ["second.txt"]},
+            ],
+        }
+        closed = threading.Event()
+        closed.set()
+        with patch("team_dispatch.containment.sandbox_exec_available") as check:
+            with self.assertRaisesRegex(InvalidDispatch, "closed before team launch"):
+                _native_supervise({"plan": plan}, queue.Queue(), lambda _: None, closed)
+            check.assert_not_called()
+
+    def test_usage_requires_a_complete_stream(self):
+        with self.assertRaisesRegex(InvalidDispatch, "usage unavailable"):
+            _stream_usage(b"data: [DONE]\n")
+        with self.assertRaisesRegex(InvalidDispatch, "usage unavailable"):
+            _stream_usage(self.stream(100, 10).split(b"data: [DONE]")[0])
+
+    def test_plan_rejects_overlapping_writer_ownership_and_overallocated_budget(self):
+        config = {
+            "kind": "parallel_writers", "objective": "Update isolated files",
+            "max_seconds": 10, "max_tokens": 200, "input_token_limit": 50, "max_output_tokens": 25,
+            "assignments": [
+                {"owner": "alpha", "objective": "Update one", "writes": ["first.txt"], "token_budget": 110},
+                {"owner": "beta", "objective": "Update two", "writes": ["first.txt"], "token_budget": 110},
+            ],
+        }
+        with self.assertRaises(OwnershipConflict):
+            _native_request(config)
+        config["assignments"][1]["writes"] = ["second.txt"]
+        with self.assertRaisesRegex(InvalidDispatch, "owner token budgets exceed"):
+            _native_request(config)
 
 
 class TeamDispatchTests(unittest.TestCase):
@@ -179,6 +290,33 @@ class TeamDispatchTests(unittest.TestCase):
         self.assertEqual(result.reconciled["output"], "")
         self.assertEqual(sorted(calls), ["alpha", "beta"])
         self.assertEqual(cancelled, {"alpha": True, "beta": True})
+
+    def test_timeout_reports_transport_threads_still_running(self):
+        release = threading.Event()
+        entered = threading.Barrier(2)
+
+        def transport(request):
+            entered.wait(timeout=2)
+            release.wait(2)
+            return {"output": "late", "tokens": 1}
+
+        request = DispatchRequest(
+            "parallel_investigation", "inspect", (
+                Assignment("alpha", "explore", "one", reads=("a.txt",)),
+                Assignment("beta", "explore", "two", reads=("b.txt",)),
+            ),
+        )
+        try:
+            result = dispatch(request, transport=transport, opt_in=True,
+                              max_seconds=0.1, max_tokens=100,
+                              cancel_grace_seconds=0.01)
+            self.assertEqual(result.status, "timed_out")
+            self.assertEqual(result.reconciled["output"], "")
+            self.assertEqual(result.reconciled["live_transport_owners"], ["alpha", "beta"])
+            self.assertTrue(all(child.as_dict()["transport_thread_alive_at_return"]
+                                for child in result.children))
+        finally:
+            release.set()
 
     def test_budget_overrun_cancels_sibling_and_keeps_within_limit(self):
         cancelled = {}

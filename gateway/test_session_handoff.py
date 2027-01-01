@@ -7,14 +7,16 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 try:
     import background_jobs
     import session_handoff
+    from opencode import managed_session
     from tooling_changes import affects_cli
 except ModuleNotFoundError:
     from gateway import background_jobs, session_handoff
+    from gateway.opencode import managed_session
     from gateway.tooling_changes import affects_cli
 
 SCRIPT = Path(__file__).with_name("session_handoff.py").resolve()
@@ -47,6 +49,74 @@ class SessionHandoffSummaryTests(unittest.TestCase):
                 background_jobs.cancel_job(self.jobs, owner, job, grace=0.2)
             except Exception:
                 pass
+
+    def test_native_permission_digest_tracks_gated_resources(self):
+        permission = {
+            "id": "per_fixture_permission",
+            "sessionID": self.owner,
+            "action": "shell",
+            "resources": ["write one marker"],
+            "save": ["write *"],
+            "source": {"type": "tool", "messageID": "msg_fixture", "id": "tool_fixture"},
+        }
+        original = session_handoff.approval_digest(permission, owner=self.owner)
+        for field, value in (
+            ("action", "edit"),
+            ("resources", ["write another marker"]),
+            ("save", []),
+            ("source", {**permission["source"], "id": "another_tool"}),
+        ):
+            with self.subTest(field=field):
+                changed = session_handoff.approval_digest(
+                    {**permission, field: value}, owner=self.owner)
+                self.assertNotEqual(changed, original)
+
+    def test_managed_approval_listing_requires_a_complete_same_service_snapshot(self):
+        state = self.root / "opencode/service.json"
+        state.parent.mkdir()
+        service = {"url": "http://127.0.0.1:43210", "password": "fixture-password", "pid": 101}
+        state.write_text(json.dumps(service))
+        state.chmod(0o600)
+        env = {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root)}
+        permission = {"id": "per_fixture", "sessionID": self.owner, "action": "shell",
+                      "resources": ["fixture-resource"]}
+
+        def response(data, status=200, *, restart=False):
+            result = MagicMock()
+            result.__enter__.return_value = result
+            result.status = status
+
+            def read(_limit):
+                if restart:
+                    state.write_text(json.dumps({**service, "pid": 102}))
+                return json.dumps(data).encode()
+
+            result.read.side_effect = read
+            return result
+
+        with patch.object(managed_session, "HTTPConnection") as connect:
+            get_response = connect.return_value.getresponse
+            get_response.side_effect = [response({"data": [permission]}), response({"data": []})]
+            self.assertEqual(managed_session.managed_pending_approvals(self.owner, env), [permission])
+            connect.assert_called_once_with("127.0.0.1", 43210, timeout=3)
+            self.assertEqual([item.args[:2] for item in connect.return_value.request.call_args_list], [
+                ("GET", f"/api/session/{self.owner}/permission"),
+                ("GET", f"/api/session/{self.owner}/form"),
+            ])
+            get_response.side_effect = [response({"data": []}), response({"data": []})]
+            self.assertEqual(managed_session.managed_pending_approvals(self.owner, env), [])
+            for permission_response, form_response in (
+                (response({"data": [{**permission, "sessionID": self.other}]}), response({"data": []})),
+                (response({"data": []}), response({}, 503)),
+                (response({"data": []}), response({"unexpected": []})),
+                (response({"data": []}), response({"data": []}, restart=True)),
+            ):
+                get_response.side_effect = [permission_response, form_response]
+                self.assertIsNone(managed_session.managed_pending_approvals(self.owner, env))
+            state.write_text(json.dumps({**service, "url": "http://192.0.2.1:43210"}))
+            connect.reset_mock()
+            self.assertIsNone(managed_session.managed_pending_approvals(self.owner, env))
+            connect.assert_not_called()
 
     def start_sleep_job(self, owner, label):
         row = background_jobs.start_job(
@@ -326,10 +396,10 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         integration = load_handoff_integration()
 
         for banner, canonical in (
-            ("2.6.7\n", "2.6.7"),
-            ("v2.6.7\n", "2.6.7"),
-            ("opencode 2.6.7\n", "2.6.7"),
-            ("opencode v2.6.7\n", "2.6.7"),
+            ("2.7.0\n", "2.7.0"),
+            ("v2.7.0\n", "2.7.0"),
+            ("opencode 2.7.0\n", "2.7.0"),
+            ("opencode v2.7.0\n", "2.7.0"),
         ):
             with self.subTest(banner=banner):
                 self.assertEqual(integration.canonical_version(banner), canonical)
@@ -339,20 +409,20 @@ class SessionHandoffSummaryTests(unittest.TestCase):
                 )
 
         for banner in (
-            "", "2.6.70", "v2.6.70", "opencode v2.6.70", "12.6.7",
-            "2.6.7-beta", "2.6.7.1", "opencode v2.6.8", "2.6.6",
-            "opencode vv2.6.7", "OpenCode v2.6.7", "opencode v2.6.7 extra",
-            "prefix opencode v2.6.7",
+            "", "2.6.7", "2.7.00", "v2.7.00", "opencode v2.7.00", "12.7.0",
+            "2.7.0-beta", "2.7.0.1", "opencode v2.6.8", "2.6.6",
+            "opencode vv2.7.0", "OpenCode v2.7.0", "opencode v2.7.0 extra",
+            "prefix opencode v2.7.0",
         ):
             with self.subTest(banner=banner):
                 with self.assertRaises(integration.PrerequisiteError) as raised:
                     integration.require_baseline_version(banner, 0)
-                self.assertIn("requires OpenCode 2.6.7", str(raised.exception))
+                self.assertIn("requires OpenCode 2.7.0", str(raised.exception))
                 self.assertIn("observed ", str(raised.exception))
 
         with self.assertRaises(integration.PrerequisiteError) as raised:
-            integration.require_baseline_version("opencode v2.6.7\n", 1)
-        self.assertIn("observed opencode v2.6.7", str(raised.exception))
+            integration.require_baseline_version("opencode v2.7.0\n", 1)
+        self.assertIn("observed opencode v2.7.0", str(raised.exception))
 
         with self.assertRaises(integration.PrerequisiteError) as raised:
             integration.require_baseline_version("opencode v2.6.8\n", 0)
@@ -1112,19 +1182,50 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         expected = {"expected_history_displayed": True, "other_history_displayed": False}
         explicit = {**expected, "sessions_command_submitted": True,
                     "sessions_titles_seen": ["Handoff source", "Handoff selected"],
-                    "sessions_new_titles": ["Handoff selected"]}
+                    "sessions_new_titles": ["Handoff selected"], "sessions_picker_displayed": True}
         resume = {"continue": expected, "explicit_session": explicit}
         fork = {"branch_opened": True, "inherited_source_history": True,
                 "source_payload_unchanged": True}
         self.assertTrue(all(integration.tui_control_checks(resume, fork).values()))
         gaps = integration.tui_control_checks({
             "continue": {**expected, "other_history_displayed": True},
-            "explicit_session": {**explicit, "sessions_new_titles": []},
+            "explicit_session": {**explicit, "sessions_picker_displayed": False},
         }, {**fork, "branch_opened": False})
         self.assertFalse(gaps["--continue latest history"])
         self.assertTrue(gaps["--session older history"])
         self.assertFalse(gaps["/sessions fixture list"])
         self.assertFalse(gaps["--fork opens branch with source intact"])
+
+    def test_interactive_fork_requires_selection_and_source_isolation(self):
+        integration = load_handoff_integration()
+        observed = {key: True for key in (
+            "initial_history_displayed", "picker_displayed", "source_filter_displayed",
+            "selected_source_history", "palette_displayed", "fork_action_displayed",
+            "fork_selector_displayed", "branch_view_opened", "branch_opened",
+            "inherited_source_history", "source_payload_unchanged")}
+        observed["new_session_count"] = 1
+        self.assertTrue(all(integration.interactive_fork_checks(observed).values()))
+        for key in ("selected_source_history", "fork_selector_displayed", "branch_opened",
+                    "source_payload_unchanged"):
+            self.assertFalse(all(integration.interactive_fork_checks({**observed, key: False}).values()))
+        self.assertFalse(integration.interactive_fork_checks(
+            {**observed, "new_session_count": 2})["branch opened with source intact"])
+
+        report = {
+            "opencode_version": "opencode v2.7.0", "open_verification": [],
+            "observations": {"interactive_fork_by_mode": {
+                "standalone": observed, "shared_loopback": observed,
+            }},
+        }
+        with patch.object(integration, "collect", return_value=report), patch("builtins.print"):
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 0)
+            report["observations"]["interactive_fork_by_mode"]["shared_loopback"] = {
+                **observed, "source_payload_unchanged": False,
+            }
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 1)
+            self.assertEqual(report["strict_failures"], ["shared_loopback: interactive branch opened with source intact"])
+            del report["observations"]["interactive_fork_by_mode"]["shared_loopback"]
+            self.assertEqual(integration.main(["--require-interactive-fork"]), 1)
 
     def test_shared_service_restart_recall_requires_same_session_and_no_repeated_side_effect(self):
         integration = load_handoff_integration()

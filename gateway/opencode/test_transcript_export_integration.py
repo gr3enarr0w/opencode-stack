@@ -2274,7 +2274,6 @@ def tui_export_evidence(binary, project, env, parent_session, child_sessions):
 class VersionMatcherTests(unittest.TestCase):
     def test_accepts_installed_opencode_v_prefix_and_exact_version(self):
         for text in (
-            "opencode v2.6.7", "opencode 2.6.7", "v2.6.7\n",
             "opencode v2.7.0", "opencode 2.7.0", "v2.7.0\n",
         ):
             with self.subTest(text=text):
@@ -2282,7 +2281,7 @@ class VersionMatcherTests(unittest.TestCase):
 
     def test_rejects_other_or_inexact_versions(self):
         for text in (
-            "opencode v2.6.70", "opencode v2.6.7-beta", "opencode v2.6.7.1",
+            "opencode v2.6.7", "opencode v2.6.70", "opencode v2.6.7-beta", "opencode v2.6.7.1",
             "opencode 12.6.7", "opencode xv2.6.7", "opencode v2.6.8",
             "opencode 2.6", "opencode v2.7.00", "opencode v2.7.0-beta",
             "opencode 12.7.0", "opencode v2.7.1", "no version output",

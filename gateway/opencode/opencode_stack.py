@@ -637,6 +637,9 @@ def _run_protected_session(args, environment, input_stream, output_stream, attac
 
 def main(argv=None, env=None, stdin=None, stdout=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "gsd-handoff":
+        import gsd_handoff
+        return gsd_handoff.main(args[1:], stdin=stdin, stdout=stdout)
     if args and args[0] == "protected-export":
         # The managed gateway installation keeps the exporter next to this
         # directory. It operates locally and does not require OpenCode to run.

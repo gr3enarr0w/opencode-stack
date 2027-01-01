@@ -2,9 +2,9 @@
 import unittest
 import io
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from test_gsd_waves_integration import GSDWaveProvider, KEY, drive_orchestrator, pending_form
+from test_gsd_waves_integration import APPROVED_PROMPT, GSDWaveProvider, KEY, drive_orchestrator, pending_form
 
 
 class FormControllerTest(unittest.TestCase):
@@ -35,21 +35,45 @@ class FormControllerTest(unittest.TestCase):
 
 
 class ProviderControllerTest(unittest.TestCase):
-    def test_consumed_tool_result_is_observed_when_no_tools_remain(self):
-        payload = {"model": "fixture-light", "tools": [], "messages": [
-            {"role": "assistant", "tool_calls": [{"function": {"name": "execute_approved_phased_plan"}}]},
-            {"role": "tool", "content": 'dispatch: {"denied": ["denied"]}'},
-        ]}
+    def provider(self, payload):
         raw = json.dumps(payload).encode()
         provider = object.__new__(GSDWaveProvider)
         provider.path = "/v1/chat/completions"
         provider.headers = {"Authorization": "Bearer " + KEY, "Content-Length": str(len(raw))}
         provider.rfile = io.BytesIO(raw)
         provider.answer = Mock()
-        GSDWaveProvider.orchestrator_result = ""
-        provider.do_POST()
-        self.assertIn('"denied"', GSDWaveProvider.orchestrator_result)
-        provider.answer.assert_called_once_with(payload, "Fixture orchestration complete")
+        provider.tool = Mock()
+        return provider
+
+    def test_consumed_tool_result_is_observed_when_no_tools_remain(self):
+        payload = {"model": "fixture-light", "tools": [], "messages": [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "execute_approved_phased_plan"}}]},
+            {"role": "tool", "content": 'dispatch: {"denied": ["denied"]}'},
+        ]}
+        provider = self.provider(payload)
+        with patch.object(GSDWaveProvider, "orchestrator_calls", 1), \
+                patch.object(GSDWaveProvider, "orchestrator_result", ""):
+            provider.do_POST()
+            self.assertIn('"denied"', GSDWaveProvider.orchestrator_result)
+        provider.answer.assert_called_once_with(payload, "Fixture orchestration complete 1")
+
+    def test_earlier_tool_result_does_not_satisfy_restarted_turn(self):
+        tool = "execute_approved_phased_plan"
+        payload = {"model": "fixture-light", "tools": [{"function": {"name": tool}}], "messages": [
+            {"role": "user", "content": APPROVED_PROMPT},
+            {"role": "assistant", "tool_calls": [{"function": {"name": tool}}]},
+            {"role": "tool", "content": "prior result"},
+            {"role": "assistant", "content": "Fixture orchestration complete 1"},
+            {"role": "user", "content": APPROVED_PROMPT},
+        ]}
+        provider = self.provider(payload)
+        with patch.object(GSDWaveProvider, "orchestrator_calls", 1), \
+                patch.object(GSDWaveProvider, "orchestrator_result", ""):
+            provider.do_POST()
+            self.assertEqual(GSDWaveProvider.orchestrator_calls, 2)
+            self.assertEqual(GSDWaveProvider.orchestrator_result, "")
+        provider.answer.assert_not_called()
+        provider.tool.assert_called_once_with(payload, ["prior result"], tool, {})
 
 
 if __name__ == "__main__":

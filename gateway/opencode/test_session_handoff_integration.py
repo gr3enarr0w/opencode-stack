@@ -910,7 +910,11 @@ def observe_tui_resume(command, env, cwd, args, expected, other, *, list_session
             before = {title for title in titles if title in client.rendered()}
             if matched:
                 client.submit("/sessions")
-                client.wait_rendered(lambda screen: all(title in screen for title in titles), 8)
+                picker_displayed = client.wait_rendered(
+                    lambda screen: "Search sessions" in screen and all(title in screen for title in titles), 8)
+            else:
+                picker_displayed = False
+            result["sessions_picker_displayed"] = picker_displayed
             after = {title for title in titles if title in client.rendered()}
             result["sessions_command_submitted"] = matched
             result["sessions_titles_seen"] = sorted(after)
@@ -921,6 +925,77 @@ def observe_tui_resume(command, env, cwd, args, expected, other, *, list_session
     finally:
         if client:
             client.close()
+
+
+def observe_interactive_fork(command, env, cwd, api, source, selected, scenario, prompt, reply):
+    """Select the older session and fork its full history through native TUI controls."""
+    result = {"attempted": False}
+    status, data = api("GET", "/api/session")
+    before = message_digest(api, source) if source else None
+    known = all_session_ids(data or {})
+    if status != 200 or not before or not source or not selected or source == selected:
+        return {**result, "reason": "distinct_fixture_sessions_unavailable"}
+    client = None
+    result["attempted"] = True
+    try:
+        client = PtyClient([*command, "--session", selected], cwd, env)
+        result["initial_history_displayed"] = client.wait_rendered(
+            lambda screen: scenario.selected_reply in screen, 15)
+        if result["initial_history_displayed"]:
+            client.submit("/sessions")
+            result["picker_displayed"] = client.wait_rendered(
+                lambda screen: "Search sessions" in screen and "Handoff source" in screen, 8)
+        if result.get("picker_displayed"):
+            os.write(client.master, b"Handoff source")
+            result["source_filter_displayed"] = client.wait_rendered(
+                lambda screen: screen.count("Handoff source") >= 2
+                and "Search sessions" not in screen
+                and not any("Handoff selected" in line for line in screen.splitlines()[10:20]), 8)
+        if result.get("source_filter_displayed"):
+            os.write(client.master, b"\r")
+            result["selected_source_history"] = client.wait_rendered(
+                lambda screen: (scenario.source_reply in screen or scenario.review_reply in screen)
+                and scenario.selected_reply not in screen, 12)
+        if result.get("selected_source_history"):
+            os.write(client.master, b"\x10")  # Ctrl+P command palette
+            result["palette_displayed"] = client.wait_rendered(
+                lambda screen: "Search commands" in screen, 8)
+        if result.get("palette_displayed"):
+            os.write(client.master, b"fork")
+            result["fork_action_displayed"] = client.wait_rendered(
+                lambda screen: "Fork session" in screen, 8)
+        if result.get("fork_action_displayed"):
+            os.write(client.master, b"\r")
+            result["fork_selector_displayed"] = client.wait_rendered(
+                lambda screen: "Full session" in screen, 8)
+        if result.get("fork_selector_displayed"):
+            os.write(client.master, b"\r")
+            def new_sessions():
+                code, rows = api("GET", "/api/session")
+                return all_session_ids(rows or {}) - known if code == 200 else set()
+            new = poll(new_sessions, 10)
+            result["new_session_count"] = len(new or ())
+            if new and len(new) == 1:
+                branch = next(iter(new))
+                result["inherited_source_history"] = bool(
+                    wait_session_message(api, branch, scenario.source_reply, 8))
+                if result["inherited_source_history"]:
+                    # Wait for the fork selector to close before sending the marker.
+                    result["branch_view_opened"] = client.wait_rendered(
+                        lambda screen: "Full session" not in screen
+                        and (scenario.source_reply in screen or scenario.review_reply in screen), 10)
+                    if result["branch_view_opened"]:
+                        client.submit(prompt)
+                        result["branch_opened"] = bool(
+                            client.wait_rendered(lambda screen: reply in screen, 15)
+                            and wait_session_message(api, branch, reply, 8))
+    except OSError as error:
+        result["error"] = type(error).__name__
+    finally:
+        if client:
+            client.close()
+    result["source_payload_unchanged"] = fork_source_preserved(before, message_digest(api, source))
+    return result
 
 
 def worktree_observation(git, git_env_values, project, worktree, root, worktree_provider,
@@ -1422,10 +1497,33 @@ def tui_control_checks(resume, fork):
         "/sessions fixture list": bool(
             explicit.get("sessions_command_submitted")
             and {"Handoff source", "Handoff selected"} <= set(explicit.get("sessions_titles_seen", []))
-            and "Handoff selected" in explicit.get("sessions_new_titles", [])),
+            and explicit.get("sessions_picker_displayed") is True),
         "--fork opens branch with source intact": all(fork.get(key) is True for key in (
             "branch_opened", "inherited_source_history", "source_payload_unchanged")),
     }
+
+
+def interactive_fork_checks(observed):
+    """Distinguish a visible picker from actually opening an isolated branch."""
+    return {
+        "older session selected": all(observed.get(key) is True for key in (
+            "initial_history_displayed", "picker_displayed", "source_filter_displayed",
+            "selected_source_history")),
+        "full-session fork selected": all(observed.get(key) is True for key in (
+            "palette_displayed", "fork_action_displayed", "fork_selector_displayed")),
+        "branch opened with source intact": bool(
+            observed.get("new_session_count") == 1
+            and all(observed.get(key) is True for key in (
+                "branch_view_opened", "branch_opened", "inherited_source_history",
+                "source_payload_unchanged"))),
+    }
+
+
+def interactive_fork_failures(results):
+    return [f"{mode}: interactive {name}"
+            for mode in ("shared_loopback", "standalone")
+            for name, passed in interactive_fork_checks(results.get(mode, {})).items()
+            if not passed]
 
 
 def write_report(path, report):
@@ -1433,6 +1531,203 @@ def write_report(path, report):
     with os.fdopen(fd, "w") as stream:
         json.dump(report, stream, indent=2, sort_keys=True)
         stream.write("\n")
+
+
+MANAGED_MARKER = "managed-approval-marker.txt"
+MANAGED_COMMAND = f"printf 'approved\\n' >> {MANAGED_MARKER}"
+MANAGED_PROMPT = "Managed handoff approval fixture"
+MANAGED_REPLY = "Managed handoff fixture finished"
+
+
+class ManagedApprovalProvider(HandoffProvider):
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        if self.headers.get("Authorization") != "Bearer " + self.server.fake_key:
+            return self.send_error(403)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = data.get("messages", [])
+        users = [user_text(row.get("content", "")) for row in messages if row.get("role") == "user"]
+        tools = {row["function"]["name"] for row in data.get("tools", [])}
+        if (users and MANAGED_PROMPT in users[-1] and "shell" in tools
+                and messages[-1].get("role") != "tool"):
+            with self.server.record_lock:
+                self.server.action_requests += 1
+            call = tool_call("shell", {
+                "command": MANAGED_COMMAND,
+                "workdir": str(self.server.workspace),
+            }, len(users))
+            return self.send_stream(data, {"role": "assistant", "tool_calls": [call]}, "tool_calls")
+        return self.send_stream(data, {"role": "assistant", "content": MANAGED_REPLY}, "stop")
+
+
+def managed_approval_scenario(binary):
+    """Restart the actual native managed service and resolve only a new approval."""
+    binary = binary.expanduser().resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise PrerequisiteError(f"not an executable OpenCode binary: {binary}")
+    with tempfile.TemporaryDirectory(prefix="opencode-managed-approval-") as temp:
+        root = Path(temp).resolve()
+        for name in ("home", "tmp", "config/opencode", "project", "data", "cache",
+                     "state", "summary-state", "job-state"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        project = root / "project"
+        marker = project / MANAGED_MARKER
+        with ThreadingHTTPServer(("127.0.0.1", 0), ManagedApprovalProvider) as provider:
+            provider.daemon_threads = True
+            provider.workspace = project
+            provider.fake_key = "fixture-" + secrets.token_hex(16)
+            provider.record_lock = threading.Lock()
+            provider.action_requests = 0
+            config = make_config(root, provider.server_port, provider.fake_key)
+            profile = json.loads(config.read_text())
+            profile["permissions"].append({"action": "shell", "resource": "*", "effect": "ask"})
+            config.write_text(json.dumps(profile))
+            env = base_env(root, config)
+            isolation = verify_isolation(root, env, config)
+            port = free_port()
+            endpoint = f"http://127.0.0.1:{port}"
+
+            def execute(command):
+                try:
+                    return subprocess.run(
+                        command, cwd=project, env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=25,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    raise PrerequisiteError("isolated managed service command timed out") from error
+
+            def service(*args):
+                result = execute([str(binary), "service", *args])
+                if result.returncode:
+                    raise PrerequisiteError(f"isolated managed service {args[0]} exited {result.returncode}")
+                return result.stdout.strip()
+
+            def service_state():
+                state = json.loads((root / "state/opencode/service.json").read_text())
+                if state.get("url") != endpoint or type(state.get("pid")) is not int or state["pid"] <= 0:
+                    raise PrerequisiteError("unexpected isolated managed service state")
+                return state
+
+            def api(method, path, body=None):
+                password = service_state()["password"]
+                auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+                return api_request(port, auth, method, path, body, timeout=4)
+
+            def handoff_cli(action, session):
+                result = execute([
+                    sys.executable, "-B", str(HERE.parent / "session_handoff.py"),
+                    "--state-dir", str(root / "summary-state"),
+                    "--job-state-dir", str(root / "job-state"),
+                    action, "--session", session, "--managed",
+                ])
+                if result.returncode:
+                    raise PrerequisiteError(f"managed session handoff {action} exited {result.returncode}")
+                return json.loads(result.stdout)
+
+            def require_pending(session):
+                def read():
+                    status, data = api("GET", f"/api/session/{session}/permission")
+                    if status == 200 and isinstance(data, dict):
+                        rows = data.get("data", [])
+                        if (len(rows) == 1 and rows[0].get("sessionID") == session
+                                and rows[0].get("action") == "shell"
+                                and rows[0].get("resources") == [MANAGED_COMMAND]):
+                            return rows[0]
+                row = poll(read, 20)
+                if not row:
+                    raise PrerequisiteError("expected native shell approval was not pending")
+                return row
+
+            version_result = execute([str(binary), "--version"])
+            version = require_baseline_version(
+                version_result.stdout + version_result.stderr, version_result.returncode)
+            thread = threading.Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            try:
+                service("set", "hostname", "127.0.0.1")
+                service("set", "port", str(port))
+                if service("status") != "stopped":
+                    raise PrerequisiteError("expected a new isolated managed service namespace")
+                try:
+                    if service("start") != endpoint or service("status") != endpoint:
+                        raise PrerequisiteError("isolated managed service did not start")
+                    pid = service_state()["pid"]
+                    _, session = api_session(api, "Managed approval recovery")
+                    if not session:
+                        raise PrerequisiteError("could not create the isolated approval session")
+                    session_path = f"/api/session/{session}"
+                    prompt_path = session_path + "/prompt"
+                    if api("POST", prompt_path, {"text": MANAGED_PROMPT})[0] != 200:
+                        raise PrerequisiteError("could not submit the original synthetic request")
+                    old = require_pending(session)
+                    zero_before_restart = not marker.exists()
+                    written = handoff_cli("write", session)["summary"]
+                    expected_witness = session_handoff.approval_witness([old], owner=session)
+                    capture_matches = written["lost_state"]["pending_approvals"] == expected_witness
+                    exact = handoff_cli("reconnect", session)["brief"]["approval_recovery"]
+                    if service("restart") != endpoint or service("status") != endpoint:
+                        raise PrerequisiteError("isolated managed service did not restart")
+                    restarted = service_state()["pid"] != pid
+                    zero_after_restart = not marker.exists()
+                    resumed = api("GET", session_path)
+                    brief = handoff_cli("reconnect", session)["brief"]
+                    recovery = brief["approval_recovery"]
+                    stale = api("GET", f"{session_path}/permission/{old['id']}")
+                    with provider.record_lock:
+                        no_retry = provider.action_requests == 1
+                    zero_after_reconnect = not marker.exists()
+                    client = PtyClient([str(binary), "--session", session], project, env)
+                    try:
+                        reopened = client.wait_rendered(lambda screen: MANAGED_PROMPT in screen, 15)
+                        if not reopened or api("POST", prompt_path, {"text": MANAGED_PROMPT + " fresh"})[0] != 200:
+                            raise PrerequisiteError("could not reopen the managed session and submit a fresh request")
+                        new = require_pending(session)
+                        shown = client.wait_rendered(
+                            lambda screen: all(label in screen for label in (
+                                "Permission required", "Allow once", "Reject", MANAGED_MARKER)), 15)
+                        zero_before_fresh_approval = not marker.exists()
+                        fresh = new["id"] != old["id"] and new["sessionID"] == old["sessionID"] == session
+                        if shown and fresh and zero_before_fresh_approval:
+                            os.write(client.master, b"\r")
+                        completed = shown and poll(marker.exists, 10) and wait_session_message(
+                            api, session, MANAGED_REPLY, timeout=8)
+                        marker_count = marker.read_text().splitlines() if marker.exists() else []
+                    finally:
+                        client.close()
+                    checks = {
+                        "managed process changed": restarted,
+                        "capture bound to the same native pending request": capture_matches
+                        and exact.get("status") == "exact_pending",
+                        "same session survived the restart": resumed[0] == 200
+                        and find_id(resumed[1], "ses_") == session and reopened,
+                        "old native permission was removed": stale[0] == 404 and isinstance(stale[1], dict)
+                        and stale[1].get("_tag") == "PermissionNotFoundError",
+                        "reconnect requires explicit fresh review": recovery.get("status") == "lost"
+                        and recovery.get("manual_fresh_approval_required") is True
+                        and brief["retry_blocked"] is True,
+                        "no retry or effect before a fresh approval": no_retry and zero_before_restart
+                        and zero_after_restart and zero_after_reconnect and zero_before_fresh_approval,
+                        "distinct fresh native approval in the same session": fresh and shown,
+                        "fresh one-shot native approval produced exactly one effect": bool(completed)
+                        and marker_count == ["approved"],
+                    }
+                finally:
+                    service("stop")
+                    if service("status") != "stopped":
+                        raise PrerequisiteError("isolated managed service did not stop")
+            finally:
+                provider.shutdown()
+                thread.join()
+    return {
+        "opencode_version": version,
+        "service": "native OpenCode service start/restart/stop",
+        "profile": "disposable managed profile with a loopback scripted provider",
+        "isolation": isolation,
+        "marker_writes_after_approval": len(marker_count),
+        "checks": checks,
+        "failures": [name for name, passed in checks.items() if not passed],
+    }
 
 
 def collect(binary):
@@ -1546,6 +1841,14 @@ def collect(binary):
                     "shared_loopback": (shared_command, shared_env),
                     "standalone": ([str(binary), "--standalone"], env),
                 }, project, source, selected, scenario)
+
+                interactive_fork = {}
+                for mode, command, client_env, prompt, reply in (
+                    ("shared_loopback", shared_command, shared_env, scenario.shared_fork_prompt, scenario.shared_fork_reply),
+                    ("standalone", [str(binary), "--standalone"], env, scenario.standalone_fork_prompt, scenario.standalone_fork_reply),
+                ):
+                    interactive_fork[mode] = observe_interactive_fork(
+                        command, client_env, project, api_b, source, selected, scenario, prompt, reply)
 
                 if source:
                     explicit = run_cli(
@@ -1819,6 +2122,7 @@ def collect(binary):
                 "background_job": {"before_disconnect": job_before, "after_reconnect": job_after},
                 "tui_sessions": tui_observation,
                 "tui_resume_by_mode": tui_resume,
+                "interactive_fork_by_mode": interactive_fork,
                 "tui_control_checks_by_mode": {
                     "shared_loopback": tui_control_checks(tui_resume["shared_loopback"], shared_fork),
                     "standalone": tui_control_checks(tui_resume["standalone"], standalone_fork),
@@ -1840,11 +2144,17 @@ def collect(binary):
             }
             open_verification = [
                 "Installed effective profile and managed shared service; --server uses only the loopback fixture.",
-                "Interactive /sessions row selection and any in-conversation fork action.",
+
                 "Product review/recap presentation across disconnect; only retained history and a scripted follow-up were probed.",
                 "Background job execution continuing after reconnect; only persisted session/tool state was probed.",
                 "Live-service recovery paths for the local lost-state summary; --suite covers only isolated loopback fixtures.",
             ]
+            observations["interactive_fork_checks_by_mode"] = {
+                mode: interactive_fork_checks(result) for mode, result in interactive_fork.items()}
+            for mode, checks in observations["interactive_fork_checks_by_mode"].items():
+                for control, passed in checks.items():
+                    if not passed:
+                        open_verification.append(f"{mode}: interactive {control}")
             for mode, checks in observations["tui_control_checks_by_mode"].items():
                 for control, passed in checks.items():
                     if not passed:
@@ -2584,14 +2894,36 @@ def main(argv=None):
         "--output", type=Path,
         help="Write the JSON report to a new private (0600) file; refuses to overwrite",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--suite", action="store_true",
-        help="Run the isolated local lost-state summary regression scenario",
+        help="Run the isolated lost-state summary and managed approval recovery regressions",
+    )
+    mode.add_argument(
+        "--managed-approval", action="store_true",
+        help="Require lost approval and fresh confirmation across an isolated managed service restart",
+    )
+    mode.add_argument(
+        "--require-interactive-fork", action="store_true",
+        help="Require selection and a source-preserving interactive fork in both isolated TUI modes",
     )
     args = parser.parse_args(argv)
     try:
+        if args.managed_approval:
+            report = managed_approval_scenario(Path(args.binary))
+            if args.output:
+                try:
+                    write_report(args.output, report)
+                except FileExistsError as error:
+                    raise PrerequisiteError("--output must name a new file") from error
+            print("SESSION_HANDOFF_MANAGED_APPROVAL " + json.dumps(
+                report, sort_keys=True, separators=(",", ":")))
+            return 1 if report["failures"] else 0
         if args.suite:
+            managed = managed_approval_scenario(Path(args.binary))
             report = summary_scenario(Path(args.binary).expanduser())
+            report["managed_approval"] = managed
+            report["failures"].extend(f"managed approval: {name}" for name in managed["failures"])
             failures = report["failures"]
             if args.output:
                 try:
@@ -2611,6 +2943,8 @@ def main(argv=None):
             return 1 if failures else 0
         report = collect(Path(args.binary).expanduser())
         failures = strict_failures(report["observations"]) if args.strict else []
+        if args.require_interactive_fork:
+            failures.extend(interactive_fork_failures(report["observations"].get("interactive_fork_by_mode", {})))
         if failures:
             report["strict_failures"] = failures
         if args.output:
@@ -2620,9 +2954,10 @@ def main(argv=None):
                 raise PrerequisiteError("--output must name a new file") from error
         print("SESSION_HANDOFF_EVIDENCE " + json.dumps(
             report, sort_keys=True, separators=(",", ":")))
+        failure_label = "required checks failed" if args.require_interactive_fork else "baseline gaps"
         print(
             f"Native session handoff capability evidence: OpenCode {report['opencode_version']}; "
-            f"baseline gaps={len(failures)}; open verification={len(report['open_verification'])}"
+            f"{failure_label}={len(failures)}; open verification={len(report['open_verification'])}"
         )
         return 1 if failures else 0
     except PrerequisiteError as error:

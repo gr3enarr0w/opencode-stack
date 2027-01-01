@@ -130,6 +130,8 @@ def run(binary, *, live=False, workers=None, signoff=False):
                     "--binary", binary], 240)
     scenario([sys.executable, "-B", HERE / "test_session_handoff_integration.py",
                     "--suite", "--binary", binary], 240)
+    scenario([sys.executable, "-B", HERE / "test_session_handoff_integration.py",
+                    "--require-interactive-fork", "--binary", binary], 240)
     if workers is not None:
         run_parallel(jobs, env, workers)
 

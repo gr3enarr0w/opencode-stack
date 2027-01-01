@@ -10,9 +10,12 @@ profile, personal state, hosted provider or real credential is touched.
 import argparse
 import base64
 from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import socket
 import subprocess
@@ -28,12 +31,15 @@ GATEWAY = HERE.parent
 sys.path[:0] = [str(HERE), str(GATEWAY)]
 
 import dispatch  # noqa: E402
+import gsd_recovery  # noqa: E402
 import gsd_waves  # noqa: E402
 from test_cli_ux import KEY, Provider, gateway_session, user_text  # noqa: E402
 from trial import client_config  # noqa: E402
 from test_decision_review_integration import find, poll  # noqa: E402
+from test_session_handoff_integration import PtyClient  # noqa: E402
 
 VERIFIED = "fixture files match expected contents"
+APPROVED_PROMPT = "Execute the approved phased GSD plan"
 EXPECTED_FILES = {
     "src/input.txt": "value = 4\n",
     "src/alpha.txt": "value = 7\n",
@@ -271,14 +277,17 @@ class GSDWaveProvider(Provider):
             user_text(message.get("content", ""))
             for message in messages if message.get("role") == "tool"
         ]
+        last_prompt = max((index for index, message in enumerate(messages)
+                           if message.get("role") == "user"), default=-1)
+        turn = messages[last_prompt + 1:]
+        if any(call.get("function", {}).get("name") == "execute_approved_phased_plan"
+               for message in turn for call in message.get("tool_calls") or []):
+            GSDWaveProvider.orchestrator_result = "\n".join(
+                user_text(message.get("content", "")) for message in turn if message.get("role") == "tool")
+            return self.answer(data, f"Fixture orchestration complete {GSDWaveProvider.orchestrator_calls}")
         if "execute_approved_phased_plan" in tools:
-            if not results:
-                GSDWaveProvider.orchestrator_calls += 1
-                return self.tool(data, results, "execute_approved_phased_plan", {})
-        if any("execute_approved_phased_plan" in str(message.get("tool_calls", ""))
-               for message in messages):
-            GSDWaveProvider.orchestrator_result = "\n".join(results)
-            return self.answer(data, "Fixture orchestration complete")
+            GSDWaveProvider.orchestrator_calls += 1
+            return self.tool(data, results, "execute_approved_phased_plan", {})
         if not tools:
             return self.answer(data, "GSD wave fixture title")
         try:
@@ -388,8 +397,7 @@ def drive_orchestrator(api, ref, finished, *, timeout=180, sleep=time.sleep):
     raise AssertionError("timed out waiting for approved plan execution")
 
 
-def run_orchestrator_scenario(binary):
-    """Exercise the configured tool in a normal session, including native forms."""
+def reset_provider():
     GSDWaveProvider.active_developers.clear()
     GSDWaveProvider.overlap = False
     GSDWaveProvider.delivery_calls.clear()
@@ -398,90 +406,276 @@ def run_orchestrator_scenario(binary):
     GSDWaveProvider.orchestrator_result = ""
     GSDWaveProvider.verified_paths.clear()
     GSDWaveProvider.review_started.clear()
+
+
+def configure_orchestrator(fixture, root, env, approved_plan):
+    config = json.loads((HERE / "opencode.json").read_text())
+    config.pop("mcp", None)
+    config["enabled_providers"] = ["local-gateway"]
+    plugin = root / "local-routing"
+    shutil.copytree(HERE / "plugins/local-routing", plugin)
+    entry = plugin / "index.ts"
+    entry.write_text(entry.read_text().replace(
+        'fileURLToPath(new URL("../../dispatch.py", import.meta.url))',
+        json.dumps(str(HERE / "dispatch.py"))), encoding="utf-8")
+    signals = plugin / "task-signals.ts"
+    signals.write_text(signals.read_text().replace(
+        "http://127.0.0.1:4412", fixture["OPENCODE_FIXTURE_GATEWAY"].removesuffix("/v1")), encoding="utf-8")
+    config["plugins"] = [{"package": str(plugin), "options": {
+        "routingSignals": True, "approvedPhasedPlan": approved_plan,
+    }}]
+    config["instructions"] = []
+    config["providers"]["local-gateway"]["settings"] = {
+        "baseURL": fixture["OPENCODE_FIXTURE_GATEWAY"], "apiKey": KEY,
+    }
+    Path(env["OPENCODE_CONFIG"]).write_text(json.dumps(config), encoding="utf-8")
+    env["OPENCODE_PASSWORD"] = "fixture-only-password"
+    env["OPENCODE_STACK_PYTHON"] = sys.executable
+
+
+@contextmanager
+def orchestrator_server(binary, project, env, log_path):
+    auth = "Basic " + base64.b64encode(b"opencode:fixture-only-password").decode()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    address = f"http://127.0.0.1:{port}"
+
+    def api(path, data=None):
+        request = Request(address + path, None if data is None else json.dumps(data).encode(),
+                          {"Content-Type": "application/json", "Authorization": auth})
+        with urlopen(request, timeout=10) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else None
+
+    with log_path.open("w") as log:
+        process = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                                   cwd=project, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            poll(lambda: api("/api/session") is not None)
+            yield api, address
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def run_orchestrator_scenario(binary):
+    """Exercise the configured tool in a normal session, including native forms."""
+    reset_provider()
     with gateway_session(GSDWaveProvider) as fixture, tempfile.TemporaryDirectory(prefix="opencode-gsd-session-") as tmp:
         root = Path(tmp).resolve()
         project, env, _ = prepare_fixture(fixture, root, binary)
-        config_path = Path(env["OPENCODE_CONFIG"])
-        config = json.loads((HERE / "opencode.json").read_text())
-        config.pop("mcp", None)
-        config["enabled_providers"] = ["local-gateway"]
-        plugin = root / "local-routing"
-        shutil.copytree(HERE / "plugins/local-routing", plugin)
-        entry = plugin / "index.ts"
-        entry.write_text(entry.read_text().replace(
-            'fileURLToPath(new URL("../../dispatch.py", import.meta.url))',
-            json.dumps(str(HERE / "dispatch.py"))), encoding="utf-8")
-        signals = plugin / "task-signals.ts"
-        signals.write_text(signals.read_text().replace(
-            "http://127.0.0.1:4412", fixture["OPENCODE_FIXTURE_GATEWAY"].removesuffix("/v1")), encoding="utf-8")
-        config["plugins"] = [{"package": str(plugin), "options": {
-            "routingSignals": True, "approvedPhasedPlan": {
-                "objective": "Execute the approved phased GSD plan",
-                "approved": sorted(APPROVED), "plan": PLAN,
-            },
-        }}]
-        config["instructions"] = []
-        config["providers"]["local-gateway"]["settings"] = {
-            "baseURL": fixture["OPENCODE_FIXTURE_GATEWAY"], "apiKey": KEY,
-        }
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-        env["OPENCODE_PASSWORD"] = "fixture-only-password"
-        env["OPENCODE_STACK_PYTHON"] = sys.executable
-        auth = "Basic " + base64.b64encode(b"opencode:fixture-only-password").decode()
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        configure_orchestrator(fixture, root, env, {
+            "objective": APPROVED_PROMPT, "approved": sorted(APPROVED), "plan": PLAN,
+        })
+        with orchestrator_server(binary, project, env, root / "server.log") as (api, _):
+            session = poll(lambda: find(api("/api/session", {"title": "GSD wave fixture"}), "ses_"))
+            ref = "/api/session/" + session
+            api(ref + "/prompt", {"text": APPROVED_PROMPT})
+            answered = drive_orchestrator(
+                api, ref, lambda: bool(GSDWaveProvider.orchestrator_result),
+            )
+            assert len(answered) == 4, (answered, GSDWaveProvider.orchestrator_result)
+            assert GSDWaveProvider.orchestrator_calls == 1
+            # OpenCode wraps a nonzero dispatch in a JSON tool error.
+            # Check the actual final report, never a quoted substring in a prompt.
+            result = GSDWaveProvider.orchestrator_result
+            if result.lstrip().startswith("{"):
+                result = json.loads(result)["error"]["message"]
+            report = json.loads(result.strip().splitlines()[-1].removeprefix("dispatch: "))
+            assert report == {
+                "status": "partial", "accepted": ["alpha", "beta", "join", "repair"],
+                "blocked": [], "denied": ["denied"], "failed": [],
+            }, report
+            assert GSDWaveProvider.overlap
+            assert Counter(GSDWaveProvider.delivery_calls) == Counter({
+                ("alpha", False): 1, ("beta", False): 1,
+                ("repair", False): 1, ("repair", True): 1,
+            }), GSDWaveProvider.delivery_calls
+            assert GSDWaveProvider.tester_calls == ["denied"]
+            assert len(GSDWaveProvider.review_started) == 1, GSDWaveProvider.review_started
+            review_id, prior = GSDWaveProvider.review_started[0]
+            assert review_id == "join", review_id
+            assert (("src/alpha.txt", "src/input.txt"), True) in prior, prior
+            assert (("src/beta.txt", "src/input.txt"), True) in prior, prior
+            repair_checks = [matched for paths, matched in GSDWaveProvider.verified_paths
+                             if paths == ("src/input.txt", "src/repair.txt")]
+            assert repair_checks == [False, True], repair_checks
+            assert GSDWaveProvider.denial_observed(project)
+            for path, expected in EXPECTED_FILES.items():
+                assert (project / path).read_text(encoding="utf-8") == expected, path
 
-        def api(path, data=None):
-            request = Request(f"http://127.0.0.1:{port}" + path,
-                              None if data is None else json.dumps(data).encode(),
-                              {"Content-Type": "application/json", "Authorization": auth})
-            with urlopen(request, timeout=10) as response:
-                raw = response.read()
-                return json.loads(raw) if raw else None
 
-        with (root / "server.log").open("w") as log:
-            process = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
-                                       cwd=project, env=env, stdout=log, stderr=subprocess.STDOUT)
+def fixture_git(project, env, *args):
+    result = subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+        cwd=project, env=env, check=True, capture_output=True, text=True, timeout=15,
+    )
+    return result.stdout.strip()
+
+
+def fixture_pr_publisher(root, env, base_head, feature_head):
+    """Use read-only GitHub fixture lookups and a conditional fake publisher."""
+    executable_dir = root / "fixture-bin"
+    executable_dir.mkdir()
+    calls = root / "fixture-prs.jsonl"
+    refs = root / "fixture-refs.json"
+    refs.write_text(json.dumps({"gsd-fixture": feature_head, "main": base_head}), encoding="utf-8")
+    executable = executable_dir / "gh"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] != ['api'] or not args[1].startswith('repos/fixture/gsd/commits/'):\n"
+        "    raise SystemExit('unexpected GitHub command in read-only fixture')\n"
+        f"heads = json.loads(Path({str(refs)!r}).read_text())\n"
+        "print(heads[args[1].rsplit('/', 1)[-1]])\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    env["PATH"] = str(executable_dir) + os.pathsep + env["PATH"]
+    launcher = root / "fixture-handoff.py"
+    launcher.write_text(
+        "import fcntl, json, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import gsd_handoff\n"
+        "def create_if_revisions(payload):\n"
+        f"    with Path({str(refs)!r}).open() as ref_file:\n"
+        "        fcntl.flock(ref_file, fcntl.LOCK_EX)\n"
+        "        heads = json.load(ref_file)\n"
+        "        if (heads[payload['head']], heads[payload['base']]) != (payload['head_oid'], payload['base_oid']):\n"
+        "            raise ValueError('fixture refs changed before conditional creation')\n"
+        f"        with Path({str(calls)!r}).open('a') as output:\n"
+        "            print(json.dumps(payload), file=output)\n"
+        "        return {'number': 7, 'url': 'https://github.com/fixture/gsd/pull/7',\n"
+        "                'head_oid': heads[payload['head']], 'base_oid': heads[payload['base']]}\n"
+        "raise SystemExit(gsd_handoff.main(sys.argv[2:], publisher=SimpleNamespace(create_if_revisions=create_if_revisions)))\n",
+        encoding="utf-8",
+    )
+    return calls, launcher
+
+
+def run_handoff(project, env, state_dir, delivery_id, interactions=(), *, publisher_launcher=None):
+    launcher = publisher_launcher or HERE / "opencode_stack.py"
+    command = [sys.executable, "-B", str(launcher), "gsd-handoff",
+               "--project", str(project), "--state-dir", str(state_dir), "--profile", "personal",
+               "--delivery-id", delivery_id, "--remote", "fixture/gsd", "--base", "main",
+               "--title", "Verified fixture changes", "--reviewer", "fixture-independent-reviewer"]
+    client = PtyClient(command, project, env)
+    try:
+        for prompt, answer in interactions:
+            assert client.wait(lambda output: prompt in output, 12), client.visible()
+            client.submit(answer)
+        assert client.wait(lambda _: client.process.poll() is not None, 20), client.visible()
+        while client.pump(.1):
+            pass
+        return client.process.returncode, client.visible()
+    finally:
+        client.close()
+
+
+def run_restart_scenario(binary, profile):
+    """Resume the same native TUI session with a verified scoped edit invalidated."""
+    reset_provider()
+    plan = deepcopy(PLAN)
+    plan["requirements"][-1]["text"] = "repair only a failed check"
+    plan["phases"][1]["tasks"] = [plan["phases"][1]["tasks"][0]]
+    approved = APPROVED - {"tests/denied.py"}
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    with gateway_session(GSDWaveProvider) as fixture, tempfile.TemporaryDirectory(prefix="opencode-gsd-restart-") as tmp:
+        root = Path(tmp).resolve()
+        project, env, _ = prepare_fixture(fixture, root, binary)
+        env.update(TERM="xterm-256color", LANG="en_US.UTF-8", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        fixture_git(project, env, "init", "-b", "main")
+        fixture_git(project, env, "add", "src/input.txt", "tests/denied.py")
+        fixture_git(project, env, "commit", "-m", "GSD restart fixture")
+        base_head = fixture_git(project, env, "rev-parse", "HEAD")
+        fixture_git(project, env, "switch", "-c", "gsd-fixture")
+        state_dir = root / "recovery"
+        configure_orchestrator(fixture, root, env, {
+            "objective": APPROVED_PROMPT, "approved": sorted(approved), "plan": plan,
+            "recovery": {"stateDir": str(state_dir), "profile": profile},
+        })
+
+        def submit_plan(api, address, session, request_number):
+            title = "GSD restart fixture"
+            client = PtyClient([str(binary), "--server", address, "--session", session], project, env)
             try:
-                session = poll(lambda: find(api("/api/session", {"title": "GSD wave fixture"}), "ses_"))
-                ref = "/api/session/" + session
-                api(ref + "/prompt", {"text": "Execute the approved phased GSD plan"})
-                answered = drive_orchestrator(
-                    api, ref, lambda: bool(GSDWaveProvider.orchestrator_result),
-                )
-                assert len(answered) == 4, (answered, GSDWaveProvider.orchestrator_result)
-                assert GSDWaveProvider.orchestrator_calls == 1
-                # OpenCode wraps a nonzero dispatch in a JSON tool error.
-                # Check the actual final report, never a quoted substring in a prompt.
+                assert client.wait_rendered(lambda screen: title in screen, 12), "TUI did not open the fixture session"
+                GSDWaveProvider.orchestrator_result = ""
+                client.submit(APPROVED_PROMPT)
+                forms = drive_orchestrator(api, "/api/session/" + session,
+                                           lambda: bool(GSDWaveProvider.orchestrator_result),
+                                           sleep=client.pump)
                 result = GSDWaveProvider.orchestrator_result
-                if result.lstrip().startswith("{"):
-                    result = json.loads(result)["error"]["message"]
-                report = json.loads(result.strip().splitlines()[-1].removeprefix("dispatch: "))
-                assert report == {
-                    "status": "partial", "accepted": ["alpha", "beta", "join", "repair"],
-                    "blocked": [], "denied": ["denied"], "failed": [],
-                }, report
-                assert GSDWaveProvider.overlap
-                assert Counter(GSDWaveProvider.delivery_calls) == Counter({
-                    ("alpha", False): 1, ("beta", False): 1,
-                    ("repair", False): 1, ("repair", True): 1,
-                }), GSDWaveProvider.delivery_calls
-                assert GSDWaveProvider.tester_calls == ["denied"]
-                assert len(GSDWaveProvider.review_started) == 1, GSDWaveProvider.review_started
-                review_id, prior = GSDWaveProvider.review_started[0]
-                assert review_id == "join", review_id
-                assert (("src/alpha.txt", "src/input.txt"), True) in prior, prior
-                assert (("src/beta.txt", "src/input.txt"), True) in prior, prior
-                repair_checks = [matched for paths, matched in GSDWaveProvider.verified_paths
-                                 if paths == ("src/input.txt", "src/repair.txt")]
-                assert repair_checks == [False, True], repair_checks
-                assert GSDWaveProvider.denial_observed(project)
-                for path, expected in EXPECTED_FILES.items():
-                    assert (project / path).read_text(encoding="utf-8") == expected, path
+                assert "accepted: alpha, beta, join, repair" in result, result
+                assert client.wait_rendered(
+                    lambda screen: f"Fixture orchestration complete {request_number}" in screen, 12), result
+                return forms
             finally:
-                process.terminate()
-                process.wait(timeout=10)
+                client.close()
+
+        with orchestrator_server(binary, project, env, root / "initial.log") as (api, address):
+            session = poll(lambda: find(api("/api/session", {"title": "GSD restart fixture"}), "ses_"))
+            assert len(submit_plan(api, address, session, 1)) == 4
+
+        store = gsd_recovery.open_project_store(state_dir, project, profile=profile)
+        delivery_id, = store.list_deliveries(owner=owner, authorized=True)
+        assert f"GSD recovery delivery: {delivery_id}" in GSDWaveProvider.orchestrator_result
+        initial = store.get_delivery(delivery_id, owner=owner, authorized=True)
+        assert all(task["status"] == "accepted" for task in initial["tasks"]), initial["tasks"]
+        assert Counter(GSDWaveProvider.delivery_calls) == Counter({
+            ("alpha", False): 1, ("beta", False): 1, ("repair", False): 1, ("repair", True): 1,
+        }), GSDWaveProvider.delivery_calls
+        (project / "src/alpha.txt").write_text("stale accepted evidence\n", encoding="utf-8")
+        unrelated = project / "unrelated.txt"
+        unrelated.write_text("operator edit\n", encoding="utf-8")
+        GSDWaveProvider.delivery_calls.clear()
+        GSDWaveProvider.review_started.clear()
+
+        with orchestrator_server(binary, project, env, root / "reattached.log") as (api, address):
+            assert len(submit_plan(api, address, session, 2)) == 2
+
+        assert store.list_deliveries(owner=owner, authorized=True) == (delivery_id,)
+        assert GSDWaveProvider.delivery_calls == [("alpha", False)], GSDWaveProvider.delivery_calls
+        assert [task for task, _ in GSDWaveProvider.review_started] == ["join"], GSDWaveProvider.review_started
+        assert unrelated.read_text(encoding="utf-8") == "operator edit\n"
+        for path in approved:
+            assert (project / path).read_text(encoding="utf-8") == EXPECTED_FILES[path], path
+        final = gsd_recovery.recovery_status(store, delivery_id, owner=owner, authorized=True)
+        assert all(task["status"] == "accepted" for task in final["tasks"]), final["tasks"]
+        assert final["forge_enabled"] == (profile == "personal"), final
+        assert not final["publication_allowed"] and "review" in {gap.name for gap in final["gaps"]}, final
+        print(f"Installed GSD TUI recovered the {profile} delivery after restart, reran only stale work and preserved the unrelated edit.")
+
+        if profile == "personal":
+            fixture_git(project, env, "add", "--", *sorted(approved))
+            fixture_git(project, env, "commit", "-m", "Verified fixture changes")
+            feature_head = fixture_git(project, env, "rev-parse", "HEAD")
+            calls, publisher_launcher = fixture_pr_publisher(root, env, base_head, feature_head)
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type revalidate", "revalidate"),))
+            assert code == 2 and "revalidated; rerun invalidated tasks" in output and not calls.exists(), output
+
+            with orchestrator_server(binary, project, env, root / "post-commit.log") as (api, address):
+                assert len(submit_plan(api, address, session, 3)) == 4
+
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type record-review", "record-review"),))
+            assert code == 2 and "no publisher can enforce the exact reviewed revisions" in output, output
+            assert not calls.exists(), "the installed GitHub path attempted publication"
+            code, output = run_handoff(project, env, state_dir, delivery_id, (("Type publish", "publish"),),
+                                       publisher_launcher=publisher_launcher)
+            assert code == 0 and "gsd-handoff: published" in output and "tracker reconciliation" in output, output
+            assert "https://github.com/fixture/gsd/pull/7" in output, output
+            code, output = run_handoff(project, env, state_dir, delivery_id)
+            assert code == 0 and "already_published" in output, output
+            recorded, = calls.read_text(encoding="utf-8").splitlines()
+            revisions = json.loads(recorded)
+            assert (revisions["head_oid"], revisions["base_oid"]) == (feature_head, base_head)
+            print("Installed GitHub handoff stopped before PR creation. Conditional fixture publication bound both commits and replay created zero duplicates.")
 
 
 def run_scenario(binary):
@@ -601,7 +795,10 @@ def main():
     if not args.binary:
         parser.error("Supply --binary /path/to/opencode or set OPENCODE_TEST_BINARY")
     run_scenario(args.binary)
-    run_orchestrator_scenario(Path(args.binary).expanduser().resolve(strict=True))
+    binary = Path(args.binary).expanduser().resolve(strict=True)
+    run_orchestrator_scenario(binary)
+    for profile in ("work", "personal"):
+        run_restart_scenario(binary, profile)
 
 
 if __name__ == "__main__":

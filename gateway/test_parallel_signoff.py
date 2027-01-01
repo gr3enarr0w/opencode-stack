@@ -33,6 +33,10 @@ class SignoffTests(unittest.TestCase):
         together = self.commands(workers=3, signoff=True, reverse_jobs=True)
         self.assertEqual(Counter(together), Counter(offline) | Counter(live))
         self.assertEqual(len(together), len(offline) + 1)
+        handoff_runs = [args for args, _ in offline if args[2].endswith('test_session_handoff_integration.py')]
+        self.assertEqual(len(handoff_runs), 2)
+        for flag in ('--suite', '--require-interactive-fork'):
+            self.assertEqual(sum(flag in args for args in handoff_runs), 1)
         # The Go affinity probe is the first independent job. Only the
         # shared-gateway bootstrap preceding it must keep serial order.
         first_job = next(i for i, (args, _) in enumerate(offline)

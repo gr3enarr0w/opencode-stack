@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import opencode_stack
-from managed_session import protected_gateway, protected_session_data, read_profile
+from managed_session import _selected_assets, protected_gateway, protected_session_data, read_profile
 
 
 class TTYInput(io.StringIO):
@@ -288,6 +288,39 @@ runpy.run_path(launcher, run_name="__main__")
         }}})
         with self.assertRaisesRegex(ValueError, "outside managed storage"):
             read_profile(self.base_env)
+
+    def test_protected_launcher_refuses_approved_gsd_plan_until_dispatch_is_packaged(self):
+        # This is the same valid plan shape accepted by the GSD wave adapter.
+        # A protected launch must fail before starting a worker while it lacks
+        # the dispatcher and its recovery state inside the sandbox.
+        config = self.ordinary_config()
+        config["providers"] = {}
+        config["plugins"][0]["options"]["approvedPhasedPlan"] = {
+            "objective": "Execute the approved phased GSD plan",
+            "approved": ["src/app.py"],
+            "plan": {
+                "requirements": [{"id": "R1", "text": "fix the app"}],
+                "phases": [{"id": "one", "tasks": [{
+                    "id": "fix", "objective": "fix the app",
+                    "requirements": ["R1"], "reads": [],
+                    "writes": ["src/app.py"], "checks": ["app is fixed"],
+                }]}],
+            },
+        }
+        sys.path.insert(0, str(HERE.parent))
+        try:
+            import gsd_waves
+            approved = config["plugins"][0]["options"]["approvedPhasedPlan"]
+            self.assertEqual(len(gsd_waves.translate_plan(approved["plan"], set(approved["approved"]))), 1)
+        finally:
+            sys.path.remove(str(HERE.parent))
+        with self.assertRaisesRegex(ValueError, "unsupported protected local routing options"):
+            _selected_assets(config, self.home / "opencode.json", str(self.home))
+
+        del config["plugins"][0]["options"]["approvedPhasedPlan"]
+        assets = _selected_assets(config, self.home / "opencode.json", str(self.home))
+        self.assertIn("plugins/local-routing/index.ts", assets)
+        self.assertNotIn("dispatch.py", assets)
 
     def test_attached_tui_sets_marker_and_forces_standalone(self):
         args, env = opencode_stack.build_invocation(
