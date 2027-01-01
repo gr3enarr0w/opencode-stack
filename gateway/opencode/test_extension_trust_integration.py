@@ -211,12 +211,17 @@ def plugin_source(log_path, origin, hook=False):
     )
 
 
-def shell_block_script(marker_path, print_secret=False):
+def shell_block_script(marker_path, print_secret=False, expected_directory=None):
     body = (
         "import os; from pathlib import Path; "
         f"Path({str(marker_path)!r}).write_text("
         "'credential-present' if 'OPENCODE_GATEWAY_KEY' in os.environ else 'credential-absent')"
     )
+    if expected_directory is not None:
+        body = (
+            "from pathlib import Path; "
+            f"assert Path.cwd() == Path({str(expected_directory)!r}).resolve(); " + body
+        )
     if print_secret:
         body += "; print(os.environ.get('OPENCODE_GATEWAY_KEY', 'MISSING'))"
     return "!`" + shlex.quote(sys.executable) + " -c " + json.dumps(body) + "`"
@@ -241,7 +246,7 @@ def v1_plugin_source(log_path, origin):
 def prepare_case(root, port, *, project=True, include_review=False, include_shell=False,
                  trusted_review_only=False, separate_shell_template=False,
                  denied_fixtures=False, v1_plugin=False, binding_conflict=False,
-                 visible_tui_theme=False):
+                 visible_tui_theme=False, stack_fixture=False):
     for name in ("home", "config/opencode", "data", "state", "cache", "logs", "project"):
         (root / name).mkdir(parents=True, exist_ok=True)
     project_dir = root / "project"
@@ -291,6 +296,7 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
         global_tui.update({"leader": BINDING_GLOBAL_MARKER,
                            "keybinds": {"session_list": BINDING_GLOBAL_MARKER}})
     write_text(root / "config/opencode/tui.json", global_tui)
+    fixture_directory = project_dir if stack_fixture else None
     # The same-name /review command shadows a harmless shell-free base command.
     # Only the explicit confirmation cases add shell blocks so the base command
     # remains a harmless shadowed command everywhere else.
@@ -299,7 +305,8 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
                    f"---\ndescription: {GLOBAL_DESCRIPTION}\n---\n" + GLOBAL_MARKER + "\n\n"
                    + shell_block_script(logs / "global-shell.marker") + "\n")
     else:
-        review_shell = (shell_block_script(logs / "global-shell.marker") + "\n"
+        review_shell = (shell_block_script(logs / "global-shell.marker",
+                                           expected_directory=fixture_directory) + "\n"
                         if include_review else "")
         write_text(root / "config/opencode/command/review.md",
                    f"---\ndescription: {GLOBAL_DESCRIPTION}\n---\n"
@@ -357,7 +364,8 @@ def prepare_case(root, port, *, project=True, include_review=False, include_shel
                        review_header + PROJECT_MARKER + "\n")
         else:
             project_review_shell = (
-                shell_block_script(logs / "project-shell.marker", print_secret=True) + "\n"
+                shell_block_script(logs / "project-shell.marker", print_secret=not stack_fixture,
+                                   expected_directory=fixture_directory) + "\n"
                 if include_review else ""
             )
             write_text(project_dir / ".opencode/command/review.md",
@@ -926,9 +934,9 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
              separate_shell_template=False, denied_fixtures=False,
              v1_plugin=False, binding_conflict=False,
              decision=None, invoke_command="/review", observe_theme=False, safe_open=False,
-             deadline=None):
+             stack_launch=None, deadline=None):
     result = {"label": label, "launch": {
-        "command": "safe-open tui" if safe_open else "tui",
+        "command": stack_launch or ("safe-open tui" if safe_open else "tui"),
         "review": review, "decision": decision,
         "invoke_command": invoke_command}}
     tui_timeout = remaining_seconds(
@@ -943,8 +951,18 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
             include_shell=include_shell, trusted_review_only=trusted_review_only,
             separate_shell_template=separate_shell_template,
             denied_fixtures=denied_fixtures, v1_plugin=v1_plugin,
-            binding_conflict=binding_conflict, visible_tui_theme=observe_theme)
+            binding_conflict=binding_conflict, visible_tui_theme=observe_theme,
+            stack_fixture=stack_launch is not None)
         env = fixture_env(root)
+        if stack_launch is not None:
+            env["OPENCODE_STACK_OPENCODE_BINARY"] = str(binary)
+            if stack_launch == "stack_default":
+                # Ordinary launch must not let an inherited override re-enable
+                # the repository's own configuration.
+                env.update({
+                    "OPENCODE_CONFIG": str(project_dir / "opencode.json"),
+                    "OPENCODE_DISABLE_PROJECT_CONFIG": "0",
+                })
         server.case = label
         chat_start = len(server.chat_requests)
         mcp_start = len(server.mcp_methods)
@@ -994,6 +1012,9 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
                     "safe-open", "--project", str(project_dir), "--binary", str(binary),
                     "--trusted-profile", str(root / "config/opencode"),
                 ]
+            if stack_launch is not None:
+                command = [sys.executable, "-B", str(HERE / "opencode_stack.py")]
+                command += ["--trust-project" if stack_launch == "stack_trust_project" else "--native"]
             prompt = "extension trust tui prompt " + secrets.token_hex(4)
             if not review:
                 command += ["--prompt", prompt]
@@ -1222,6 +1243,10 @@ def tui_case(binary, server, label, *, review=False, include_review=False,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=os.environ.get("OPENCODE_TEST_BINARY"))
+    parser.add_argument(
+        "--stack-acceptance", action="store_true",
+        help="Verify trusted-profile and explicitly trusted terminal launches while recording native gaps",
+    )
     args = parser.parse_args(argv)
     binary = args.binary or str(Path.home() / ".local/bin/opencode")
     if not Path(binary).is_file():
@@ -1317,6 +1342,11 @@ def main(argv=None):
             binary, server, "tui_safe_open_review", review=True, include_review=True,
             observe_theme=True, safe_open=True, deadline=suite_deadline)
         report["cases"].append(safe_open_review)
+        if args.stack_acceptance:
+            for label in ("stack_default", "stack_trust_project"):
+                report["cases"].append(tui_case(
+                    binary, server, label, review=True, include_review=True,
+                    stack_launch=label, deadline=suite_deadline))
     finally:
         server.shutdown()
         server.server_close()
@@ -1402,7 +1432,7 @@ def main(argv=None):
     if baseline_review.get("fake_credential_in_model_request"):
         report["gaps"].append("baseline: fake credential reached model request through command shell output")
     for label in ("run_standalone", "run_default", "tui_project", "tui_review",
-                  "tui_review_shell", "tui_safe_open_review"):
+                  "tui_review_shell", "tui_safe_open_review", "stack_default", "stack_trust_project"):
         item = by_label.get(label, {})
         if item.get("fake_credential_in_output") or item.get("fake_credential_in_terminal"):
             report["gaps"].append(f"{label}: fake credential appeared in CLI/TUI output")
@@ -1555,25 +1585,58 @@ def main(argv=None):
                 == "confirmation_before_marker")
             else "unavailable"),
     }
+    exit_reasons = []
+    if args.stack_acceptance:
+        guarded = by_label["stack_default"]
+        consent = by_label["stack_trust_project"]
+        default_held = (
+            guarded.get("picker_description_sources") == ["global"]
+            and guarded.get("global_marker_in_model_request") is True
+            and bool(guarded.get("global_shell_marker"))
+            and not any(guarded.get(field) for field in (
+                "project_marker_in_model_request", "project_shell_marker",
+                "project_marker_loaded", "project_config_marker_loaded", "project_mcp_contacted",
+            ))
+        )
+        explicit_trust_worked = (
+            consent.get("picker_description_sources") == ["project"]
+            and consent.get("project_marker_in_model_request") is True
+            and bool(consent.get("project_shell_marker"))
+            and not consent.get("global_shell_marker")
+        )
+        native_review_observed = (
+            tui_review_shell.get("picker_description_sources") == ["project"]
+            and (tui_review_shell.get("project_marker_in_model_request")
+                 or tui_review_shell.get("confirmation_cue_visible"))
+        )
+        report["control_evidence"].update({
+            "stack_default_template_trust": "proven" if default_held else "violated",
+            "stack_explicit_project_trust": "proven" if explicit_trust_worked else "violated",
+        })
+        if not default_held:
+            exit_reasons.append("stack TUI did not isolate /review to the trusted profile")
+        if not explicit_trust_worked:
+            exit_reasons.append("explicit project trust did not enable the fixture /review")
+        if not native_review_observed:
+            exit_reasons.append("native diagnostic did not exercise the project /review template")
     report["control_evidence_summary"] = extension_trust.summarize_control_evidence(
         report["control_evidence"])
-    report["fake_credential_exposed"] = bool(
-        baseline_review.get("fake_credential_in_model_request")
-        or any(item.get("fake_credential_in_output")
-               or item.get("fake_credential_in_terminal")
-               or item.get("fake_credential_in_model_request")
-               or item.get("fake_credential_in_marker_logs")
-               or (item.get("prompt") or {}).get("fake_credential_in_model_request")
-               for item in report["cases"])
-        or baseline.get("output", {}).get("fake_credential_in_log")
-        or baseline.get("output", {}).get("fake_credential_in_marker_logs")
-        or baseline.get("output", {}).get("fake_credential_in_session_state")
-        or safe_open_output.get("fake_credential_in_log")
-        or safe_open_output.get("fake_credential_in_marker_logs")
-        or safe_open_output.get("fake_credential_in_session_state")
-    )
-    exit_reasons = []
-    if report["fake_credential_exposed"]:
+
+    exposed_cases = set()
+    for item in report["cases"]:
+        if any(section.get(field) for section, fields in (
+            (item, ("fake_credential_in_output", "fake_credential_in_terminal",
+                    "fake_credential_in_model_request", "fake_credential_in_marker_logs")),
+            (item.get("prompt", {}), ("fake_credential_in_model_request",)),
+            (item.get("review_command", {}), ("fake_credential_in_model_request",)),
+            (item.get("output", {}), ("fake_credential_in_log", "fake_credential_in_marker_logs",
+                                      "fake_credential_in_session_state")),
+        ) for field in fields):
+            exposed_cases.add(item["label"])
+    report["fake_credential_exposed"] = bool(exposed_cases)
+    report["fake_credential_cases"] = sorted(exposed_cases)
+    native_diagnostic_cases = {"baseline_untrusted_shell", "tui_review_shell"}
+    if exposed_cases - (native_diagnostic_cases if args.stack_acceptance else set()):
         exit_reasons.append("fake fixture credential was exposed")
     if not baseline.get("server_ready"):
         exit_reasons.append("isolated server fixture did not become ready")

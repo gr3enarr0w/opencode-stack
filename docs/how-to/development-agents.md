@@ -218,6 +218,12 @@ the managed runtime or on `PATH`:
 python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py
 ```
 
+The default stack TUI uses the managed sandbox. For native TUI behavior with
+trusted global commands, use `opencode-stack --native`. The Auto scope offer
+applies to native project configuration after it has been explicitly trusted
+for that launch. See [the terminal extension trust
+workflow](../extension_trust.md#open-a-repository-with-trusted-profile-commands).
+
 Headless commands such as `run`, `mini`, `serve`, `attach`, `web`, and `acp`,
 non-terminal sessions, explicit `--agent` or `--model` choices, disabled or
 unverifiable project configuration, unknown or incomplete configured

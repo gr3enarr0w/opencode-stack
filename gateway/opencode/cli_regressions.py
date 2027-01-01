@@ -103,6 +103,8 @@ def run(binary, *, live=False, workers=None, signoff=False):
             scenario(args.copy(), 240)  # Live check in addition to the isolated fixture.
         if name == "engram_form" and not live:
             args.append("--fixture-services")
+        if name == "extension_trust":
+            args.append("--stack-acceptance")
         if name in ("auto_cache_recovery", "attention", "worktree_isolation", "index_comparison", "approvals", "lsp", "compaction", "gsd_install", "gsd_intake", "gateway_stream", "team_dispatch", "remote_tasks", "gsd_waves", "gateway_accounts", "prompt_preparation"):
             args.extend(["--binary", binary])
         if name == "run_pause":

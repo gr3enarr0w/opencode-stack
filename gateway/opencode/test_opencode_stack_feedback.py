@@ -301,6 +301,18 @@ runpy.run_path(launcher, run_name="__main__")
         ])
         self.assertEqual(env[opencode_stack.INTERACTIVE_SCOPE_MARKER], "standalone")
 
+    def test_default_tui_disables_project_loading_and_uses_only_normal_profile(self):
+        _, env = opencode_stack.build_invocation(
+            ["--prompt", "hello"], attached=True,
+            env={**self.base_env, "OPENCODE_DISABLE_PROJECT_CONFIG": "0",
+                 "OPENCODE_CONFIG": "opencode.json",
+                 "OPENCODE_CONFIG_DIR": ".opencode",
+                 "OPENCODE_CONFIG_CONTENT": '{"commands": {}}'},
+        )
+        self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        for key in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+            self.assertNotIn(key, env)
+
     def test_native_choice_marks_attached_tui_for_standalone_opt_out(self):
         args, env = opencode_stack.build_invocation(
             ["--prompt", "hello"], attached=True, env=self.base_env,
@@ -358,7 +370,8 @@ runpy.run_path(launcher, run_name="__main__")
                     env={**self.base_env, opencode_stack.INTERACTIVE_SCOPE_MARKER: "standalone"},
                     scope_decision=opencode_stack.SCOPE_DECISION_KEEP_NATIVE,
                 )
-                self.assertEqual(forwarded, args)
+                expected = ["--standalone", *args] if args in ([], ["--prompt", "hello"]) else args
+                self.assertEqual(forwarded, expected)
                 self.assertNotIn(opencode_stack.INTERACTIVE_SCOPE_MARKER, env)
         for args in (["--version"], ["--help"], ["--standalone", "--version"]):
             with self.subTest(tty_no_op=args):
@@ -699,14 +712,21 @@ runpy.run_path(launcher, run_name="__main__")
         self.assertEqual(captured, {})
         self.assertEqual(output, "")
 
-    def write_binary(self, path, *, executable=True):
+    def write_binary(self, path, *, executable=True, supports_project_config=True):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            "with open(os.environ['FAKE_OUTPUT'], 'w') as stream:\n"
+            "import json, os, pathlib, sys\n"
+            "if sys.argv[1:] == ['--standalone', 'debug', 'config']:\n"
+            "    paths = [pathlib.Path(os.environ['XDG_CONFIG_HOME']) / 'opencode/opencode.json']\n"
+            f"    if not {supports_project_config!r} or os.environ['OPENCODE_DISABLE_PROJECT_CONFIG'] == '0':\n"
+            "        paths.append(pathlib.Path.cwd() / 'opencode.json')\n"
+            "    print(json.dumps([{'path': str(path)} for path in paths if path.is_file()]))\n"
+            "    sys.exit(0)\n"
+            f"with open({str(self.root / 'output.json')!r}, 'w') as stream:\n"
             "    json.dump({'args': sys.argv[1:], 'marker': os.environ.get("
-            "'OPENCODE_STACK_INTERACTIVE_SCOPE')}, stream)\n"
+            "'OPENCODE_STACK_INTERACTIVE_SCOPE'), 'disable': os.environ.get("
+            "'OPENCODE_DISABLE_PROJECT_CONFIG')}, stream)\n"
         )
         if executable:
             path.chmod(0o755)
@@ -749,6 +769,78 @@ runpy.run_path(launcher, run_name="__main__")
                 binary, args, child_env = execute.call_args.args
                 self.assertEqual((binary, args), ("/fake/opencode", ["/fake/opencode", flag]))
                 self.assertNotIn(opencode_stack.INTERACTIVE_SCOPE_MARKER, child_env)
+
+    def run_entrypoint(self, *args, attached, env_updates=None, supported=True, expected=0):
+        bin_dir = self.root / "bin"
+        fake = self.write_binary(bin_dir / "opencode", supports_project_config=supported)
+        output = self.root / "output.json"
+        env = {
+            "PATH": str(bin_dir),
+            "HOME": str(self.home),
+        }
+        if env_updates is not None:
+            env.update(env_updates)
+        mode = [] if args and args[0] == "--trust-project" else ["--native"]
+        command = [sys.executable, "-B", str(HERE / "opencode_stack.py"), *mode, *args]
+        if attached:
+            import pty
+
+            master, slave = pty.openpty()
+            try:
+                proc = subprocess.Popen(
+                    command, stdin=slave, stdout=slave, stderr=slave, env=env,
+                    cwd=self.root)
+                os.close(slave)
+                slave = None
+                return_code = proc.wait(timeout=10)
+            finally:
+                if slave is not None:
+                    os.close(slave)
+                os.close(master)
+        else:
+            result = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env, timeout=10, cwd=self.root)
+            return_code = result.returncode
+        self.assertEqual(return_code, expected)
+        self.assertTrue(fake.is_file())
+        if expected:
+            self.assertFalse(output.exists())
+            return None
+        return json.loads(output.read_text())
+
+    def test_entrypoint_executes_with_marker_only_for_attached_tui(self):
+        result = self.run_entrypoint(
+            "--agent", "plan", "--model", "local-gateway/work", "--prompt", "hi",
+            attached=True,
+            env_updates={opencode_stack.INTERACTIVE_SCOPE_MARKER: "stale"},
+        )
+        self.assertEqual(result["args"], [
+            "--standalone", "--agent", "plan", "--model", "local-gateway/work",
+            "--prompt", "hi",
+        ])
+        self.assertEqual(result["marker"], "standalone")
+
+        detached = self.run_entrypoint("--prompt", "hi", attached=False)
+        self.assertEqual(detached["args"], ["--standalone", "--prompt", "hi"])
+        self.assertIsNone(detached["marker"])
+        self.assertEqual(detached["disable"], "1")
+
+    def test_tui_refuses_unverified_project_config_control_before_launch(self):
+        self.run_entrypoint(attached=True, supported=False, expected=2)
+
+    def test_tui_refuses_external_server_before_launch(self):
+        self.run_entrypoint("--server", "http://127.0.0.1:1", attached=True, expected=2)
+
+    def test_tui_positional_directory_and_explicit_project_trust(self):
+        result = self.run_entrypoint("./project", attached=True)
+        self.assertEqual(result["args"], ["--standalone", "./project"])
+        self.assertEqual(result["disable"], "1")
+
+        result = self.run_entrypoint("--trust-project", "./project", attached=True,
+                                     supported=False)
+        self.assertEqual(result["args"], ["--standalone", "./project"])
+        self.assertIsNone(result["disable"])
 
 
 if __name__ == "__main__":

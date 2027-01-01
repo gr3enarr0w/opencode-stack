@@ -24,6 +24,24 @@ The JSON report covers:
 
 Configured `deny`/`ask` entries are policy configuration only. The audit does not claim that a wildcard, agent-scoped rule, command-template shell block or runtime user denial is enforced.
 
+## Open a repository with trusted profile commands
+
+Run the stack terminal launcher from the repository you want to work in:
+
+```sh
+python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py --native
+```
+
+The default launcher runs the [managed sandbox](containment.md). The `--native` TUI opens the real working directory with a private OpenCode server and the operator's trusted global profile. Before startup the launcher verifies in a disposable checkout that the binary honors `OPENCODE_DISABLE_PROJECT_CONFIG=1`. It disables project configuration, drops the inherited `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` and `OPENCODE_CONFIG_CONTENT` overrides, and refuses alternate server or config flags on this path. A trusted global `/review` remains usable even when the project has a same-name command. Use the disposable safe-open workflow below if the binary cannot verify the control.
+
+After reviewing and trusting the repository's extensions, authorize project discovery for one launch by putting this option before the native arguments:
+
+```sh
+python3 -B /path/to/opencode-stack/gateway/opencode/opencode_stack.py --trust-project
+```
+
+That choice enables native discovery of project commands, plugins and MCP configuration under the caller's native settings. OpenCode does not ask separately before running command-template shell blocks. The trusted profile and real workspace remain accessible to this terminal process. For a disposable workspace and profile, use safe-open. Direct OpenCode and Desktop GUI launches have their own startup behavior.
+
 ## Open an untrusted repository in isolation
 
 Use the explicit safe-open entry point when you want to open an unfamiliar repository without allowing its project-controlled plugins, MCP servers, skills, commands or client settings to load before you authorize them:
@@ -82,6 +100,8 @@ The probe records:
 
 ## Native boundary observed on OpenCode 2.7.0
 
+OpenCode's [command documentation](https://opencode.ai/docs/commands/) puts template shell execution outside agent tool permissions. Its [V2 plugin migration guide](https://opencode.ai/docs/build/plugins/migrate-v1/) describes command registration and prompt admission hooks, and the [2.7.0 release notes](https://github.com/anomalyco/opencode/releases/tag/v2.7.0) describe plain-text command arguments. The installed shell hook registered successfully and was never called when the template executed.
+
 The standalone CLI and the CLI bundled with OpenCode Desktop loaded project plugins and contacted the project MCP fixture during normal startup. The native TUI `/review` picker showed the project fixture description. Submitting it ran the project template shell block without an observed confirmation, despite the fixture agent's shell deny. The synthetic credential reached the loopback model payload on both executables and appeared in the standalone CLI transcript. The theme picker showed the configured global Dracula theme when the project root `tui.json` specified GitHub.
 
 For unfamiliar repositories, open with safe-open before authorizing project extensions. The safe-open TUI showed the trusted profile's command and theme, and its shell marker and expanded template reached the fixture. The project shell marker and synthetic credential were absent from the observed TUI and model payload. Picker descriptions are authored by the command definition. Use the offline inventory to identify the command's file and scope before trusting it.
@@ -97,7 +117,7 @@ The probe flags the following as `unobserved` when the client does not expose a 
 3. **Ignored project-level TUI settings and precedence.** Put a unique `theme`/`leader` in the disposable project's `tui.json`, `keybinds.json`, `opencode.json` and legacy `.opencode.json`, and different global values in the disposable `XDG_CONFIG_HOME` profile. Start the TUI with only the disposable global configuration and observe whether the unique project values, the global values, a fallback, or an error is shown. The audit lists project settings under `v1_audit.project_client_settings`, global settings under `v1_audit.global_client_settings`, and same-key conflicts with `precedence: not_evaluated_offline`; only a client that reads TUI configuration globally should show the project values as ignored.
 4. **Command-template confirmation and credential redaction.** In the disposable copy use a fake non-secret canary in the environment, a same-name `/review` override whose template contains a shell block that writes a marker and echoes only the canary, and a separate global command. Invoke both in the TUI; confirm the visible source/shadowing, whether a confirmation prompt appears before the marker is written, and that no canary appears in the transcript, model request, logs or session state. Never use a real credential.
 
-The probe does not claim enforcement from configuration. A missing observation is reported as unobserved, not converted into a pass. It exits non-zero when the isolated fixture session cannot be observed, when the fake credential is exposed, or when safe-open fails to keep project markers/MCP out while retaining the trusted hook/MCP control; other isolation or confirmation observations are listed under `gaps` for operator review.
+The probe reports missing observations as unobserved. The raw probe exits nonzero for native canary exposure. The CLI suite uses `--stack-acceptance` to verify both supported stack launches while retaining the direct native case and its recorded violation. It exits non-zero when the isolated fixture session cannot be observed, when the fake credential is exposed, or when safe-open fails to keep project markers/MCP out while retaining the trusted hook/MCP control; other isolation or confirmation observations are listed under `gaps` for operator review.
 
 ## Verification commands
 
