@@ -1005,6 +1005,50 @@ class GSDRunTests(unittest.TestCase):
             run.assert_not_called()
             waves.assert_not_called()
 
+    def test_resume_rejects_changed_plan_before_revalidation(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6",
+        )
+        changed = deepcopy(phased_plan())
+        changed["phases"][0]["tasks"][0]["objective"] = "different approved work"
+        with patch.object(gsd_recovery.RecoveryStore, "revalidate") as revalidate, \
+                patch.object(dispatch, "main") as runner:
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "does not match"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, changed, project=self.project,
+                    state_dir=state, owner="operator", branch="feature/gsd",
+                    head="a1b2c3d4e5f6", authorized=True,
+                    delivery_id=delivery["delivery_id"],
+                )
+            revalidate.assert_not_called()
+            runner.assert_not_called()
+
+    def test_resume_rejects_reordered_tasks_before_revalidation(self):
+        state = self.project / "recovery-state"
+        state.mkdir(mode=0o700)
+        store = gsd_recovery.open_project_store(state, self.project, profile="work")
+        delivery = store.create_delivery(
+            phased_plan(), sorted(APPROVED), owner="operator", authorized=True,
+            branch="feature/gsd", head="a1b2c3d4e5f6",
+        )
+        changed = deepcopy(phased_plan())
+        changed["phases"][0]["tasks"].reverse()
+        with patch.object(gsd_recovery.RecoveryStore, "revalidate") as revalidate, \
+                patch.object(dispatch, "main") as runner:
+            with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "tasks do not match"):
+                dispatch.orchestrate_approved_plan(
+                    "normal objective", APPROVED, changed, project=self.project,
+                    state_dir=state, owner="operator", branch="feature/gsd",
+                    head="a1b2c3d4e5f6", authorized=True,
+                    delivery_id=delivery["delivery_id"],
+                )
+            revalidate.assert_not_called()
+            runner.assert_not_called()
+
     def test_orchestrator_recovery_rejects_claim_race_after_preflight(self):
         state = self.project / "recovery-state"
         state.mkdir(mode=0o700)

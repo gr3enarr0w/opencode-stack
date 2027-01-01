@@ -909,6 +909,8 @@ class RecoveryStore:
                 next_action = "await-publication-approval"
             elif publication_state is not None:
                 next_action = "reconcile-publication"
+            elif handoff is not None and not acceptance.accepted:
+                next_action = "revalidate-delivery"
             elif handoff is not None:
                 next_action = "publish-handoff"
             elif acceptance.accepted:
@@ -1521,9 +1523,14 @@ class RecoveryStore:
         """Record an externally verified result for an interrupted claim."""
         key = self._effect_key(effect_key)
         normalized = _structured(result, "effect result")
-        result_digest = _digest(normalized)
         with self._tx() as conn:
-            self._delivery_row(conn, delivery_id, owner, authorized)
+            delivery = self._delivery_row(conn, delivery_id, owner, authorized)
+            if key == "handoff:publish":
+                publication = json.loads(delivery["publication"] or "null")
+                if not isinstance(publication, dict) or not publication.get("remote"):
+                    raise RecoveryConflict("publication binding is unavailable")
+                normalized = _validated_pr(normalized, publication["remote"])
+            result_digest = _digest(normalized)
             row = conn.execute(
                 "SELECT * FROM effects WHERE delivery_id=? AND effect_key=?",
                 (delivery_id, key),

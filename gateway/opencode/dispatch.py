@@ -783,13 +783,8 @@ _RECOVERY_TASK_FIELDS = (
 )
 
 
-def _dispatch_recovery_state(context, approved, plan):
-    """Verify the durable binding and return tasks already safe to reuse."""
-    store = context["store"]
-    delivery_id = context["delivery_id"]
-    owner = context["owner"]
-    branch, head = context["branch"], context["head"]
-    delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+def _validate_recovery_binding(store, delivery, approved, plan, branch, head):
+    """Reject a different plan before recovery can mutate persisted state."""
     if delivery["project"] != store.root or delivery["profile"] != store.profile:
         raise gsd_recovery.RecoveryConflict("recovery delivery belongs to another project")
     if set(delivery["approved_paths"]) != set(approved):
@@ -800,7 +795,9 @@ def _dispatch_recovery_state(context, approved, plan):
         )
     saved_tasks = {row["id"]: row["task"] for row in delivery["tasks"]}
     current_tasks = {row["id"]: row for row in plan}
-    if set(saved_tasks) != set(current_tasks):
+    # Task order is part of the wave contract: it decides which conflicting
+    # task runs first. A reordered plan cannot reuse the old delivery state.
+    if list(saved_tasks) != list(current_tasks):
         raise gsd_recovery.RecoveryConflict("delivery tasks do not match the approved plan")
     for task_id, current in current_tasks.items():
         saved = saved_tasks[task_id]
@@ -808,6 +805,16 @@ def _dispatch_recovery_state(context, approved, plan):
             raise gsd_recovery.RecoveryConflict(
                 f"delivery task does not match the approved plan: {task_id}"
             )
+
+
+def _dispatch_recovery_state(context, approved, plan):
+    """Verify the durable binding and return tasks already safe to reuse."""
+    store = context["store"]
+    delivery_id = context["delivery_id"]
+    owner = context["owner"]
+    branch, head = context["branch"], context["head"]
+    delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+    _validate_recovery_binding(store, delivery, approved, plan, branch, head)
     accepted = set()
     for row in delivery["tasks"]:
         status = row["status"]
@@ -1158,12 +1165,10 @@ def _orchestrator_recovery(project, approved, plan, *, state_dir, owner, branch,
         delivery_id = delivery["delivery_id"]
     else:
         delivery_id = existing["delivery_id"]
-        if existing["approved_paths"] != sorted(set(approved)):
-            raise gsd_recovery.RecoveryConflict("delivery approved scope does not match")
-        if (existing["branch"], existing["head"]) != (branch, head):
-            raise gsd_recovery.RecoveryConflict(
-                "branch or head changed; revalidate the delivery first"
-            )
+        _validate_recovery_binding(
+            store, existing, approved,
+            _gsd_waves_module().translate_plan(plan, set(approved)), branch, head,
+        )
         store.revalidate(
             delivery_id, owner=owner, authorized=True, branch=branch, head=head,
         )

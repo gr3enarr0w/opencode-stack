@@ -21,6 +21,8 @@ import gsd_recovery
 import gsd_waves
 import hosted_delivery_adapter
 import tooling_changes
+import tracker_updates
+from reconcile_tracker import issue_snapshot
 
 
 OWNER = "operator"
@@ -147,6 +149,21 @@ class RecoveryStoreTests(unittest.TestCase):
         return self.store.accept_task(
             delivery_id, task_id, owner=self.owner, authorized=True
         )
+
+    def test_restart_status_requires_revalidation_when_prepared_handoff_is_stale(self):
+        delivery = self.store.create_delivery(
+            quick_plan(), ["src/app.py"], owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD, requires_review=False,
+        )
+        delivery_id = delivery["delivery_id"]
+        self.assertTrue(self.finish(delivery_id, "fix").accepted)
+        self.store.prepare_handoff(delivery_id, title="Fix", owner=self.owner, authorized=True)
+        (self.fixture.project / "src/app.py").write_text("changed after verification\n")
+        self.store = self.fixture.open("work")
+        status = self.store.handoff_status(delivery_id, owner=self.owner, authorized=True)
+        self.assertFalse(status["accepted"])
+        self.assertEqual(status["next_action"], "revalidate-delivery")
+        self.assertTrue(status["handoff_prepared"])
 
     def test_quick_fix_persists_across_restart_without_credentials_and_work_profile_is_offline(self):
         secret_marker = "GH_TOKEN_SHOULD_NEVER_BE_STORED_455"
@@ -852,6 +869,46 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.calls.append(payload)
         return {"number": 21, "url": "https://github.com/acme/project/pull/21"}
 
+    def test_tracker_entry_recovers_interrupted_publication_and_replay(self):
+        delivery_id = self.accepted_handoff()
+        class FakeTracker:
+            repo = REMOTE
+        tracker = FakeTracker()
+        args = dict(tracker=tracker, project=self.fixture.project,
+                    state_dir=self.fixture.state, profile="personal",
+                    delivery_id=delivery_id, owner=self.owner, authorized=True,
+                    branch=BRANCH, head=HEAD, title="Reviewed handoff",
+                    broker=self.broker(), session_id="fixture", request_id="publish",
+                    remote=REMOTE)
+        def interrupt(payload):
+            self.calls.append(payload)
+            raise RuntimeError("connection lost after publication")
+        with self.assertRaises(RuntimeError):
+            tracker_updates.resume_gsd_handoff(forge=interrupt, **args)
+        blocked = tracker_updates.resume_gsd_handoff(forge=self.publisher, **args)
+        self.assertEqual((blocked.status, blocked.reason),
+                         ("blocked", "publication-in-flight-reconcile"))
+        with self.assertRaises(ValueError):
+            tracker_updates.resume_gsd_handoff(
+                forge=self.publisher,
+                published_result={"number": 21, "url": "https://github.com/other/repo/pull/21"},
+                **args)
+        pr = {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+        recovered = tracker_updates.resume_gsd_handoff(
+            forge=self.publisher, published_result=pr, **args)
+        self.assertEqual((recovered.status, recovered.pr), ("already_published", pr))
+        replay = tracker_updates.resume_gsd_handoff(forge=self.publisher, **args)
+        self.assertEqual((replay.status, replay.pr), ("already_published", pr))
+        self.assertEqual(len(self.calls), 1)
+        with self.assertRaises(ValueError):
+            tracker_updates.resume_gsd_handoff(forge=self.publisher, **dict(args, remote="other/repo"))
+        with self.assertRaises(PermissionError):
+            tracker_updates.resume_gsd_handoff(forge=self.publisher, **dict(args, authorized=False))
+        stale = tracker_updates.resume_gsd_handoff(
+            forge=self.publisher, **dict(args, head="f" * 12))
+        self.assertEqual((stale.status, stale.reason), ("blocked", "branch-stale"))
+        self.assertEqual(len(self.calls), 1)
+
     def test_adapter_reports_recovery_and_refuses_stale_or_unreviewed_handoff(self):
         # No real publishing occurs: the callback is synthetic and local only.
         before = hosted_delivery_adapter.recovery_handoff_status(
@@ -1176,6 +1233,60 @@ class HostedAdapterRecoveryTests(unittest.TestCase):
         self.assertEqual(stored["publication"]["pr"], published_result)
 
 
+class IsolatedTracker:
+    """In-memory fixture tracker for #91 reconciliation (no git, gh or network)."""
+
+    def __init__(self, commit, issue_row, roadmap_row):
+        self.repo = "acme/project"
+        self.default_branch = "main"
+        self.commit = commit
+        self.rows = {
+            91: dict(issue_row, updated_at="2026-12-01T00:00:00Z"),
+            19: dict(roadmap_row, updated_at="2026-12-01T00:00:00Z"),
+        }
+        self.blobs = {}
+        self.writes = []
+        self.verifications = 0
+
+    def api(self, endpoint, *, paginate=False, patch=None):
+        issue = int(endpoint.rsplit("/", 1)[1])
+        if patch is None:
+            return dict(self.rows[issue])
+        self.writes.append((issue, patch))
+        self.rows[issue].update(patch, updated_at="2026-12-02T00:00:00Z")
+        return dict(self.rows[issue])
+
+    def verify_live_tip(self, expected):
+        if expected != self.commit:
+            raise AssertionError("tip mismatch")
+        self.verifications += 1
+
+    def issue_timeline(self, issue):
+        return []
+
+    def cross_references(self, issue, prs, *, timeline=None):
+        return {91: {21}}[issue] & set(prs)
+
+    def successful_checks(self, main):
+        return {501}
+
+    def git(self, *args, codes=(0,)):
+        if args[:2] == ("ls-tree", "-z"):
+            path = args[-1]
+            oid = self.blobs.get(path)
+            if oid is None:
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            data = f"100644 blob {oid}\t".encode() + os.fsencode(path) + b"\0"
+            return subprocess.CompletedProcess(args, 0, data, b"")
+        raise AssertionError(f"unexpected git command: {args}")
+
+    def update_verified_body(self, issue, body):
+        return self.api(f"issues/{issue}", patch={"body": body})
+
+    def close_verified_issue(self, issue):
+        return self.api(f"issues/{issue}", patch={"state": "closed", "state_reason": "completed"})
+
+
 class HandoffAndPublicationTests(unittest.TestCase):
     def setUp(self):
         self.fixture = Fixture()
@@ -1317,6 +1428,134 @@ class HandoffAndPublicationTests(unittest.TestCase):
                 session_id="desktop-session", request_id="publish-other-remote",
                 forge=publisher, remote="acme/other",
             )
+
+    def test_client_restart_handoff_publishes_one_pr_and_hands_to_isolated_tracker(self):
+        # An isolated completion of a restarted personal-profile handoff: the
+        # accepted handoff is published once (synthetic callback), then #91/#19
+        # reconciliation runs against an in-memory tracker with no Forge writes
+        # on replay.
+        delivery_id = self.accepted_delivery()
+        self.store.record_review(
+            delivery_id, reviewer="independent-reviewer", status="approved",
+            owner=self.owner, authorized=True,
+        )
+        prepared = self.store.prepare_handoff(
+            delivery_id, title="Fix the app value", owner=self.owner,
+            authorized=True, risks=["Tracker reconciliation follows merge"],
+            links=["https://github.com/acme/project/issues/456"],
+        )
+        self.assertIn("#91 tracker reconciliation required after merge", prepared["body"])
+        self.assertEqual(prepared["reconciliation"]["tracker_issue"], 91)
+
+        # Restart the client before publication; status is read-only.
+        self.store = self.fixture.open("personal")
+        before = Path(self.store.path).read_bytes()
+        status = gsd_recovery.recovery_status(
+            self.store, delivery_id, owner=self.owner, authorized=True,
+            branch=BRANCH, head=HEAD,
+        )
+        self.assertTrue(status["publication_allowed"])
+        self.assertEqual(status["next_action"], "publish-handoff")
+        self.assertEqual(Path(self.store.path).read_bytes(), before)
+
+        broker = self.broker()
+        calls = []
+        def publisher(payload):
+            calls.append(payload)
+            return {"number": 21, "url": "https://github.com/acme/project/pull/21"}
+
+        waiting = self.store.publish_handoff(
+            delivery_id, owner=self.owner, authorized=True, broker=broker,
+            session_id="restart-session", request_id="restart-publish",
+            forge=publisher, remote=REMOTE,
+        )
+        self.assertEqual(waiting.status, "approval_required")
+        self.assertEqual(calls, [])
+        # A further restart preserves the pending approval marker.
+        self.store = self.fixture.open("personal")
+        again = self.store.publish_handoff(
+            delivery_id, owner=self.owner, authorized=True, broker=broker,
+            session_id="restart-session", request_id="restart-publish",
+            forge=publisher, remote=REMOTE,
+        )
+        self.assertEqual(again.status, "approval_required")
+        broker.resolve(waiting.approval["decision_id"], "allow_once")
+        self.store = self.fixture.open("personal")
+        published = self.store.publish_handoff(
+            delivery_id, owner=self.owner, authorized=True, broker=broker,
+            session_id="restart-session", request_id="restart-publish",
+            forge=publisher, remote=REMOTE,
+        )
+        self.assertEqual(published.status, "published")
+        self.assertEqual(published.pr["number"], 21)
+        self.assertEqual(len(calls), 1)
+        self.store = self.fixture.open("personal")
+        replay = self.store.publish_handoff(
+            delivery_id, owner=self.owner, authorized=True, broker=broker,
+            session_id="restart-replay", request_id="restart-replay",
+            forge=publisher, remote=REMOTE,
+        )
+        self.assertEqual(replay.status, "already_published")
+        self.assertEqual(len(calls), 1)
+
+        # Approved handoff to #91: reconcile an isolated tracker against the
+        # verified merged PR and reviewed criteria. Replay never writes again.
+        opencode = "src/app.py"
+        fake_commit = "a" * 40
+        blob_oid = "b" * 40
+        tracker = IsolatedTracker(
+            fake_commit,
+            {"number": 91, "title": "Tracker", "state": "open",
+             "body": "- [ ] Acceptance met\n"},
+            {"number": 19, "title": "Roadmap", "state": "open",
+             "body": f"Plans\n{tracker_updates.START}\nold\n{tracker_updates.END}\n"},
+        )
+        tracker.blobs = {opencode: blob_oid, "test_app.py": blob_oid}
+        criterion = {
+            "id": "c1", "description": "Acceptance met", "status": "met",
+            "note": "verified fixture", "implementation": {opencode: blob_oid},
+            "tests": {"test_app.py": blob_oid}, "checks": [501],
+        }
+        review = {
+            "repo": "acme/project",
+            "main_sha": fake_commit,
+            "reviewer": "independent-reviewer",
+            "issues": [{
+                "number": 91,
+                "snapshot": issue_snapshot(tracker.rows[91])["snapshot"],
+                "complete": True,
+                "related_prs": [21],
+                "criteria": [criterion],
+            }],
+        }
+        merges = [{"number": 21, "merge_sha": fake_commit}]
+        directory = self.fixture.base / "tracker-state"
+        directory.mkdir(mode=0o700)
+        evidence = directory / f"evidence-{fake_commit}.json"
+        evidence.write_text(json.dumps(review))
+        evidence.chmod(0o600)
+        status_state = {}
+
+        def publish_journal(path, data):
+            path.write_text(json.dumps(data))
+            path.chmod(0o600)
+
+        first = tracker_updates.reconcile(
+            tracker, directory, fake_commit, merges, status_state,
+            apply=True, publish=publish_journal,
+        )
+        self.assertEqual(first["result"], "applied")
+        self.assertEqual([issue for issue, _ in tracker.writes], [91, 19])
+        self.assertEqual(tracker.rows[91]["body"], "- [x] Acceptance met\n")
+        self.assertIn("PR #21 at", tracker.rows[19]["body"])
+        writes_after_first = list(tracker.writes)
+        replay_tracker = tracker_updates.reconcile(
+            tracker, directory, fake_commit, merges, status_state,
+            apply=True, publish=publish_journal,
+        )
+        self.assertEqual(replay_tracker["result"], "replayed")
+        self.assertEqual(tracker.writes, writes_after_first)
+        self.assertEqual(len(calls), 1)
 
     def test_manual_denial_and_crashed_publication_are_replay_safe(self):
         denied_id = self.accepted_delivery()

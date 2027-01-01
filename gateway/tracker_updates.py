@@ -18,6 +18,36 @@ OTHER_TASK = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|[0-9]+[.)])\s+\[[ xX]\]")
 UNSAFE_MARKDOWN = re.compile(r"(?mi)^\s*(?:`{3,}|~{3,})|<!--|<\?|<![A-Z]|</?[a-z][\w-]*(?:\s|/?>)")
 
 
+def resume_gsd_handoff(*, tracker, project, state_dir, profile, delivery_id,
+                       owner, authorized, branch, head, title, broker,
+                       session_id, request_id, forge, remote,
+                       base_branch="main", published_result=None,
+                       changes=None, risks=None, links=None):
+    """Resume a reviewed handoff for an explicitly bound tracker and project.
+
+    The caller must independently verify any published_result before supplying
+    it. This entry point does not infer approval from tracker data or read the
+    tracker, and delegates all publication and replay decisions to the adapter.
+    """
+    if authorized is not True:
+        raise PermissionError("explicit current authorization is required")
+    if not isinstance(remote, str) or getattr(tracker, "repo", None) != remote:
+        raise ValueError("tracker repository does not match the approved remote")
+    if not isinstance(branch, str) or not branch or not isinstance(head, str) or not head:
+        raise ValueError("branch and head are required")
+    import gsd_recovery
+    from opencode import hosted_delivery_adapter
+
+    store = gsd_recovery.open_project_store(state_dir, project, profile=profile)
+    return hosted_delivery_adapter.resume_reviewed_handoff(
+        store, delivery_id, owner=owner, authorized=True, title=title,
+        branch=branch, head=head, changes=changes, risks=risks, links=links,
+        broker=broker, session_id=session_id, request_id=request_id,
+        forge=forge, remote=remote, base_branch=base_branch,
+        published_result=published_result,
+    )
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
