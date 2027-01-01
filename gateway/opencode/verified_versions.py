@@ -1,6 +1,6 @@
 """Native OpenCode versions covered by the local integration fixtures."""
 
-SUPPORTED_VERSIONS = ("2.6.7", "2.7.0")
+SUPPORTED_VERSIONS = ("2.7.0",)
 
 
 def canonical_version(value):

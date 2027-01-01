@@ -326,10 +326,10 @@ class SessionHandoffSummaryTests(unittest.TestCase):
         integration = load_handoff_integration()
 
         for banner, canonical in (
-            ("2.6.7\n", "2.6.7"),
-            ("v2.6.7\n", "2.6.7"),
-            ("opencode 2.6.7\n", "2.6.7"),
-            ("opencode v2.6.7\n", "2.6.7"),
+            ("2.7.0\n", "2.7.0"),
+            ("v2.7.0\n", "2.7.0"),
+            ("opencode 2.7.0\n", "2.7.0"),
+            ("opencode v2.7.0\n", "2.7.0"),
         ):
             with self.subTest(banner=banner):
                 self.assertEqual(integration.canonical_version(banner), canonical)
@@ -339,20 +339,20 @@ class SessionHandoffSummaryTests(unittest.TestCase):
                 )
 
         for banner in (
-            "", "2.6.70", "v2.6.70", "opencode v2.6.70", "12.6.7",
-            "2.6.7-beta", "2.6.7.1", "opencode v2.6.8", "2.6.6",
-            "opencode vv2.6.7", "OpenCode v2.6.7", "opencode v2.6.7 extra",
-            "prefix opencode v2.6.7",
+            "", "2.6.7", "2.7.00", "v2.7.00", "opencode v2.7.00", "12.7.0",
+            "2.7.0-beta", "2.7.0.1", "opencode v2.6.8", "2.6.6",
+            "opencode vv2.7.0", "OpenCode v2.7.0", "opencode v2.7.0 extra",
+            "prefix opencode v2.7.0",
         ):
             with self.subTest(banner=banner):
                 with self.assertRaises(integration.PrerequisiteError) as raised:
                     integration.require_baseline_version(banner, 0)
-                self.assertIn("requires OpenCode 2.6.7", str(raised.exception))
+                self.assertIn("requires OpenCode 2.7.0", str(raised.exception))
                 self.assertIn("observed ", str(raised.exception))
 
         with self.assertRaises(integration.PrerequisiteError) as raised:
-            integration.require_baseline_version("opencode v2.6.7\n", 1)
-        self.assertIn("observed opencode v2.6.7", str(raised.exception))
+            integration.require_baseline_version("opencode v2.7.0\n", 1)
+        self.assertIn("observed opencode v2.7.0", str(raised.exception))
 
         with self.assertRaises(integration.PrerequisiteError) as raised:
             integration.require_baseline_version("opencode v2.6.8\n", 0)

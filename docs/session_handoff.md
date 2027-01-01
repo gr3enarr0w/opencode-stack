@@ -50,17 +50,18 @@ live managed-service or installed-profile evidence.
 ## Native capability evidence
 
 [`gateway/opencode/test_session_handoff_integration.py`](../gateway/opencode/test_session_handoff_integration.py)
-is an independent native OpenCode 2.6.7 capability check for session handoff.
+is an independent native OpenCode capability check for session handoff.
 It records what the installed binary actually preserves after a disconnect.
 Coordinated with #426 and the #442 background-job baseline.
 
 ### Prerequisites
 
-- An installed OpenCode **2.6.7** executable, passed with `--binary` or named by
-  `OPENCODE_TEST_BINARY`. The default is `~/.local/bin/opencode`. The `--version`
-  banner may be `2.6.7`, `v2.6.7`, or `opencode v2.6.7`; only that known optional
-  prefix is normalized and the version must otherwise match exactly. Other
-  versions are refused so the report describes a known capability surface.
+- An installed OpenCode **2.7.0 or later** executable, passed with `--binary`
+  or named by `OPENCODE_TEST_BINARY`. The default is `~/.local/bin/opencode`.
+  The fixture accepts the exact versions listed in
+  [`verified_versions.py`](../gateway/opencode/verified_versions.py); update
+  that shared list when a newer version has been verified. The optional
+  `opencode ` and `v` banner prefixes are normalized.
 - Python 3 with the standard library and `git` on `PATH`, for the temporary
   repository and worktree fixture.
 - No hosted credentials or real services. The check does not need LiteLLM,
@@ -253,9 +254,8 @@ a suite failure or retrying the gated action.
 ### Isolated interactive TUI evidence
 
 The installed `/Applications/OpenCode.app/Contents/Resources/opencode-cli`
-reported **2.7.0**. A separate disposable official package reported **2.6.7**.
-In standalone and shared loopback fixture modes on both versions, the
-`/sessions` picker opened the older conversation. The command palette's
+reported **2.7.0**. In standalone and shared loopback fixture modes, the
+`/sessions` picker opened the older conversation, and the command palette's
 `Fork session` → `Full session` created a distinct branch. The branch retained
 source history and received a scripted marker; the source payload stayed
 unchanged. The fixture used isolated HOME/XDG state, a loopback provider and no
@@ -267,8 +267,8 @@ completion of the collector as a pass.
 
 ### Manual TUI verification
 
-1. Use the installed 2.6.7 binary and an operator-prepared disposable workspace
-   and effective profile with only a scripted local provider. Use distinct
+1. Use the installed 2.7.0 or later binary, an operator-prepared disposable
+   workspace and an effective profile with only a scripted local provider. Use distinct
    temporary HOME/XDG state, no personal memory or credentials, and no hosted
    route. Record the binary version, chosen model/profile and connection mode
    without publishing config contents. For shared mode use a separate

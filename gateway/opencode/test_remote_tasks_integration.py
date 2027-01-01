@@ -594,7 +594,7 @@ def main():
     parser.add_argument("--binary", default=default_binary())
     args = parser.parse_args()
     if not args.binary:
-        parser.error("Supply --binary /path/to/opencode (OpenCode 2.6.7 required)")
+        parser.error("Supply --binary /path/to/opencode (verified OpenCode 2.7.0 or later required)")
     binary = Path(args.binary).absolute()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"OpenCode binary is not an executable file: {binary}")
