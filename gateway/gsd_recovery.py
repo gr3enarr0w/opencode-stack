@@ -1362,6 +1362,11 @@ class RecoveryStore:
             branch_changed = supplied is not None and supplied != (
                 delivery["branch"], delivery["head"]
             )
+            if branch_changed and conn.execute(
+                "SELECT 1 FROM effects WHERE delivery_id=? AND effect_key='handoff:publish'",
+                (delivery_id,),
+            ).fetchone():
+                raise RecoveryConflict("Git revision cannot change after publication begins")
             task_rows = list(conn.execute(
                 "SELECT * FROM tasks WHERE delivery_id=? ORDER BY position", (delivery_id,)
             ))

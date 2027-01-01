@@ -329,6 +329,11 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("ref moved before conditional creation", output.getvalue())
         self.assertEqual(observed, [(self.head, self.base_oid)])
         self.assertEqual(created, [])
+        with self.assertRaisesRegex(gsd_recovery.RecoveryConflict, "revision cannot change after publication begins"):
+            self.store.revalidate(self.delivery, owner=self.owner, authorized=True,
+                                  branch="feature", head=remote["head"], require_inactive=True)
+        saved = self.store.get_delivery(self.delivery, owner=self.owner, authorized=True)
+        self.assertEqual((saved["head"], saved["publication"]["state"]), (self.head, "publishing"))
         replay = Terminal()
         self.assertEqual(opencode_stack.main(self.args, stdin=Terminal("publish\n"), stdout=replay), 2)
         self.assertIn("publication-in-flight-reconcile", replay.getvalue())
