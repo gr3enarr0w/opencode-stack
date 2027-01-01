@@ -145,7 +145,7 @@ class HandoffTests(unittest.TestCase):
         with patch("gsd_handoff.subprocess.run") as run:
             run.return_value.stdout = "0" * 40 + "\n"
             with self.assertRaisesRegex(ValueError, "remote branch"):
-                gsd_handoff._publish(payload, self.head, project=self.project, approved_paths=["app.txt"])
+                gsd_handoff._preflight(payload, self.head, project=self.project, approved_paths=["app.txt"])
             self.assertEqual(run.call_count, 1)
 
     def test_post_create_mismatch_remains_in_flight_and_replay_creates_nothing(self):

@@ -30,13 +30,13 @@ def _preflight(payload, expected_head, *, project, approved_paths):
          "--jq", ".sha"], text=True, capture_output=True, check=True, timeout=30, env=env,
     ).stdout.strip()
     if remote_head != expected_head:
-        raise ValueError("remote branch does not match the reviewed commit; reconcile the attempt")
+        raise ValueError("remote branch does not match the reviewed commit")
     base_head = subprocess.run(
         ["gh", "api", f"repos/{payload['remote']}/commits/{quote(payload['base'], safe='')}",
          "--jq", ".sha"], text=True, capture_output=True, check=True, timeout=30, env=env,
     ).stdout.strip()
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_head):
-        raise ValueError("remote base revision is unavailable; reconcile the attempt")
+        raise ValueError("remote base revision is unavailable")
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
@@ -45,7 +45,7 @@ def _preflight(payload, expected_head, *, project, approved_paths):
         env=git_env, text=True, capture_output=True, check=True, timeout=30,
     ).stdout.strip()
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merge_base):
-        raise ValueError("cannot verify the PR base; reconcile the attempt")
+        raise ValueError("cannot verify the PR base")
     changes = subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-C", str(project), "diff", "--no-ext-diff",
          "--no-renames", "--name-only", "-z", merge_base, expected_head, "--"],
@@ -58,7 +58,10 @@ def _preflight(payload, expected_head, *, project, approved_paths):
 
 def _publish(payload, expected_head, *, project, approved_paths):
     """Recheck after approval, then create and verify the claimed PR."""
-    base_head = _preflight(payload, expected_head, project=project, approved_paths=approved_paths)
+    try:
+        base_head = _preflight(payload, expected_head, project=project, approved_paths=approved_paths)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("publication preflight changed; reconcile the in-flight attempt") from None
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     result = subprocess.run(
         ["gh", "pr", "create", "--repo", payload["remote"], "--head", payload["head"],
@@ -221,6 +224,9 @@ def main(argv=None, *, stdin=None, stdout=None, publisher=None):
         if result.pr:
             print(result.pr["url"], file=stdout)
         return 0 if result.status in ("published", "already_published") else 2
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+    except subprocess.SubprocessError:
+        print("gsd-handoff: paused: a Git or GitHub command failed; inspect the publication state before retrying", file=stdout)
+        return 2
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"gsd-handoff: paused: {exc}", file=stdout)
         return 2
