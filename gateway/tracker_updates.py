@@ -4,10 +4,11 @@ from functools import partial
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 
 from check_merge_queue import private_file
-from reconcile_tracker import (Reconciliation, fields, issue_snapshot, number, parse_review,
+from reconcile_tracker import (Reconciliation, fields, guard_tracked_evidence, issue_snapshot, number, parse_review,
                                require, sha256_string, unique_object)
 
 ROADMAP = 19
@@ -46,6 +47,37 @@ def resume_gsd_handoff(*, tracker, project, state_dir, profile, delivery_id,
         forge=forge, remote=remote, base_branch=base_branch, base_oid=base_oid,
         expected_handoff_digest=expected_handoff_digest, published_result=published_result,
     )
+
+
+def deposit_frozen_acceptance(tracker, store, checklist_id, revision, *, owner, authorized):
+    """Route independently reviewed criteria through #91's existing evidence deposit."""
+    from acceptance_checklist import digest as checklist_digest, require_current_issue, tracker_review
+    from reconcile_tracker import deposit_evidence
+
+    frozen, target, review = store.acceptance_checklist_state(
+        checklist_id, owner=owner, authorized=authorized, revision=revision,
+    )
+    require(tracker.repo == frozen["repo"], "tracker repository differs from frozen issue")
+    require(tracker.verify_main(target.revision) == target.revision,
+            "tracker main differs from reviewed candidate")
+    issue = tracker.api(f"issues/{frozen['issue']}")
+    require_current_issue(frozen, issue)
+    landed = [pr["number"] for pr in tracker.merges() if pr["merge_sha"] == target.revision]
+    require(len(landed) == 1, "reviewed revision requires one landed PR")
+    payload = tracker_review(frozen, target, review, project=store.root, merged_pr=landed[0])
+    payload["tracked_checklist"] = {
+        "project": store.root, "state_dir": str(Path(store.path).parent), "profile": store.profile,
+        "owner": owner, "checklist_id": checklist_id, "review_digest": checklist_digest(review),
+    }
+    payload, entries = parse_review(payload)
+    successful = tracker.successful_checks(target.revision)
+    require(all(set(criterion["checks"]) <= successful for entry in entries.values()
+                for criterion in entry["criteria"]),
+            "tracker proof needs current successful checks at the reviewed revision")
+    deposit_evidence(tracker.repo, store.root, payload, entries, target.revision,
+                     {"open_issues": [issue_snapshot(issue)], "closed_issues": []},
+                     allow_tracked_redeposit=True)
+    return payload
 
 
 def digest(value):
@@ -305,6 +337,15 @@ def reconcile(tracker, directory, main, merges, status, *, apply, publish, allow
     if journal["complete"]:
         return dict(result, result="replayed",
                     closed=[issue for issue in sorted(scope) if "closed" in journal["intents"][str(issue)]])
+    with guard_tracked_evidence(review):
+        return _reconcile_current(
+            tracker, main, plan, review, entries, scope, journal, journal_path, result, status,
+            apply=apply, publish=publish, allow_close=allow_close,
+        )
+
+
+def _reconcile_current(tracker, main, plan, review, entries, scope, journal, journal_path, result, status,
+                       *, apply, publish, allow_close):
     intents, proof = prepare(tracker, main, plan, review, entries, scope, journal["intents"],
                              allow_close=allow_close)
     closures = [issue for issue in sorted(scope) if intents[str(issue)].get("close")]

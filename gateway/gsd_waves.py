@@ -20,6 +20,7 @@ from pathlib import Path
 import sys
 
 if __package__:
+    from .acceptance_checklist import validate_wave_checklist
     from .child_brief import REQUIRED_FIELDS, validate_child_brief
     from .development_agents import (
         DIFF_CHECK_COMMANDS,
@@ -33,6 +34,7 @@ if __package__:
     from .planning_decisions import Decision, Event, EventKind
     from .planning_dispatch import DispatchState, dispatch as apply_planning_dispatch
 else:  # Direct discovery from gateway/.
+    from acceptance_checklist import validate_wave_checklist
     from child_brief import REQUIRED_FIELDS, validate_child_brief
     from development_agents import (
         DIFF_CHECK_COMMANDS,
@@ -66,7 +68,7 @@ _TASK_INPUT_KEYS = frozenset((
     "decisions", "evidence", "prerequisites", "worker",
 ))
 _PHASE_KEYS = frozenset(("id", "name", "tasks"))
-_PLAN_KEYS = frozenset(("requirements", "phases"))
+_PLAN_KEYS = frozenset(("requirements", "phases", "tracked_acceptance"))
 
 
 def _text(value, label):
@@ -262,6 +264,8 @@ def translate_plan(phased_plan, approved):
     # Reuse the existing readiness validator for scope, canonical paths,
     # dependency existence/cycles and conflict serialization.
     ready_assignments(resource_plan(tasks), approved_set)
+    if "tracked_acceptance" in phased_plan:
+        validate_wave_checklist(phased_plan["tracked_acceptance"], tasks, approved_set)
     return tasks
 
 
