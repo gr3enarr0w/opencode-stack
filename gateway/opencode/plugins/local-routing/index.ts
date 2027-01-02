@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs"
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir, userInfo } from "node:os"
 import { createConnection } from "node:net"
@@ -12,10 +12,44 @@ import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, producerConsumerGraph, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 import { nativeBehaviorSelected } from "./scope-offer.ts"
 import { createOrchestratorTurnGuard } from "./orchestrator-turn.ts"
-import { admitOwnedRequest } from "./owned-provider.ts"
 
 const shellCredentialName = /(?:^|_)(?:APIKEY|AUTH|AUTHORIZATION|COOKIES?|CREDENTIALS?|KEYS?|PASS|PASSWD|PASSWORD|SECRETS?|TOKENS?)(?:_|$)/i
 const shellConnectionName = /^(?:DATABASE_URL|PGPASSWORD|REDIS_URL)$/i
+
+async function admitOwnedRequest(endpoint: string | undefined, operation: string, request: Request) {
+  if (!endpoint || !/^[0-9a-f]{32}$/.test(operation)) return undefined
+  try {
+    const parent = lstatSync(dirname(endpoint))
+    const status = lstatSync(endpoint)
+    const uid = process.geteuid()
+    if (realpathSync(dirname(endpoint)) !== dirname(endpoint)
+        || !parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077)
+        || !status.isSocket() || status.uid !== uid || (status.mode & 0o077)) return undefined
+    const digest = createHash("sha256")
+      .update(request.method).update("\0").update(request.url).update("\0")
+      .update(await request.clone().text()).digest("hex")
+    const response = await new Promise<string>((accept, reject) => {
+      const socket = createConnection(endpoint)
+      let value = ""
+      socket.setEncoding("utf8")
+      socket.setTimeout(500, () => socket.destroy(new Error("Provider admission unavailable")))
+      socket.on("error", reject)
+      socket.on("connect", () => socket.write(
+        JSON.stringify({ action: "admit", operation, request: digest }) + "\n",
+      ))
+      socket.on("data", chunk => {
+        value += chunk
+        if (value.length > 2048) socket.destroy(new Error("Invalid provider admission"))
+      })
+      socket.on("end", () => accept(value))
+    })
+    const verdict = JSON.parse(response)
+    return verdict.operation === operation && verdict.request === digest && verdict.admitted === true
+      ? digest : undefined
+  } catch {
+    return undefined
+  }
+}
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
