@@ -303,10 +303,14 @@ class OwnedProvider(CustomLogger):
 
 
 def configure(source, destination):
+    import yaml
+
     from provider_profiles import register_callbacks
 
     _private_dir(Path(os.environ[STATUS_ENV]))
-    config = json.loads(Path(source).read_text())
+    config = yaml.safe_load(Path(source).read_text())
+    if not isinstance(config, dict):
+        raise ValueError("owned gateway configuration must be a mapping")
     register_callbacks(config, ["owned_provider.guard"])
     config.setdefault("general_settings", {})["fail_closed_budget_enforcement"] = True
     Path(destination).write_text(json.dumps(config) + "\n")

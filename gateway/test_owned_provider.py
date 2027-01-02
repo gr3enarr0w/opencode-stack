@@ -1,15 +1,18 @@
 """Exercise the durable admission boundary without a provider or credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 try:
-    from .owned_provider import Receipts
+    from .owned_provider import Receipts, STATUS_ENV, configure
     from .owned_provider_binding import OwnedBodyBinding, bound_request, request_digest
 except ImportError:
-    from owned_provider import Receipts
+    from owned_provider import Receipts, STATUS_ENV, configure
     from owned_provider_binding import OwnedBodyBinding, bound_request, request_digest
 
 
@@ -57,6 +60,18 @@ class OwnedProviderReceiptTests(unittest.TestCase):
         operation = "a" * 32
         headers = go_headers({}, {"litellm_session_id": operation}, "fixture-key", "glm-5.3-flash")
         self.assertEqual(headers["x-opencode-session"], operation)
+
+    def test_existing_yaml_launch_keeps_routes_and_registers_the_guard_once(self):
+        root = self.path.parent.resolve()
+        source, enabled = root / "stock.yaml", root / "enabled.yaml"
+        source.write_text("model_list:\n  - model_name: approved\nlitellm_settings:\n  callbacks: [other.guard]\n")
+        with patch.dict(os.environ, {STATUS_ENV: str(root / "provider.sock")}):
+            configure(source, enabled)
+            configure(enabled, enabled)
+        profile = json.loads(enabled.read_text())
+        self.assertEqual(profile["model_list"], [{"model_name": "approved"}])
+        self.assertEqual(profile["litellm_settings"]["callbacks"], ["other.guard", "owned_provider.guard"])
+        self.assertIs(profile["general_settings"]["fail_closed_budget_enforcement"], True)
 
 
 class OwnedProviderBindingTests(unittest.IsolatedAsyncioTestCase):
