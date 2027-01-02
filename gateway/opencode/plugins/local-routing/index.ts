@@ -25,9 +25,11 @@ async function admitOwnedRequest(endpoint: string | undefined, operation: string
     if (realpathSync(dirname(endpoint)) !== dirname(endpoint)
         || !parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077)
         || !status.isSocket() || status.uid !== uid || (status.mode & 0o077)) return undefined
+    const url = new URL(request.url)
+    if (url.search || !["/chat/completions", "/v1/chat/completions"].includes(url.pathname)) return undefined
     const digest = createHash("sha256")
-      .update(request.method).update("\0").update(request.url).update("\0")
-      .update(await request.clone().text()).digest("hex")
+      .update(request.method).update("\0").update(url.pathname).update("\0")
+      .update(new Uint8Array(await request.clone().arrayBuffer())).digest("hex")
     const response = await new Promise<string>((accept, reject) => {
       const socket = createConnection(endpoint)
       let value = ""
@@ -302,6 +304,7 @@ export default Plugin.define({
         }
         event.request.headers.set("x-opencode-owned-operation", ownedOperation)
         event.request.headers.set("x-opencode-owned-request", admission)
+        event.request.headers.set("x-litellm-session-id", ownedOperation)
       }, { providerID: "local-gateway" })
     }
     const dispatchScript = fileURLToPath(new URL("../../dispatch.py", import.meta.url))

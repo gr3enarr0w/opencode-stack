@@ -60,21 +60,27 @@ class ProviderStatus:
             raise ValueError("provider status socket must be absolute and canonical")
         RunSupervisor._ensure_private_directory(self.endpoint.parent)
 
-    def settled(self, operation):
+    def _query(self, action, operation, timeout=0.5):
         try:
             _private_socket(self.endpoint)
             with socket.socket(socket.AF_UNIX) as connection:
-                connection.settimeout(0.5)
+                connection.settimeout(timeout)
                 connection.connect(str(self.endpoint))
-                _send(connection, {"action": "status", "operation": operation})
+                _send(connection, {"action": action, "operation": operation})
                 with connection.makefile("rb") as stream:
-                    reply = _read(stream, 2048)
-            return (set(reply) == {"operation", "state", "continuable"}
-                    and reply["operation"] == operation
-                    and reply["state"] == "settled"
-                    and reply["continuable"] is True)
+                    return _read(stream, 2048)
         except (OSError, ValueError):
-            return False
+            return {}
+
+    def settled(self, operation):
+        reply = self._query("status", operation)
+        return (set(reply) == {"operation", "state", "continuable"} and reply["operation"] == operation
+                and reply["state"] == "settled" and reply["continuable"] is True)
+
+    def authorized(self, operation):
+        reply = self._query("authorize", operation, timeout=2)
+        return (set(reply) == {"operation", "authorized"}
+                and reply["operation"] == operation and reply["authorized"] is True)
 
 
 class NativeKeeper:

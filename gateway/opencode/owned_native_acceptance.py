@@ -39,6 +39,7 @@ class Authority:
         self.began = Event()
         self.deliver = Event()
         self.available = True
+        self.authorized = True
         self.blocked = None
 
     def query(self, packet):
@@ -55,6 +56,8 @@ class Authority:
                 return dict(operation=operation, request=digest, admitted=permit)
             if not self.available:
                 return None
+            if packet.get("action") == "authorize":
+                return dict(operation=operation, authorized=self.authorized)
             states = [state for (op, _), state in self.admitted.items() if op == operation]
             settled = bool(states) and all(state == "settled" for state in states)
             return dict(operation=operation, state="settled" if settled else "unknown",
@@ -335,6 +338,10 @@ def run_scenario(binary, phase):
                 scoped.write_text("changed worktree or prerequisite input")
                 assert "error" in control("resume", run_id=ident, revision=paused["revision"])
                 scoped.write_bytes(previous)
+            authority.authorized = False
+            assert "error" in control("resume", run_id=ident, revision=paused["revision"])
+            assert native_launches() == launch_before and authority.calls == count_before
+            authority.authorized = True
             assert "summary" in control("resume", run_id=ident, revision=paused["revision"])
             assert "error" in control("resume", run_id=ident, revision=paused["revision"])
             stdout, stderr = second.communicate(timeout=40)

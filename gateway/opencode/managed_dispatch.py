@@ -246,8 +246,16 @@ class ManagedDispatch:
         return expiry
 
     def _authorize(self, _owner, _project, run_id, _action):
-        return (not self.cancelled.is_set() and self._lease() > self.wall_clock()
-                and self.authority.get(run_id) == self._authorization_digest())
+        if (self.cancelled.is_set() or self._lease() <= self.wall_clock()
+                or self.authority.get(run_id) != self._authorization_digest()):
+            return False
+        run = self.supervisor._get(*self.scope, run_id)
+        if (run is not None and run.native is not None and (self.provider_status is None
+                or not self.provider_status.authorized(run.native["operation"]))):
+            run.recovery = "provider_authorization_unavailable"
+            self.supervisor._persist(run)
+            return False
+        return run is not None
 
     def _grant(self, run_id):
         if not self._authorize(*self.scope, run_id, "resume"):

@@ -228,7 +228,10 @@ def _run(project, agent, prompt, config, timeout):
     claim = _MANAGED_CLAIM.get()
     model = None
     if managed is not None and managed.provider_status is not None and claim is not None:
+        owned_model = os.environ.get("OPENCODE_RUN_PROVIDER_MODEL")
         model = config["agents"][agent].get("model") or "local-gateway/auto"
+        if owned_model and model in ("local-gateway/auto", "local-gateway/work"):
+            model = owned_model
         if not model.startswith("local-gateway/"):
             raise DispatchUncertain("recoverable dispatch requires the admitted local-gateway route")
     with tempfile.TemporaryDirectory(prefix="opencode-dispatch-") as folder:

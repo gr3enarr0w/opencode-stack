@@ -115,21 +115,23 @@ def database(root):
 
 
 @contextmanager
-def proxy(root, config, url, *, extra_env=None):
+def proxy(root, config, url, *, extra_env=None, owned_launcher=None):
     bin_dir = Path(sys.executable).parent
     number = port()
     master = "sk-" + secrets.token_hex(24)
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "DATABASE_URL": url, "LITELLM_MASTER_KEY": master,
            "LITELLM_SALT_KEY": secrets.token_hex(32), "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_TELEMETRY": "False"}
     env.update(extra_env or {})
-    (root / "config.json").write_text(json.dumps(config))
+    config_path = root / ("config.yaml" if owned_launcher else "config.json")
+    config_path.write_text(json.dumps(config))
     import prisma
     schema = Path(prisma.__file__).with_name("schema.prisma")
     subprocess.run([bin_dir/"prisma", "db", "push", "--schema", schema, "--skip-generate"],
                    env={**os.environ, "DATABASE_URL": url, "CHECKPOINT_DISABLE": "1"}, cwd=root, check=True, timeout=50)
+    command = ([sys.executable, "-B", owned_launcher, "serve", config_path, str(number)]
+               if owned_launcher else [bin_dir/"litellm", "--config", config_path, "--host", HOST, "--port", str(number)])
     with (root/"proxy.log").open("w") as log:
-        proc = subprocess.Popen([bin_dir/"litellm", "--config", root/"config.json", "--host", HOST, "--port", str(number)],
-                                env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(240):
                 if proc.poll() is not None:

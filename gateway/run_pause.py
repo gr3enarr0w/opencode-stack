@@ -1254,6 +1254,7 @@ class RunSupervisor:
                     "native_keeper_unavailable": "Recover the original keeper or retain this blocked claim",
                     "native_output_unavailable": "Inspect the original output and effects before any new dispatch",
                     "scope_changed": "Restore or review the approved scope before resuming",
+                    "provider_authorization_unavailable": "Recheck the original provider credential and spending grant",
                     "resume": "Resume this run using its current revision",
                     "authorization_expired": "Recheck the original authorization and retain the held claim",
                 }
