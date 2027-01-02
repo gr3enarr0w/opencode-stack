@@ -152,6 +152,13 @@ case "$1" in
         # MCP pagination needs an explicit salt. Keep the existing database encryption key.
         export LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$LITELLM_MASTER_KEY}"
         export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+        if [ "${OPENCODE_RUN_PROVIDER_STATUS_SOCKET+x}" = x ]; then
+            owned_stage=$(mktemp "$runtime/owned-provider.XXXXXXXX")
+            "$python" -B "$root/owned_provider.py" configure "$config" "$owned_stage"
+            config="$runtime/owned-provider-litellm.yaml"
+            mv "$owned_stage" "$config"
+            exec "$python" -B "$root/owned_provider.py" serve "$config" "$listen_port"
+        fi
         exec "$runtime/litellm-venv/bin/litellm" --config "$config" \
             --host 127.0.0.1 --port "$listen_port"
         ;;

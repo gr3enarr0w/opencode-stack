@@ -79,3 +79,13 @@ test("auto retries a confirmed budget denial with the same scoped key", async ()
   assert.deepEqual(await (await hooks.retry(original, error(422)))?.json(), { done: true })
   assert.equal(count, 1)
 })
+
+test("a budget denial cannot replay an admitted owned provider operation", async () => {
+  let count = 0
+  const hooks = keepFreeAtBudgetCap(async () => { count++; return Response.json({ done: true }) })
+  const original = request(endpoint, "auto")
+  original.headers.set("x-opencode-owned-operation", "fixture-operation")
+  hooks.remember(original)
+  assert.equal(await hooks.retry(original, error(422)), undefined)
+  assert.equal(count, 0)
+})

@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs"
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { homedir } from "node:os"
+import { homedir, userInfo } from "node:os"
 import { createConnection } from "node:net"
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -15,6 +15,43 @@ import { createOrchestratorTurnGuard } from "./orchestrator-turn.ts"
 
 const shellCredentialName = /(?:^|_)(?:APIKEY|AUTH|AUTHORIZATION|COOKIES?|CREDENTIALS?|KEYS?|PASS|PASSWD|PASSWORD|SECRETS?|TOKENS?)(?:_|$)/i
 const shellConnectionName = /^(?:DATABASE_URL|PGPASSWORD|REDIS_URL)$/i
+
+async function admitOwnedRequest(endpoint: string | undefined, operation: string, request: Request) {
+  if (!endpoint || !/^[0-9a-f]{32}$/.test(operation)) return undefined
+  try {
+    const parent = lstatSync(dirname(endpoint))
+    const status = lstatSync(endpoint)
+    const uid = process.geteuid()
+    if (realpathSync(dirname(endpoint)) !== dirname(endpoint)
+        || !parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077)
+        || !status.isSocket() || status.uid !== uid || (status.mode & 0o077)) return undefined
+    const url = new URL(request.url)
+    if (url.search || !["/chat/completions", "/v1/chat/completions"].includes(url.pathname)) return undefined
+    const digest = createHash("sha256")
+      .update(request.method).update("\0").update(url.pathname).update("\0")
+      .update(new Uint8Array(await request.clone().arrayBuffer())).digest("hex")
+    const response = await new Promise<string>((accept, reject) => {
+      const socket = createConnection(endpoint)
+      let value = ""
+      socket.setEncoding("utf8")
+      socket.setTimeout(500, () => socket.destroy(new Error("Provider admission unavailable")))
+      socket.on("error", reject)
+      socket.on("connect", () => socket.write(
+        JSON.stringify({ action: "admit", operation, request: digest }) + "\n",
+      ))
+      socket.on("data", chunk => {
+        value += chunk
+        if (value.length > 2048) socket.destroy(new Error("Invalid provider admission"))
+      })
+      socket.on("end", () => accept(value))
+    })
+    const verdict = JSON.parse(response)
+    return verdict.operation === operation && verdict.request === digest && verdict.admitted === true
+      ? digest : undefined
+  } catch {
+    return undefined
+  }
+}
 
 function taskSignalsOptions(options: unknown) {
   const source = options && typeof options === "object" ? options as Record<string, unknown> : {}
@@ -99,6 +136,18 @@ function directUserText(messages: readonly { role?: string; content?: unknown; m
     return !metadata?.childID && metadata?.source !== "subagent"
   })
   return textOf(message ?? {}).trim().replace(/\s+/g, " ")
+}
+
+function localControlResponse(model: string, content: string) {
+  const base = { id: "chatcmpl-local-control-" + randomUUID(), object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000), model }
+  const chunks = [
+    { ...base, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] },
+    { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    { ...base, choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } },
+  ]
+  return new Response(chunks.map(chunk => "data: " + JSON.stringify(chunk) + "\n\n").join("")
+    + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } })
 }
 
 function explicitApprovedGsdRequest(messages: Parameters<typeof directUserText>[0]) {
@@ -236,22 +285,48 @@ export default Plugin.define({
   async setup(ctx) {
     await ctx.shell?.hook("create.before", ({ env }) => {
       // Provider auth still uses the server environment. Keep shell-specific overrides.
+      delete env.OPENCODE_OWNED_OPERATION
+      delete env.OPENCODE_RUN_PROVIDER_STATUS_SOCKET
       for (const [name, value] of Object.entries(env)) {
         const credential = shellCredentialName.test(name) || shellConnectionName.test(name)
         if (credential && value !== undefined && process.env[name] === value) delete env[name]
       }
     })
+    const ownedOperation = process.env.OPENCODE_OWNED_OPERATION
+    if (ownedOperation) {
+      const endpoint = process.env.OPENCODE_RUN_PROVIDER_STATUS_SOCKET
+      await ctx.session.hook("http.request", async (event) => {
+        const admission = await admitOwnedRequest(endpoint, ownedOperation, event.request)
+        if (!admission) {
+          event.response = Response.json({ error: { message: "Owned provider request requires reconciliation" } },
+            { status: 409 })
+          return
+        }
+        event.request.headers.set("x-opencode-owned-operation", ownedOperation)
+        event.request.headers.set("x-opencode-owned-request", admission)
+        event.request.headers.set("x-litellm-session-id", ownedOperation)
+      }, { providerID: "local-gateway" })
+    }
+    const dispatchScript = fileURLToPath(new URL("../../dispatch.py", import.meta.url))
     const pauseSocket = process.env.OPENCODE_RUN_PAUSE_SOCKET
     if (pauseSocket) {
+      const receipts = new Map<string, { command: string; result: string }>()
+      const visible = new Set<string>()
       await ctx.session.hook("prompt", async (event) => {
-        // Handle exact operator controls before routing or submitting a model request.
-        const parts = (event as unknown as { parts?: { type: string; text?: string }[] }).parts
-        const text = parts?.length === 1 && parts[0].type === "text" ? parts[0].text : undefined
-        const match = text?.trim().match(/^\/owned-run (status|pause(?: (run-\d+))?|resume (run-\d+) (\d+))$/)
-        if (!match) return
+        // Execute controls only from a direct operator prompt, never a tool or child.
+        const metadata = event.metadata as Record<string, unknown> | undefined
+        if (metadata?.source === "subagent" || metadata?.childID) return
+        visible.delete(event.sessionID)
+        receipts.delete(event.sessionID)
+        const prompt = event.prompt
+        const text = prompt && !prompt.files?.length && !prompt.agents?.length && !prompt.skills?.length
+          ? prompt.text?.trim() : undefined
+        const match = text?.match(/^\/owned-run (status|pause(?: (run-\d+))?|resume (run-\d+) (\d+)|reconcile (run-\d+)|resume-all (\d+))$/)
+        if (!match || text === undefined) return
         const action = match[1].split(" ")[0]
-        const request = { action, project: ctx.location.directory, run_id: match[2] ?? match[3],
-          revision: match[4] === undefined ? undefined : Number(match[4]) }
+        const revision = match[4] ?? match[6]
+        const request = { action, project: ctx.location.directory, run_id: match[2] ?? match[3] ?? match[5],
+          revision: revision === undefined ? undefined : Number(revision) }
         const result = await new Promise<string>((accept, reject) => {
           const socket = createConnection(pauseSocket)
           let data = ""
@@ -264,10 +339,44 @@ export default Plugin.define({
             if (data.length > 1024 * 1024) socket.destroy(new Error("Run summary is too large"))
           })
           socket.on("end", () => accept(data.trim()))
-        })
-        // No model/tool interpretation of a control response.
-        throw new Error(`Owned run control: ${result}`)
+        }).catch(() => new Promise<string>((accept) => {
+          if (action !== "status") {
+            accept(JSON.stringify({ error: "The owning supervisor is unavailable; inspect status for recovery" }))
+            return
+          }
+          const script = resolve(dirname(dispatchScript), "../run_pause.py")
+          execFile(process.env.OPENCODE_STACK_PYTHON || "python3", [
+            "-B", script, "--directory", dirname(pauseSocket), "--owner", userInfo().username,
+            "--project", ctx.location.directory, "--managed-status", "status",
+          ], { timeout: 5000 }, (error, stdout) => {
+            accept(error ? JSON.stringify({ error: "No readable owned run checkpoint" }) : stdout.trim())
+          })
+        }))
+        receipts.set(event.sessionID, { command: text, result })
+        if (receipts.size > 256) {
+          const oldest = receipts.keys().next().value
+          if (oldest !== undefined) {
+            visible.delete(oldest)
+            receipts.delete(oldest)
+          }
+        }
       })
+      await ctx.session.hook("context", (event) => {
+        visible.delete(event.sessionID)
+        const receipt = receipts.get(event.sessionID)
+        if (!receipt || directUserText(event.messages) !== receipt.command) return
+        visible.add(event.sessionID)
+        if (event.tools) for (const name of Object.keys(event.tools)) delete event.tools[name]
+      })
+      for (const providerID of routingProviderIDs) {
+        await ctx.session.hook("http.request", (event) => {
+          const receipt = receipts.get(event.sessionID)
+          if (!receipt || !visible.has(event.sessionID)) return
+          const result = event.kind === "primary"
+            ? "Owned run control: " + receipt.result : "Owned run control"
+          event.response = localControlResponse(event.model.id, result)
+        }, { providerID })
+      }
     }
     const consecutiveFailures = new Map<string, number>()
     const deniedWrites = new Map<string, string>()
@@ -634,7 +743,6 @@ export default Plugin.define({
     const authorizedGsdPlans = new Map<string, NonNullable<typeof configuredApprovedPlan>>()
     const runningGsdPlans = new Set<string>()
     const consumedGsdPlans = new Set<string>()
-    const dispatchScript = fileURLToPath(new URL("../../dispatch.py", import.meta.url))
     const routingSignals = options.routingSignals === true
     const trustedDispatch = routingSignals && options.trustedAssignments !== undefined && options.trustedAssignments !== false
     const nativeAutoSelected = nativeBehaviorSelected()
@@ -942,17 +1050,9 @@ export default Plugin.define({
         const turn = teamTurns.get(event.sessionID)
         if (receipt && turn && !turn.start && turn.cancelOwner
             && event.agent === "orchestrator" && event.kind === "primary") {
-          const base = { id: "chatcmpl-team-" + randomUUID(), object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000), model: event.model.id }
-          const chunks = [
-            { ...base, choices: [{ index: 0, delta: {
-              role: "assistant", content: "Bounded team child control: " + JSON.stringify(receipt),
-            }, finish_reason: null }] },
-            { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-            { ...base, choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } },
-          ]
-          event.response = new Response(chunks.map(chunk => "data: " + JSON.stringify(chunk) + "\n\n").join("")
-            + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } })
+          event.response = localControlResponse(
+            event.model.id, "Bounded team child control: " + JSON.stringify(receipt),
+          )
           return
         }
         if (event.agent !== "orchestrator" || event.kind !== "primary" || !teamTurns.get(event.sessionID)?.start) return
@@ -1034,12 +1134,17 @@ raise SystemExit(result)`
                     const { state } = await ctx.session.form.get(ref)
                     if (state.status === "answered") {
                       const verdict = state.answer?.verdict
-                      return typeof verdict === "string" ? verdict : "rejected"
+                      if (verdict === "accepted") return Date.now() < deadline ? verdict : "expired"
+                      return verdict === "rejected" ? verdict : "unavailable"
                     }
-                    if (state.status !== "pending") return "rejected"
+                    if (state.status !== "pending") {
+                      if (String(state.status) === "expired") return "expired"
+                      return context.signal.aborted || String(state.status) === "cancelled"
+                        ? "cancelled" : "unavailable"
+                    }
                     await new Promise((resolve) => setTimeout(resolve, 250))
                   }
-                  return "rejected"
+                  return context.signal.aborted ? "cancelled" : "expired"
                 } finally {
                   await ctx.session.form.cancel(ref).catch(() => {})
                 }
@@ -1071,14 +1176,17 @@ raise SystemExit(result)`
                       )
                       child.stdin.write(verdict + "\n")
                     }).catch(() => {
-                      child.stdin.write("rejected\n")
+                      child.stdin.write("unavailable\n")
                     })
                   }
                 })
                 child.stderr.setEncoding("utf8").on("data", (chunk) => { errorOutput += chunk })
+                const closeInput = () => child.stdin.end()
+                context.signal.addEventListener("abort", closeInput, { once: true })
                 child.stdin.on("error", () => {})
                 child.on("error", reject)
                 child.on("close", (code) => {
+                  context.signal.removeEventListener("abort", closeInput)
                   queue.then(() => {
                     if (code === 0) resolve({ content: output.trim() || "approved phased GSD plan accepted" })
                     else reject(new Error([output.trim(), errorOutput.trim()].filter(Boolean).join("\n") || "approved phased GSD dispatch failed"))
@@ -2027,7 +2135,9 @@ raise SystemExit(result)`
     })
     if (routingSignals) {
       await ctx.session.hook("http.request", (event) => {
-        if (!event.response && ["work", "auto"].includes(event.model.id)) budgetFallback.remember(event.request)
+        if (!ownedOperation && !event.response && ["work", "auto"].includes(event.model.id)) {
+          budgetFallback.remember(event.request)
+        }
       }, { providerID: "local-gateway" })
     }
     await ctx.session.hook("http.request", async (event) => {
@@ -2041,8 +2151,10 @@ raise SystemExit(result)`
     if (routingSignals) {
       await registerForRoutingProviders("http.response", async (event) => {
         signals.acknowledge(event.request, event.response)
-        const replacement = await budgetFallback.retry(event.request, event.response)
-        if (replacement) event.response = replacement
+        if (!ownedOperation) {
+          const replacement = await budgetFallback.retry(event.request, event.response)
+          if (replacement) event.response = replacement
+        }
       })
     }
     await ctx.session.hook("prompt", (event) => {

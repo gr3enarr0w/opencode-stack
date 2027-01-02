@@ -9,6 +9,7 @@ GATEWAY_FILES = {
     "outage_recovery.py", "opencode/test_outage_recovery_integration.py",
     "desktop_parity.py", "test_desktop_parity.py",
     "run_pause.py", "test_run_pause.py",
+    "owned_provider.py", "owned_provider_binding.py", "test_owned_provider.py",
     "acceptance_checklist.py", "test_acceptance_checklist.py",
     "test_verified_versions.py",
     "test_compaction.py",
