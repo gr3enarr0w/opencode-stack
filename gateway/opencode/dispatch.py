@@ -38,6 +38,7 @@ _RECOVERY_TYPE = "account_recovery_required"
 _GSD_RECOVERY = ContextVar("_GSD_RECOVERY", default=None)
 _MANAGED_DISPATCH = ContextVar("_MANAGED_DISPATCH", default=None)
 _MANAGED_ITEM = ContextVar("_MANAGED_ITEM", default=None)
+_MANAGED_CLAIM = ContextVar("_MANAGED_CLAIM", default=None)
 _CLAUDE_ALIASES = frozenset(claude_sdk.MODELS.values())
 _NATIVE_READ_DATA = (
     " Current contents of every assigned approved file are supplied in the JSON prompt's"
@@ -222,6 +223,14 @@ def _account_recovery_event(event):
 
 
 def _run(project, agent, prompt, config, timeout):
+    managed = _MANAGED_DISPATCH.get()
+    item = _MANAGED_ITEM.get()
+    claim = _MANAGED_CLAIM.get()
+    model = None
+    if managed is not None and managed.provider_status is not None and claim is not None:
+        model = config["agents"][agent].get("model") or "local-gateway/auto"
+        if not model.startswith("local-gateway/"):
+            raise DispatchUncertain("recoverable dispatch requires the admitted local-gateway route")
     with tempfile.TemporaryDirectory(prefix="opencode-dispatch-") as folder:
         Path(folder, "opencode.json").write_text(json.dumps(config) + "\n")
         env = os.environ.copy()
@@ -234,15 +243,13 @@ def _run(project, agent, prompt, config, timeout):
                 env["OPENCODE_CONFIG"] = str(global_config)
         command = [env.get("OPENCODE_TEST_BINARY") or "opencode", "run",
                    "--standalone", "--format", "json", "--agent", agent, "--title", "dispatch",
-                   prompt]
-        managed = _MANAGED_DISPATCH.get()
-        item = _MANAGED_ITEM.get()
+                   *(["--model", model] if model else []), prompt]
         if managed is not None and item is not None:
             phase = "verification" if agent in ("stack-tester", "stack-verifier") else "worker"
             return managed.run(
                 item, phase, command, project, env, timeout,
                 lambda result: _parse_run(project, agent, prompt, result),
-                known_errors=(AccountRecoveryRequired, CommandDenied),
+                known_errors=(AccountRecoveryRequired, CommandDenied), claim=claim,
             )
         try:
             completed = subprocess.run(command, cwd=project, env=env, text=True,
@@ -844,6 +851,10 @@ def _recovery_options(context):
     }
 
 
+def _native_claim(delivery_id, token, item_id):
+    return hashlib.sha256(json.dumps([delivery_id, token, item_id]).encode()).hexdigest()
+
+
 def _complete_accepted_task(context, item, token, verified_binding):
     if verified_binding is None:
         raise gsd_recovery.RecoveryConflict("task completion requires verified scope and revision")
@@ -885,11 +896,13 @@ def _restore_owned_approvals(context, delivery, plan, managed, gate):
         )
         if not isinstance(verdict, str) or verdict.strip().lower() != "accepted":
             _record_recovery_failure(context, task_id, token, status="cancelled")
+            managed.retire_claim(_native_claim(delivery_id, token, task_id))
             raise DispatchCancelled("restored approval was cancelled")
         _complete_accepted_task(context, item, token, (saved["scope"], saved["revision"]))
+        managed.retire_claim(_native_claim(delivery_id, token, task_id))
 
 
-def _dispatch_recovery_state(context, approved, plan, *, managed=None, gate=None):
+def _dispatch_recovery_state(context, approved, plan, *, managed=None, gate=None, restoring=None):
     """Verify the durable binding and return tasks already safe to reuse."""
     store = context["store"]
     delivery_id = context["delivery_id"]
@@ -897,15 +910,24 @@ def _dispatch_recovery_state(context, approved, plan, *, managed=None, gate=None
     branch, head = context["branch"], context["head"]
     delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
     _validate_recovery_binding(store, delivery, approved, plan, branch, head)
+    if restoring is None:
+        restoring = {}
     if managed is not None:
         _restore_owned_approvals(context, delivery, plan, managed, gate)
-        managed.require_reconciled()
-        store.revalidate(delivery_id, **_recovery_options(context), require_inactive=True)
         delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
+        for row in delivery["tasks"]:
+            if row["status"] == "active":
+                claim = _native_claim(delivery_id, row["claim_token"], row["id"])
+                if managed.can_restore(claim):
+                    restoring[row["id"]] = row["claim_token"], claim
+        managed.require_reconciled(claim for _, claim in restoring.values())
+        if not restoring:
+            store.revalidate(delivery_id, **_recovery_options(context), require_inactive=True)
+            delivery = store.get_delivery(delivery_id, owner=owner, authorized=True)
     accepted = set()
     for row in delivery["tasks"]:
         status = row["status"]
-        if status == "active":
+        if status == "active" and row["id"] not in restoring:
             raise gsd_recovery.RecoveryConflict(
                 f"active task requires explicit reconciliation before resume: {row['id']}"
             )
@@ -970,18 +992,23 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
     _decomposition(plan, approved)
     managed = _MANAGED_DISPATCH.get()
     recovery = _GSD_RECOVERY.get()
+    restoring = {}
     if recovery is None:
         accepted = set()
     else:
-        accepted = _dispatch_recovery_state(recovery, approved, plan, managed=managed, gate=gate)
+        accepted = _dispatch_recovery_state(
+            recovery, approved, plan, managed=managed, gate=gate, restoring=restoring,
+        )
     preflighted = False
     while True:
-        if managed is not None:
+        if managed is not None and not restoring:
             managed.wait_dispatch()
         pending = [item for item in _project(plan) if item["id"] not in accepted]
         if not pending:
             return accepted
         ready = _ready(plan, approved, accepted)
+        if restoring:
+            ready = [ident for ident in ready if ident in restoring]
         if not ready:
             raise ValueError("unresolved assignments: " + ", ".join(i["id"] for i in pending))
         wave = [item for item in plan if item["id"] in ready]
@@ -992,6 +1019,7 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
             item["id"]: _JournalFeedback(journal, owner, project, item) for item in wave
         }
         recovery_tokens = {}
+        native_claims = {}
         if recovery is not None:
             store = recovery["store"]
             delivery_id = recovery["delivery_id"]
@@ -1002,16 +1030,36 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
             wave = [dict(item, **repairs[item["id"]]) for item in wave]
             # A concurrent claim after preflight must never imply recovery authority.
             for item in wave:
-                recovery_tokens[item["id"]] = store.claim_task(
-                    delivery_id, item["id"], owner=recovery["owner"], authorized=True,
-                    recovering=False,
-                    branch=recovery["branch"], head=recovery["head"],
-                )
+                ident = item["id"]
+                if ident in restoring:
+                    recovery_tokens[ident], native_claims[ident] = restoring.pop(ident)
+                else:
+                    recovery_tokens[ident] = store.claim_task(
+                        delivery_id, ident, owner=recovery["owner"], authorized=True,
+                        recovering=False, branch=recovery["branch"], head=recovery["head"],
+                    )
+                    if managed is not None:
+                        native_claims[ident] = _native_claim(delivery_id, recovery_tokens[ident], ident)
+
+            if managed is not None and managed.provider_status is not None:
+                recovery_authority = _recovery_options(recovery)
+
+                def check_claim(ident, token):
+                    try:
+                        return store.native_claim_dependencies(delivery_id, ident, token, **recovery_authority)
+                    except gsd_recovery.RecoveryConflict as exc:
+                        raise DispatchUncertain(str(exc)) from exc
+
+                for ident, claim in native_claims.items():
+                    managed.claim_checks[claim] = lambda ident=ident, token=recovery_tokens[ident]: (
+                        check_claim(ident, token)
+                    )
 
         def execute(item):
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
             managed_token = _MANAGED_DISPATCH.set(managed)
             item_token = _MANAGED_ITEM.set(item)
+            claim_token = _MANAGED_CLAIM.set(native_claims.get(item["id"]))
             try:
                 resolved, raw = _execute(
                     project, item, plan, approved, accepted, gateway_alias, **options,
@@ -1020,6 +1068,7 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
             except (CommandDenied, ValueError) as exc:
                 return item, None, exc
             finally:
+                _MANAGED_CLAIM.reset(claim_token)
                 _MANAGED_ITEM.reset(item_token)
                 _MANAGED_DISPATCH.reset(managed_token)
 
@@ -1042,6 +1091,8 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
                     _record_recovery_failure(
                         recovery, item["id"], recovery_tokens[item["id"]], status=status,
                     )
+                    if item["id"] in native_claims:
+                        managed.retire_claim(native_claims[item["id"]])
                 wave_failure = wave_failure or execution_error
                 continue
             options = {"feedback": feedback[item["id"]]} if journal is not None else {}
@@ -1068,6 +1119,7 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
 
                 options["checkpoint"] = save_checkpoint
             item_token = _MANAGED_ITEM.set(item)
+            claim_token = _MANAGED_CLAIM.set(native_claims.get(item["id"]))
             try:
                 _accept(project, item, raw, gateway_alias, approved, approval_gate, plan, accepted, **options)
             except CommandDenied as exc:
@@ -1076,6 +1128,8 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
                     _record_recovery_failure(
                         recovery, item["id"], recovery_tokens[item["id"]], status="denied",
                     )
+                    if item["id"] in native_claims:
+                        managed.retire_claim(native_claims[item["id"]])
                 wave_failure = wave_failure or exc
                 continue
             except (DispatchCancelled, DispatchUncertain) as exc:
@@ -1085,6 +1139,8 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
                     _record_recovery_failure(
                         recovery, item["id"], recovery_tokens[item["id"]], status=status,
                     )
+                    if item["id"] in native_claims:
+                        managed.retire_claim(native_claims[item["id"]])
                 wave_failure = wave_failure or exc
                 continue
             except (ValueError, RecoveryConflict) as exc:
@@ -1096,9 +1152,12 @@ def _dispatch_plan(project, plan, approved, gateway_alias, gate, *, journal=None
                 wave_failure = wave_failure or exc
                 continue
             finally:
+                _MANAGED_CLAIM.reset(claim_token)
                 _MANAGED_ITEM.reset(item_token)
             if recovery is not None:
                 _complete_accepted_task(recovery, item, recovery_tokens[item["id"]], verified_binding)
+                if item["id"] in native_claims:
+                    managed.retire_claim(native_claims[item["id"]])
             accepted.add(item["id"])
             outcomes[item["id"]] = {"status": "accepted"}
         if wave_failure is not None:

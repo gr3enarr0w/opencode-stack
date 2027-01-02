@@ -34,7 +34,11 @@ class ToolingChangeTests(unittest.TestCase):
             self.assertTrue(affects_cli("gateway/" + name))
 
     def test_run_pause_selects_cli_regressions(self):
-        for name in ("run_pause.py", "test_run_pause.py", "opencode/test_run_pause_integration.py"):
+        for name in (
+            "run_pause.py", "test_run_pause.py", "opencode/managed_native.py",
+            "opencode/owned_native_acceptance.py", "opencode/owned-provider.ts",
+            "opencode/test_run_pause_integration.py",
+        ):
             self.assertTrue(affects_cli("gateway/" + name))
 
     def test_tool_and_runtime_changes_select_cli_regressions(self):

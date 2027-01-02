@@ -8,6 +8,7 @@ function eligible(request: Request) {
   const target = new URL(request.url)
   return target.origin === LOCAL_LITELLM_ORIGIN && target.pathname === chatPath &&
     target.search === "" && request.method === "POST" &&
+    !request.headers.has("x-opencode-owned-operation") &&
     /^Bearer [^\s]+$/i.test(request.headers.get("authorization") ?? "") &&
     /^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "")
 }

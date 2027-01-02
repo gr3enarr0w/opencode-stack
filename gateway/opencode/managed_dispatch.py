@@ -7,16 +7,19 @@ import os
 from pathlib import Path
 import pwd
 import signal
+import stat
 import subprocess
 import tempfile
 from contextlib import contextmanager
 from threading import Event, current_thread, main_thread
 import time
+from uuid import uuid4
 
-from delivery_revision import derive_revision_digest
+from delivery_revision import approved_text_snapshot, derive_revision_digest
+from managed_native import NativeKeeper, OPERATION_ENV, ProviderStatus, STATUS_ENV
 from run_pause import (
     ACTIVE, CANCELLED, COMPLETED, FINAL, PAUSED, PAUSE_REQUESTED, TIMED_OUT,
-    UNCERTAIN, RunBudget, RunSupervisor, ScopePaused, serve_control,
+    UNCERTAIN, OwnedProcess, RunBudget, RunSupervisor, ScopePaused, serve_control,
 )
 
 _UNBOUNDED_LEASE = 253402300799.0
@@ -26,6 +29,41 @@ _PROCESS_POLL = 0.2
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _matches_native_edits(path, text, effects, baseline):
+    """Reverse completed native edit receipts on an isolated copy of the file."""
+    if effects[-1][0] == "write":
+        return text == effects[-1][1]
+    with tempfile.TemporaryDirectory(prefix="opencode-witness-") as folder:
+        root = Path(folder).resolve()
+        current = root / "native"
+        current.write_bytes(text.encode())
+        for tool, effect in reversed(effects):
+            if tool == "write":
+                return current.read_bytes() == effect.encode()
+            hunks = effect.partition("\n@@ ")
+            if not hunks[1]:
+                return False
+            patch = "--- native\n+++ native\n@@ " + hunks[2]
+            result = subprocess.run(
+                ["git", "apply", "--reverse", "--unidiff-zero", "--include=native", "-p0"],
+                input=patch.encode(), cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_NOSYSTEM": "1",
+                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CEILING_DIRECTORIES": str(root.parent)},
+                timeout=2,
+            )
+            if result.returncode:
+                return False
+        digest, mode = baseline
+        if mode is None:
+            return False
+        original = root / "original"
+        result = original / path
+        result.parent.mkdir(parents=True)
+        current.replace(result)
+        result.chmod(mode)
+        return derive_revision_digest(original, [path]) == digest
 
 
 class DispatchUncertain(ValueError):
@@ -57,6 +95,11 @@ class ManagedDispatch:
         self.clock = clock
         self.wall_clock = wall_clock
         self.provider_idle = provider_idle
+        status_endpoint = os.environ.get(STATUS_ENV)
+        self.provider_status = ProviderStatus(status_endpoint) if status_endpoint else None
+        self.native_slots = {}
+        self.claim_checks = {}
+        self.keepers = {}
         self.cancelled = Event()
         self.scopes = {}
         self.authority = {}
@@ -87,11 +130,28 @@ class ManagedDispatch:
             try:
                 yield self
             finally:
+                for keeper in self.keepers.values():
+                    keeper.close()
                 if old_handler is not None:
                     signal.signal(signal.SIGTERM, old_handler)
 
-    def require_reconciled(self):
-        if any(row["state"] not in FINAL or row["recovery"] == "reconcile_provider"
+    def _native_rows(self, claim):
+        return sorted(
+            (run for run in self.supervisor._runs.values()
+             if (run.owner, run.project) == self.scope and run.native is not None
+             and run.native["claim"] == claim),
+            key=lambda run: run.native["slot"],
+        )
+
+    def can_restore(self, claim):
+        runs = self._native_rows(claim)
+        return (self.provider_status is not None and bool(runs)
+                and [r.native["slot"] for r in runs] == list(range(len(runs))))
+
+    def require_reconciled(self, restoring=()):
+        held = {r.run_id for claim in restoring for r in self._native_rows(claim)}
+        if any(row["run_id"] not in held
+               and (row["state"] not in FINAL or row["recovery"] == "reconcile_provider")
                for row in self.supervisor.control_summary(*self.scope)["runs"]):
             raise DispatchUncertain("an interrupted owned run requires reconciliation before dispatch")
 
@@ -133,6 +193,10 @@ class ManagedDispatch:
                 revisions.append((str(path), None))
             else:
                 revisions.append((str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        if self.provider_status is not None:
+            endpoint = self.provider_status.endpoint
+            info = endpoint.parent.stat()
+            revisions.append((str(endpoint), info.st_dev, info.st_ino))
         return _digest(revisions)
 
     def _lease(self):
@@ -176,7 +240,7 @@ class ManagedDispatch:
             raise ValueError("cannot verify the owned run worktree")
         return _digest([str(self.project), st.st_dev, st.st_ino, result.stdout])
 
-    def _evidence(self, item, phase, payload):
+    def _evidence(self, item, phase, payload, claim=None):
         paths = sorted(set(item["reads"] + item["writes"]))
         revision = derive_revision_digest(self.project, paths)
         if phase == "approval" and isinstance(payload, dict) and revision != payload["verified"]["revision"]:
@@ -185,14 +249,107 @@ class ManagedDispatch:
             "task": _digest([item["id"], phase, payload]),
             "worktree": self._worktree(),
             "files": revision,
-            "dependencies": _digest(item.get("depends_on", [])),
+            "dependencies": _digest(
+                self.claim_checks[claim]() if claim is not None else item.get("depends_on", [])
+            ),
             "verification": _digest([
                 item["criteria"], self._authorization_revision() if phase == "approval" else None,
             ]),
         }
 
+    @staticmethod
+    def _paths(item):
+        return sorted(set(item["reads"] + item["writes"]))
+
+    def _native_paths(self, item):
+        result = []
+        for path in self._paths(item):
+            digest = derive_revision_digest(self.project, [path])
+            try:
+                mode = stat.S_IMODE((self.project / path).lstat().st_mode)
+            except FileNotFoundError:
+                mode = None
+            result.append([digest, mode])
+        return result
+
+    def _witnessed_writes(self, run, item):
+        """Accept only verified, completed native writes that match the current bytes."""
+        keeper = self.keepers.get(run.run_id)
+        if keeper is None or run.phase != "worker":
+            return False
+        paths = self._paths(item)
+        current = self._native_paths(item)
+        if len(paths) != len(run.native["paths"]):
+            return False
+        changed = {}
+        for path, before, after in zip(paths, run.native["paths"], current):
+            if before == after:
+                continue
+            if (path not in item["writes"] or after[1] is None
+                    or (before[1] is not None and before[1] != after[1])
+                    or (before[1] is None and after[1] & 0o7133)):
+                return False
+            changed[path] = before
+        if not changed:
+            return False
+        try:
+            stdout = keeper.request("events")["stdout"]
+            witnessed = {}
+            for raw in stdout.splitlines(keepends=True):
+                if not raw.strip() or not raw.endswith("\n"):
+                    continue
+                event = json.loads(raw)
+                if event.get("type") != "tool_use":
+                    continue
+                part = event.get("part", {})
+                state = part.get("state", {})
+                tool = part.get("tool")
+                if tool not in ("write", "edit") or state.get("status") != "completed":
+                    continue
+                data = state.get("input", {})
+                path = data.get("path")
+                if not isinstance(path, str):
+                    continue
+                if Path(path).is_absolute():
+                    path = os.path.relpath(path, self.project)
+                if path not in changed:
+                    continue
+                if tool == "write":
+                    effect = data.get("content")
+                else:
+                    native = state.get("metadata", {})
+                    meta = native.get("metadata", {})
+                    files = meta.get("files")
+                    if (native.get("providerCall", {}).get("executed") is not False
+                            or meta.get("truncated") is not False or not isinstance(files, list)
+                            or len(files) != 1 or files[0].get("file") != path
+                            or files[0].get("status") != "modified"):
+                        return False
+                    effect = files[0].get("patch")
+                if not isinstance(effect, str):
+                    return False
+                witnessed.setdefault(path, []).append((tool, effect))
+            if witnessed.keys() != changed.keys():
+                return False
+            actual = approved_text_snapshot(self.project, sorted(changed), max_bytes=4 * 1024 * 1024)
+            return (all(_matches_native_edits(path, actual[path], effects, changed[path])
+                        for path, effects in witnessed.items())
+                    and self._native_paths(item) == current)
+        except (ValueError, OSError, KeyError, AttributeError, subprocess.TimeoutExpired):
+            return False
+
     def _inspect_scope(self, _owner, _project, run_id):
-        return self._evidence(*self.scopes[run_id])
+        evidence = self._evidence(*self.scopes[run_id])
+        run = self.supervisor._get(*self.scope, run_id)
+        if run.native and run.native["result_files"]:
+            # The worker's own completed edits are part of the saved result,
+            # rather than a reason to redo its already observed requests.
+            if evidence["files"] == run.native["result_files"]:
+                evidence["files"] = run.evidence["files"]
+        elif (run.native and evidence["files"] != run.evidence["files"]
+              and self._witnessed_writes(run, self.scopes[run_id][0])):
+            evidence["files"] = run.evidence["files"]
+        return evidence
 
     def wait_dispatch(self):
         while self.supervisor.scope_held(*self.scope):
@@ -201,14 +358,19 @@ class ManagedDispatch:
         if self.cancelled.is_set():
             raise DispatchCancelled("owned dispatch cancelled")
 
-    def _open(self, item, phase, payload, timeout, *, start=None, paused=False):
+    def _open(self, item, phase, payload, timeout, *, start=None, paused=False, native=None):
         while not self.cancelled.is_set():
             # Scope admission and claim registration must be atomic with pause.
             with self.supervisor._lock:
                 try:
                     if self.supervisor.scope_held(*self.scope):
                         raise ScopePaused("owned dispatch is paused")
-                    evidence = self._evidence(item, phase, payload)
+                    claim = native["claim"] if native is not None else None
+                    evidence = self._evidence(item, phase, payload, claim)
+                    if native is not None:
+                        native["paths"] = self._native_paths(item)
+                        if self._evidence(item, phase, payload, claim) != evidence:
+                            raise DispatchUncertain("native scope changed before launch")
                     authority = self._authorization_digest()
                     budget = RunBudget(timeout, self.clock, self._lease(),
                                        expiry_clock=self.wall_clock)
@@ -217,15 +379,18 @@ class ManagedDispatch:
                         budget.stop_ack()
                     run_id = self.supervisor.add(
                         *self.scope, budget, (phase,), start is not None,
-                        evidence=evidence, phase=phase,
+                        evidence=evidence, phase=phase, native=native,
                     )
-                    self.scopes[run_id] = item, phase, payload
+                    self.scopes[run_id] = item, phase, payload, claim
                     self.authority[run_id] = authority
                     if start is None:
                         return run_id, None
                     try:
                         return run_id, start(run_id)
                     except (ValueError, OSError) as exc:
+                        if native is not None:
+                            self.supervisor.interrupt(*self.scope, run_id, recovery="native_keeper_unavailable")
+                            raise DispatchUncertain("native launch is uncertain; inspect the original keeper") from exc
                         self.supervisor.finish(*self.scope, run_id, cancelled=True)
                         raise DispatchCancelled("owned subprocess could not start") from exc
                 except ScopePaused:
@@ -250,11 +415,173 @@ class ManagedDispatch:
                 raise DispatchCancelled("owned dispatch is final")
             self.cancelled.wait(_POLL)
 
-    def run(self, item, phase, command, cwd, env, timeout, decode, *, known_errors=()):
+    def _bind_native(self, run, status):
+        if status.get("code") is not None:
+            return
+        operation = run.native["operation"]
+        process = OwnedProcess(
+            status["pid"], status["pid"], expected_start=status["started"], owner_id=self.owner,
+            provider_idle=lambda *_: self.provider_status.settled(operation),
+        )
+        self.supervisor.bind_process(*self.scope, run.run_id, process)
+        self.supervisor._persist(run)
+
+    def _native_result(self, run, keeper, command, decode, known_errors):
+        # Once the command exits, an absent or lost provider reply must never
+        # authorize another invocation. The native result includes tool effects
+        # which cannot be reconstructed from a provider response alone.
+        reusable = (run.budget.state == COMPLETED and "native-exit" in run.completed_steps
+                    and run.native["result_files"] is not None)
+        if not reusable and not self.provider_status.settled(run.native["operation"]):
+            self.supervisor.interrupt(*self.scope, run.run_id, recovery="reconcile_provider")
+            raise DispatchUncertain("provider outcome unresolved; reopen this checkpoint after observing the provider")
+        try:
+            reply = keeper.request("result")
+        except (ValueError, OSError) as exc:
+            self.supervisor.interrupt(*self.scope, run.run_id, recovery="native_output_unavailable")
+            raise DispatchUncertain("the original native output is unavailable; reconcile before retrying") from exc
+        completed = subprocess.CompletedProcess(command, reply["code"], reply["stdout"], "")
+        output_digest = _digest([completed.returncode, completed.stdout])
+        if reusable and output_digest != run.native["result_output"]:
+            self.supervisor.interrupt(*self.scope, run.run_id, recovery="native_output_unavailable")
+            raise DispatchUncertain("original native output no longer matches its checkpoint")
+        evidence = self._evidence(*self.scopes[run.run_id])
+        files = evidence["files"]
+        if reusable and files != run.native["result_files"]:
+            raise DispatchUncertain("verified native output no longer matches the scoped files")
+        if run.budget.state == UNCERTAIN:
+            if not self.supervisor._scope_ok(run) or not self._authorize(*self.scope, run.run_id, "recover"):
+                raise DispatchUncertain("finished native checkpoint scope or authorization changed")
+        try:
+            decoded = decode(completed)
+        except known_errors:
+            self.supervisor.finish(*self.scope, run.run_id, step="native-exit",
+                                   result_files=files, result_output=output_digest)
+            raise
+        except ValueError as exc:
+            self.supervisor.interrupt(*self.scope, run.run_id, recovery="native_output_unavailable")
+            raise DispatchUncertain("native result unconfirmed; reconcile before retrying") from exc
+        if self.supervisor.finish(
+            *self.scope, run.run_id, step="native-exit", result_files=files, result_output=output_digest,
+        ) != COMPLETED:
+            raise DispatchUncertain("native result arrived after the execution budget expired")
+        return decoded
+
+    def _run_recoverable(self, item, phase, command, cwd, env, timeout, decode, claim, known_errors):
+        payload = list(command)
+        with self.supervisor._lock:
+            slot = self.native_slots.get(claim, 0)
+            self.native_slots[claim] = slot + 1
+            rows = self._native_rows(claim)
+            run = rows[slot] if slot < len(rows) else None
+        if run is None:
+            native = {"operation": uuid4().hex, "claim": claim, "slot": slot,
+                      "authority": self._authorization_revision(), "paths": [],
+                      "result_files": None, "result_output": None}
+            keeper = NativeKeeper(self.directory, native["operation"])
+
+            def start(run_id):
+                self.keepers[run_id] = keeper
+                row = self.supervisor._get(*self.scope, run_id)
+                status = keeper.start(command, cwd, dict(env, **{OPERATION_ENV: native["operation"]}),
+                                      row.budget.lease_expires)
+                self._bind_native(row, status)
+                return status
+
+            run_id, status = self._open(item, phase, payload, timeout, start=start, native=native)
+            run = self.supervisor._get(*self.scope, run_id)
+        else:
+            run_id = run.run_id
+            if (run.phase != phase or run.native["authority"] != self._authorization_revision()
+                    or run.budget.lease_expires <= self.wall_clock() or self.cancelled.is_set()):
+                self.supervisor.interrupt(*self.scope, run_id, recovery="authorization_expired")
+                raise DispatchUncertain("native checkpoint authorization expired or changed")
+            if run.budget.state in (CANCELLED, TIMED_OUT):
+                raise DispatchUncertain("native checkpoint is final; inspect the interrupted claim")
+            with self.supervisor._lock:
+                self.scopes[run_id] = item, phase, payload, claim
+                self.authority[run_id] = self._authorization_digest()
+                current = self._evidence(item, phase, payload, claim)
+                if any(current[k] != run.evidence[k] for k in current if k != "files"):
+                    self.supervisor.interrupt(*self.scope, run_id, recovery="scope_changed")
+                    raise DispatchUncertain("native checkpoint worktree, dependencies or task changed")
+            keeper = NativeKeeper(self.directory, run.native["operation"])
+            self.keepers[run_id] = keeper
+            try:
+                keeper.connect()
+                status = keeper.request("status")
+                if not {"pid", "started", "code"} <= status.keys():
+                    raise ValueError("native launch not witnessed")
+                if run.process_identity not in (None, [status["pid"], status["started"]]):
+                    raise ValueError("native process starts do not match")
+                with self.supervisor._lock:
+                    if status["code"] is None:
+                        self._bind_native(run, status)
+                        process = self.supervisor._processes[(*self.scope, run_id)]
+                        if not process.stop() and keeper.request("status").get("code") is None:
+                            raise ValueError("native group did not stop")
+                    if not self.supervisor._scope_ok(run):
+                        self.supervisor._persist(run)
+                        raise DispatchUncertain("scoped files diverged from the original native checkpoint")
+                    if status["code"] is None:
+                        self.supervisor.reconcile(*self.scope, run_id)
+                    self.supervisor._persist(run)
+            except DispatchUncertain:
+                raise
+            except (ValueError, OSError, KeyError) as exc:
+                self.supervisor.interrupt(*self.scope, run_id, recovery="native_keeper_unavailable")
+                raise DispatchUncertain("original native process or output unavailable; inspect the checkpoint") from exc
+
+        try:
+            while True:
+                state, _, expiry = self.supervisor.observe(*self.scope, run_id)
+                if self.cancelled.is_set() or expiry <= self.wall_clock() or state == CANCELLED:
+                    raise DispatchCancelled("owned native authorization expired or dispatch was cancelled")
+                if state == TIMED_OUT:
+                    raise subprocess.TimeoutExpired("owned OpenCode run", timeout)
+                # An unconfirmed pause can race with a real exit. A confirmed
+                # pause still requires the operator to release the checkpoint.
+                if status.get("code") is not None and state != PAUSED:
+                    break
+                self.cancelled.wait(_PROCESS_POLL)
+                try:
+                    status = keeper.request("status")
+                except (ValueError, OSError) as exc:
+                    self.supervisor.interrupt(*self.scope, run_id, recovery="native_keeper_unavailable")
+                    raise DispatchUncertain("lost native keeper response; reconcile before retrying") from exc
+            return self._native_result(run, keeper, command, decode, known_errors)
+        except (DispatchCancelled, subprocess.TimeoutExpired) as exc:
+            self.supervisor.finish(*self.scope, run_id, cancelled=True, recovery="reconcile_provider")
+            try:
+                keeper.request("terminate")
+            except (ValueError, OSError):
+                pass
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise DispatchUncertain("owned active-time budget expired; reconcile the provider") from exc
+            raise
+
+    def retire_claim(self, claim):
+        """Release output only after GSD has recorded a final task result."""
+        for run in self._native_rows(claim):
+            keeper = self.keepers.pop(run.run_id, None)
+            if keeper is None:
+                keeper = NativeKeeper(self.directory, run.native["operation"])
+                if not keeper.path.exists():
+                    continue
+            try:
+                keeper.connect()
+                keeper.release()
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                keeper.close()
+        self.claim_checks.pop(claim, None)
+
+    def run(self, item, phase, command, cwd, env, timeout, decode, *, known_errors=(), claim=None):
         # The parent OpenCode server exposes the controls; subprocess profiles
         # must not compete for the same listening socket.
         env = {key: value for key, value in env.items()
-               if key != "OPENCODE_RUN_PAUSE_SOCKET"}
+               if key not in ("OPENCODE_RUN_PAUSE_SOCKET", OPERATION_ENV)}
+        if claim is not None and self.provider_status is not None:
+            return self._run_recoverable(item, phase, command, cwd, env, timeout, decode, claim, known_errors)
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout, \
                 tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr:
             def start(run_id):

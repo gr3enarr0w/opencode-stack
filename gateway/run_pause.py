@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -472,6 +473,7 @@ class _Run:
         self.phase = None
         self.approval_expires = None
         self.approval_expired = False
+        self.native = None
 
 
 class ScopePaused(ValueError):
@@ -529,7 +531,6 @@ class RunSupervisor:
 
     @staticmethod
     def _scope_record(value):
-        import re
         fields = {"task", "worktree", "files", "dependencies", "verification"}
         if (not isinstance(value, dict) or set(value) != fields
                 or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
@@ -634,6 +635,7 @@ class RunSupervisor:
     SCOPED_RUN_KEYS = RUN_KEYS | {"evidence", "operations", "process_identity"}
     MANAGED_RUN_KEYS = SCOPED_RUN_KEYS | {"phase", "recovery"}
     FORM_RUN_KEYS = MANAGED_RUN_KEYS | {"approval_expires", "approval_expired"}
+    NATIVE_RUN_KEYS = MANAGED_RUN_KEYS | {"native", "sampled"}
     BUDGET_KEYS = frozenset((
         "limit", "used", "lease_expires", "state", "authorization",
     ))
@@ -697,6 +699,8 @@ class RunSupervisor:
             })
             if run.phase is not None:
                 runs[-1].update(phase=run.phase, recovery=run.recovery)
+            if run.native is not None:
+                runs[-1].update(native=run.native, sampled=run.budget._last)
             if run.approval_expires is not None:
                 runs[-1].update(approval_expires=run.approval_expires,
                                 approval_expired=run.approval_expired)
@@ -760,7 +764,7 @@ class RunSupervisor:
         for item in payload["runs"]:
             if not isinstance(item, dict) or set(item) not in (
                 self.RUN_KEYS, self.LEGACY_RUN_KEYS, self.SCOPED_RUN_KEYS,
-                self.MANAGED_RUN_KEYS, self.FORM_RUN_KEYS,
+                self.MANAGED_RUN_KEYS, self.FORM_RUN_KEYS, self.NATIVE_RUN_KEYS,
             ):
                 raise ValueError("invalid run checkpoint fields")
 
@@ -834,10 +838,22 @@ class RunSupervisor:
                         or recovery not in (None, "reconcile_provider", "scope_changed",
                                            "restore_process_binding", "reconcile_operation",
                                            "verify_remote_stop", "verify_local_stop",
-                                           "scope_inspector_missing", "authorization_expired")):
+                                           "scope_inspector_missing", "authorization_expired",
+                                           "native_keeper_unavailable", "native_output_unavailable")):
                     raise ValueError("invalid managed run metadata")
                 run.phase = phase
                 run.recovery = recovery
+            if "native" in item:
+                if phase not in ("worker", "verification") or not run.remote:
+                    raise ValueError("invalid native phase")
+                run.native = self._native_record(item["native"])
+                sampled = _finite_number(item["sampled"], "native budget sample")
+                if budget_data["state"] in RUNNING:
+                    if sampled > budget._last:
+                        raise ValueError("native budget clock moved backwards")
+                    budget._used = min(budget.limit, budget._used + budget._last - sampled)
+                    if budget._used >= budget.limit:
+                        budget.state = TIMED_OUT
             if "approval_expires" in item:
                 if phase != "approval" or type(item["approval_expired"]) is not bool:
                     raise ValueError("invalid approval checkpoint")
@@ -901,9 +917,29 @@ class RunSupervisor:
         self._write_hold(owner, project, held=False, pending=[])
         return True
 
+    @staticmethod
+    def _native_record(value):
+        keys = {"operation", "claim", "slot", "authority", "paths", "result_files", "result_output"}
+        def is_digest(digest):
+            return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+
+        if (not isinstance(value, dict) or set(value) != keys
+                or not isinstance(value["operation"], str)
+                or not re.fullmatch(r"[0-9a-f]{32}", value["operation"])
+                or not is_digest(value["claim"]) or not is_digest(value["authority"])
+                or type(value["slot"]) is not int or value["slot"] < 0
+                or not isinstance(value["paths"], list)
+                or any(not isinstance(row, list) or len(row) != 2 or not is_digest(row[0])
+                       or (row[1] is not None and (type(row[1]) is not int or not 0 <= row[1] <= 0o7777))
+                       for row in value["paths"])
+                or ((value["result_files"] is not None or value["result_output"] is not None)
+                    and not all(is_digest(value[key]) for key in ("result_files", "result_output")))):
+            raise ValueError("invalid native operation checkpoint")
+        return dict(value)
+
     @_serialized
     def add(self, owner, project, budget, permissions=(), remote=False, *, evidence=None,
-            phase=None):
+            phase=None, native=None):
         if self.scope_held(owner, project):
             raise ScopePaused("owned dispatch is paused")
         if evidence is not None:
@@ -919,6 +955,8 @@ class RunSupervisor:
         run = self._runs[run_id]
         run.evidence = evidence
         run.phase = phase
+        if native is not None:
+            run.native = self._native_record(native)
         self._persist(run)
         return run_id
 
@@ -1152,7 +1190,7 @@ class RunSupervisor:
 
     @_serialized
     def finish(self, owner, project, run_id, *, step=None, cancelled=False,
-               recovery=None):
+               recovery=None, result_files=None, result_output=None):
         """Record one terminal local result without changing a final disposition."""
         run = self._get(owner, project, run_id)
         if run is None:
@@ -1160,6 +1198,11 @@ class RunSupervisor:
         state = run.budget.cancel() if cancelled else run.budget.complete()
         if state == COMPLETED and step is not None:
             run.completed_steps.add(step)
+        if result_files is not None and state == COMPLETED:
+            run.native = self._native_record(dict(
+                run.native, result_files=result_files, result_output=result_output,
+            ))
+            run.recovery = None
         if recovery is not None:
             run.recovery = recovery
         self._persist(run)
@@ -1202,6 +1245,22 @@ class RunSupervisor:
                 elif run.budget.state == PAUSED:
                     recovery = "resume"
             row["recovery"] = recovery
+            if run.native is not None:
+                row["operation"] = run.native["operation"]
+                instructions = {
+                    "reconcile_provider": "Check the provider for this operation, then reopen the same approved plan",
+                    "verify_remote_stop": "Wait for authoritative provider status, then reconcile this run",
+                    "restore_process_binding": "Reopen the same approved plan to attach the original keeper",
+                    "native_keeper_unavailable": "Recover the original keeper or retain this blocked claim",
+                    "native_output_unavailable": "Inspect the original output and effects before any new dispatch",
+                    "scope_changed": "Restore or review the approved scope before resuming",
+                    "resume": "Resume this run using its current revision",
+                    "authorization_expired": "Recheck the original authorization and retain the held claim",
+                }
+                if row["state"] in (CANCELLED, TIMED_OUT):
+                    row["next_action"] = "Inspect outstanding provider effects; this run is final"
+                else:
+                    row["next_action"] = instructions.get(recovery)
             if run.phase is not None:
                 row["phase"] = run.phase
             if run.approval_expires is not None and run.budget.state not in (COMPLETED, CANCELLED):

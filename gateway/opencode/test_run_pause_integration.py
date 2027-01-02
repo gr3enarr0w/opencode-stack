@@ -745,8 +745,17 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--binary")
+    restart_cases = ("worker", "edited-worker", "patched-worker", "verification", "lost-response", "cancelled-worker")
+    parser.add_argument("--restart-native-only", choices=restart_cases)
     args, unittest_args = parser.parse_known_args()
     if args.binary:
         installed_client_version(args.binary)
-        native_control_scenario(Path(args.binary).resolve(strict=True))
+        from owned_native_acceptance import run_scenario
+        binary = Path(args.binary).resolve(strict=True)
+        if args.restart_native_only:
+            run_scenario(binary, args.restart_native_only)
+            raise SystemExit(0)
+        native_control_scenario(binary)
+        for phase in restart_cases:
+            run_scenario(binary, phase)
     unittest.main(argv=[sys.argv[0], *unittest_args])

@@ -12,6 +12,7 @@ import { createCompactionReceipts, RECEIPT_FILE } from "./compaction-receipt.ts"
 import { createTaskSignals, createWorkerAssignments, FREE_REPO_AGENT, FREE_REPO_MODEL, producerConsumerGraph, requiresCoordination, requestsTestChanges, TASK_FIELD } from "./task-signals.ts"
 import { nativeBehaviorSelected } from "./scope-offer.ts"
 import { createOrchestratorTurnGuard } from "./orchestrator-turn.ts"
+import { admitOwnedRequest } from "./owned-provider.ts"
 
 const shellCredentialName = /(?:^|_)(?:APIKEY|AUTH|AUTHORIZATION|COOKIES?|CREDENTIALS?|KEYS?|PASS|PASSWD|PASSWORD|SECRETS?|TOKENS?)(?:_|$)/i
 const shellConnectionName = /^(?:DATABASE_URL|PGPASSWORD|REDIS_URL)$/i
@@ -248,11 +249,27 @@ export default Plugin.define({
   async setup(ctx) {
     await ctx.shell?.hook("create.before", ({ env }) => {
       // Provider auth still uses the server environment. Keep shell-specific overrides.
+      delete env.OPENCODE_OWNED_OPERATION
+      delete env.OPENCODE_RUN_PROVIDER_STATUS_SOCKET
       for (const [name, value] of Object.entries(env)) {
         const credential = shellCredentialName.test(name) || shellConnectionName.test(name)
         if (credential && value !== undefined && process.env[name] === value) delete env[name]
       }
     })
+    const ownedOperation = process.env.OPENCODE_OWNED_OPERATION
+    if (ownedOperation) {
+      const endpoint = process.env.OPENCODE_RUN_PROVIDER_STATUS_SOCKET
+      await ctx.session.hook("http.request", async (event) => {
+        const admission = await admitOwnedRequest(endpoint, ownedOperation, event.request)
+        if (!admission) {
+          event.response = Response.json({ error: { message: "Owned provider request requires reconciliation" } },
+            { status: 409 })
+          return
+        }
+        event.request.headers.set("x-opencode-owned-operation", ownedOperation)
+        event.request.headers.set("x-opencode-owned-request", admission)
+      }, { providerID: "local-gateway" })
+    }
     const dispatchScript = fileURLToPath(new URL("../../dispatch.py", import.meta.url))
     const pauseSocket = process.env.OPENCODE_RUN_PAUSE_SOCKET
     if (pauseSocket) {
@@ -2081,7 +2098,9 @@ raise SystemExit(result)`
     })
     if (routingSignals) {
       await ctx.session.hook("http.request", (event) => {
-        if (!event.response && ["work", "auto"].includes(event.model.id)) budgetFallback.remember(event.request)
+        if (!ownedOperation && !event.response && ["work", "auto"].includes(event.model.id)) {
+          budgetFallback.remember(event.request)
+        }
       }, { providerID: "local-gateway" })
     }
     await ctx.session.hook("http.request", async (event) => {
@@ -2095,8 +2114,10 @@ raise SystemExit(result)`
     if (routingSignals) {
       await registerForRoutingProviders("http.response", async (event) => {
         signals.acknowledge(event.request, event.response)
-        const replacement = await budgetFallback.retry(event.request, event.response)
-        if (replacement) event.response = replacement
+        if (!ownedOperation) {
+          const replacement = await budgetFallback.retry(event.request, event.response)
+          if (replacement) event.response = replacement
+        }
       })
     }
     await ctx.session.hook("prompt", (event) => {

@@ -1275,6 +1275,33 @@ class RecoveryStore:
              scope_digest, revision_digest, status, now),
         )
 
+    def native_claim_dependencies(self, delivery_id, task_id, token, *, owner, authorized,
+                                  branch, head):
+        """Recheck the live GSD claim and saved prerequisite file revisions."""
+        with self._tx(write=False) as conn:
+            delivery = self._delivery_row(conn, delivery_id, owner, authorized)
+            self._check_branch(delivery, branch, head)
+            row = self._task_row(conn, delivery_id, task_id)
+            if row["status"] != "active" or row["claim_token"] != token:
+                raise RecoveryConflict("native recovery requires the original active claim")
+            task = self._task(row)
+            writes = set(task["writes"])
+            pending = set(task["depends_on"])
+            observed = {}
+            while pending:
+                ident = min(pending)
+                pending.remove(ident)
+                dependency = self._task_row(conn, delivery_id, ident)
+                if dependency["status"] != "accepted" or dependency["path_revisions"] is None:
+                    raise RecoveryConflict(f"native recovery dependency is no longer accepted: {ident}")
+                revisions = json.loads(dependency["path_revisions"])
+                for path, saved in revisions.items():
+                    if path not in writes and derive_revision_digest(self._root, [path]) != saved:
+                        raise RecoveryConflict(f"native recovery dependency files changed: {ident}")
+                observed[ident] = (dependency["result_revision"], revisions)
+                pending.update(set(self._task(dependency)["depends_on"]) - observed.keys())
+            return observed
+
     def approval_checkpoint(self, delivery_id, task_id, token, *, owner, authorized,
                             branch, head, verified_binding=None):
         """Read or save the verified task checkpoint for its exact active claim."""

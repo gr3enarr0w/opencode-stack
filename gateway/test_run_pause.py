@@ -87,6 +87,47 @@ class OwnedScopeHoldTests(unittest.TestCase):
         supervisor.add("alice", "p", RunBudget(10, clock, 80))
 
 
+class NativeBudgetCheckpointTests(unittest.TestCase):
+    def test_restart_charges_unknown_active_time_but_keeps_confirmed_pause_frozen(self):
+        metadata = {"operation": "a" * 32, "claim": "b" * 64, "slot": 0,
+                    "authority": "c" * 64, "paths": [], "result_files": None, "result_output": None}
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed), tempfile.TemporaryDirectory() as directory:
+                clock = Clock(now=10)
+                original = RunSupervisor(clock, lambda _: True, checkpoint_directory=directory)
+                budget = RunBudget(100, clock, 1000)
+                run = original.add("alice", "p", budget, remote=True,
+                                   phase="worker", native=metadata)
+                clock.advance(20)
+                if confirmed:
+                    budget.request_pause()
+                    budget.stop_ack()
+                original.save_checkpoint(directory, "alice", "p")
+                clock.advance(25)
+                restored = RunSupervisor(clock, lambda _: True, checkpoint_directory=directory)
+                restored.load_checkpoint(directory, "alice", "p")
+                state, remaining, expires = restored.observe("alice", "p", run)
+                self.assertEqual(state, PAUSED if confirmed else UNCERTAIN)
+                self.assertEqual(remaining, 80 if confirmed else 55)
+                self.assertEqual(expires, 1000)
+                self.assertEqual(restored._get("alice", "p", run).native, metadata)
+
+    def test_elapsed_active_budget_cannot_revive_an_interrupted_native_run(self):
+        metadata = {"operation": "a" * 32, "claim": "b" * 64, "slot": 0,
+                    "authority": "c" * 64, "paths": [], "result_files": None, "result_output": None}
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor = RunSupervisor(clock, lambda _: True, checkpoint_directory=directory)
+            run = supervisor.add("alice", "p", RunBudget(10, clock, 100), remote=True,
+                                 phase="verification", native=metadata)
+            clock.advance(11)
+            restored = RunSupervisor(clock, lambda _: True)
+            restored.load_checkpoint(directory, "alice", "p")
+            self.assertEqual(restored.observe("alice", "p", run)[:2], (TIMED_OUT, 0))
+            self.assertFalse(restored.reconcile("alice", "p", run))
+            self.assertFalse(restored.resume("alice", "p", run, 1, (), 1, 100))
+
+
 class RunBudgetTests(unittest.TestCase):
     def test_13h_pause_does_not_charge_active_time(self):
         clock = Clock()
