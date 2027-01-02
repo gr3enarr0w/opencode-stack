@@ -35,6 +35,31 @@ class Clock:
         return self.now
 
 
+class NativeEditWitnessTests(unittest.TestCase):
+    def test_repeated_lines_cannot_move_a_witnessed_edit(self):
+        from delivery_revision import derive_revision_digest
+        from managed_dispatch import _matches_native_edits
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            path = root / "approved.txt"
+            path.write_text("a\na\n")
+            path.chmod(0o644)
+            baseline = [derive_revision_digest(root, [path.name]), 0o644]
+            receipt = "--- approved.txt\n+++ approved.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+            effects = [("edit", receipt)]
+            self.assertTrue(_matches_native_edits(path.name, "b\na\n", effects, baseline))
+            self.assertFalse(_matches_native_edits(path.name, "a\nb\n", effects, baseline))
+
+    def test_insertion_deletion_and_missing_terminal_newline(self):
+        from managed_dispatch import _reverse_native_patch
+
+        receipt = ("--- file\n+++ file\n@@ -0,0 +1,1 @@\n+first\n"
+                   "@@ -2,2 +3,1 @@\n-deleted\n-last\n\\ No newline at end of file\n"
+                   "+final\n\\ No newline at end of file\n")
+        self.assertEqual(_reverse_native_patch("first\nkeep\nfinal", receipt), "keep\ndeleted\nlast")
+
+
 class OwnedProcessIntegrationTests(unittest.TestCase):
     def spawn(self):
         code = (

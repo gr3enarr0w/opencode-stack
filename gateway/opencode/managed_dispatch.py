@@ -1,11 +1,13 @@
 """Owner-scoped supervision for opted-in native Orchestrator dispatch."""
 
 import hashlib
+from io import StringIO
 import json
 import math
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
 import stat
 import subprocess
@@ -25,45 +27,77 @@ from run_pause import (
 _UNBOUNDED_LEASE = 253402300799.0
 _POLL = 0.05
 _PROCESS_POLL = 0.2
+_HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[^\n]*\n")
 
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _reverse_native_patch(text, patch):
+    """Reconstruct the prior bytes using only the receipt's exact hunk offsets."""
+    _, separator, hunks = patch.partition("\n@@ ")
+    if not separator:
+        raise ValueError("native patch lacks hunks")
+    source = StringIO("@@ " + hunks)
+    current = StringIO(text).readlines()
+    prior = []
+    cursor = 0
+    header = source.readline()
+    while header:
+        match = _HUNK.fullmatch(header)
+        if not match:
+            raise ValueError("invalid native hunk")
+        old_count, new_count = int(match[2] or 1), int(match[4] or 1)
+        old_start = int(match[1]) - bool(old_count)
+        new_start = int(match[3]) - bool(new_count)
+        before, after = [], []
+        sides = ()
+        for line in source:
+            if line.startswith("@@ "):
+                header = line
+                break
+            if line == "\\ No newline at end of file\n" and sides:
+                for side in sides:
+                    side[-1] = side[-1].removesuffix("\n")
+                sides = ()
+                continue
+            sides = {" ": (before, after), "-": (before,), "+": (after,)}.get(line[0])
+            if sides is None or not line.endswith("\n"):
+                raise ValueError("invalid native hunk line")
+            for side in sides:
+                side.append(line[1:])
+        else:
+            header = ""
+        if not cursor <= new_start <= len(current):
+            raise ValueError("native hunk position changed")
+        prior.extend(current[cursor:new_start])
+        cursor = new_start + new_count
+        if (len(prior) != old_start or len(before) != old_count or len(after) != new_count
+                or current[new_start:cursor] != after):
+            raise ValueError("native hunk no longer matches the file")
+        prior.extend(before)
+    return "".join(prior + current[cursor:])
+
+
 def _matches_native_edits(path, text, effects, baseline):
-    """Reverse completed native edit receipts on an isolated copy of the file."""
-    if effects[-1][0] == "write":
-        return text == effects[-1][1]
+    for tool, effect in reversed(effects):
+        if tool == "write":
+            return text == effect
+        try:
+            text = _reverse_native_patch(text, effect)
+        except ValueError:
+            return False
+    digest, mode = baseline
+    if mode is None:
+        return False
     with tempfile.TemporaryDirectory(prefix="opencode-witness-") as folder:
         root = Path(folder).resolve()
-        current = root / "native"
-        current.write_bytes(text.encode())
-        for tool, effect in reversed(effects):
-            if tool == "write":
-                return current.read_bytes() == effect.encode()
-            hunks = effect.partition("\n@@ ")
-            if not hunks[1]:
-                return False
-            patch = "--- native\n+++ native\n@@ " + hunks[2]
-            result = subprocess.run(
-                ["git", "apply", "--reverse", "--unidiff-zero", "--include=native", "-p0"],
-                input=patch.encode(), cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env={"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_NOSYSTEM": "1",
-                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CEILING_DIRECTORIES": str(root.parent)},
-                timeout=2,
-            )
-            if result.returncode:
-                return False
-        digest, mode = baseline
-        if mode is None:
-            return False
-        original = root / "original"
-        result = original / path
-        result.parent.mkdir(parents=True)
-        current.replace(result)
-        result.chmod(mode)
-        return derive_revision_digest(original, [path]) == digest
+        original = root / path
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(text.encode())
+        original.chmod(mode)
+        return derive_revision_digest(root, [path]) == digest
 
 
 class DispatchUncertain(ValueError):
@@ -335,7 +369,7 @@ class ManagedDispatch:
             return (all(_matches_native_edits(path, actual[path], effects, changed[path])
                         for path, effects in witnessed.items())
                     and self._native_paths(item) == current)
-        except (ValueError, OSError, KeyError, AttributeError, subprocess.TimeoutExpired):
+        except (ValueError, OSError, KeyError, AttributeError):
             return False
 
     def _inspect_scope(self, _owner, _project, run_id):
